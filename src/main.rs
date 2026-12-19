@@ -17,6 +17,8 @@ mod train;
 mod trains;
 mod world;
 
+use std::path::Path;
+
 use bevy::{ecs::resource::IsResource, prelude::*, window::WindowResolution};
 
 use camera::{CameraRig, camera_input};
@@ -30,7 +32,21 @@ fn main() {
     let track = TrackPath::load_default().unwrap_or_else(|error| {
         panic!("Could not load the route data (assets/route.ron): {error}");
     });
-    let trains = TrainCatalog::builtin();
+    let settings = Settings::load();
+    let mut routes = RouteCatalog::builtin();
+    let mut trains = TrainCatalog::builtin();
+    let openrails_folder = settings.openrails_folder.trim().to_string();
+    if !openrails_folder.is_empty() {
+        let path = Path::new(&openrails_folder);
+        let added_routes = routes.add_openrails(path);
+        let extra_trains = openrails::load_trains(path);
+        let added_trains = extra_trains.len();
+        trains.trains.extend(extra_trains);
+        info!(
+            "OpenRails folder {}: {added_routes} route(s), {added_trains} train(s) added",
+            path.display()
+        );
+    }
     let state = TrainState::new(track.length, trains.trains[0].spec.clone());
 
     App::new()
@@ -53,10 +69,11 @@ fn main() {
         .init_resource::<CameraRig>()
         .init_resource::<menu::MenuScreen>()
         .init_resource::<menu::MenuDirty>()
+        .init_resource::<menu::OpenRailsScan>()
         .insert_resource(track)
         .insert_resource(state)
-        .insert_resource(Settings::load())
-        .insert_resource(RouteCatalog::builtin())
+        .insert_resource(settings)
+        .insert_resource(routes)
         .insert_resource(trains)
         // Menu and pause menus.
         .add_systems(OnEnter(AppState::Menu), menu::enter_menu)
