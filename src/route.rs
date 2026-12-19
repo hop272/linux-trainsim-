@@ -1,12 +1,71 @@
 //! Route data and the track centre line.
 //!
-//! The route is read from `assets/route.ron` at compile time, so the binary
-//! always contains exactly the route that is in the repository.
+//! Built-in routes are read from `assets/route.ron` and `assets/routes/` at
+//! compile time, so the binary always contains exactly the routes that are in
+//! the repository. OpenRails route folders are loaded from disk.
 
-use bevy::prelude::{Resource, Vec3};
+use bevy::{
+    log::error,
+    prelude::{Resource, Vec3},
+};
 use serde::Deserialize;
+use std::path::PathBuf;
 
 pub const ROUTE_RON: &str = include_str!("../assets/route.ron");
+pub const PENNINE_RON: &str = include_str!("../assets/routes/pennine.ron");
+
+/// Where a route comes from.
+#[allow(dead_code)]
+#[derive(Debug, Clone)]
+pub enum RouteSource {
+    /// RON route data compiled into the binary.
+    Builtin(&'static str),
+    /// An OpenRails / MSTS route folder on disk.
+    OpenRails(PathBuf),
+}
+
+#[derive(Debug, Clone)]
+pub struct RouteInfo {
+    pub name: String,
+    pub description: String,
+    pub source: RouteSource,
+}
+
+/// All routes the player can pick in the menu.
+#[derive(Resource, Debug, Clone)]
+pub struct RouteCatalog {
+    pub routes: Vec<RouteInfo>,
+}
+
+impl RouteCatalog {
+    pub fn builtin() -> Self {
+        let mut routes = Vec::new();
+        for ron in [ROUTE_RON, PENNINE_RON] {
+            match TrackPath::from_ron(ron) {
+                Ok(track) => routes.push(RouteInfo {
+                    name: track.name,
+                    description: track.description,
+                    source: RouteSource::Builtin(ron),
+                }),
+                Err(error) => error!("Built-in route is invalid: {error}"),
+            }
+        }
+        Self { routes }
+    }
+
+    /// Build the track for a route chosen by index.
+    pub fn load_track(&self, index: usize) -> Result<TrackPath, String> {
+        let info = self
+            .routes
+            .get(index)
+            .or_else(|| self.routes.first())
+            .ok_or_else(|| "no routes are available".to_string())?;
+        match &info.source {
+            RouteSource::Builtin(ron) => TrackPath::from_ron(ron),
+            RouteSource::OpenRails(folder) => crate::openrails::load_route_track(folder),
+        }
+    }
+}
 
 /// Distance between baked centre-line samples. The real step is rounded down
 /// a little so that the samples cover the whole route evenly.
@@ -306,6 +365,15 @@ mod tests {
         // Right curve afterwards must turn the other way.
         let after = track.sample(2620.0);
         assert!(after.heading < end.heading);
+    }
+
+    #[test]
+    fn both_builtin_routes_are_valid() {
+        let catalog = RouteCatalog::builtin();
+        assert!(catalog.routes.len() >= 2);
+        let second = catalog.load_track(1).expect("second route must load");
+        assert_eq!(second.name, "Pennine Moors Line");
+        assert!(second.length > 5800.0);
     }
 
     #[test]
