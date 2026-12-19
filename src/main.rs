@@ -1,9 +1,10 @@
-//! linux-trainsim, stage 1: a small, playable train simulator for Linux.
+//! linux-trainsim, stage 2: a small, playable train simulator for Linux.
 //!
-//! The player picks a route and a train and just drives. This stage has one
-//! data-driven route, one locomotive with three wagons, keyboard driving, basic
-//! train physics, two cameras and a minimal HUD.
+//! The player picks a route and a train and just drives.
 
+#![allow(dead_code)]
+
+mod camera;
 mod hud;
 mod route;
 mod train;
@@ -11,12 +12,12 @@ mod world;
 
 use bevy::{app::AppExit, prelude::*, window::WindowResolution};
 
+use camera::{CameraRig, camera_input};
 use route::TrackPath;
 use train::{
     LOCO_CENTER_OFFSET, MAX_BRAKE, MAX_THROTTLE, TrainState, step_physics,
     update_vehicle_transforms,
 };
-use world::CameraMode;
 
 fn main() {
     let track = TrackPath::load_default().unwrap_or_else(|error| {
@@ -41,7 +42,8 @@ fn main() {
         })
         .insert_resource(track)
         .insert_resource(state)
-        .init_resource::<CameraMode>()
+        .init_resource::<CameraRig>()
+        .init_resource::<world::CameraMode>()
         .add_systems(
             Startup,
             (world::setup_world, train::spawn_train, hud::setup_hud),
@@ -49,10 +51,11 @@ fn main() {
         .add_systems(
             Update,
             (
+                camera_input,
                 handle_input,
                 drive_train,
                 update_vehicle_transforms,
-                world::update_camera,
+                camera::update_camera,
                 hud::update_hud,
             )
                 .chain(),
@@ -64,7 +67,6 @@ fn main() {
 fn handle_input(
     keys: Res<ButtonInput<KeyCode>>,
     mut state: ResMut<TrainState>,
-    mut camera_mode: ResMut<CameraMode>,
     mut exit: MessageWriter<AppExit>,
 ) {
     if keys.just_pressed(KeyCode::Escape) {
@@ -89,9 +91,6 @@ fn handle_input(
         state.reverser = state.reverser.next();
         // Moving the reverser under power is not allowed; return to idle.
         state.throttle = 0;
-    }
-    if keys.just_pressed(KeyCode::KeyC) {
-        *camera_mode = camera_mode.toggled();
     }
 }
 
