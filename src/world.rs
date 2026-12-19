@@ -1,280 +1,126 @@
-//! The 3D world: sky, lighting, terrain, track, scenery and cameras.
+//! The 3D world: sky, sun, fog, textured terrain and track, scenery and plants.
 //!
-//! Everything here is generated in code from simple meshes. The game needs no
-//! downloaded models or textures.
+//! Everything is generated in code. PBR textures (base colour and normal
+//! maps) come from `graphics.rs`. The quality setting changes shadowing,
+//! fog distance, tree and bush counts, and the texture size.
 
 use bevy::{
     asset::RenderAssetUsages,
     light::{CascadeShadowConfigBuilder, NotShadowCaster},
-    mesh::Indices,
+    mesh::{Indices, PrimitiveTopology},
     prelude::*,
-    render::render_resource::PrimitiveTopology,
 };
 
 use crate::{
+    graphics::{self, Textures},
     route::TrackPath,
-    train::{CONSIST_LENGTH_M, TrainState},
+    settings::{Quality, Settings},
 };
 
+/// Haze colour shared by the clear colour, the fog and the horizon.
 pub fn sky_color() -> Color {
-    Color::srgb(0.46, 0.66, 0.90)
-}
-
-/// Chase camera behind the train, or driver's-eye camera at the front.
-#[derive(Resource, Default, Clone, Copy, Debug, PartialEq, Eq)]
-pub enum CameraMode {
-    #[default]
-    Chase,
-    Cab,
-}
-
-impl CameraMode {
-    pub fn toggled(self) -> Self {
-        match self {
-            CameraMode::Chase => CameraMode::Cab,
-            CameraMode::Cab => CameraMode::Chase,
-        }
-    }
-
-    pub fn label(self) -> &'static str {
-        match self {
-            CameraMode::Chase => "Chase cam",
-            CameraMode::Cab => "Cab view",
-        }
-    }
+    Color::srgb(0.72, 0.80, 0.86)
 }
 
 #[derive(Component)]
 pub struct MainCamera;
 
-// --- Height and colour of the generated ground ------------------------------
+#[derive(Component)]
+pub struct SkyDome;
 
-const TERRAIN_SAMPLE_STEP_M: f32 = 4.0;
-const TERRAIN_HALF_WIDTH_M: f32 = 280.0;
-const TERRAIN_COLUMNS: usize = 23;
+// --- Terrain ----------------------------------------------------------------
 
-/// Height of the ground relative to the rail top at the same point on the route.
-///
-/// Near the track the ground is a flat shelf under the ballast. Farther away it
-/// rolls gently and rises towards the edge of the terrain to give a valley feel.
-fn terrain_offset(s: f32, lateral: f32) -> f32 {
-    let distance = lateral.abs();
-    let far = smoothstep(6.0, 28.0, distance);
-    let rolling = 2.0 * (s * 0.010 + lateral * 0.016 + 0.8).sin()
-        + 1.1 * (s * 0.024 - lateral * 0.021 + 2.1).sin()
-        + 0.65 * (lateral * 0.033 + s * 0.004).cos();
-    // Shallow drainage ditch beside the ballast shoulder.
-    let ditch = -0.22 * smoothstep(4.5, 7.5, distance) * (1.0 - smoothstep(9.0, 16.0, distance));
-    // The valley sides climb towards the edges of the terrain mesh.
-    let rise = smoothstep(45.0, TERRAIN_HALF_WIDTH_M, distance) * (distance - 45.0).max(0.0) * 0.05;
-    -0.62 + ditch + far * rolling + rise
-}
-
-fn terrain_color(s: f32, lateral: f32) -> [f32; 4] {
-    const GRASS_DARK: [f32; 4] = [0.070, 0.185, 0.042, 1.0];
-    const GRASS_LIGHT: [f32; 4] = [0.170, 0.320, 0.070, 1.0];
-    const SHOULDER: [f32; 4] = [0.230, 0.190, 0.120, 1.0];
-
-    let shade =
-        0.5 + 0.5 * (s * 0.031 + lateral * 0.047 + 1.7 * (s * 0.013 - lateral * 0.019).sin()).sin();
-    let grass = mix_color(GRASS_DARK, GRASS_LIGHT, shade);
-    let shoulder = 1.0 - smoothstep(5.0, 11.5, lateral.abs());
-    mix_color(grass, SHOULDER, shoulder)
-}
+const TERRAIN_STEP_M: f32 = 5.0;
+const TERRAIN_HALF_WIDTH_M: f32 = 260.0;
+const TERRAIN_COLUMNS: usize = 21;
+const TEXTURE_METRES: f32 = 7.0;
 
 fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
     let t = ((x - edge0) / (edge1 - edge0)).clamp(0.0, 1.0);
     t * t * (3.0 - 2.0 * t)
 }
 
-fn mix_color(a: [f32; 4], b: [f32; 4], t: f32) -> [f32; 4] {
-    [
-        a[0] + (b[0] - a[0]) * t,
-        a[1] + (b[1] - a[1]) * t,
-        a[2] + (b[2] - a[2]) * t,
-        a[3] + (b[3] - a[3]) * t,
-    ]
+fn terrain_offset(s: f32, lateral: f32) -> f32 {
+    let distance = lateral.abs();
+    let far = smoothstep(6.0, 28.0, distance);
+    let rolling = 2.0 * (s * 0.010 + lateral * 0.016 + 0.8).sin()
+        + 1.1 * (s * 0.024 - lateral * 0.021 + 2.1).sin()
+        + 0.65 * (lateral * 0.033 + s * 0.004).cos();
+    let ditch = -0.22 * smoothstep(4.5, 7.5, distance) * (1.0 - smoothstep(9.0, 16.0, distance));
+    let rise = smoothstep(45.0, TERRAIN_HALF_WIDTH_M, distance) * (distance - 45.0).max(0.0) * 0.05;
+    -0.62 + ditch + far * rolling + rise
 }
 
-// --- Start-up ---------------------------------------------------------------
-
-pub fn setup_world(
-    mut commands: Commands,
-    mut meshes: ResMut<Assets<Mesh>>,
-    mut materials: ResMut<Assets<StandardMaterial>>,
-    track: Res<TrackPath>,
-    state: Res<TrainState>,
-    camera_mode: Res<CameraMode>,
-) {
-    info!("Route: {} - {}", track.name, track.description);
-
-    // Sun. The shadows cover the area around the player, not the whole route.
-    commands.spawn((
-        DirectionalLight {
-            color: Color::srgb(1.0, 0.96, 0.88),
-            illuminance: 32_000.0,
-            shadow_maps_enabled: true,
-            ..default()
-        },
-        Transform::from_xyz(0.0, 60.0, 0.0)
-            .looking_to(Vec3::new(-0.35, -0.72, 0.55).normalize(), Vec3::Y),
-        CascadeShadowConfigBuilder {
-            first_cascade_far_bound: 22.0,
-            maximum_distance: 180.0,
-            ..default()
-        }
-        .build(),
-    ));
-
-    spawn_terrain(&mut commands, &mut meshes, &mut materials, &track);
-    spawn_track(&mut commands, &mut meshes, &mut materials, &track);
-    spawn_station(&mut commands, &mut meshes, &mut materials, &track);
-    spawn_water_tower(&mut commands, &mut meshes, &mut materials, &track);
-    spawn_barn(&mut commands, &mut meshes, &mut materials, &track);
-    spawn_poles(&mut commands, &mut meshes, &mut materials, &track);
-    spawn_trees(&mut commands, &mut meshes, &mut materials, &track);
-
-    let (eye, target, fov) = camera_pose(*camera_mode, &state, &track);
-    commands.spawn((
-        MainCamera,
-        Camera3d::default(),
-        Projection::Perspective(PerspectiveProjection {
-            fov,
-            near: 0.1,
-            far: 3_500.0,
-            ..default()
-        }),
-        Transform::from_translation(eye).looking_at(target, Vec3::Y),
-        DistanceFog {
-            color: sky_color(),
-            falloff: FogFalloff::Linear {
-                start: 150.0,
-                end: 950.0,
-            },
-            ..default()
-        },
-    ));
+fn ground_at(track: &TrackPath, s: f32, lateral: f32) -> Vec3 {
+    let sample = track.sample(s.clamp(0.0, track.length));
+    let right = sample.right();
+    let ground_y = sample.position.y + terrain_offset(s, lateral);
+    Vec3::new(
+        sample.position.x + right.x * lateral,
+        ground_y,
+        sample.position.z + right.z * lateral,
+    )
 }
-
-/// Eye position, look-at target and field of view for the selected camera.
-pub fn camera_pose(mode: CameraMode, state: &TrainState, track: &TrackPath) -> (Vec3, Vec3, f32) {
-    let front = state.s_front;
-    match mode {
-        CameraMode::Chase => {
-            // Behind and above the last wagon, looking past the train at the
-            // track ahead. The camera stays close enough that all four
-            // vehicles are visible in one view.
-            let camera_s = (front - CONSIST_LENGTH_M - 14.0).max(0.3);
-            let camera_sample = track.sample(camera_s);
-            let look_sample = track.sample(front + 8.0);
-            (
-                camera_sample.position + Vec3::Y * 9.5,
-                look_sample.position + Vec3::Y * 2.0,
-                52.0_f32.to_radians(),
-            )
-        }
-        CameraMode::Cab => {
-            // Driver's eye at the front of the cab, just ahead of the glass.
-            let eye_sample = track.sample((front - 0.30).max(0.0));
-            let aim_sample = track.sample(front + 26.0);
-            (
-                eye_sample.position + Vec3::Y * 2.92,
-                aim_sample.position + Vec3::Y * 2.0,
-                68.0_f32.to_radians(),
-            )
-        }
-    }
-}
-
-pub fn update_camera(
-    track: Res<TrackPath>,
-    state: Res<TrainState>,
-    mode: Res<CameraMode>,
-    mut cameras: Query<(&mut Transform, &mut Projection), With<MainCamera>>,
-) {
-    let Ok((mut transform, mut projection)) = cameras.single_mut() else {
-        return;
-    };
-    let (eye, target, fov) = camera_pose(*mode, &state, &track);
-    *transform = Transform::from_translation(eye).looking_at(target, Vec3::Y);
-    if let Projection::Perspective(perspective) = &mut *projection {
-        perspective.fov = fov;
-    }
-}
-
-// --- Terrain ----------------------------------------------------------------
 
 fn spawn_terrain(
     commands: &mut Commands,
     meshes: &mut Assets<Mesh>,
     materials: &mut Assets<StandardMaterial>,
     track: &TrackPath,
+    textures: &Textures,
 ) {
-    let mut lateral_values = [0.0_f32; TERRAIN_COLUMNS];
-    for (index, lateral) in lateral_values.iter_mut().enumerate() {
-        // Denser columns near the track, wider apart near the horizon.
-        let t = index as f32 / (TERRAIN_COLUMNS - 1) as f32 * 2.0 - 1.0;
-        let magnitude = TERRAIN_HALF_WIDTH_M * t.abs().powf(1.7);
-        *lateral = magnitude.copysign(t);
+    let rows = (track.length / TERRAIN_STEP_M).round() as usize + 1;
+    let cols = TERRAIN_COLUMNS;
+    let mut positions: Vec<[f32; 3]> = Vec::with_capacity(rows * cols);
+    let mut normals: Vec<[f32; 3]> = Vec::with_capacity(rows * cols);
+    let mut uvs: Vec<[f32; 2]> = Vec::with_capacity(rows * cols);
+    let mut heights = vec![0.0_f32; rows * cols];
+
+    for (r, row) in (0..rows).enumerate() {
+        let s = row as f32 * TERRAIN_STEP_M;
+        for c in 0..cols {
+            // Denser columns near the track, wider spacing toward the valley sides.
+            let t = -1.0 + 2.0 * c as f32 / (cols as f32 - 1.0);
+            let lateral = t.signum() * t.abs().powf(1.7) * TERRAIN_HALF_WIDTH_M;
+            let sample = track.sample(s.min(track.length));
+            let right = sample.right();
+            let h = terrain_offset(s, lateral);
+            let p = sample.position + right * lateral + Vec3::Y * h;
+            positions.push([p.x, p.y, p.z]);
+            heights[r * cols + c] = h;
+            uvs.push([lateral / TEXTURE_METRES, s / TEXTURE_METRES]);
+        }
     }
-
-    let row_count = (track.length / TERRAIN_SAMPLE_STEP_M).ceil() as usize + 1;
-    let vertex_count = row_count * TERRAIN_COLUMNS;
-    let mut positions = Vec::with_capacity(vertex_count);
-    let mut colors = Vec::with_capacity(vertex_count);
-    let mut indices = Vec::with_capacity((row_count - 1) * (TERRAIN_COLUMNS - 1) * 6);
-
-    for row in 0..row_count {
-        let s = (row as f32 * TERRAIN_SAMPLE_STEP_M).min(track.length);
-        let sample = track.sample(s);
-        let right = sample.right();
-        for &lateral in &lateral_values {
-            let ground_y = sample.position.y + terrain_offset(s, lateral);
-            positions.push([
-                sample.position.x + right.x * lateral,
-                ground_y,
-                sample.position.z + right.z * lateral,
-            ]);
-            colors.push(terrain_color(s, lateral));
+    for r in 0..rows {
+        for c in 0..cols {
+            let h = |rr: usize, cc: usize| heights[rr.min(rows - 1) * cols + cc.min(cols - 1)];
+            let dh_dc = (h(r, c + 1) - h(r, c.saturating_sub(1))) / 2.0;
+            let dh_dr = (h(r + 1, c) - h(r.saturating_sub(1), c)) / 2.0;
+            let n = Vec3::new(-dh_dc * 0.4, 1.0, -dh_dr * 0.15).normalize();
+            normals.push([n.x, n.y, n.z]);
+        }
+    }
+    let mut indices: Vec<u32> = Vec::with_capacity((rows - 1) * (cols - 1) * 6);
+    for r in 0..rows - 1 {
+        for c in 0..cols - 1 {
+            let a = (r * cols + c) as u32;
+            let b = a + 1;
+            let d = ((r + 1) * cols + c) as u32;
+            let e = d + 1;
+            indices.extend_from_slice(&[a, d, b, b, d, e]);
         }
     }
 
-    for row in 0..row_count - 1 {
-        for column in 0..TERRAIN_COLUMNS - 1 {
-            let top_left = (row * TERRAIN_COLUMNS + column) as u32;
-            let top_right = top_left + 1;
-            let bottom_left = top_left + TERRAIN_COLUMNS as u32;
-            let bottom_right = bottom_left + 1;
-            indices.extend_from_slice(&[
-                top_left,
-                top_right,
-                bottom_left,
-                top_right,
-                bottom_right,
-                bottom_left,
-            ]);
-        }
-    }
+    let mut mesh = Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::default());
+    mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, positions);
+    mesh.insert_attribute(Mesh::ATTRIBUTE_NORMAL, normals);
+    mesh.insert_attribute(Mesh::ATTRIBUTE_UV_0, uvs);
+    mesh.insert_indices(Indices::U32(indices));
 
-    let mut mesh = Mesh::new(
-        PrimitiveTopology::TriangleList,
-        RenderAssetUsages::MAIN_WORLD | RenderAssetUsages::RENDER_WORLD,
-    )
-    .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, positions)
-    .with_inserted_attribute(Mesh::ATTRIBUTE_COLOR, colors)
-    .with_inserted_indices(Indices::U32(indices));
-    mesh.compute_normals();
-
+    let ground = graphics::material(materials, &textures.grass, Color::WHITE, 0.0, 0.94, 1.0);
     commands.spawn((
         Mesh3d(meshes.add(mesh)),
-        MeshMaterial3d(materials.add(StandardMaterial {
-            base_color: Color::WHITE,
-            metallic: 0.0,
-            perceptual_roughness: 1.0,
-            // Double-sided, so a mistaken winding can never hide the ground.
-            cull_mode: None,
-            ..default()
-        })),
+        MeshMaterial3d(ground),
         NotShadowCaster,
     ));
 }
@@ -286,15 +132,26 @@ fn spawn_track(
     meshes: &mut Assets<Mesh>,
     materials: &mut Assets<StandardMaterial>,
     track: &TrackPath,
+    textures: &Textures,
+    quality: Quality,
 ) {
-    let piece_len = track.step_len + 0.08;
-    let ballast_mesh = meshes.add(Cuboid::new(4.0, 0.28, piece_len));
-    let rail_mesh = meshes.add(Cuboid::new(0.12, 0.16, piece_len));
-    let sleeper_mesh = meshes.add(Cuboid::new(2.70, 0.14, 0.24));
+    let piece_len = track.step_len + 0.10;
+    let ballast_mesh = meshes.add(Cuboid::new(4.3, 0.30, piece_len));
+    let rail_mesh = meshes.add(Cuboid::new(0.13, 0.16, piece_len));
+    let rail_head_mesh = meshes.add(Cuboid::new(0.075, 0.05, piece_len));
+    let sleeper_mesh = meshes.add(Cuboid::new(2.70, 0.15, 0.26));
 
-    let ballast_material = pbr(materials, Color::srgb(0.27, 0.25, 0.22), 0.0, 0.96);
-    let rail_material = pbr(materials, Color::srgb(0.42, 0.36, 0.32), 0.85, 0.34);
-    let sleeper_material = pbr(materials, Color::srgb(0.23, 0.15, 0.09), 0.0, 0.9);
+    let ballast = graphics::material(materials, &textures.ballast, Color::WHITE, 0.0, 0.96, 1.0);
+    let rail = graphics::material(materials, &textures.rail, Color::WHITE, 0.75, 0.38, 1.0);
+    let rail_head = graphics::material(
+        materials,
+        &textures.rail,
+        Color::srgb(0.92, 0.92, 0.95),
+        0.95,
+        0.22,
+        1.0,
+    );
+    let sleeper = graphics::material(materials, &textures.sleeper, Color::WHITE, 0.0, 0.9, 1.0);
 
     let segment_count = (track.length / track.step_len).round() as usize;
     for index in 0..segment_count {
@@ -310,401 +167,79 @@ fn spawn_track(
         // Ballast bed.
         commands.spawn((
             Mesh3d(ballast_mesh.clone()),
-            MeshMaterial3d(ballast_material.clone()),
+            MeshMaterial3d(ballast.clone()),
             Transform {
-                translation: middle + Vec3::NEG_Y * 0.45,
+                translation: middle + Vec3::NEG_Y * 0.44,
                 rotation,
                 ..default()
             },
             NotShadowCaster,
         ));
 
-        // Two rails, at standard gauge (1.435 m between rail centres).
+        // Two rails (web and bright running head), at standard gauge.
         for side in [-1.0_f32, 1.0] {
             commands.spawn((
                 Mesh3d(rail_mesh.clone()),
-                MeshMaterial3d(rail_material.clone()),
+                MeshMaterial3d(rail.clone()),
                 Transform {
-                    translation: middle + right * side * 0.7175 + Vec3::NEG_Y * 0.09,
+                    translation: middle + right * side * 0.7175 + Vec3::NEG_Y * 0.14,
                     rotation,
                     ..default()
                 },
+                NotShadowCaster,
             ));
-        }
-
-        // Two sleepers per piece.
-        for offset in [-track.step_len * 0.25, track.step_len * 0.25] {
             commands.spawn((
-                Mesh3d(sleeper_mesh.clone()),
-                MeshMaterial3d(sleeper_material.clone()),
+                Mesh3d(rail_head_mesh.clone()),
+                MeshMaterial3d(rail_head.clone()),
                 Transform {
-                    translation: middle + direction * offset + Vec3::NEG_Y * 0.24,
+                    translation: middle + right * side * 0.7175 + Vec3::NEG_Y * 0.045,
                     rotation,
                     ..default()
                 },
                 NotShadowCaster,
             ));
         }
+
+        // Sleepers: every piece normally, every other piece on Low quality.
+        if quality != Quality::Low || index % 2 == 0 {
+            for offset in [-track.step_len * 0.25, track.step_len * 0.25] {
+                commands.spawn((
+                    Mesh3d(sleeper_mesh.clone()),
+                    MeshMaterial3d(sleeper.clone()),
+                    Transform {
+                        translation: middle + direction * offset + Vec3::NEG_Y * 0.24,
+                        rotation,
+                        ..default()
+                    },
+                    NotShadowCaster,
+                ));
+            }
+        }
     }
 
     // Buffer stop at the terminus.
     let end = track.sample((track.length - 0.10).max(0.0));
-    let red = pbr(materials, Color::srgb(0.70, 0.07, 0.05), 0.1, 0.6);
-    let white = pbr(materials, Color::srgb(0.88, 0.86, 0.80), 0.0, 0.7);
+    let red = plain(materials, Color::srgb(0.70, 0.07, 0.05), 0.1, 0.6);
+    let white = plain(materials, Color::srgb(0.88, 0.86, 0.80), 0.0, 0.7);
     let crossbar = meshes.add(Cuboid::new(3.1, 0.42, 0.26));
     let post = meshes.add(Cuboid::new(0.32, 0.78, 0.32));
-    let buffer_rotation = Quat::from_rotation_y(end.heading);
+    let rotation = Quat::from_rotation_y(end.heading);
     commands
         .spawn((
-            Transform::from_translation(end.position).with_rotation(buffer_rotation),
+            Transform::from_translation(end.position).with_rotation(rotation),
             Visibility::default(),
         ))
         .with_children(|p| {
-            spawn_mesh(
-                p,
-                crossbar.clone(),
-                red.clone(),
-                Transform::from_xyz(0.0, 0.56, 0.0),
-            );
+            part(p, crossbar, red, [0.0, 0.56, 0.0]);
             for side in [-1.0_f32, 1.0] {
-                spawn_mesh(
-                    p,
-                    post.clone(),
-                    white.clone(),
-                    Transform::from_xyz(side * 1.20, 0.22, 0.0),
-                );
+                part(p, post.clone(), white.clone(), [side * 1.20, 0.22, 0.0]);
             }
         });
 }
 
 // --- Scenery ----------------------------------------------------------------
 
-fn spawn_station(
-    commands: &mut Commands,
-    meshes: &mut Assets<Mesh>,
-    materials: &mut Assets<StandardMaterial>,
-    track: &TrackPath,
-) {
-    let sample = track.sample(95.0);
-    let wall = pbr(materials, Color::srgb(0.86, 0.80, 0.66), 0.0, 0.86);
-    let roof = pbr(materials, Color::srgb(0.34, 0.11, 0.07), 0.0, 0.82);
-    let platform = pbr(materials, Color::srgb(0.52, 0.50, 0.46), 0.0, 0.95);
-    let edge_line = pbr(materials, Color::srgb(0.93, 0.85, 0.35), 0.0, 0.8);
-    let glass = pbr(materials, Color::srgb(0.03, 0.06, 0.09), 0.4, 0.2);
-    let trim = pbr(materials, Color::srgb(0.16, 0.10, 0.06), 0.0, 0.82);
-
-    let roof_angle = 0.55_f32;
-    let roof_slab = meshes.add(Cuboid::new(2.9, 0.22, 7.8));
-    let house_x = -10.2_f32; // local -X is to the right of the track
-
-    commands
-        .spawn((
-            Transform::from_translation(sample.position)
-                .with_rotation(Quat::from_rotation_y(sample.heading)),
-            Visibility::default(),
-        ))
-        .with_children(|p| {
-            // Low platform along the right-hand side of the track.
-            spawn_mesh(
-                p,
-                meshes.add(Cuboid::new(4.2, 0.50, 48.0)),
-                platform,
-                Transform::from_xyz(-4.3, -0.42, 0.0),
-            );
-            spawn_mesh(
-                p,
-                meshes.add(Cuboid::new(0.22, 0.03, 48.0)),
-                edge_line,
-                Transform::from_xyz(-2.55, -0.155, 0.0),
-            );
-
-            // Station house.
-            spawn_mesh(
-                p,
-                meshes.add(Cuboid::new(4.2, 3.8, 7.0)),
-                wall,
-                Transform::from_xyz(house_x, 1.28, 0.0),
-            );
-            spawn_mesh(
-                p,
-                roof_slab.clone(),
-                roof.clone(),
-                Transform::from_xyz(house_x + 1.16, 3.88, 0.0)
-                    .with_rotation(Quat::from_rotation_z(-roof_angle)),
-            );
-            spawn_mesh(
-                p,
-                roof_slab,
-                roof.clone(),
-                Transform::from_xyz(house_x - 1.16, 3.88, 0.0)
-                    .with_rotation(Quat::from_rotation_z(roof_angle)),
-            );
-            spawn_mesh(
-                p,
-                meshes.add(Cuboid::new(0.55, 1.0, 0.55)),
-                roof,
-                Transform::from_xyz(house_x - 0.9, 4.25, 2.0),
-            );
-
-            // Door and two windows on the wall that faces the track.
-            let face_x = house_x + 2.14;
-            spawn_mesh(
-                p,
-                meshes.add(Cuboid::new(0.08, 2.1, 1.2)),
-                trim.clone(),
-                Transform::from_xyz(face_x, 0.43, 0.0),
-            );
-            for window_z in [-2.3_f32, 2.3] {
-                spawn_mesh(
-                    p,
-                    meshes.add(Cuboid::new(0.08, 1.1, 1.35)),
-                    trim.clone(),
-                    Transform::from_xyz(face_x, 1.65, window_z),
-                );
-                spawn_mesh(
-                    p,
-                    meshes.add(Cuboid::new(0.09, 0.88, 1.13)),
-                    glass.clone(),
-                    Transform::from_xyz(face_x + 0.01, 1.65, window_z),
-                );
-            }
-        });
-}
-
-fn spawn_water_tower(
-    commands: &mut Commands,
-    meshes: &mut Assets<Mesh>,
-    materials: &mut Assets<StandardMaterial>,
-    track: &TrackPath,
-) {
-    let s = 210.0;
-    let sample = track.sample(s);
-    // Left of the track is local +X in a vehicle-aligned frame.
-    let local_x = 11.0_f32;
-    let base_y = terrain_offset(s, -local_x);
-
-    let stone = pbr(materials, Color::srgb(0.46, 0.44, 0.40), 0.0, 0.93);
-    let tank = pbr(materials, Color::srgb(0.46, 0.34, 0.22), 0.05, 0.86);
-    let roof = pbr(materials, Color::srgb(0.20, 0.20, 0.21), 0.2, 0.7);
-    let band = pbr(materials, Color::srgb(0.10, 0.10, 0.11), 0.4, 0.6);
-
-    let column = meshes.add(Cylinder::new(1.55, 5.2));
-    let barrel = meshes.add(Cylinder::new(2.45, 2.8));
-    let cone = meshes.add(Cone::new(2.75, 1.3));
-    let hoop = meshes.add(Cylinder::new(2.50, 0.12));
-
-    commands
-        .spawn((
-            Transform::from_translation(sample.position)
-                .with_rotation(Quat::from_rotation_y(sample.heading)),
-            Visibility::default(),
-        ))
-        .with_children(|p| {
-            spawn_mesh(
-                p,
-                column,
-                stone,
-                Transform::from_xyz(local_x, base_y + 2.55, 0.0),
-            );
-            spawn_mesh(
-                p,
-                barrel,
-                tank,
-                Transform::from_xyz(local_x, base_y + 6.55, 0.0),
-            );
-            for height in [5.55_f32, 7.55] {
-                spawn_mesh(
-                    p,
-                    hoop.clone(),
-                    band.clone(),
-                    Transform::from_xyz(local_x, base_y + height, 0.0),
-                );
-            }
-            spawn_mesh(
-                p,
-                cone,
-                roof,
-                Transform::from_xyz(local_x, base_y + 8.60, 0.0),
-            );
-        });
-}
-
-fn spawn_barn(
-    commands: &mut Commands,
-    meshes: &mut Assets<Mesh>,
-    materials: &mut Assets<StandardMaterial>,
-    track: &TrackPath,
-) {
-    let s = 1750.0;
-    let lateral_right = 32.0_f32;
-    let sample = track.sample(s);
-    let local_x = -lateral_right; // local -X is to the right of the track
-    let base_y = terrain_offset(s, lateral_right) - 0.15;
-
-    let wall = pbr(materials, Color::srgb(0.50, 0.12, 0.08), 0.0, 0.86);
-    let roof = pbr(materials, Color::srgb(0.19, 0.19, 0.20), 0.15, 0.78);
-    let door = pbr(materials, Color::srgb(0.17, 0.09, 0.06), 0.0, 0.85);
-
-    let roof_angle = 0.46_f32;
-    let roof_slab = meshes.add(Cuboid::new(5.0, 0.25, 11.8));
-
-    commands
-        .spawn((
-            Transform::from_translation(sample.position)
-                .with_rotation(Quat::from_rotation_y(sample.heading)),
-            Visibility::default(),
-        ))
-        .with_children(|p| {
-            spawn_mesh(
-                p,
-                meshes.add(Cuboid::new(8.0, 5.0, 11.0)),
-                wall,
-                Transform::from_xyz(local_x, base_y + 2.5, 0.0),
-            );
-            spawn_mesh(
-                p,
-                roof_slab.clone(),
-                roof.clone(),
-                Transform::from_xyz(local_x + 2.05, base_y + 6.05, 0.0)
-                    .with_rotation(Quat::from_rotation_z(-roof_angle)),
-            );
-            spawn_mesh(
-                p,
-                roof_slab,
-                roof,
-                Transform::from_xyz(local_x - 2.05, base_y + 6.05, 0.0)
-                    .with_rotation(Quat::from_rotation_z(roof_angle)),
-            );
-            spawn_mesh(
-                p,
-                meshes.add(Cuboid::new(0.10, 3.4, 3.6)),
-                door,
-                Transform::from_xyz(local_x + 4.03, base_y + 1.7, 0.0),
-            );
-        });
-}
-
-fn spawn_poles(
-    commands: &mut Commands,
-    meshes: &mut Assets<Mesh>,
-    materials: &mut Assets<StandardMaterial>,
-    track: &TrackPath,
-) {
-    // Simple telegraph poles along the right-hand side of the line.
-    let pole_mesh = meshes.add(Cylinder::new(0.12, 6.8));
-    let bar_mesh = meshes.add(Cuboid::new(1.9, 0.12, 0.12));
-    let wood = pbr(materials, Color::srgb(0.24, 0.16, 0.10), 0.0, 0.9);
-    let lateral = 5.6_f32;
-
-    let mut s = 28.0_f32;
-    while s < track.length - 8.0 {
-        // Leave the station platform clear.
-        if !(58.0..=146.0).contains(&s) {
-            let sample = track.sample(s);
-            let offset = sample.right() * lateral;
-            let base = Vec3::new(
-                sample.position.x + offset.x,
-                sample.position.y + terrain_offset(s, lateral),
-                sample.position.z + offset.z,
-            );
-            let rotation = Quat::from_rotation_y(sample.heading);
-            commands.spawn((
-                Mesh3d(pole_mesh.clone()),
-                MeshMaterial3d(wood.clone()),
-                Transform::from_translation(base + Vec3::Y * 3.4).with_rotation(rotation),
-            ));
-            commands.spawn((
-                Mesh3d(bar_mesh.clone()),
-                MeshMaterial3d(wood.clone()),
-                Transform::from_translation(base + Vec3::Y * 6.1).with_rotation(rotation),
-            ));
-        }
-        s += 84.0;
-    }
-}
-
-fn spawn_trees(
-    commands: &mut Commands,
-    meshes: &mut Assets<Mesh>,
-    materials: &mut Assets<StandardMaterial>,
-    track: &TrackPath,
-) {
-    let trunk_mesh = meshes.add(Cylinder::new(0.22, 2.8));
-    let pine_mesh = meshes.add(Cone::new(1.85, 5.0));
-    let leaf_mesh = meshes.add(Sphere::new(1.05).mesh().uv(12, 8));
-
-    let trunk_material = pbr(materials, Color::srgb(0.26, 0.17, 0.10), 0.0, 0.92);
-    let pine_material = pbr(materials, Color::srgb(0.055, 0.19, 0.075), 0.0, 0.9);
-    let leaf_material = pbr(materials, Color::srgb(0.14, 0.32, 0.09), 0.0, 0.9);
-
-    let mut rng = Lcg::new(0x5EED_C0DE_1234_5678);
-    let mut planted = 0;
-    while planted < 110 {
-        let s = 14.0 + rng.next_f32() * (track.length - 28.0);
-        // Positive lateral is the right-hand side of the track. Bias the
-        // trees towards the railway so the line feels like it runs through
-        // woodland rather than an empty field.
-        let side = if rng.next_f32() < 0.5 { 1.0 } else { -1.0 };
-        let lateral_abs = 10.5 + rng.next_f32().powf(1.6) * 50.0;
-        let lateral = side * lateral_abs;
-
-        // Keep the station, water tower and barn clear of trees.
-        if side > 0.0 && (50.0..150.0).contains(&s) && lateral_abs < 24.0 {
-            continue;
-        }
-        if side < 0.0 && (s - 210.0).abs() < 24.0 && lateral_abs < 18.0 {
-            continue;
-        }
-        if side > 0.0 && (s - 1750.0).abs() < 30.0 && lateral_abs < 46.0 {
-            continue;
-        }
-
-        let sample = track.sample(s);
-        let right_offset = sample.right() * lateral;
-        let ground_y = sample.position.y + terrain_offset(s, lateral);
-        let position = Vec3::new(
-            sample.position.x + right_offset.x,
-            ground_y,
-            sample.position.z + right_offset.z,
-        );
-        let scale = 0.80 + rng.next_f32() * 0.65;
-        let rotation = Quat::from_rotation_y(rng.next_f32() * std::f32::consts::TAU);
-        let is_pine = rng.next_f32() < 0.58;
-
-        commands
-            .spawn((
-                Transform::from_translation(position)
-                    .with_rotation(rotation)
-                    .with_scale(Vec3::splat(scale)),
-                Visibility::default(),
-            ))
-            .with_children(|p| {
-                p.spawn((
-                    Mesh3d(trunk_mesh.clone()),
-                    MeshMaterial3d(trunk_material.clone()),
-                    Transform::from_xyz(0.0, 1.4, 0.0),
-                ));
-                if is_pine {
-                    p.spawn((
-                        Mesh3d(pine_mesh.clone()),
-                        MeshMaterial3d(pine_material.clone()),
-                        Transform::from_xyz(0.0, 4.25, 0.0),
-                    ));
-                } else {
-                    p.spawn((
-                        Mesh3d(leaf_mesh.clone()),
-                        MeshMaterial3d(leaf_material.clone()),
-                        Transform::from_xyz(0.0, 4.15, 0.0).with_scale(Vec3::new(1.75, 1.95, 1.75)),
-                    ));
-                }
-            });
-        planted += 1;
-    }
-}
-
-// --- Small helpers ----------------------------------------------------------
-
-fn pbr(
+fn plain(
     materials: &mut Assets<StandardMaterial>,
     color: Color,
     metallic: f32,
@@ -718,13 +253,479 @@ fn pbr(
     })
 }
 
-fn spawn_mesh(
-    parent: &mut ChildSpawnerCommands,
+fn part(
+    p: &mut ChildSpawnerCommands,
     mesh: Handle<Mesh>,
     material: Handle<StandardMaterial>,
-    transform: Transform,
+    pos: [f32; 3],
 ) {
-    parent.spawn((Mesh3d(mesh), MeshMaterial3d(material), transform));
+    p.spawn((
+        Mesh3d(mesh),
+        MeshMaterial3d(material),
+        Transform::from_xyz(pos[0], pos[1], pos[2]),
+    ));
+}
+
+fn box_part(
+    p: &mut ChildSpawnerCommands,
+    meshes: &mut Assets<Mesh>,
+    material: &Handle<StandardMaterial>,
+    size: [f32; 3],
+    pos: [f32; 3],
+) {
+    p.spawn((
+        Mesh3d(meshes.add(Cuboid::new(size[0], size[1], size[2]))),
+        MeshMaterial3d(material.clone()),
+        Transform::from_xyz(pos[0], pos[1], pos[2]),
+    ));
+}
+
+/// Spawn a group at a point on the route, offset to the right (+lateral) or left.
+fn anchor(commands: &mut Commands, track: &TrackPath, s: f32, lateral: f32, yaw_extra: f32) -> Entity {
+    let sample = track.sample(s.clamp(0.0, track.length));
+    let right = sample.right();
+    let p = sample.position + right * lateral;
+    let ground = p.y + terrain_offset(s, lateral);
+    commands
+        .spawn((
+            Transform::from_translation(Vec3::new(p.x, ground, p.z))
+                .with_rotation(Quat::from_rotation_y(sample.heading + yaw_extra)),
+            Visibility::default(),
+        ))
+        .id()
+}
+
+fn spawn_station(
+    commands: &mut Commands,
+    meshes: &mut Assets<Mesh>,
+    materials: &mut Assets<StandardMaterial>,
+    track: &TrackPath,
+    textures: &Textures,
+) {
+    let brick = graphics::material(materials, &textures.gravel, Color::srgb(0.62, 0.34, 0.24), 0.0, 0.88, 2.0);
+    let roof = plain(materials, Color::srgb(0.16, 0.17, 0.19), 0.1, 0.7);
+    let wood = plain(materials, Color::srgb(0.30, 0.21, 0.12), 0.0, 0.8);
+    let stone = graphics::material(materials, &textures.gravel, Color::srgb(0.72, 0.70, 0.66), 0.0, 0.9, 2.0);
+    let glass = plain(materials, Color::srgb(0.06, 0.11, 0.15), 0.5, 0.15);
+    let steel = plain(materials, Color::srgb(0.32, 0.34, 0.36), 0.7, 0.4);
+    let red = plain(materials, Color::srgb(0.60, 0.07, 0.05), 0.1, 0.6);
+    let white = plain(materials, Color::srgb(0.92, 0.90, 0.84), 0.0, 0.7);
+
+    // Platform, building and canopy on the right-hand side near the start.
+    let root = anchor(commands, track, 95.0, 5.6, 0.0);
+    commands.entity(root).with_children(|p| {
+        box_part(p, meshes, &stone, [4.4, 0.42, 74.0], [0.0, 0.21, 0.0]);
+        box_part(p, meshes, &white, [4.5, 0.04, 74.0], [-1.75, 0.44, 0.0]);
+        // Station building.
+        box_part(p, meshes, &brick, [5.0, 3.4, 10.0], [3.2, 2.1, 2.0]);
+        box_part(p, meshes, &roof, [5.6, 0.3, 10.8], [3.2, 3.95, 2.0]);
+        box_part(p, meshes, &brick, [0.6, 1.2, 2.4], [2.6, 4.5, 0.0]);
+        for z in [0.0, 4.0] {
+            box_part(p, meshes, &wood, [0.12, 2.1, 1.1], [0.64, 1.5, z + 2.0]);
+            box_part(p, meshes, &glass, [0.08, 0.7, 1.6], [0.63, 2.4, z + 0.2]);
+        }
+        // Canopy over the platform.
+        for z in [-24.0, -12.0, 0.0, 12.0, 24.0] {
+            box_part(p, meshes, &steel, [0.16, 2.9, 0.16], [0.3, 1.86, z]);
+        }
+        box_part(p, meshes, &roof, [3.9, 0.16, 52.0], [0.1, 3.3, 0.0]);
+        box_part(p, meshes, &white, [3.95, 0.18, 52.0], [-1.8, 3.3, 0.0]);
+        // Benches and name boards.
+        for z in [-20.0, -8.0, 8.0, 20.0] {
+            box_part(p, meshes, &wood, [0.55, 0.1, 2.0], [2.2, 0.92, z]);
+            box_part(p, meshes, &wood, [0.1, 0.55, 2.0], [2.46, 1.2, z]);
+            for dz in [-0.8_f32, 0.8] {
+                box_part(p, meshes, &steel, [0.5, 0.48, 0.08], [2.2, 0.68, z + dz]);
+            }
+        }
+        for z in [-16.0, 16.0] {
+            box_part(p, meshes, &red, [0.08, 0.5, 2.6], [0.35, 2.5, z]);
+            box_part(p, meshes, &white, [0.09, 0.12, 2.2], [0.36, 2.5, z]);
+            box_part(p, meshes, &steel, [0.1, 2.4, 0.1], [0.5, 1.6, z - 1.0]);
+            box_part(p, meshes, &steel, [0.1, 2.4, 0.1], [0.5, 1.6, z + 1.0]);
+        }
+    });
+}
+
+fn spawn_water_tower(
+    commands: &mut Commands,
+    meshes: &mut Assets<Mesh>,
+    materials: &mut Assets<StandardMaterial>,
+    track: &TrackPath,
+) {
+    let brick = plain(materials, Color::srgb(0.42, 0.24, 0.17), 0.0, 0.9);
+    let steel = plain(materials, Color::srgb(0.20, 0.22, 0.24), 0.6, 0.5);
+    let tank = plain(materials, Color::srgb(0.24, 0.19, 0.15), 0.2, 0.8);
+    let roof = plain(materials, Color::srgb(0.15, 0.16, 0.18), 0.2, 0.7);
+    let root = anchor(commands, track, 210.0, -15.0, 0.0);
+    commands.entity(root).with_children(|p| {
+        box_part(p, meshes, &brick, [3.6, 1.0, 3.6], [0.0, 0.5, 0.0]);
+        for sx in [-1.2_f32, 1.2] {
+            for sz in [-1.2_f32, 1.2] {
+                box_part(p, meshes, &steel, [0.24, 5.2, 0.24], [sx, 3.6, sz]);
+            }
+        }
+        for y in [2.0, 4.4] {
+            box_part(p, meshes, &steel, [2.7, 0.14, 0.14], [0.0, y, -1.2]);
+            box_part(p, meshes, &steel, [2.7, 0.14, 0.14], [0.0, y, 1.2]);
+        }
+        p.spawn((
+            Mesh3d(meshes.add(Cylinder::new(2.1, 3.0))),
+            MeshMaterial3d(tank),
+            Transform::from_xyz(0.0, 7.7, 0.0),
+        ));
+        p.spawn((
+            Mesh3d(meshes.add(Cone::new(2.35, 1.4))),
+            MeshMaterial3d(roof),
+            Transform::from_xyz(0.0, 9.9, 0.0),
+        ));
+        p.spawn((
+            Mesh3d(meshes.add(Cylinder::new(0.16, 4.6))),
+            MeshMaterial3d(steel.clone()),
+            Transform::from_xyz(2.2, 6.2, 0.0).with_rotation(Quat::from_rotation_z(-0.5)),
+        ));
+    });
+}
+
+fn spawn_barn(
+    commands: &mut Commands,
+    meshes: &mut Assets<Mesh>,
+    materials: &mut Assets<StandardMaterial>,
+    track: &TrackPath,
+    textures: &Textures,
+) {
+    let brick = graphics::material(materials, &textures.gravel, Color::srgb(0.55, 0.28, 0.20), 0.0, 0.9, 2.0);
+    let roof = plain(materials, Color::srgb(0.20, 0.22, 0.24), 0.25, 0.65);
+    let wood = plain(materials, Color::srgb(0.22, 0.15, 0.09), 0.0, 0.85);
+    let root = anchor(commands, track, 1750.0, 30.0, 0.35);
+    commands.entity(root).with_children(|p| {
+        box_part(p, meshes, &brick, [11.0, 4.6, 7.0], [0.0, 2.3, 0.0]);
+        for side in [-1.0_f32, 1.0] {
+            p.spawn((
+                Mesh3d(meshes.add(Cuboid::new(6.6, 0.24, 7.6))),
+                MeshMaterial3d(roof.clone()),
+                Transform::from_xyz(side * 2.85, 5.5, 0.0)
+                    .with_rotation(Quat::from_rotation_z(side * 0.52)),
+            ));
+        }
+        box_part(p, meshes, &wood, [2.8, 3.4, 0.16], [0.0, 1.7, 3.55]);
+        box_part(p, meshes, &wood, [0.12, 3.2, 2.6], [2.0, 1.6, 3.55]);
+        box_part(p, meshes, &wood, [1.0, 1.0, 0.12], [0.0, 4.0, 3.56]);
+    });
+}
+
+fn spawn_poles(
+    commands: &mut Commands,
+    meshes: &mut Assets<Mesh>,
+    materials: &mut Assets<StandardMaterial>,
+    track: &TrackPath,
+) {
+    let wood = plain(materials, Color::srgb(0.24, 0.17, 0.11), 0.0, 0.9);
+    let wire = plain(materials, Color::srgb(0.05, 0.05, 0.06), 0.4, 0.5);
+    let pole_mesh = meshes.add(Cylinder::new(0.11, 7.4));
+    let arm_mesh = meshes.add(Cuboid::new(1.7, 0.1, 0.1));
+    let wire_mesh = meshes.add(Cuboid::new(0.025, 0.025, 52.0));
+    let mut s = 20.0;
+    let mut last: Option<Vec3> = None;
+    while s < track.length - 10.0 {
+        let sample = track.sample(s);
+        let right = sample.right();
+        let lateral = 13.5;
+        let base = sample.position - right * lateral;
+        let ground = base.y + terrain_offset(s, -lateral);
+        let top = Vec3::new(base.x, ground, base.z);
+        commands.spawn((
+            Mesh3d(pole_mesh.clone()),
+            MeshMaterial3d(wood.clone()),
+            Transform::from_translation(top + Vec3::Y * 3.7),
+        ));
+        commands.spawn((
+            Mesh3d(arm_mesh.clone()),
+            MeshMaterial3d(wood.clone()),
+            Transform::from_translation(top + Vec3::Y * 6.9)
+                .with_rotation(Quat::from_rotation_y(sample.heading)),
+        ));
+        if let Some(previous) = last {
+            let mid = (previous + top) * 0.5 + Vec3::Y * 6.75;
+            let delta = Vec3::new(top.x - previous.x, 0.0, top.z - previous.z);
+            if delta.length() > 1.0 && delta.length() < 70.0 {
+                let rot = Transform::from_translation(mid)
+                    .looking_to(delta.normalize(), Vec3::Y)
+                    .rotation;
+                for off in [-0.65_f32, 0.65] {
+                    let r = rot * Vec3::X * off;
+                    commands.spawn((
+                        Mesh3d(wire_mesh.clone()),
+                        MeshMaterial3d(wire.clone()),
+                        Transform::from_translation(mid + r)
+                            .with_rotation(rot)
+                            .with_scale(Vec3::new(1.0, 1.0, delta.length() / 52.0)),
+                    ));
+                }
+            }
+        }
+        last = Some(top);
+        s += 52.0;
+    }
+}
+
+fn spawn_plants(
+    commands: &mut Commands,
+    meshes: &mut Assets<Mesh>,
+    materials: &mut Assets<StandardMaterial>,
+    track: &TrackPath,
+    textures: &Textures,
+    quality: Quality,
+) {
+    let bark = graphics::material(materials, &textures.sleeper, Color::srgb(0.62, 0.52, 0.44), 0.0, 0.95, 1.5);
+    let pine = plain(materials, Color::srgb(0.055, 0.20, 0.08), 0.0, 0.92);
+    let pine_light = plain(materials, Color::srgb(0.09, 0.27, 0.10), 0.0, 0.9);
+    let leaf = plain(materials, Color::srgb(0.13, 0.30, 0.085), 0.0, 0.9);
+    let leaf_light = plain(materials, Color::srgb(0.22, 0.38, 0.10), 0.0, 0.88);
+    let bush = plain(materials, Color::srgb(0.11, 0.24, 0.07), 0.0, 0.93);
+    let bush_light = plain(materials, Color::srgb(0.24, 0.36, 0.10), 0.0, 0.92);
+    let trunk_mesh = meshes.add(Cylinder::new(0.20, 2.6));
+    let cone_wide = meshes.add(Cone::new(1.9, 3.4));
+    let cone_mid = meshes.add(Cone::new(1.45, 3.0));
+    let cone_top = meshes.add(Cone::new(0.95, 2.6));
+    let leaf_mesh = meshes.add(Sphere::new(1.0).mesh().uv(12, 8));
+    let bush_mesh = meshes.add(Sphere::new(0.62).mesh().uv(9, 6));
+
+    let (trees, bushes) = match quality {
+        Quality::Low => (34, 40),
+        Quality::Medium => (85, 95),
+        Quality::High => (155, 170),
+    };
+    let mut rng = Lcg::new(0x5EED_C0DE_1234_5678);
+    let mut planted = 0;
+    let mut attempts = 0;
+    while planted < trees && attempts < trees * 12 {
+        attempts += 1;
+        let s = 12.0 + rng.next_f32() * (track.length - 24.0);
+        let side = if rng.next_f32() < 0.5 { 1.0_f32 } else { -1.0 };
+        // Mostly near the line (field edges and embankments), some farther out.
+        let lateral_abs = 9.5 + rng.next_f32().powf(1.7) * 62.0;
+        let lateral = side * lateral_abs;
+        if side > 0.0 && (40.0..140.0).contains(&s) && lateral_abs < 26.0 {
+            continue;
+        }
+        if side < 0.0 && (s - 210.0).abs() < 26.0 && lateral_abs < 22.0 {
+            continue;
+        }
+        if side > 0.0 && (s - 1750.0).abs() < 30.0 && lateral_abs < 48.0 {
+            continue;
+        }
+        let position = ground_at(track, s, lateral);
+        let scale = 0.75 + rng.next_f32() * 0.75;
+        let rotation = Quat::from_rotation_y(rng.next_f32() * std::f32::consts::TAU);
+        let is_pine = rng.next_f32() < 0.55;
+        let light = rng.next_f32() < 0.5;
+        commands
+            .spawn((
+                Transform::from_translation(position)
+                    .with_rotation(rotation)
+                    .with_scale(Vec3::splat(scale)),
+                Visibility::default(),
+            ))
+            .with_children(|p| {
+                p.spawn((
+                    Mesh3d(trunk_mesh.clone()),
+                    MeshMaterial3d(bark.clone()),
+                    Transform::from_xyz(0.0, 1.3, 0.0),
+                ));
+                if is_pine {
+                    let mat = if light { &pine_light } else { &pine };
+                    p.spawn((
+                        Mesh3d(cone_wide.clone()),
+                        MeshMaterial3d(mat.clone()),
+                        Transform::from_xyz(0.0, 3.2, 0.0),
+                    ));
+                    p.spawn((
+                        Mesh3d(cone_mid.clone()),
+                        MeshMaterial3d(mat.clone()),
+                        Transform::from_xyz(0.0, 4.9, 0.0),
+                    ));
+                    p.spawn((
+                        Mesh3d(cone_top.clone()),
+                        MeshMaterial3d(mat.clone()),
+                        Transform::from_xyz(0.0, 6.4, 0.0),
+                    ));
+                } else {
+                    let mat = if light { &leaf_light } else { &leaf };
+                    // A broadleaf crown made of several overlapping clusters.
+                    for (x, y, z, sc) in [
+                        (0.0, 4.2, 0.0, 1.7),
+                        (-1.1, 3.7, 0.5, 1.25),
+                        (1.15, 3.8, -0.4, 1.3),
+                        (0.3, 4.9, 0.8, 1.2),
+                        (-0.4, 4.8, -0.9, 1.15),
+                        (0.9, 4.7, 0.9, 1.05),
+                    ] {
+                        p.spawn((
+                            Mesh3d(leaf_mesh.clone()),
+                            MeshMaterial3d(mat.clone()),
+                            Transform::from_xyz(x, y, z)
+                                .with_scale(Vec3::new(sc * 1.15, sc, sc * 1.15)),
+                        ));
+                    }
+                }
+            });
+        planted += 1;
+    }
+
+    // Low bushes, brambles and scrub along the lineside.
+    let mut placed = 0;
+    let mut tries = 0;
+    while placed < bushes && tries < bushes * 10 {
+        tries += 1;
+        let s = 8.0 + rng.next_f32() * (track.length - 16.0);
+        let side = if rng.next_f32() < 0.5 { 1.0_f32 } else { -1.0 };
+        let lateral = side * (5.4 + rng.next_f32() * 9.0);
+        if side < 0.0 && (s - 210.0).abs() < 8.0 && lateral.abs() < 16.0 {
+            continue;
+        }
+        let position = ground_at(track, s, lateral);
+        let scale = 0.7 + rng.next_f32() * 1.1;
+        let mat = if rng.next_f32() < 0.5 { &bush } else { &bush_light };
+        commands
+            .spawn((
+                Transform::from_translation(position + Vec3::Y * 0.15)
+                    .with_rotation(Quat::from_rotation_y(rng.next_f32() * 6.28))
+                    .with_scale(Vec3::new(scale * 1.4, scale * 0.85, scale * 1.4)),
+                Visibility::default(),
+            ))
+            .with_children(|p| {
+                for (x, y, z, sc) in [
+                    (0.0, 0.45, 0.0, 1.0),
+                    (0.75, 0.3, 0.25, 0.78),
+                    (-0.6, 0.32, -0.35, 0.82),
+                    (0.1, 0.34, 0.8, 0.68),
+                ] {
+                    p.spawn((
+                        Mesh3d(bush_mesh.clone()),
+                        MeshMaterial3d(mat.clone()),
+                        Transform::from_xyz(x, y, z).with_scale(Vec3::splat(sc)),
+                    ));
+                }
+            });
+        placed += 1;
+    }
+}
+
+// --- Start-up ---------------------------------------------------------------
+
+pub fn setup_world(
+    mut commands: Commands,
+    mut meshes: ResMut<Assets<Mesh>>,
+    mut materials: ResMut<Assets<StandardMaterial>>,
+    mut images: ResMut<Assets<Image>>,
+    track: Res<TrackPath>,
+    settings: Res<Settings>,
+) {
+    let quality = settings.quality;
+    info!(
+        "Route: {} - {} (quality {})",
+        track.name,
+        track.description,
+        quality.label()
+    );
+
+    let textures = graphics::make_textures(&mut images, quality);
+
+    // Sun. Shadows cover the area around the player, not the whole route.
+    let (cascades, maximum_distance) = match quality {
+        Quality::Low => (1, 80.0),
+        Quality::Medium => (2, 140.0),
+        Quality::High => (4, 200.0),
+    };
+    commands.spawn((
+        DirectionalLight {
+            color: Color::srgb(1.0, 0.95, 0.86),
+            illuminance: 34_000.0,
+            shadow_maps_enabled: quality != Quality::Low,
+            ..default()
+        },
+        Transform::from_xyz(0.0, 60.0, 0.0)
+            .looking_to(Vec3::new(-0.38, -0.62, 0.55).normalize(), Vec3::Y),
+        CascadeShadowConfigBuilder {
+            num_cascades: cascades,
+            first_cascade_far_bound: 18.0,
+            maximum_distance,
+            ..default()
+        }
+        .build(),
+    ));
+
+    spawn_terrain(&mut commands, &mut meshes, &mut materials, &track, &textures);
+    spawn_track(
+        &mut commands,
+        &mut meshes,
+        &mut materials,
+        &track,
+        &textures,
+        quality,
+    );
+    spawn_station(&mut commands, &mut meshes, &mut materials, &track, &textures);
+    spawn_water_tower(&mut commands, &mut meshes, &mut materials, &track);
+    spawn_barn(&mut commands, &mut meshes, &mut materials, &track, &textures);
+    spawn_poles(&mut commands, &mut meshes, &mut materials, &track);
+    spawn_plants(
+        &mut commands,
+        &mut meshes,
+        &mut materials,
+        &track,
+        &textures,
+        quality,
+    );
+
+    // Gradient sky dome with clouds and a sun glow; it follows the camera.
+    let sky_mat = graphics::sky_material(&mut materials, textures.sky);
+    let sky_mesh = meshes.add(Sphere::new(2300.0).mesh().uv(32, 18));
+    commands.spawn((
+        SkyDome,
+        Mesh3d(sky_mesh),
+        MeshMaterial3d(sky_mat),
+        Transform::default(),
+        NotShadowCaster,
+    ));
+
+    let fog = match quality {
+        Quality::Low => (100.0, 600.0),
+        Quality::Medium => (150.0, 950.0),
+        Quality::High => (180.0, 1400.0),
+    };
+    commands.spawn((
+        MainCamera,
+        Camera3d::default(),
+        Projection::Perspective(PerspectiveProjection {
+            fov: 52.0_f32.to_radians(),
+            near: 0.1,
+            far: 3_500.0,
+            ..default()
+        }),
+        Transform::from_xyz(0.0, 8.0, -20.0).looking_at(Vec3::new(0.0, 2.0, 0.0), Vec3::Y),
+        DistanceFog {
+            color: sky_color(),
+            falloff: FogFalloff::Linear {
+                start: fog.0,
+                end: fog.1,
+            },
+            ..default()
+        },
+    ));
+}
+
+/// Keep the sky dome centred on the camera.
+pub fn follow_sky(
+    cameras: Query<&Transform, With<MainCamera>>,
+    mut skies: Query<&mut Transform, (With<SkyDome>, Without<MainCamera>)>,
+) {
+    let Ok(camera) = cameras.single() else {
+        return;
+    };
+    if let Ok(mut sky) = skies.single_mut() {
+        sky.translation = camera.translation;
+    }
 }
 
 /// Tiny deterministic random number generator, so the scenery is the same on
@@ -742,5 +743,21 @@ impl Lcg {
             .wrapping_mul(6_364_136_223_846_793_005)
             .wrapping_add(1_442_695_040_888_963_407);
         ((self.0 >> 40) as u32) as f32 / ((1_u32 << 24) as f32)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn terrain_shelf_is_below_rail_top_and_valley_rises() {
+        let near = terrain_offset(100.0, 2.0);
+        assert!(near < -0.4 && near > -0.9, "near track ground {near}");
+        let far = terrain_offset(100.0, 250.0);
+        assert!(
+            far > near + 2.0,
+            "valley side {far} should rise above shelf {near}"
+        );
     }
 }
