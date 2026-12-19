@@ -7,6 +7,7 @@
 
 mod audio;
 mod camera;
+mod graphics;
 mod hud;
 mod menu;
 mod openrails;
@@ -50,7 +51,6 @@ fn main() {
         .init_state::<AppState>()
         .init_resource::<Paused>()
         .init_resource::<CameraRig>()
-        .init_resource::<world::CameraMode>()
         .init_resource::<menu::MenuScreen>()
         .init_resource::<menu::MenuDirty>()
         .insert_resource(track)
@@ -83,7 +83,7 @@ fn main() {
                 prepare_session,
                 (world::setup_world, train::spawn_train, hud::setup_hud),
                 tag_session_entities,
-                audio::setup_audio,
+                (audio::setup_audio, graphics::setup_effects),
             )
                 .chain(),
         )
@@ -96,6 +96,8 @@ fn main() {
                 drive_train,
                 audio::update_audio,
                 update_vehicle_transforms,
+                graphics::update_effects,
+                world::follow_sky,
                 camera::update_camera,
                 hud::update_hud,
             )
