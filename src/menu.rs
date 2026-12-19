@@ -24,6 +24,10 @@ pub enum MenuScreen {
 #[derive(Resource, Default, Debug)]
 pub struct MenuDirty(pub bool);
 
+/// Result text of the last OpenRails folder scan (F5 in Settings).
+#[derive(Resource, Default, Debug)]
+pub struct OpenRailsScan(pub String);
+
 #[derive(Component)]
 pub struct MenuRoot;
 
@@ -63,6 +67,7 @@ pub enum MenuLabel {
     Quality,
     Volume,
     Sensitivity,
+    OpenRails,
 }
 
 const BG: Color = Color::srgb(0.035, 0.055, 0.085);
@@ -103,7 +108,12 @@ Left / Right  pick route
 Up / Down     pick train
 Enter         start
 F2            settings
-Esc           back / quit";
+Esc           back / quit
+
+OPENRAILS
+Put a route or ROUTES folder path in the openrails_folder
+setting of settings.ron, then press F5 in Settings to
+load its routes (.trk) and trains (.eng, .wag).";
 
 // --- Lifecycle --------------------------------------------------------------
 
@@ -465,9 +475,15 @@ fn build_settings(root: &mut ChildSpawnerCommands) {
                     TextColor(TEXT_DIM),
                 ));
                 left.spawn((
-                    Text::new("Keys: G quality, - / = volume, , / . sensitivity, Esc back."),
+                    Text::new("Keys: G quality, - / = volume, , / . sensitivity, F5 load OpenRails folder, Esc back."),
                     TextFont::from_font_size(16.0),
                     TextColor(TEXT_DIM),
+                ));
+                left.spawn((
+                    Text::new("OpenRails folder: not set"),
+                    TextFont::from_font_size(16.0),
+                    TextColor(ACCENT),
+                    MenuLabel::OpenRails,
                 ));
                 plain_button(left, "Back", MenuAction::Screen(MenuScreen::Main), true);
             });
@@ -497,6 +513,7 @@ pub fn update_menu_labels(
     settings: Res<Settings>,
     routes: Res<RouteCatalog>,
     trains: Res<TrainCatalog>,
+    scan: Res<OpenRailsScan>,
     mut labels: Query<(&mut Text, &MenuLabel)>,
 ) {
     for (mut text, label) in &mut labels {
@@ -526,6 +543,31 @@ pub fn update_menu_labels(
                 text.0 = format!("{:.0}%", settings.master_volume * 100.0);
             }
             MenuLabel::Sensitivity => text.0 = format!("{:.2}x", settings.mouse_sensitivity),
+            MenuLabel::OpenRails => {
+                let folder = settings.openrails_folder.trim();
+                let mut line = if folder.is_empty() {
+                    "OpenRails folder: not set (edit openrails_folder in settings.ron)".to_string()
+                } else {
+                    format!(
+                        "OpenRails folder: {folder}  ({} routes, {} trains loaded)",
+                        routes
+                            .routes
+                            .iter()
+                            .filter(|r| matches!(r.source, crate::route::RouteSource::OpenRails(_)))
+                            .count(),
+                        trains
+                            .trains
+                            .iter()
+                            .filter(|t| t.name.contains("(OpenRails)"))
+                            .count()
+                    )
+                };
+                if !scan.0.is_empty() {
+                    line.push_str("  |  ");
+                    line.push_str(&scan.0);
+                }
+                text.0 = line;
+            }
         }
     }
 }
@@ -649,8 +691,9 @@ pub fn on_menu_activate(
 pub fn menu_keyboard(
     keys: Res<ButtonInput<KeyCode>>,
     mut settings: ResMut<Settings>,
-    routes: Res<RouteCatalog>,
-    trains: Res<TrainCatalog>,
+    mut routes: ResMut<RouteCatalog>,
+    mut trains: ResMut<TrainCatalog>,
+    mut scan: ResMut<OpenRailsScan>,
     mut screen: ResMut<MenuScreen>,
     mut dirty: ResMut<MenuDirty>,
     mut paused: ResMut<Paused>,
@@ -738,6 +781,21 @@ pub fn menu_keyboard(
             }
             if keys.just_pressed(KeyCode::Period) {
                 settings.mouse_sensitivity = (settings.mouse_sensitivity + 0.1).clamp(0.2, 4.0);
+                changed = true;
+            }
+            if keys.just_pressed(KeyCode::F5) {
+                let folder = settings.openrails_folder.trim().to_string();
+                if folder.is_empty() {
+                    scan.0 = "No OpenRails folder set: edit openrails_folder in settings.ron".to_string();
+                } else {
+                    let path = std::path::Path::new(&folder);
+                    let added_routes = crate::openrails::add_openrails(&mut routes, path);
+                    let extra = crate::openrails::load_trains(path);
+                    let added_trains = extra.len();
+                    trains.trains.extend(extra);
+                    scan.0 = format!("Loaded {added_routes} route(s) and {added_trains} train(s)");
+                    info!("OpenRails rescan: {}", scan.0);
+                }
                 changed = true;
             }
         }
