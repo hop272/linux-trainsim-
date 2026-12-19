@@ -29,7 +29,8 @@ fn main() {
     let track = TrackPath::load_default().unwrap_or_else(|error| {
         panic!("Could not load the route data (assets/route.ron): {error}");
     });
-    let state = TrainState::new(track.length);
+    let trains = TrainCatalog::builtin();
+    let state = TrainState::new(track.length, trains.trains[0].spec.clone());
 
     App::new()
         .add_plugins(DefaultPlugins.set(WindowPlugin {
@@ -56,7 +57,7 @@ fn main() {
         .insert_resource(state)
         .insert_resource(Settings::load())
         .insert_resource(RouteCatalog::builtin())
-        .insert_resource(TrainCatalog::builtin())
+        .insert_resource(trains)
         // Menu and pause menus.
         .add_systems(OnEnter(AppState::Menu), menu::enter_menu)
         .add_systems(OnExit(AppState::Menu), menu::exit_menu)
@@ -108,6 +109,7 @@ fn main() {
 fn prepare_session(
     settings: Res<Settings>,
     routes: Res<RouteCatalog>,
+    trains: Res<TrainCatalog>,
     mut track: ResMut<TrackPath>,
     mut state: ResMut<TrainState>,
     mut rig: ResMut<CameraRig>,
@@ -127,7 +129,13 @@ fn prepare_session(
             }
         }
     }
-    *state = TrainState::new(track.length);
+    let train = &trains
+        .trains
+        .get(settings.selected_train)
+        .unwrap_or(&trains.trains[0])
+        .spec;
+    info!("Selected train: {} ({})", train.name, train.number);
+    *state = TrainState::new(track.length, train.clone());
     *rig = CameraRig::default();
 }
 
@@ -198,7 +206,7 @@ fn drive_train(time: Res<Time>, track: Res<TrackPath>, mut state: ResMut<TrainSt
         return;
     }
     let grade = track
-        .sample((state.s_front - train::LOCO_CENTER_OFFSET).max(0.0))
+        .sample((state.s_front - state.loco_center_offset).max(0.0))
         .grade_percent;
     step_physics(&mut state, grade, track.length, dt);
 }

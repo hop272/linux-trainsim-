@@ -1,0 +1,64 @@
+// Real British trains and their real-world specs.
+// Mass, power, tractive effort and brake force are totals for the whole
+// consist shown. Sources: Wikipedia class pages / Railway Performance Society
+// (publicly published figures, rounded).
+(
+    trains: [
+        (
+            name: "GBRf Class 66",
+            number: "66752",
+            description: "Heavy freight diesel. 2,460 kW, 409 kN starting tractive effort, 729.6 t with eight hoppers, 120 km/h.",
+            kind: DieselLoco,
+            mass_kg: 729600.0,
+            power_kw: 2460.0,
+            max_tractive_kn: 409.0,
+            max_brake_kn: 380.0,
+            max_speed_kmh: 120.0,
+            vehicles: [
+                (kind: Loco, length_m: 20.1, livery: Gbrf, label: "66752"),
+                (kind: Wagon, length_m: 12.1, livery: Coal, label: "HOA 369012"),
+                (kind: Wagon, length_m: 12.1, livery: Coal, label: "HOA 369017"),
+                (kind: Wagon, length_m: 12.1, livery: Coal, label: "HOA 369031"),
+                (kind: Wagon, length_m: 12.1, livery: Coal, label: "HOA 369044"),
+                (kind: Wagon, length_m: 12.1, livery: Coal, label: "HOA 369052"),
+                (kind: Wagon, length_m: 12.1, livery: Coal, label: "HOA 369068"),
+                (kind: Wagon, length_m: 12.1, livery: Coal, label: "HOA 369073"),
+                (kind: Wagon, length_m: 12.1, livery: Coal, label: "HOA 369085"),
+            ],
+        ),
+        (
+            name: "InterCity 125 HST",
+            number: "43159 + 43160",
+            description: "Two Class 43 power cars and four Mk3 coaches. 4,500 kW, 201 km/h, 301.5 t. BR InterCity livery.",
+            kind: Hst,
+            mass_kg: 301500.0,
+            power_kw: 4500.0,
+            max_tractive_kn: 358.0,
+            max_brake_kn: 300.0,
+            max_speed_kmh: 201.0,
+            vehicles: [
+                (kind: PowerCar, length_m: 17.5, livery: Intercity, label: "43159"),
+                (kind: Coach, length_m: 23.0, livery: Intercity, label: "Mk3A 41205"),
+                (kind: Coach, length_m: 23.0, livery: Intercity, label: "Mk3A 42113"),
+                (kind: Coach, length_m: 23.0, livery: Intercity, label: "Mk3B 42231"),
+                (kind: Coach, length_m: 23.0, livery: Intercity, label: "Mk3B 42246"),
+                (kind: PowerCar, length_m: 17.5, livery: Intercity, label: "43160"),
+            ],
+        ),
+        (
+            name: "Northern Class 158",
+            number: "158 752",
+            description: "Two-car Sprinter diesel multiple unit. 426 kW, 60 kN, 76.6 t, 145 km/h. Northern livery.",
+            kind: Dmu,
+            mass_kg: 76600.0,
+            power_kw: 426.0,
+            max_tractive_kn: 60.0,
+            max_brake_kn: 80.0,
+            max_speed_kmh: 145.0,
+            vehicles: [
+                (kind: DmuCar, length_m: 23.2, livery: Northern, label: "158 752"),
+                (kind: DmuCar, length_m: 23.2, livery: Northern, label: "158 851"),
+            ],
+        ),
+    ],
+)
