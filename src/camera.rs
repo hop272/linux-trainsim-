@@ -13,6 +13,7 @@ use bevy::{
 
 use crate::{
     route::TrackPath,
+    settings::Settings,
     train::{CONSIST_LENGTH_M, TrainState},
 };
 
@@ -241,8 +242,9 @@ pub fn camera_input(
     track: Res<TrackPath>,
     state: Res<TrainState>,
     mut rig: ResMut<CameraRig>,
+    settings: Res<Settings>,
 ) {
-    let sens = BASE_MOUSE_SENSITIVITY;
+    let sens = BASE_MOUSE_SENSITIVITY * settings.mouse_sensitivity.clamp(0.2, 4.0);
 
     // Number keys select fixed views, as in Open Rails.
     let selected = if keys.just_pressed(KeyCode::Digit1) || keys.just_pressed(KeyCode::Numpad1) {
