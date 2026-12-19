@@ -8,7 +8,7 @@ repository = "https://github.com/hop272/linux-trainsim-"
 publish = false
 
 [dependencies]
-# Only the features this game uses. Audio and gamepads are not needed.
+# Only the features this game uses.
 bevy = { version = "=0.20.1", default-features = false, features = [
     "std",
     "async_executor",
@@ -21,6 +21,8 @@ bevy = { version = "=0.20.1", default-features = false, features = [
     "wayland",
     "3d_bevy_render",
     "ui_bevy_render",
+    "bevy_audio",
+    "wav",
     "bevy_ui_widgets",
     "bevy_picking",
     "default_font",

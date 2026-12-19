@@ -5,6 +5,7 @@
 
 #![allow(dead_code)]
 
+mod audio;
 mod camera;
 mod hud;
 mod menu;
@@ -81,6 +82,7 @@ fn main() {
                 prepare_session,
                 (world::setup_world, train::spawn_train, hud::setup_hud),
                 tag_session_entities,
+                audio::setup_audio,
             )
                 .chain(),
         )
@@ -91,6 +93,7 @@ fn main() {
                 camera_input,
                 handle_driving_input,
                 drive_train,
+                audio::update_audio,
                 update_vehicle_transforms,
                 camera::update_camera,
                 hud::update_hud,
