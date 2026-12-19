@@ -17,9 +17,8 @@ mod train;
 mod trains;
 mod world;
 
-use std::path::Path;
-
 use bevy::{ecs::resource::IsResource, prelude::*, window::WindowResolution};
+use std::path::Path;
 
 use camera::{CameraRig, camera_input};
 use menu::MenuRoot;
@@ -35,10 +34,12 @@ fn main() {
     let settings = Settings::load();
     let mut routes = RouteCatalog::builtin();
     let mut trains = TrainCatalog::builtin();
+    // The self-made OpenRails sample route, when run from the repository.
+    openrails::add_openrails(&mut routes, Path::new("assets/openrails/SampleLine"));
     let openrails_folder = settings.openrails_folder.trim().to_string();
     if !openrails_folder.is_empty() {
         let path = Path::new(&openrails_folder);
-        let added_routes = routes.add_openrails(path);
+        let added_routes = openrails::add_openrails(&mut routes, path);
         let extra_trains = openrails::load_trains(path);
         let added_trains = extra_trains.len();
         trains.trains.extend(extra_trains);

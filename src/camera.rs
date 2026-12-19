@@ -11,11 +11,7 @@ use bevy::{
     prelude::*,
 };
 
-use crate::{
-    route::TrackPath,
-    settings::Settings,
-    train::{CONSIST_LENGTH_M, TrainState},
-};
+use crate::{route::TrackPath, settings::Settings, train::TrainState};
 
 /// Default look speed in radians per pixel of mouse movement.
 pub const BASE_MOUSE_SENSITIVITY: f32 = 0.0026;
@@ -135,8 +131,6 @@ fn trackside_pose(track: &TrackPath, state: &TrainState, spot: usize) -> (Vec3, 
     let anchors = trackside_anchors(track, state);
     let s = anchors[spot % anchors.len()];
     let sample = track.sample(s);
-    // Left-hand side of the track, raised on the bank. A side view keeps the
-    // whole train in frame as it passes.
     let target = train_center(track, state) + Vec3::Y * 2.2;
     let lateral = match spot % 3 {
         0 => -13.0,
@@ -155,7 +149,7 @@ fn free_start(track: &TrackPath, state: &TrainState) -> (Vec3, Vec3) {
 
 fn train_center(track: &TrackPath, state: &TrainState) -> Vec3 {
     track
-        .sample((state.s_front - CONSIST_LENGTH_M * 0.45).max(0.0))
+        .sample((state.s_front - state.consist_length * 0.45).max(0.0))
         .position
 }
 
@@ -189,9 +183,8 @@ pub fn camera_pose(rig: &CameraRig, state: &TrainState, track: &TrackPath) -> (V
                 + right * rig.chase_yaw.sin() * cp
                 + Vec3::Y * rig.chase_pitch.sin())
                 * rig.chase_distance;
-            // Never let the camera sink below the ground behind the train.
             let mut eye = target + offset;
-            let eye_s = (front - CONSIST_LENGTH_M - 14.0).max(0.3);
+            let eye_s = (front - state.consist_length - 14.0).max(0.3);
             let ground = track.sample(eye_s).position.y + 1.2;
             if eye.y < ground {
                 eye.y = ground;
@@ -203,7 +196,6 @@ pub fn camera_pose(rig: &CameraRig, state: &TrainState, track: &TrackPath) -> (V
             let eye = eye_sample.position + Vec3::Y * 2.92;
             let cab_forward = Vec3::new(eye_sample.heading.sin(), 0.0, eye_sample.heading.cos());
             let cab_right = eye_sample.right();
-            // Positive cab yaw looks left; positive cab pitch looks up.
             let dir = cab_forward * rig.cab_yaw.cos() * rig.cab_pitch.cos()
                 - cab_right * rig.cab_yaw.sin() * rig.cab_pitch.cos()
                 + Vec3::Y * rig.cab_pitch.sin();
@@ -358,10 +350,7 @@ mod tests {
         let (yaw, pitch) = look_angles(from, to);
         let dir = direction_from_angles(yaw, pitch);
         let expected = (to - from).normalize();
-        assert!(
-            dir.distance(expected) < 1e-4,
-            "dir {dir:?}, expected {expected:?}"
-        );
+        assert!(dir.distance(expected) < 1e-4, "dir {dir:?}, expected {expected:?}");
     }
 
     #[test]
