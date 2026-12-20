@@ -618,6 +618,12 @@ fn read_tdb_order(tdb: Option<&Path>) -> Vec<usize> {
 
 /// Load an OpenRails route folder as a track for driving.
 pub fn load_route_track(folder: &Path) -> Result<TrackPath, String> {
+    load_route_track_with(folder, &[])
+}
+
+/// Like `load_route_track`, with the OpenRails junctions in `branches` set to
+/// their branch pin. The track nodes and pins come from the `.tdb` graph.
+pub fn load_route_track_with(folder: &Path, branches: &[String]) -> Result<TrackPath, String> {
     let info = route_info(folder)?;
     let trk = find_trk(folder).ok_or_else(|| "no .trk route file".to_string())?;
     let trk_nodes = parse_file(&trk)?;
@@ -637,7 +643,26 @@ pub fn load_route_track(folder: &Path) -> Result<TrackPath, String> {
         .or_else(|| files_with_extension(folder, "tdb").into_iter().next());
 
     let sections = read_sections(folder, tdb.as_deref())?;
-    let order = read_tdb_order(tdb.as_deref());
+    // Plan the running path through the .tdb track node graph (junctions,
+    // loops, sidings) instead of taking sections in file order.
+    let mut order: Vec<usize> = Vec::new();
+    let mut junction_count = 0usize;
+    if let Some(tdb_path) = tdb.as_deref() {
+        match crate::topology::tdb_plan(tdb_path, branches) {
+            Ok(plan) => {
+                order = plan.sections;
+                junction_count = plan.junctions;
+            }
+            Err(error) => {
+                bevy::log::warn!(
+                    "OpenRails .tdb graph could not be read ({error}); using file order"
+                );
+            }
+        }
+    }
+    if order.is_empty() {
+        order = read_tdb_order(tdb.as_deref());
+    }
     let mut ordered: Vec<(usize, f32, f32, f32)> = Vec::with_capacity(sections.len());
     for index in order {
         if let Some(section) = sections.iter().find(|s| s.0 == index) {
@@ -683,7 +708,7 @@ pub fn load_route_track(folder: &Path) -> Result<TrackPath, String> {
     let (world_track, roads, scenery) = world_summary(folder);
     let track = TrackPath::from_ron(&ron).map_err(|e| format!("OpenRails track: {e}"))?;
     bevy::log::info!(
-        "OpenRails route {}: {} sections, {:.0} m; world: {world_track} track, {roads} road, {scenery} scenery objects; {} shapes",
+        "OpenRails route {}: {} sections, {:.0} m, {junction_count} junction(s); world: {world_track} track, {roads} road, {scenery} scenery objects; {} shapes",
         info.name,
         ordered.len(),
         total_m,
