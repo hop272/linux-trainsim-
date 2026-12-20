@@ -9,14 +9,23 @@ use bevy::{
     light::{CascadeShadowConfigBuilder, NotShadowCaster},
     mesh::{Indices, PrimitiveTopology},
     prelude::*,
+    render::render_resource::{Extent3d, TextureDimension, TextureFormat},
 };
+use std::collections::HashMap;
+use std::path::Path;
 
 use crate::{
     graphics::{self, Textures},
     openrails,
     route::TrackPath,
     settings::{Quality, Settings},
+    shapes::{self, ShapeData},
+    signals,
 };
+
+/// Route folder on disk when the running route is an OpenRails route.
+#[derive(Resource, Default, Debug, Clone)]
+pub struct RouteFolder(pub Option<std::path::PathBuf>);
 
 /// Haze colour shared by the clear colour, the fog and the horizon.
 pub fn sky_color() -> Color {
@@ -703,9 +712,11 @@ fn spawn_openrails_scenery(
     commands: &mut Commands,
     meshes: &mut Assets<Mesh>,
     materials: &mut Assets<StandardMaterial>,
+    images: &mut Assets<Image>,
     track: &TrackPath,
     items: &[openrails::SceneryItem],
     quality: Quality,
+    folder: Option<&Path>,
 ) {
     use openrails::SceneryKind;
     if items.is_empty() {
@@ -740,6 +751,13 @@ fn spawn_openrails_scenery(
     let bush_mesh = meshes.add(Sphere::new(0.9).mesh().uv(8, 6));
     let crate_mesh = meshes.add(Cuboid::new(2.0, 2.0, 2.0));
 
+    // Shapes parsed from real `.s` files, cached by shape name. `None` means
+    // the shape could not be read and the stand-in is used.
+    let mut shape_cache: HashMap<String, Option<(Handle<Mesh>, Handle<StandardMaterial>)>> =
+        HashMap::new();
+    let mut shapes_drawn = 0usize;
+    let mut stand_ins = 0usize;
+
     let (mut planted, mut trees, mut bushes, mut buildings, mut boxes) = (0, 0, 0, 0, 0);
     for item in items.iter().take(2000) {
         if planted >= limit {
@@ -765,6 +783,48 @@ fn spawn_openrails_scenery(
             ))
             .id();
         planted += 1;
+        // Prefer the real `.s` shape geometry when the shape can be read.
+        let mut drew_shape = false;
+        if let Some(folder) = folder {
+            let key = item.shape.to_ascii_lowercase();
+            let entry = shape_cache.entry(key).or_insert_with(|| {
+                match shapes::load_shape(folder, &item.shape) {
+                    Ok(data) => {
+                        info!(
+                            "OpenRails shape {}: {} points, {} triangles, {} image(s)",
+                            item.shape,
+                            data.positions.len(),
+                            data.triangle_count(),
+                            data.images.len()
+                        );
+                        let mesh = meshes.add(shape_mesh(&data));
+                        let material =
+                            shape_material(materials, images, folder, &data, &item.shape);
+                        Some((mesh, material))
+                    }
+                    Err(reason) => {
+                        warn!(
+                            "OpenRails shape {}: {reason} - using the stand-in",
+                            item.shape
+                        );
+                        None
+                    }
+                }
+            });
+            if let Some((mesh, material)) = entry.clone() {
+                commands.entity(root).insert((
+                    Mesh3d(mesh),
+                    MeshMaterial3d(material),
+                    Transform::default(),
+                ));
+                shapes_drawn += 1;
+                drew_shape = true;
+            }
+        }
+        if drew_shape {
+            continue;
+        }
+        stand_ins += 1;
         match item.kind {
             SceneryKind::Tree => {
                 trees += 1;
@@ -799,10 +859,117 @@ fn spawn_openrails_scenery(
             }
         }
     }
+    // Ground plane for the OpenRails tile that holds the kept scenery, so the
+    // imported objects stand on open ground beyond the track-side terrain.
+    if folder.is_some() && planted > 0 {
+        let mid = track.sample(track.length * 0.5).position;
+        let ground = plain(materials, Color::srgb(0.24, 0.34, 0.17), 0.0, 0.95);
+        commands.spawn((
+            Mesh3d(meshes.add(Cuboid::new(1400.0, 0.05, 1400.0))),
+            MeshMaterial3d(ground),
+            Transform::from_xyz(mid.x, mid.y - 1.35, mid.z),
+            NotShadowCaster,
+        ));
+        info!(
+            "OpenRails terrain: one ground plane from the .w tile bounds (2048 m tile, drawn 1400 m)"
+        );
+    }
     info!(
-        "OpenRails scenery: drew {planted} of {} objects ({trees} trees, {bushes} bushes, {buildings} buildings, {boxes} boxes); roads stay counted only",
+        "OpenRails scenery: drew {planted} of {} objects ({shapes_drawn} from .s shapes, {stand_ins} stand-ins: {trees} trees, {bushes} bushes, {buildings} buildings, {boxes} boxes); roads stay counted only",
         items.len()
     );
+}
+
+/// Build a Bevy mesh from parsed `.s` shape data.
+fn shape_mesh(shape: &ShapeData) -> Mesh {
+    let mut mesh = Mesh::new(
+        PrimitiveTopology::TriangleList,
+        RenderAssetUsages::default(),
+    );
+    mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, shape.positions.clone());
+    let normals: Vec<[f32; 3]> = if shape.normals.len() == shape.positions.len() {
+        shape.normals.clone()
+    } else {
+        // Flat normals per vertex, averaged over the triangles that use it.
+        let mut sums = vec![Vec3::ZERO; shape.positions.len()];
+        for tri in shape.indices.chunks_exact(3) {
+            let a = Vec3::from(shape.positions[tri[0] as usize]);
+            let b = Vec3::from(shape.positions[tri[1] as usize]);
+            let c = Vec3::from(shape.positions[tri[2] as usize]);
+            let n = (b - a).cross(c - a);
+            for index in tri {
+                sums[*index as usize] += n;
+            }
+        }
+        sums.into_iter()
+            .map(|n| {
+                let n = n.normalize_or_zero();
+                if n == Vec3::ZERO {
+                    [0.0, 1.0, 0.0]
+                } else {
+                    [n.x, n.y, n.z]
+                }
+            })
+            .collect()
+    };
+    mesh.insert_attribute(Mesh::ATTRIBUTE_NORMAL, normals);
+    mesh.insert_attribute(Mesh::ATTRIBUTE_UV_0, shape.uvs.clone());
+    mesh.insert_indices(Indices::U32(shape.indices.clone()));
+    mesh
+}
+
+/// Material for a shape: its CC0 PPM texture when the route folder has one,
+/// else a plain colour chosen from the shape name.
+fn shape_material(
+    materials: &mut Assets<StandardMaterial>,
+    images: &mut Assets<Image>,
+    folder: &Path,
+    shape: &ShapeData,
+    shape_name: &str,
+) -> Handle<StandardMaterial> {
+    if let Some((width, height, pixels)) = shape
+        .images
+        .first()
+        .and_then(|texture| shapes::load_cc0_texture(folder, texture))
+    {
+        let image = Image::new(
+            Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+            TextureDimension::D2,
+            pixels,
+            TextureFormat::Rgba8UnormSrgb,
+            RenderAssetUsages::RENDER_WORLD | RenderAssetUsages::MAIN_WORLD,
+        );
+        let handle = images.add(image);
+        info!(
+            "OpenRails shape {shape_name}: CC0 texture {} ({}x{})",
+            shape.images[0], width, height
+        );
+        return materials.add(StandardMaterial {
+            base_color: Color::WHITE,
+            base_color_texture: Some(handle),
+            perceptual_roughness: 0.85,
+            cull_mode: None,
+            ..default()
+        });
+    }
+    let palette = [
+        Color::srgb(0.58, 0.33, 0.24),
+        Color::srgb(0.72, 0.68, 0.58),
+        Color::srgb(0.45, 0.47, 0.50),
+        Color::srgb(0.16, 0.34, 0.16),
+    ];
+    let hash: usize = shape_name.bytes().map(|b| b as usize).sum();
+    let colour = palette[hash % palette.len()];
+    materials.add(StandardMaterial {
+        base_color: colour,
+        perceptual_roughness: 0.85,
+        cull_mode: None,
+        ..default()
+    })
 }
 
 // --- Start-up ---------------------------------------------------------------
@@ -816,6 +983,7 @@ pub fn setup_world(
     track: Res<TrackPath>,
     settings: Res<Settings>,
     scenery: Res<openrails::SceneryItems>,
+    folder: Res<RouteFolder>,
 ) {
     let quality = settings.quality;
     info!(
@@ -895,10 +1063,16 @@ pub fn setup_world(
         &mut commands,
         &mut meshes,
         &mut materials,
+        &mut images,
         &track,
         &scenery.0,
         quality,
+        folder.0.as_deref(),
     );
+    // Signal posts and heads along the line.
+    let signal_materials =
+        signals::spawn_signal_posts(&mut commands, &mut meshes, &mut materials, &track);
+    commands.insert_resource(signal_materials);
 
     // Gradient sky dome with clouds and a sun glow; it follows the camera.
     let sky_mat = graphics::sky_material(&mut materials, textures.sky);
