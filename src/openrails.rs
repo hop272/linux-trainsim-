@@ -1,16 +1,18 @@
 //! OpenRails / MSTS content loading (runtime, no conversion step).
 //!
 //! The loader reads the text block format used by MSTS and OpenRails:
-//! - route file `.trk` (name, description, TrackDB)
-//! - track database `.tdb` (TrackNode order)
-//! - track section data `*.tsection.dat` (length, curvature, grade)
-//! - world files `.w` (TrackObj, RoadObj, Static scenery) for a scenery summary
+//! - route file `.trk` (name, description, TrackDB, MaxLineSpeed)
+//! - track database `.tdb` (TrackNode and TrVectorSection order)
+//! - track section data `*.tsection.dat` (real section and curve blocks, or flat layout)
+//! - world files `.w` (TrackObj, RoadObj, Static scenery) for counts and scenery drawing
 //! - shape files `.s` / `.sd` (scanned for names)
 //! - train files `.eng` and `.wag` (mass, power, tractive effort, speed, brake)
 //!
 //! Files may be UTF-16LE (as shipped by MSTS/OpenRails) or plain text.
 //! The sample in `assets/openrails/` is self-made and CC0; no copyrighted
 //! MSTS or OpenRails content is included.
+
+use bevy::prelude::Resource;
 
 use crate::{
     route::{RouteCatalog, RouteInfo, RouteSource, TrackPath},
@@ -50,6 +52,11 @@ impl Node {
     }
 
     pub fn collect<'a>(&'a self, name: &str, out: &mut Vec<&'a Node>) {
+        // MSTS and OpenRails files wrap disabled content in `_Skip ( ... )`.
+        // Never look inside those blocks.
+        if self.name.eq_ignore_ascii_case("_Skip") {
+            return;
+        }
         if self.name.eq_ignore_ascii_case(name) {
             out.push(self);
         }
@@ -94,6 +101,7 @@ fn tokenize(text: &str) -> Vec<Token> {
             let mut word = String::new();
             while let Some(ch) = chars.next() {
                 if ch == '"' {
+                    // "" inside a quoted string is an escaped quote.
                     if chars.peek() == Some(&'"') {
                         chars.next();
                         word.push('"');
@@ -140,6 +148,7 @@ fn parse_sequence(tokens: &[Token], index: &mut usize, inside_group: bool, out: 
             }
             Token::Open => {
                 *index += 1;
+                // A bare group without a name: skip it.
                 let mut ignored = Vec::new();
                 parse_sequence(tokens, index, true, &mut ignored);
             }
@@ -256,17 +265,15 @@ fn files_recursive(folder: &Path, ext: &str, out: &mut Vec<PathBuf>, depth: usiz
 
 // --- Units ------------------------------------------------------------------
 
-fn number_prefix(t: &str) -> Option<f32> {
-    t.trim_end_matches(|c: char| {
-        c.is_ascii_alphabetic() || c == '/' || c == '_' || c.is_whitespace()
-    })
-    .parse()
-    .ok()
-}
-
+/// Parse a number with an optional unit and convert to the requested base unit.
 fn quantity_kw(s: &str) -> Option<f32> {
     let t = s.trim().to_ascii_lowercase();
-    let value = number_prefix(&t)?;
+    let value: f32 = t
+        .trim_end_matches(|c: char| {
+            c.is_ascii_alphabetic() || c == '/' || c == '_' || c.is_whitespace()
+        })
+        .parse()
+        .ok()?;
     if t.contains("mw") {
         Some(value * 1000.0)
     } else if t.contains("hp") {
@@ -278,7 +285,12 @@ fn quantity_kw(s: &str) -> Option<f32> {
 
 fn quantity_kn(s: &str) -> Option<f32> {
     let t = s.trim().to_ascii_lowercase();
-    let value = number_prefix(&t)?;
+    let value: f32 = t
+        .trim_end_matches(|c: char| {
+            c.is_ascii_alphabetic() || c == '/' || c == '_' || c.is_whitespace()
+        })
+        .parse()
+        .ok()?;
     if t.ends_with('n') && !t.ends_with("kn") {
         Some(value / 1000.0)
     } else if t.contains("lbf") {
@@ -290,7 +302,12 @@ fn quantity_kn(s: &str) -> Option<f32> {
 
 fn quantity_tonnes(s: &str) -> Option<f32> {
     let t = s.trim().to_ascii_lowercase();
-    let value = number_prefix(&t)?;
+    let value: f32 = t
+        .trim_end_matches(|c: char| {
+            c.is_ascii_alphabetic() || c == '/' || c == '_' || c.is_whitespace()
+        })
+        .parse()
+        .ok()?;
     if t.ends_with("kg") {
         Some(value / 1000.0)
     } else if t.contains("lb") {
@@ -302,7 +319,12 @@ fn quantity_tonnes(s: &str) -> Option<f32> {
 
 fn quantity_kmh(s: &str) -> Option<f32> {
     let t = s.trim().to_ascii_lowercase();
-    let value = number_prefix(&t)?;
+    let value: f32 = t
+        .trim_end_matches(|c: char| {
+            c.is_ascii_alphabetic() || c == '/' || c == '_' || c.is_whitespace()
+        })
+        .parse()
+        .ok()?;
     if t.contains("mph") {
         Some(value * 1.609_344)
     } else if t.contains("m/s") || t.contains("mps") {
@@ -320,6 +342,33 @@ fn node_quantity(root: &Node, name: &str, convert: fn(&str) -> Option<f32>) -> O
 
 // --- Route loading ----------------------------------------------------------
 
+/// Add every OpenRails route found in `folder` (a route folder or a folder of
+/// routes) to the catalog. Returns how many routes were added.
+pub fn add_openrails(catalog: &mut RouteCatalog, folder: &Path) -> usize {
+    let mut added = 0;
+    for path in scan_routes(folder) {
+        if catalog.routes.iter().any(
+            |route| matches!(&route.source, RouteSource::OpenRails(existing) if *existing == path),
+        ) {
+            continue;
+        }
+        match route_info(&path) {
+            Ok(info) => {
+                catalog.routes.push(RouteInfo {
+                    name: info.name,
+                    description: info.description,
+                    source: RouteSource::OpenRails(path),
+                });
+                added += 1;
+            }
+            Err(error) => {
+                bevy::log::warn!("Skipping OpenRails folder {}: {error}", path.display());
+            }
+        }
+    }
+    added
+}
+
 /// Route summary found in a folder or a `.trk` file.
 #[derive(Debug, Clone)]
 pub struct OpenRailsRoute {
@@ -333,7 +382,8 @@ fn find_trk(folder: &Path) -> Option<PathBuf> {
 }
 
 pub fn route_info(folder: &Path) -> Result<OpenRailsRoute, String> {
-    let trk = find_trk(folder).ok_or_else(|| format!("no .trk route file in {}", folder.display()))?;
+    let trk =
+        find_trk(folder).ok_or_else(|| format!("no .trk route file in {}", folder.display()))?;
     let nodes = parse_file(&trk)?;
     let root = Node {
         name: String::new(),
@@ -382,73 +432,131 @@ pub fn scan_routes(folder: &Path) -> Vec<PathBuf> {
     out
 }
 
-/// Add every OpenRails route found in `folder` (a route folder or a folder of
-/// routes) to the catalog. Returns how many routes were added.
-pub fn add_openrails(catalog: &mut RouteCatalog, folder: &Path) -> usize {
-    let mut added = 0;
-    for path in scan_routes(folder) {
-        if catalog.routes.iter().any(|route| {
-            matches!(&route.source, RouteSource::OpenRails(existing) if *existing == path)
-        }) {
-            continue;
+/// One track section: `(index, length_m, curvature_rad_per_m, grade_percent)`.
+/// + curvature turns left.
+///
+/// Reads both layouts:
+/// - real MSTS/OpenRails layout, where a section has child blocks:
+///   `TrackSection ( 33080 SectionSize ( gauge length ) )` for a straight,
+///   `TrackSection ( 33081 SectionCurve ( radius angle_deg ) )` for a curve
+///   (length = radius * angle in radians, positive angle turns left), or
+/// - the flat sample layout: `TrackSection ( index length curvature grade )`.
+fn section_from_node(node: &Node) -> Option<(usize, f32, f32, f32)> {
+    // The index is the first number in the block head.
+    let index = node
+        .args
+        .iter()
+        .find_map(|a| a.parse::<f32>().ok())
+        .filter(|v| v.is_finite() && *v >= 0.0)? as usize;
+    if let Some(size) = node.child("SectionSize") {
+        let nums = size.numbers();
+        // SectionSize ( gauge length ): the length is the last number.
+        let length = nums.last().copied().unwrap_or(0.0);
+        if length.is_finite() && length > 0.0 {
+            return Some((index, length, 0.0, 0.0));
         }
-        match route_info(&path) {
-            Ok(info) => {
-                catalog.routes.push(RouteInfo {
-                    name: info.name,
-                    description: info.description,
-                    source: RouteSource::OpenRails(path),
-                });
-                added += 1;
-            }
-            Err(error) => {
-                bevy::log::warn!("Skipping OpenRails folder {}: {error}", path.display());
+    }
+    if let Some(curve) = node.child("SectionCurve") {
+        let nums = curve.numbers();
+        let (radius, angle) = match nums.as_slice() {
+            [radius, angle, ..] => (*radius, *angle),
+            [radius] => (*radius, 0.0),
+            _ => (0.0, 0.0),
+        };
+        if radius.is_finite() && angle.is_finite() && radius.abs() > 0.01 && angle.abs() > 1e-6 {
+            let length = radius.abs() * angle.abs().to_radians();
+            if length > 0.0 {
+                let curvature = if angle > 0.0 {
+                    1.0 / radius.abs()
+                } else {
+                    -1.0 / radius.abs()
+                };
+                return Some((index, length, curvature, 0.0));
             }
         }
     }
-    added
+    // Flat layout: TrackSection ( index length curvature grade ).
+    let values = node.numbers();
+    if values.len() >= 4 && values[1] > 0.0 {
+        return Some((values[0] as usize, values[1], values[2], values[3]));
+    }
+    None
 }
 
-/// One track section: `(index, length in metres, curvature in rad/m (+ left), grade in %)`.
-fn read_sections(folder: &Path, tdb: Option<&Path>) -> Result<Vec<(usize, f32, f32, f32)>, String> {
-    let mut sections = Vec::new();
+/// Track section files in the order they should be read: route-specific
+/// overlay first (OpenRails/tsection.dat), then the global file next to the
+/// routes folder (GLOBAL/tsection.dat), then any tsection*.dat under the
+/// route folder. Later files replace sections with the same index.
+fn section_files(folder: &Path) -> Vec<PathBuf> {
     let mut candidates: Vec<PathBuf> = Vec::new();
-    files_recursive(folder, "dat", &mut candidates, 0);
-    candidates.retain(|p| {
+    for relative in [
+        "OpenRails/tsection.dat",
+        "OpenRails/tsection.DAT",
+        "tsection.dat",
+    ] {
+        let path = folder.join(relative);
+        if path.is_file() {
+            candidates.push(path);
+        }
+    }
+    let mut ancestor = folder.parent();
+    for _ in 0..3 {
+        if let Some(dir) = ancestor {
+            for name in ["GLOBAL/tsection.dat", "global/tsection.dat"] {
+                let path = dir.join(name);
+                if path.is_file() && !candidates.contains(&path) {
+                    candidates.push(path);
+                }
+            }
+            ancestor = dir.parent();
+        }
+    }
+    let mut local = Vec::new();
+    files_recursive(folder, "dat", &mut local, 0);
+    local.retain(|p| {
         p.file_name()
             .and_then(|n| n.to_str())
             .is_some_and(|n| n.to_ascii_lowercase().contains("tsection"))
+            && !candidates.contains(p)
     });
-    for path in candidates {
+    candidates.extend(local);
+    candidates
+}
+
+fn read_sections(folder: &Path, tdb: Option<&Path>) -> Result<Vec<(usize, f32, f32, f32)>, String> {
+    let mut sections: Vec<(usize, f32, f32, f32)> = Vec::new();
+    let mut parsed_any_file = false;
+    for path in section_files(folder) {
         let Ok(nodes) = parse_file(&path) else {
             continue;
         };
+        parsed_any_file = true;
         let mut found = Vec::new();
         for node in &nodes {
             node.collect("TrackSection", &mut found);
         }
         for node in found {
-            let values = node.numbers();
-            // Layout: ( index length curvature grade ).
-            if values.len() >= 4 && values[1] > 0.0 {
-                sections.push((values[0] as usize, values[1], values[2], values[3]));
+            if let Some(section) = section_from_node(node) {
+                if let Some(existing) = sections.iter_mut().find(|s| s.0 == section.0) {
+                    *existing = section;
+                } else {
+                    sections.push(section);
+                }
             }
-        }
-        if !sections.is_empty() {
-            break;
         }
     }
     if sections.is_empty() {
+        // Fall back to TrackSection blocks inside the .tdb.
         if let Some(tdb_path) = tdb {
             if let Ok(nodes) = parse_file(tdb_path) {
+                parsed_any_file = true;
                 let mut found = Vec::new();
                 for node in &nodes {
                     node.collect("TrackSection", &mut found);
                 }
                 for node in found {
-                    let values = node.numbers();
-                    if values.len() >= 4 && values[1] > 0.0 {
-                        sections.push((values[0] as usize, values[1], values[2], values[3]));
+                    if let Some(section) = section_from_node(node) {
+                        sections.push(section);
                     }
                 }
             }
@@ -456,8 +564,13 @@ fn read_sections(folder: &Path, tdb: Option<&Path>) -> Result<Vec<(usize, f32, f
     }
     if sections.is_empty() {
         return Err(format!(
-            "no track sections found in {} (expected *.tsection.dat with TrackSection ( index length curvature grade ) blocks)",
-            folder.display()
+            "no track sections found in {} ({})",
+            folder.display(),
+            if parsed_any_file {
+                "tsection files were read but had no usable TrackSection blocks"
+            } else {
+                "no *.tsection.dat file was found"
+            }
         ));
     }
     sections.sort_by_key(|s| s.0);
@@ -481,6 +594,22 @@ fn read_tdb_order(tdb: Option<&Path>) -> Vec<usize> {
         if let Some(section) = track_node.child("TrackSection") {
             if let Some(index) = section.numbers().first() {
                 out.push(*index as usize);
+            }
+        }
+    }
+    // Real .tdb files store section references in TrVectorSection blocks.
+    let mut vectors = Vec::new();
+    for node in &nodes {
+        node.collect("TrVectorSection", &mut vectors);
+    }
+    for vector in vectors {
+        let index = vector
+            .child("SectionIdx")
+            .and_then(|n| n.numbers().first().copied())
+            .or_else(|| vector.numbers().get(1).copied());
+        if let Some(index) = index {
+            if index >= 0.0 && !out.contains(&(index as usize)) {
+                out.push(index as usize);
             }
         }
     }
@@ -527,10 +656,15 @@ pub fn load_route_track(folder: &Path) -> Result<TrackPath, String> {
     // Build the track through the RON route format, so the same baking code
     // is used for built-in and OpenRails routes.
     let escape = |text: &str| text.replace('\\', "\\\\").replace('"', "\\\"");
+    // Line speed limit from the .trk file, in km/h (OpenRails MaxLineSpeed).
+    let max_line_kmh = node_quantity(&root, "MaxLineSpeed", quantity_kmh)
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .unwrap_or(crate::route::DEFAULT_LIMIT_KMH);
     let mut ron = format!(
-        "(name: \"{}\", description: \"{}\", segments: [\n",
+        "(name: \"{}\", description: \"{}\", speed_limit_kmh: {:.1}, segments: [\n",
         escape(&info.name),
-        escape(&info.description)
+        escape(&info.description),
+        max_line_kmh
     );
     for (index, length, curvature, grade) in &ordered {
         let curve = if curvature.abs() < 1e-7 {
@@ -559,6 +693,153 @@ pub fn load_route_track(folder: &Path) -> Result<TrackPath, String> {
 }
 
 // --- World / scenery summary ------------------------------------------------
+
+/// Simple kind of a placed scenery object, chosen from the shape file name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SceneryKind {
+    Tree,
+    Bush,
+    Building,
+    Box,
+}
+
+/// One scenery object from a `.w` world file, ready to draw.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SceneryItem {
+    pub kind: SceneryKind,
+    /// World position in metres (tile offset plus tile-local position).
+    pub position: [f32; 3],
+    /// Facing around the vertical axis, in radians.
+    pub yaw: f32,
+    /// Size multiplier from ScaleRange.
+    pub scale: f32,
+    /// Shape file name from the world file.
+    pub shape: String,
+}
+
+/// Scenery objects for the route loaded from OpenRails world files.
+#[derive(Resource, Default, Debug, Clone)]
+pub struct SceneryItems(pub Vec<SceneryItem>);
+
+/// Guess what to draw from a shape file name. Real routes use a very wide
+/// range of names, so this is a small keyword list with a plain box fallback.
+pub fn classify_shape(shape: &str) -> SceneryKind {
+    let name = shape.to_ascii_lowercase();
+    let has = |keys: &[&str]| keys.iter().any(|key| name.contains(key));
+    if has(&[
+        "tree", "pine", "conifer", "fir", "spruce", "oak", "birch", "poplar", "willow", "forest",
+        "wood",
+    ]) {
+        SceneryKind::Tree
+    } else if has(&["bush", "shrub", "hedge", "fern"]) {
+        SceneryKind::Bush
+    } else if has(&[
+        "house", "building", "station", "barn", "shed", "factory", "depot", "shelter", "platform",
+        "hut", "hall", "mill", "church", "town", "sample",
+    ]) {
+        SceneryKind::Building
+    } else {
+        SceneryKind::Box
+    }
+}
+
+/// Tile offset in metres from a world file name like `w-012034+014582.w`.
+/// One MSTS world tile is 2048 m wide. Other names give no offset.
+fn tile_offset(path: &Path) -> (f32, f32) {
+    let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+    let lower = stem.to_ascii_lowercase();
+    let Some(rest) = lower.strip_prefix('w') else {
+        return (0.0, 0.0);
+    };
+    let bytes = rest.as_bytes();
+    // Skip the sign of the first number, then split at the second sign.
+    let mut split = None;
+    for (i, b) in bytes.iter().enumerate().skip(1) {
+        if *b == b'+' || *b == b'-' {
+            split = Some(i);
+            break;
+        }
+    }
+    let Some(split) = split else {
+        return (0.0, 0.0);
+    };
+    let (x, z) = (&rest[..split], &rest[split..]);
+    match (x.parse::<i32>(), z.parse::<i32>()) {
+        (Ok(x), Ok(z)) => (x as f32 * 2048.0, z as f32 * 2048.0),
+        _ => (0.0, 0.0),
+    }
+}
+
+/// Read every `.w` world file under `folder` and return the Static scenery
+/// objects with a position, facing and scale. TrackObj and RoadObj are not
+/// part of this list (they are counted by `world_summary`).
+pub fn world_scenery(folder: &Path) -> Vec<SceneryItem> {
+    let mut files = Vec::new();
+    files_recursive(folder, "w", &mut files, 0);
+    let mut out = Vec::new();
+    for file in files {
+        let (offset_x, offset_z) = tile_offset(&file);
+        let Ok(nodes) = parse_file(&file) else {
+            continue;
+        };
+        for node in &nodes {
+            let mut found = Vec::new();
+            node.collect("Static", &mut found);
+            for (index, item) in found.iter().enumerate() {
+                if out.len() >= 5000 {
+                    return out;
+                }
+                let shape = item
+                    .child("FileName")
+                    .and_then(|n| n.first_arg())
+                    .unwrap_or("")
+                    .to_string();
+                let nums = item
+                    .child("Position")
+                    .map(|n| n.numbers())
+                    .unwrap_or_default();
+                let (x, y, z) = match nums.as_slice() {
+                    [x, y, z, ..] => (*x, *y, *z),
+                    [x, z, ..] => (*x, 0.0, *z),
+                    // Objects without a Position are spread beside the line.
+                    _ => (index as f32 * 16.0 - 24.0, 0.0, 60.0 + index as f32 * 22.0),
+                };
+                // QDirection ( x y z w ): only the turn around the vertical
+                // axis is used.
+                let yaw = item
+                    .child("QDirection")
+                    .map(|q| {
+                        let q = q.numbers();
+                        if q.len() >= 4 {
+                            2.0 * q[1].atan2(q[3])
+                        } else {
+                            0.0
+                        }
+                    })
+                    .unwrap_or(0.0);
+                let scale = item
+                    .child("ScaleRange")
+                    .map(|s| {
+                        let s = s.numbers();
+                        if s.is_empty() {
+                            1.0
+                        } else {
+                            (s.iter().sum::<f32>() / s.len() as f32).clamp(0.5, 3.0)
+                        }
+                    })
+                    .unwrap_or(1.0);
+                out.push(SceneryItem {
+                    kind: classify_shape(&shape),
+                    position: [x + offset_x, y, z + offset_z],
+                    yaw,
+                    scale,
+                    shape,
+                });
+            }
+        }
+    }
+    out
+}
 
 /// Count TrackObj, RoadObj and Static objects in every `.w` file under `folder`.
 pub fn world_summary(folder: &Path) -> (usize, usize, usize) {
@@ -621,12 +902,16 @@ fn parse_engine_spec(path: &Path, wagons: &[(String, f32, f32)]) -> Result<Train
         .or_else(|| root.find("Electric"))
         .or_else(|| root.find("Steam"))
         .ok_or_else(|| format!("{}: no Engine block", path.display()))?;
-    let name = engine.first_arg().map(|s| s.to_string()).unwrap_or_else(|| {
-        path.file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or("OpenRails engine")
-            .to_string()
-    });
+    let name = engine
+        .first_arg()
+        .map(|s| s.to_string())
+        .or_else(|| root.find("EngineID").and_then(|n| n.args.first().cloned()))
+        .unwrap_or_else(|| {
+            path.file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("OpenRails engine")
+                .to_string()
+        });
     let number = root
         .find("EngineID")
         .and_then(|n| n.args.get(1).cloned())
@@ -671,12 +956,14 @@ fn parse_engine_spec(path: &Path, wagons: &[(String, f32, f32)]) -> Result<Train
         brake_kn += wagon_brake_kn * 1000.0;
     }
     // Specs are expressed as totals for the whole consist.
+    let power_total_kw = power_kw;
+    let traction_total_kn = traction_kn;
     let brake_total_kn = brake_kn / 1000.0;
     let description = format!(
         "OpenRails train from {}. {} kW, {:.0} kN tractive effort, {:.1} t total, {:.0} km/h, {:.0} kN brake. {} wagon(s).",
         path.file_name().and_then(|s| s.to_str()).unwrap_or("?"),
-        power_kw,
-        traction_kn,
+        power_total_kw,
+        traction_total_kn,
         mass_kg / 1000.0,
         max_speed_kmh,
         brake_total_kn,
@@ -691,8 +978,8 @@ fn parse_engine_spec(path: &Path, wagons: &[(String, f32, f32)]) -> Result<Train
             description: String::new(),
             kind: TrainKind::DieselLoco,
             mass_kg,
-            power_kw,
-            max_tractive_kn: traction_kn,
+            power_kw: power_total_kw,
+            max_tractive_kn: traction_total_kn,
             max_brake_kn: brake_total_kn,
             max_speed_kmh,
             vehicles,
@@ -784,12 +1071,129 @@ mod tests {
         let info = route_info(&folder).unwrap();
         assert_eq!(info.name, "Sample OpenRails Line");
         let track = load_route_track(&folder).unwrap();
-        assert!((track.length - 2200.0).abs() < 1.0, "length {}", track.length);
+        assert!(
+            (track.length - 2200.0).abs() < 1.0,
+            "length {}",
+            track.length
+        );
         let end = track.sample(track.length);
         assert!(end.position.x.abs() > 5.0 || end.position.z.abs() > 100.0);
         let (t, r, s) = world_summary(&folder);
         assert_eq!((t, r, s), (1, 1, 2));
-        assert_eq!(shape_definitions(&folder), vec!["sample.s".to_string()]);
+        let shapes = shape_definitions(&folder);
+        assert!(shapes.contains(&"sample.s".to_string()));
+        assert!(shapes.contains(&"sample_tree.s".to_string()));
+        // The sample route takes its line limit from MaxLineSpeed (100).
+        assert!((track.speed_limit_at(0.0).limit_kmh - 100.0).abs() < 0.01);
+        // Two placed scenery objects: a building and a tree.
+        let scenery = world_scenery(&folder);
+        assert_eq!(scenery.len(), 2);
+        assert_eq!(scenery[0].kind, SceneryKind::Building);
+        assert_eq!(scenery[1].kind, SceneryKind::Tree);
+    }
+
+    #[test]
+    fn reads_real_layout_tsection_trk_tdb_and_world_files() {
+        // Build a small route in the real MSTS / OpenRails layout:
+        // - UTF-16LE .trk file with nested Route blocks
+        // - tsection.dat with SectionSize and SectionCurve children,
+        //   plus a _Skip block that must be ignored
+        // - .tdb ordering the sections through TrackNode
+        // - a tile-named world file with positioned Static objects
+        let dir = std::env::temp_dir().join(format!("lts_real_layout_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let trk = "SIMISA@@@@@@@@@@JINX0T1t______\n".to_string()
+            + "include ( \"Real.tdb\" )\n"
+            + "Route (\n"
+            + "  RouteID ( \"RealLayout\" )\n"
+            + "  Name ( \"Real Layout Line\" )\n"
+            + "  Description ( \"Test route in real layout\" )\n"
+            + "  TrackDB ( \"Real.tdb\" )\n"
+            + "  MaxLineSpeed ( 75 )\n"
+            + ")\n";
+        let mut bytes = vec![0xFF, 0xFE];
+        for unit in trk.encode_utf16() {
+            bytes.extend_from_slice(&unit.to_le_bytes());
+        }
+        fs::write(dir.join("Real.trk"), bytes).unwrap();
+
+        let tsection = "SIMISA@@@@@@@@@@JINX0D0t______\n\
+TrackSections ( 4\n\
+  _Skip (\n\
+    TrackSection ( 99 SectionSize ( 1.435 9999.0 ) )\n\
+  )\n\
+  TrackSection ( 10 SectionSize ( 1.435 100.0 ) )\n\
+  TrackSection ( 11 SectionCurve ( 500.0 20.0 ) )\n\
+  TrackSection ( 12 SectionSize ( 1.0 50.0 ) )\n\
+)\n";
+        fs::write(dir.join("Real.tsection.dat"), tsection).unwrap();
+
+        let tdb = "SIMISA@@@@@@@@@@JINX0T1t______\n\
+TrackDB (\n\
+  TrackNodes ( 2\n\
+    TrackNode ( 0 TrackSection ( 11 ) )\n\
+    TrackNode ( 1 TrackSection ( 10 ) )\n\
+  )\n\
+)\n";
+        fs::write(dir.join("Real.tdb"), tdb).unwrap();
+
+        let world = "SIMISA@@@@@@@@@@JINX0T1t______\n\
+World (\n\
+  WorldObjects ( 4\n\
+    TrackObj ( UiD ( 1 ) FileName ( \"track.s\" ) SectionIdx ( 0 0 0 0 0 0 ) )\n\
+    RoadObj ( UiD ( 2 ) FileName ( \"road.s\" ) )\n\
+    Static ( UiD ( 3 ) FileName ( \"StationHouse.s\" ) Position ( 10.0 0.0 20.0 ) QDirection ( 0 0.7071 0 0.7071 ) ScaleRange ( 1.0 1.0 ) )\n\
+    Static ( UiD ( 4 ) FileName ( \"oak_tree.s\" ) Position ( -15.0 2.0 5.0 ) )\n\
+  )\n\
+)\n";
+        fs::write(dir.join("w000001-000002.w"), world).unwrap();
+
+        let info = route_info(&dir).unwrap();
+        assert_eq!(info.name, "Real Layout Line");
+        let track = load_route_track(&dir).unwrap();
+        // Curve 500 m, 20 degrees = 174.53 m; then the 100 m and 50 m straights.
+        // The section in _Skip (9999 m) must not be part of the route.
+        let expected = 500.0 * 20.0_f32.to_radians() + 100.0 + 50.0;
+        assert!(
+            (track.length - expected).abs() < 0.5,
+            "length {} expected {expected}",
+            track.length
+        );
+        assert!((track.speed_limit_at(0.0).limit_kmh - 75.0).abs() < 0.01);
+        let (t, r, s) = world_summary(&dir);
+        assert_eq!((t, r, s), (1, 1, 2));
+        let scenery = world_scenery(&dir);
+        assert_eq!(scenery.len(), 2);
+        assert_eq!(scenery[0].kind, SceneryKind::Building);
+        assert_eq!(scenery[1].kind, SceneryKind::Tree);
+        // Tile w000001-000002 is at (2048, -4096) m; the house is 10 m and 20 m in.
+        assert!((scenery[0].position[0] - 2058.0).abs() < 0.01);
+        assert!((scenery[0].position[2] - (-4076.0)).abs() < 0.01);
+        assert!((scenery[1].scale - 1.0).abs() < 0.01);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn section_layouts_and_shape_kinds() {
+        let flat = parse_text("TrackSection ( 3 120.0 0.002 1.5 )");
+        assert_eq!(section_from_node(&flat[0]), Some((3, 120.0, 0.002, 1.5)));
+        let straight = parse_text("TrackSection ( 4 SectionSize ( 1.435 25.0 ) )");
+        assert_eq!(section_from_node(&straight[0]), Some((4, 25.0, 0.0, 0.0)));
+        let curve = parse_text("TrackSection ( 5 SectionCurve ( 200.0 10.0 ) )");
+        let (index, length, curvature, grade) = section_from_node(&curve[0]).unwrap();
+        assert_eq!(index, 5);
+        assert!((length - 200.0_f32 * 10.0_f32.to_radians()).abs() < 0.01);
+        assert!((curvature - 1.0 / 200.0).abs() < 1e-6);
+        assert_eq!(grade, 0.0);
+        // Empty or broken sections give None instead of a bad value.
+        let broken = parse_text("TrackSection ( 6 SectionCurve ( 0 10 ) )");
+        assert_eq!(section_from_node(&broken[0]), None);
+        assert_eq!(classify_shape("birch_tree_1.s"), SceneryKind::Tree);
+        assert_eq!(classify_shape("hedge_row.s"), SceneryKind::Bush);
+        assert_eq!(classify_shape("StationBuilding.s"), SceneryKind::Building);
+        assert_eq!(classify_shape("SK_1m_fence.s"), SceneryKind::Box);
     }
 
     #[test]
@@ -798,7 +1202,11 @@ mod tests {
         assert_eq!(trains.len(), 1);
         let spec = &trains[0].spec;
         assert!(spec.name.contains("Sample OpenRails Diesel"));
-        assert!((spec.mass_kg - (125.0 + 70.0) * 1000.0).abs() < 1.0, "mass {}", spec.mass_kg);
+        assert!(
+            (spec.mass_kg - (125.0 + 70.0) * 1000.0).abs() < 1.0,
+            "mass {}",
+            spec.mass_kg
+        );
         assert!((spec.power_kw - 1800.0).abs() < 1.0);
         assert!((spec.max_tractive_kn - 300.0).abs() < 1.0);
         assert!((spec.max_speed_kmh - 90.0 * 1.609_344).abs() < 0.1);
