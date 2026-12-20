@@ -30,6 +30,8 @@ pub struct SceneryItem {
     /// Sideways offset from the track, positive to the right (set by
     /// `align_scenery`).
     pub lateral: f32,
+    /// Real world X/Z from the `.w` file, kept for the real terrain lookup.
+    pub world: [f32; 2],
 }
 
 /// Scenery objects for the route loaded from OpenRails world files.
@@ -164,6 +166,7 @@ pub fn world_scenery(folder: &Path) -> Vec<SceneryItem> {
                     shape,
                     s: 0.0,
                     lateral: 0.0,
+                    world: [x + offset_x, z + offset_z],
                 });
             }
         }
@@ -326,10 +329,307 @@ pub fn world_terrain(folder: &Path) -> Result<Option<TerrainGrid>, String> {
     }))
 }
 
+// --- Real OpenRails terrain tiles (.t + _y.raw) -----------------------------
+
+/// One 2048 m terrain tile from OpenRails `.t` + `_y.raw` files. Heights are
+/// metres above sea level.
+#[derive(Debug, Clone)]
+pub struct TerrainTile {
+    pub tile_x: i32,
+    pub tile_z: i32,
+    pub sample_size: f32,
+    pub sample_count: usize,
+    pub heights: Vec<f32>,
+}
+
+/// All real route terrain tiles plus the mapping between real world X/Z and
+/// the baked game track coordinates.
+#[derive(Debug, Clone, Default)]
+pub struct TerrainTiles {
+    pub tiles: HashMap<(i32, i32), TerrainTile>,
+    /// Game X/Z of real anchor `anchor`.
+    origin: [f32; 2],
+    anchor: [f32; 2],
+    cos: f32,
+    sin: f32,
+    /// Height subtracted so the terrain meets the baked track at the start.
+    pub base_y: f32,
+}
+
+impl TerrainTiles {
+    /// Real world X/Z for a game X/Z point.
+    pub fn real_from_game(&self, x: f32, z: f32) -> [f32; 2] {
+        let vx = x - self.origin[0];
+        let vz = z - self.origin[1];
+        let dx = vx * self.cos - vz * self.sin;
+        let dz = vx * self.sin + vz * self.cos;
+        [self.anchor[0] + dx, self.anchor[1] + dz]
+    }
+
+    /// Game X/Z for a real world X/Z point.
+    pub fn game_from_real(&self, x: f32, z: f32) -> [f32; 2] {
+        let dx = x - self.anchor[0];
+        let dz = z - self.anchor[1];
+        [
+            self.origin[0] + dx * self.cos + dz * self.sin,
+            self.origin[1] - dx * self.sin + dz * self.cos,
+        ]
+    }
+
+    /// Real terrain height at a real world X/Z point, bilinear.
+    pub fn height_at_real(&self, x: f32, z: f32) -> Option<f32> {
+        let tile_x = ((x + 1024.0) / 2048.0).floor() as i32;
+        let tile_z = ((z + 1024.0) / 2048.0).floor() as i32;
+        let tile = self.tiles.get(&(tile_x, tile_z))?;
+        let n = tile.sample_count;
+        if n < 2 || tile.heights.len() != n * n {
+            return None;
+        }
+        let local_x = x - tile_x as f32 * 2048.0;
+        let local_z = z - tile_z as f32 * 2048.0;
+        let fx = ((local_x + 1024.0) / tile.sample_size).clamp(0.0, (n - 1) as f32);
+        let fz = ((1024.0 - local_z) / tile.sample_size).clamp(0.0, (n - 1) as f32);
+        let x0 = (fx.floor() as usize).min(n - 2);
+        let z0 = (fz.floor() as usize).min(n - 2);
+        let tx = fx - x0 as f32;
+        let tz = fz - z0 as f32;
+        let at = |ix: usize, iz: usize| tile.heights[iz * n + ix];
+        let a = at(x0, z0) * (1.0 - tx) + at(x0 + 1, z0) * tx;
+        let b = at(x0, z0 + 1) * (1.0 - tx) + at(x0 + 1, z0 + 1) * tx;
+        Some(a * (1.0 - tz) + b * tz)
+    }
+
+    /// Terrain height in game coordinates, relative to the baked track base.
+    pub fn height_at_game(&self, x: f32, z: f32) -> Option<f32> {
+        let real = self.real_from_game(x, z);
+        self.height_at_real(real[0], real[1])
+            .map(|height| height - self.base_y)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.tiles.is_empty()
+    }
+}
+
+/// Decode a terrain tile basename such as `-01b5e210` into tile X/Z. This is
+/// the inverse of OpenRails `TileName.FromTileXZ` at zoom 15 (2 km tiles).
+fn decode_tile_name(stem: &str) -> Option<(i32, i32)> {
+    let s = stem.trim();
+    let hex = s.strip_prefix('-').or_else(|| s.strip_prefix('_'))?;
+    if hex.len() != 8 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let bits = u32::from_str_radix(hex, 16).ok()?;
+    let levels = hex.len() * 4 / 2;
+    let mut rect_x = -16384i32;
+    let mut rect_z = -16384i32;
+    let mut rect_w = 16384i32;
+    let mut rect_h = 16384i32;
+    for level in 0..levels {
+        let shift = hex.len() * 4 - 2 * (level + 1);
+        let code = (bits >> shift) & 3;
+        let north = code == 0 || code == 1;
+        let east = code == 1 || code == 2;
+        if east {
+            rect_x += rect_w;
+        }
+        if north {
+            rect_z += rect_h;
+        }
+        rect_w /= 2;
+        rect_h /= 2;
+    }
+    Some((rect_x, rect_z))
+}
+
+/// Real world X/Z of the track at distance `s`, interpolated along the
+/// planned `.tdb` section starts. `None` without a real world path.
+pub fn real_point_at_s(track: &TrackPath, s: f32) -> Option<[f32; 2]> {
+    let path = &track.world_path;
+    if path.len() < 2 {
+        return None;
+    }
+    let index = path.partition_point(|(_, s0)| *s0 <= s);
+    let i = index.saturating_sub(1).min(path.len() - 2);
+    let (p0, s0) = path[i];
+    let (p1, s1) = path[i + 1];
+    let span = (s1 - s0).max(1e-3);
+    let t = ((s - s0) / span).clamp(0.0, 1.0);
+    Some([p0[0] + (p1[0] - p0[0]) * t, p0[1] + (p1[1] - p0[1]) * t])
+}
+
+/// Real terrain height at the real track point for distance `s` along the
+/// route. Used to keep the terrain beside the zero-grade baked track.
+pub fn rail_height_at_s(tiles: &TerrainTiles, track: &TrackPath, s: f32) -> f32 {
+    real_point_at_s(track, s)
+        .and_then(|p| tiles.height_at_real(p[0], p[1]))
+        .unwrap_or(tiles.base_y - 0.45)
+}
+
+/// Public wrapper for tests and content reports.
+pub fn decode_terrain_tile_name(stem: &str) -> Option<(i32, i32)> {
+    decode_tile_name(stem)
+}
+
+fn bin_i32(data: &[u8]) -> Option<i32> {
+    data.get(0..4)
+        .map(|b| i32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+}
+
+fn bin_string(data: &[u8]) -> Option<String> {
+    let count = bin_u16(data, 0)? as usize;
+    let bytes = data.get(2..2 + count * 2)?;
+    let units: Vec<u16> = bytes
+        .chunks_exact(2)
+        .map(|b| u16::from_le_bytes([b[0], b[1]]))
+        .collect();
+    Some(String::from_utf16_lossy(&units))
+}
+
+/// Read one `.t` terrain file and its `_y.raw` height samples.
+fn read_terrain_tile(path: &Path) -> Result<TerrainTile, String> {
+    let raw = std::fs::read(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    let payload = crate::simisa::decompress_simisa(&raw)?;
+    if payload.len() < 24 {
+        return Err("terrain file is too short".to_string());
+    }
+    // Binary blocks follow the 16-byte SIMISA sub-header.
+    let (root, _) = parse_bin_block(&payload, 16, payload.len(), 0)
+        .ok_or_else(|| "terrain file has no root block".to_string())?;
+    if root.token != 136 {
+        return Err(format!("terrain root token {} is not terrain", root.token));
+    }
+    let samples =
+        bin_child(&root, 139).ok_or_else(|| "terrain file has no samples block".to_string())?;
+    let sample_count = bin_child(samples, 140)
+        .and_then(|b| bin_i32(&b.data))
+        .filter(|n| (2..=1024).contains(n))
+        .ok_or_else(|| "terrain sample count is not valid".to_string())?
+        as usize;
+    let floor = bin_child(samples, 142)
+        .and_then(|b| bin_floats(&b.data, 1))
+        .and_then(|v| v.first().copied())
+        .unwrap_or(0.0);
+    let scale = bin_child(samples, 143)
+        .and_then(|b| bin_floats(&b.data, 1))
+        .and_then(|v| v.first().copied())
+        .filter(|v| v.is_finite() && v.abs() > 1e-9)
+        .unwrap_or(1.0);
+    let sample_size = bin_child(samples, 144)
+        .and_then(|b| bin_floats(&b.data, 1))
+        .and_then(|v| v.first().copied())
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .unwrap_or(8.0);
+    let ybuffer = bin_child(samples, 146).and_then(|b| bin_string(&b.data));
+    let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+    let (tile_x, tile_z) = decode_tile_name(stem)
+        .ok_or_else(|| format!("terrain file name {stem} is not a tile key"))?;
+    let raw_path = ybuffer
+        .filter(|name| !name.is_empty() && !name.contains(['/', '\\']))
+        .map(|name| path.with_file_name(name))
+        .unwrap_or_else(|| path.with_file_name(format!("{stem}_y.raw")));
+    let bytes =
+        std::fs::read(&raw_path).map_err(|e| format!("cannot read {}: {e}", raw_path.display()))?;
+    let need = sample_count * sample_count * 2;
+    if bytes.len() < need {
+        return Err(format!(
+            "{} has {} bytes, expected {need}",
+            raw_path.display(),
+            bytes.len()
+        ));
+    }
+    let mut heights = Vec::with_capacity(sample_count * sample_count);
+    for chunk in bytes[..need].chunks_exact(2) {
+        let value = u16::from_le_bytes([chunk[0], chunk[1]]) as f32;
+        heights.push(floor + value * scale);
+    }
+    Ok(TerrainTile {
+        tile_x,
+        tile_z,
+        sample_size,
+        sample_count,
+        heights,
+    })
+}
+
+/// Find the `Tiles` folder of a route (any letter case).
+fn terrain_folder(folder: &Path) -> Option<PathBuf> {
+    if let Ok(entries) = fs::read_dir(folder) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir()
+                && path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.eq_ignore_ascii_case("tiles"))
+            {
+                return Some(path);
+            }
+        }
+    }
+    let fallback = folder.join("Tiles");
+    fallback.is_dir().then_some(fallback)
+}
+
+/// Load every real `.t` + `_y.raw` terrain tile of a route and set up the
+/// real-world to game-world transform from the `.tdb` anchor. Returns `None`
+/// for routes without a `.tdb` anchor or without terrain tiles.
+pub fn load_terrain_tiles(folder: &Path, track: &TrackPath) -> Option<TerrainTiles> {
+    let (p0, p1) = track.world_anchor?;
+    let tiles_folder = terrain_folder(folder)?;
+    let mut tiles = HashMap::new();
+    let entries = fs::read_dir(&tiles_folder).ok()?;
+    let mut files: Vec<PathBuf> = entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            p.is_file()
+                && p.extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("t"))
+        })
+        .collect();
+    files.sort();
+    for file in files {
+        if tiles.len() >= 1200 {
+            break;
+        }
+        if let Ok(tile) = read_terrain_tile(&file) {
+            tiles.insert((tile.tile_x, tile.tile_z), tile);
+        }
+    }
+    if tiles.is_empty() {
+        return None;
+    }
+    let start = track.sample(0.0);
+    let game = Vec2::new(start.heading.sin(), start.heading.cos());
+    let real = Vec2::new(p1[0] - p0[0], p1[1] - p0[1]);
+    let real = if real.length_squared() > 1e-6 {
+        real.normalize()
+    } else {
+        Vec2::new(0.0, 1.0)
+    };
+    let cos = game.x * real.x + game.y * real.y;
+    let sin = game.y * real.x - game.x * real.y;
+    let mut terrain = TerrainTiles {
+        tiles,
+        origin: [start.position.x, start.position.z],
+        anchor: p0,
+        cos,
+        sin,
+        base_y: 0.0,
+    };
+    // Put the terrain just under the rail top at the route start.
+    if let Some(height) = terrain.height_at_real(p0[0], p0[1]) {
+        terrain.base_y = height + 0.45;
+    }
+    Some(terrain)
+}
+
 // --- Binary world files -----------------------------------------------------
 
 /// Token of the `RoadObj` block in the binary world token table.
-const ROAD_OBJ_TOKEN: u32 = 9999;
+const ROAD_OBJ_TOKEN: u32 = 304;
 
 /// One block (or value) of a binary `.w` file.
 #[derive(Debug, Clone)]
@@ -347,7 +647,7 @@ fn read_binary_world(file: &Path) -> Option<BinBlock> {
     if !data.starts_with(b"JINX0w0b") {
         return None;
     }
-    let (root, _) = parse_bin_block(&data, 16, data.len())?;
+    let (root, _) = parse_bin_block(&data, 16, data.len(), 300)?;
     if root.token != 375 {
         return None;
     }
@@ -366,7 +666,12 @@ fn bin_u32(data: &[u8]) -> Option<u32> {
 
 /// Parse one binary block. A block payload that is a whole list of child
 /// blocks becomes `children`; anything else is kept as raw value bytes.
-fn parse_bin_block(data: &[u8], pos: usize, limit: usize) -> Option<(BinBlock, usize)> {
+fn parse_bin_block(
+    data: &[u8],
+    pos: usize,
+    limit: usize,
+    token_offset: u32,
+) -> Option<(BinBlock, usize)> {
     if pos + 9 > limit {
         return None;
     }
@@ -386,7 +691,7 @@ fn parse_bin_block(data: &[u8], pos: usize, limit: usize) -> Option<(BinBlock, u
     let mut p = start;
     let mut whole = true;
     while p < end {
-        match parse_bin_block(data, p, end) {
+        match parse_bin_block(data, p, end, token_offset) {
             Some((child, next)) if next > p => {
                 children.push(child);
                 p = next;
@@ -407,7 +712,7 @@ fn parse_bin_block(data: &[u8], pos: usize, limit: usize) -> Option<(BinBlock, u
     };
     Some((
         BinBlock {
-            token: raw + 300,
+            token: raw + token_offset,
             children,
             data,
         },
@@ -475,6 +780,7 @@ fn scenery_from_bin(block: &BinBlock, offset_x: f32, offset_z: f32) -> Option<Sc
         shape,
         s: 0.0,
         lateral: 0.0,
+        world: [pos[0] + offset_x, pos[2] + offset_z],
     })
 }
 
@@ -492,7 +798,82 @@ pub fn align_scenery(track: &TrackPath, items: &mut [SceneryItem]) {
     if items.is_empty() {
         return;
     }
-    if let Some((p0, p1)) = track.world_anchor {
+    if track.world_path.len() >= 2 {
+        // Local alignment: every scenery object is placed beside the baked
+        // track at the same distance along the line as its real position.
+        const PATH_CELL_M: f32 = 100.0;
+        let path = &track.world_path;
+        let mut pgrid: HashMap<(i32, i32), Vec<usize>> = HashMap::new();
+        for (index, (p, _)) in path.iter().enumerate() {
+            pgrid
+                .entry((
+                    (p[0] / PATH_CELL_M).floor() as i32,
+                    (p[1] / PATH_CELL_M).floor() as i32,
+                ))
+                .or_default()
+                .push(index);
+        }
+        for item in items.iter_mut() {
+            let px = item.position[0];
+            let pz = item.position[2];
+            let cx = (px / PATH_CELL_M).floor() as i32;
+            let cz = (pz / PATH_CELL_M).floor() as i32;
+            let mut best = usize::MAX;
+            let mut best_d = f32::INFINITY;
+            for radius in [2, 6] {
+                for ox in -radius..=radius {
+                    for oz in -radius..=radius {
+                        if let Some(list) = pgrid.get(&(cx + ox, cz + oz)) {
+                            for index in list {
+                                let p = path[*index].0;
+                                let d = (p[0] - px).powi(2) + (p[1] - pz).powi(2);
+                                if d < best_d {
+                                    best_d = d;
+                                    best = *index;
+                                }
+                            }
+                        }
+                    }
+                }
+                if best != usize::MAX {
+                    break;
+                }
+            }
+            if best == usize::MAX {
+                // Far from the line: keep it out of every window.
+                item.s = -1.0e9;
+                item.lateral = 1.0e9;
+                continue;
+            }
+            let p_real = path[best].0;
+            let s0 = path[best].1;
+            let prev = path[best.saturating_sub(1)].0;
+            let next = path[(best + 1).min(path.len() - 1)].0;
+            let mut tangent = Vec2::new(next[0] - prev[0], next[1] - prev[1]);
+            if tangent.length_squared() < 1e-6 {
+                tangent = Vec2::new(0.0, 1.0);
+            } else {
+                tangent = tangent.normalize();
+            }
+            let right_real = Vec2::new(-tangent.y, tangent.x);
+            let dx = px - p_real[0];
+            let dz = pz - p_real[1];
+            let lateral = dx * right_real.x + dz * right_real.y;
+            let along = dx * tangent.x + dz * tangent.y;
+            let next_s = path
+                .get(best + 1)
+                .map(|(_, s)| *s)
+                .unwrap_or(track.length)
+                .max(s0);
+            let s = (s0 + along)
+                .clamp(s0, next_s.max(s0 + 1.0))
+                .clamp(0.0, track.length);
+            let sample = track.sample(s);
+            let right = sample.right();
+            item.position[0] = sample.position.x + right.x * lateral;
+            item.position[2] = sample.position.z + right.z * lateral;
+        }
+    } else if let Some((p0, p1)) = track.world_anchor {
         let start = track.sample(0.0);
         let game = Vec2::new(start.heading.sin(), start.heading.cos());
         let real = Vec2::new(p1[0] - p0[0], p1[1] - p0[1]);
