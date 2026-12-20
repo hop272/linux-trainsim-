@@ -164,9 +164,9 @@ pub fn next_switch(track: &TrackPath, s_front: f32, forward: bool) -> Option<(us
     found.map(|(i, sw)| (i, (sw.at_m - s_front).abs()))
 }
 
-fn cue(commands: &mut Commands, bank: &AudioBank, volume: f32) {
+fn cue(commands: &mut Commands, sound: Handle<AudioSource>, volume: f32) {
     commands.spawn((
-        AudioPlayer(bank.horn.clone()),
+        AudioPlayer(sound),
         PlaybackSettings {
             mode: PlaybackMode::Despawn,
             volume: Volume::Linear(volume),
@@ -230,11 +230,19 @@ pub fn update_signals(
                         aspect.label()
                     );
                     if let Some(bank) = bank.as_ref() {
-                        cue(&mut commands, bank, 0.85);
+                        cue(&mut commands, bank.aws.clone(), 0.85);
                     }
                     if settings.aws_enabled {
                         aws.active = true;
                         info!("AWS warning: sunflower on, press X to cancel");
+                        crate::content::info(
+                            "Audio",
+                            format!(
+                                "AWS warning tone played at signal {} ({})",
+                                i + 1,
+                                aspect.label()
+                            ),
+                        );
                     }
                 }
             }
@@ -246,7 +254,7 @@ pub fn update_signals(
                 };
                 if changed {
                     if let Some(bank) = bank.as_ref() {
-                        cue(&mut commands, bank, 0.25);
+                        cue(&mut commands, bank.horn.clone(), 0.25);
                     }
                 }
             }
