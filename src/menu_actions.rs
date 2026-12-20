@@ -1,0 +1,764 @@
+//! Main menu, settings screen, OpenRails folder browser and pause menu.
+//! Mouse and keyboard both work. Every screen is laid out to fit a
+//! 1280x720 window (the game's logical size): 720, 1080 and 1440 tall
+//! displays all show the same layout without cutting anything off.
+
+use bevy::{
+    app::AppExit,
+    ecs::system::SystemParam,
+    input::{keyboard::KeyboardInput, mouse::MouseWheel},
+    picking::hover::Hovered,
+    ui::Pressed,
+    ui_widgets::Activate,
+};
+use std::path::Path;
+
+use crate::{
+    camera::CameraRig,
+    drive::{self, DriveMode},
+    route::{RouteCatalog, RouteSource, TrackPath},
+    save::{self, PendingLoad, SaveData, SaveNotice, SaveSlotState, SessionClock},
+    settings::{AppState, Paused, Settings, format_time_of_day},
+    train::TrainState,
+    trains::TrainCatalog,
+};
+
+use super::*;
+
+// --- Labels -----------------------------------------------------------------
+
+pub fn update_menu_labels(
+    settings: Res<Settings>,
+    routes: Res<RouteCatalog>,
+    trains: Res<TrainCatalog>,
+    scan: Res<OpenRailsScan>,
+    slot: Res<SaveSlotState>,
+    notice: Res<SaveNotice>,
+    browser: Res<FolderBrowser>,
+    mut report: ResMut<ReportPage>,
+    mut labels: Query<(&mut Text, &mut TextColor, &MenuLabel)>,
+) {
+    let openrails_routes = routes
+        .routes
+        .iter()
+        .filter(|r| matches!(r.source, RouteSource::OpenRails(_)))
+        .count();
+    let openrails_trains = trains
+        .trains
+        .iter()
+        .filter(|t| t.name.contains("(OpenRails)"))
+        .count();
+
+    // Clamp the report window to the wrapped display lines.
+    let wrapped = wrap_report_text(&crate::content::text(), REPORT_WRAP);
+    let wrapped_total = wrapped.len();
+    let max_start = report_max_start(wrapped_total, REPORT_ROWS);
+    if report.start_line > max_start {
+        report.start_line = max_start;
+    }
+
+    for (mut text, mut color, label) in &mut labels {
+        match label {
+            MenuLabel::RouteName => {
+                if let Some(route) = routes.routes.get(settings.selected_route) {
+                    text.0 = route.name.clone();
+                }
+            }
+            MenuLabel::RouteDesc => {
+                if let Some(route) = routes.routes.get(settings.selected_route) {
+                    let tag = if matches!(route.source, RouteSource::OpenRails(_)) {
+                        "OpenRails route. "
+                    } else {
+                        ""
+                    };
+                    text.0 = format!("{tag}{}", route.description);
+                }
+            }
+            MenuLabel::TrainName => {
+                if let Some(train) = trains.trains.get(settings.selected_train) {
+                    text.0 = train.name.clone();
+                }
+            }
+            MenuLabel::TrainDesc => {
+                if let Some(train) = trains
+
+
+.trains.get(settings.selected_train) {
+                    text.0 = train.description.clone();
+                }
+            }
+            MenuLabel::ModeName => text.0 = settings.drive_mode.label().to_string(),
+            MenuLabel::ModeDesc => {
+                text.0 = match settings.drive_mode {
+                    DriveMode::Explore => {
+                        "Free drive on any route: pick a start point and direction. No timetable and no forced speed limit, unless you switch the assist on.".to_string()
+                    }
+                    DriveMode::Timetable => {
+                        "Timetable mode is a stub for now: no timetable is loaded and nothing forces a schedule. Start point and direction are ignored.".to_string()
+                    }
+                };
+            }
+            MenuLabel::StartPoint => {
+                let pct = settings.explore_start * 100.0;
+                text.0 = format!(
+                    "{} ({:.0}%)",
+                    drive::start_label(settings.explore_start),
+                    pct
+                );
+            }
+            MenuLabel::Direction => {
+                text.0 = if settings.explore_reverse {
+                    "Reverse".to_string()
+                } else {
+                    "Forward".to_string()
+                };
+            }
+            MenuLabel::Quality => text.0 = settings.quality.label().to_string(),
+            MenuLabel::Volume => {
+                text.0 = format!("{:.0}%", settings.master_volume * 100.0);
+            }
+            MenuLabel::Sensitivity => text.0 = format!("{:.2}x", settings.mouse_sensitivity),
+            MenuLabel::Enforce => {
+                text.0 = if settings.enforce_speed_limit {
+                    "On".to_string()
+                } else {
+                    "Off (warn)".to_string()
+                };
+            }
+            MenuLabel::Aws => {
+                text.0 = if settings.aws_enabled {
+                    "On".to_string()
+                } else {
+                    "Off".to_string()
+                };
+            }
+            MenuLabel::TimeOfDay => {
+                text.0 = format!("Time {}", format_time_of_day(settings.time_of_day));
+            }
+            MenuLabel::Weather => text.0 = format!("Weather: {}", settings.weather.label()),
+            MenuLabel::OpenRails => {
+                let folder = settings.openrails_folder.trim();
+                let mut line = if folder.is_empty() {
+                    "No folder set yet. Click Browse... to pick one.".to_string()
+                } else {
+                    format!(
+                        "Using folder: {folder}  ({openrails_routes} route(s), {openrails_trains} train(s) loaded)"
+                    )
+                };
+                if !scan.0.is_empty() {
+                    line.push_str("  |  ");
+                    line.push_str(&scan.0);
+                }
+                text.0 = line;
+            }
+            MenuLabel::FolderInput => {
+                let folder = settings.openrails_folder.trim();
+                text.0 = if folder.is_empty() {
+                    "Folder: not set".to_string()
+                } else {
+                    format!("Folder: {folder}")
+                };
+            }
+            MenuLabel::BrowserPath => {
+                text.0 = format!("Folder: {}", browser.dir.display());
+            }
+            MenuLabel::BrowserMessage => {
+                let counts = format!(
+                    "OpenRails loaded: {openrails_routes} route(s), {openrails_trains} train(s)"
+                );
+                let (line, bad) = if !browser.error.is_empty() {
+                    (format!("ERROR: {}  |  {counts}", browser.error), true)
+                } else if !browser.message.is_empty() {
+                    let bad = browser.message.starts_with("No ")
+                        || browser.message.starts_with("Folder not found")
+                        || browser.message.starts_with("ERROR");
+                    (format!("{}  |  {counts}", browser.message), bad)
+                } else {
+                    (
+                        format!(
+                            "Open a folder, then click 'Use this folder' to load its routes and trains.  |  {counts}"
+                        ),
+                        false,
+                    )
+                };
+                text.0 = line;
+                color.0 = if bad { TEXT_ERROR } else { ACCENT };
+            }
+            MenuLabel::ReportText => {
+                let start = report.start_line.min(wrapped.len().saturating_sub(1));
+                let end = (start + REPORT_ROWS).min(wrapped.len());
+                text.0 = wrapped[start..end].join("\n");
+            }
+            MenuLabel::ReportStatus => {
+                let start = report.start_line.min(wrapped.len().saturating_sub(1));
+                let end = (start + REPORT_ROWS).min(wrapped.len());
+                text.0 = format!("Lines {}..{} of {}", start + 1, end, wrapped.len());
+            }
+            MenuLabel::ResumeInfo => {
+                text.0 = match (&slot.summary, &slot.error) {
+                    (Some(summary), _) => format!("Resume last save: {summary}"),
+                    (None, Some(error)) => format!("Save slot: {error}"),
+                    _ => "No saved session yet.".to_string(),
+                };
+            }
+            MenuLabel::SaveNoticeLabel => {
+                text.0 = if notice.0.is_empty() {
+                    "No save made this session yet.".to_string()
+                } else {
+                    notice.0.clone()
+                };
+            }
+        }
+    }
+}
+
+// --- Actions ----------------------------------------------------------------
+
+pub(super) fn cycle_route(settings: &mut Settings, routes: &RouteCatalog, step: i32) {
+    if routes.routes.is_empty() {
+        return;
+    }
+    let count = routes.routes.len() as i32;
+    settings.selected_route = (settings.selected_route as i32 + step).rem_euclid(count) as usize;
+}
+
+pub(super) fn cycle_train(settings: &mut Settings, trains: &TrainCatalog, step: i32) {
+    if trains.trains.is_empty() {
+        return;
+    }
+    let count = trains.trains.len() as i32;
+    settings.selected_train = (settings.selected_train as i32 + step).rem_euclid(count) as usize;
+}
+
+/// Session resources needed by the resume and save actions. Bundled so the
+/// menu systems stay under Bevy's parameter limit.
+#[derive(SystemParam)]
+pub struct SessionRefs<'w> {
+    pending: ResMut<'w, PendingLoad>,
+    slot: ResMut<'w, SaveSlotState>,
+    notice: ResMut<'w, SaveNotice>,
+    track: Res<'w, TrackPath>,
+    state: Res<'w, TrainState>,
+    rig: Res<'w, CameraRig>,
+    clock: Res<'w, SessionClock>,
+}
+
+/// Everything a menu action may read or change.
+pub(super) struct ActionCtx<'a> {
+    settings: &'a mut Settings,
+    routes: &'a mut RouteCatalog,
+    trains: &'a mut TrainCatalog,
+    browser: &'a mut FolderBrowser,
+    report: &'a mut ReportPage,
+    scan: &'a mut OpenRailsScan,
+    screen: &'a mut MenuScreen,
+    dirty: &'a mut MenuDirty,
+    paused: &'a mut Paused,
+    next: &'a mut NextState<AppState>,
+    pending: &'a mut PendingLoad,
+    slot: &'a mut SaveSlotState,
+    notice: &'a mut SaveNotice,
+    track: &'a TrackPath,
+    state: &'a TrainState,
+    rig: &'a CameraRig,
+    clock: &'a SessionClock,
+    quit: bool,
+}
+
+/// Label text is shown on the main menu, in Settings and in the pause menu.
+pub fn labels_visible(state: Res<State<AppState>>) -> bool {
+    matches!(state.get(), AppState::Menu | AppState::Playing)
+}
+
+/// Save the running session to the save file and report the result.
+pub(super) fn save_session(
+    settings: &Settings,
+    track: &TrackPath,
+    state: &TrainState,
+    rig: &CameraRig,
+    clock: &SessionClock,
+    notice: &mut SaveNotice,
+    slot: &mut SaveSlotState,
+) {
+    let data = SaveData::capture(settings, track, state, rig, clock.elapsed_s);
+    match save::write_save(&data) {
+        Ok(()) => {
+            notice.0 = format!("Session saved: {}", data.summary());
+            info!("Session saved to {}", save::save_path().display());
+            slot.refresh();
+        }
+        Err(error) => {
+            notice.0 = format!("Save failed: {error}");
+            warn!("Save failed: {error}");
+        }
+    }
+}
+
+pub(super) fn rescan_folder(
+    settings: &Settings,
+    routes: &mut RouteCatalog,
+    trains: &mut TrainCatalog,
+    scan: &mut OpenRailsScan,
+) -> String {
+    let folder = settings.openrails_folder.trim().to_string();
+    if folder.is_empty() {
+        scan.0 = "No OpenRails folder set: click Browse... and pick a folder".to_string();
+        info!("OpenRails rescan: {}", scan.0);
+        return scan.0.clone();
+    }
+    let path = Path::new(&folder);
+    if !path.exists() {
+        scan.0 = format!("Folder not found: {folder}");
+        warn!("OpenRails rescan: {}", scan.0);
+        return scan.0.clone();
+    }
+    let findings = crate::openrails::load_folder(path, routes, trains);
+    scan.0 = findings.message.clone();
+    info!("OpenRails rescan: {}", scan.0);
+    scan.0.clone()
+}
+
+pub(super) fn apply_action(action: MenuAction, ctx: &mut ActionCtx) {
+    let settings = &mut *ctx.settings;
+    let routes = &mut *ctx.routes;
+    let trains = &mut *ctx.trains;
+    let browser = &mut *ctx.browser;
+    let report = &mut *ctx.report;
+    let scan = &mut *ctx.scan;
+    let screen = &mut *ctx.screen;
+    let dirty = &mut *ctx.dirty;
+    let paused = &mut *ctx.paused;
+    let next = &mut *ctx.next;
+    match action {
+        MenuAction::CycleRoute(step) => cycle_route(settings, routes, step),
+        MenuAction::SelectRoute(index) => {
+            if index < routes.routes.len() {
+                settings.selected_route = index;
+            }
+        }
+        MenuAction::CycleTrain(step) => cycle_train(settings, trains, step),
+        MenuAction::SelectTrain(index) => {
+            if index < trains.trains.len() {
+                settings.selected_train = index;
+            }
+        }
+        MenuAction::CycleMode(step) => {
+            settings.drive_mode = settings.drive_mode.next(step);
+        }
+        MenuAction::CycleStart(step) => drive::cycle_start(settings, step),
+        MenuAction::ToggleDirection => settings.explore_reverse = !settings.explore_reverse,
+        MenuAction::Screen(target) => {
+            if target == MenuScreen::Browser {
+                browser.open(&settings.openrails_folder);
+                browser.message = scan.0.clone();
+            }
+            *screen = target;
+        }
+        MenuAction::CycleQuality(step) => settings.quality = settings.quality.next(step),
+        MenuAction::Volume(delta) => {
+            settings.master_volume = (settings.master_volume + delta).clamp(0.0, 1.0);
+        }
+        MenuAction::Sensitivity(delta) => {
+            settings.mouse_sensitivity = (settings.mouse_sensitivity + delta).clamp(0.2, 4.0);
+        }
+        MenuAction::ToggleEnforce => {
+            settings.enforce_speed_limit = !settings.enforce_speed_limit;
+        }
+        MenuAction::ToggleAws => {
+            settings.aws_enabled = !settings.aws_enabled;
+        }
+        MenuAction::TimeStep(step) => {
+            settings.time_of_day = (settings.time_of_day
+                + step as f32 * crate::environment::TIME_STEP_HOURS)
+                .rem_euclid(24.0);
+        }
+        MenuAction::CycleWeather(step) => {
+            settings.weather = settings.weather.next(step);
+        }
+        MenuAction::BrowseFolder => {
+            browser.open(&settings.openrails_folder);
+            browser.message = scan.0.clone();
+            *screen = MenuScreen::Browser;
+        }
+        MenuAction::ReloadFolder => {
+            rescan_folder(settings, routes, trains, scan);
+        }
+        MenuAction::BrowserUp => browser.go_up(),
+        MenuAction::BrowserEnter(index) => {
+            if let Some(entry) = browser.entries.get(index) {
+                let path = if entry.is_parent {
+                    entry.path.clone()
+                } else {
+                    entry.path.clone()
+                };
+                browser.enter(path);
+            }
+        }
+        MenuAction::BrowserSelect => {
+            settings.openrails_folder = browser.dir.to_string_lossy().into_owned();
+            let message = rescan_folder(settings, routes, trains, scan);
+            browser.error.clear();
+            browser.message = message;
+        }
+        MenuAction::BrowserPage(step) => browser.move_selection(step * BROWSER_ROWS as i32),
+        MenuAction::BrowserCancel => {
+            *screen = MenuScreen::Settings;
+        }
+        MenuAction::SaveFolder => {
+            settings.openrails_folder = settings.openrails_folder.trim().to_string();
+            rescan_folder(settings, routes, trains, scan);
+        }
+        MenuAction::CancelFolder => {}
+        MenuAction::Start => next.set(AppState::Playing),
+        MenuAction::ResumeSaved => match save::read_save() {
+            Ok(data) => {
+                if let Some(index) = routes.routes.iter().position(|r| r.name == data.route_name) {
+                    settings.selected_route = index;
+                }
+                if let Some(index) = trains.trains.iter().position(|t| t.name == data.train_name) {
+                    settings.selected_train = index;
+                }
+                settings.drive_mode = DriveMode::from_key(&data.drive_mode);
+                info!("Resuming saved session: {}", data.summary());
+                ctx.pending.0 = Some(data);
+                next.set(AppState::Playing);
+            }
+            Err(error) => {
+                warn!("Resume refused: {error}");
+                ctx.slot.summary = None;
+                ctx.slot.error = Some(error);
+            }
+        },
+        MenuAction::SaveSession => {
+            save_session(
+                settings, ctx.track, ctx.state, ctx.rig, ctx.clock, ctx.notice, ctx.slot,
+            );
+        }
+        MenuAction::Resume => paused.0 = false,
+        MenuAction::Restart => {
+            paused.0 = false;
+            next.set(AppState::Restarting);
+        }
+        MenuAction::BackToMenu => {
+            paused.0 = false;
+            next.set(AppState::Menu);
+        }
+        MenuAction::Quit => {
+            ctx.quit = true;
+        }
+        MenuAction::ToggleReport => {
+            report.open = !report.open;
+            if report.open {
+                report.start_line = 0;
+            }
+        }
+        MenuAction::ReportPage(step) => {
+            let next = report.start_line as i64 + step as i64;
+            report.start_line = next.max(0) as usize;
+        }
+        MenuAction::ReportClose => {
+            report.open = false;
+        }
+    }
+    // Any click can change a selection, the catalogs or the report; rebuild
+    // the menu so rows, highlights and counts match.
+    dirty.changed();
+}
+
+/// Change button colours to show hover, press and selection.
+pub fn update_button_colors(
+    mut buttons: Query<(
+        &MenuButton,
+        &mut BackgroundColor,
+        Option<&Hovered>,
+        Option<&Pressed>,
+    )>,
+) {
+    for (button, mut color, hovered, pressed) in &mut buttons {
+        let held = pressed.is_some();
+        let hover = hovered.is_some_and(|h| h.0) || held;
+        let base = if button.selected {
+            match (hover, held) {
+                (_, true) => SELECTED_PRESSED,
+                (true, false) => SELECTED_HOVER,
+                (false, false) => SELECTED,
+            }
+        } else {
+            match (button.primary, hover, held) {
+                (true, _, true) => PRIMARY_PRESSED,
+                (true, true, false) => PRIMARY_HOVER,
+                (true, false, false) => PRIMARY,
+                (false, _, true) => BUTTON_PRESSED,
+                (false, true, false) => BUTTON_HOVER,
+                (false, false, false) => BUTTON,
+            }
+        };
+        if color.0 != base {
+            color.0 = base;
+        }
+    }
+}
+
+/// Runs when a menu button is clicked (or activated with Enter/Space).
+pub fn on_menu_activate(
+    activate: On<Activate>,
+    buttons: Query<&MenuButton>,
+    mut settings: ResMut<Settings>,
+    mut routes: ResMut<RouteCatalog>,
+    mut trains: ResMut<TrainCatalog>,
+    mut screen: ResMut<MenuScreen>,
+    mut dirty: ResMut<MenuDirty>,
+    mut paused: ResMut<Paused>,
+    mut next: ResMut<NextState<AppState>>,
+    mut exit: MessageWriter<AppExit>,
+    mut session: SessionRefs,
+    mut browser: ResMut<FolderBrowser>,
+    mut report: ResMut<ReportPage>,
+    mut scan: ResMut<OpenRailsScan>,
+) {
+    let Ok(button) = buttons.get(activate.entity) else {
+        return;
+    };
+    let session = &mut session;
+    let mut ctx = ActionCtx {
+        settings: &mut settings,
+        routes: &mut routes,
+        trains: &mut trains,
+        browser: &mut browser,
+        report: &mut report,
+        scan: &mut scan,
+        screen: &mut screen,
+        dirty: &mut dirty,
+        paused: &mut paused,
+        next: &mut next,
+        pending: &mut session.pending,
+        slot: &mut session.slot,
+        notice: &mut session.notice,
+        track: &session.track,
+        state: &session.state,
+        rig: &session.rig,
+        clock: &session.clock,
+        quit: false,
+    };
+    apply_action(button.action, &mut ctx);
+    if ctx.quit {
+        exit.write(AppExit::Success);
+    }
+    settings.sanitize();
+    settings.save();
+}
+
+pub fn menu_keyboard(
+    keys: Res<ButtonInput<KeyCode>>,
+    mut settings: ResMut<Settings>,
+    mut routes: ResMut<RouteCatalog>,
+    mut trains: ResMut<TrainCatalog>,
+    mut scan: ResMut<OpenRailsScan>,
+    mut screen: ResMut<MenuScreen>,
+    mut dirty: ResMut<MenuDirty>,
+    mut paused: ResMut<Paused>,
+    mut next: ResMut<NextState<AppState>>,
+    mut exit: MessageWriter<AppExit>,
+    mut session: SessionRefs,
+    mut key_events: MessageReader<KeyboardInput>,
+    mut browser: ResMut<FolderBrowser>,
+    mut report: ResMut<ReportPage>,
+    mut wheel: MessageReader<MouseWheel>,
+) {
+    // Swallow typed key events so they do not pile up.
+    for _ in key_events.read() {}
+    let session = &mut session;
+    macro_rules! act {
+        ($action:expr) => {{
+            let mut ctx = ActionCtx {
+                settings: &mut settings,
+                routes: &mut routes,
+                trains: &mut trains,
+                browser: &mut browser,
+                report: &mut report,
+                scan: &mut scan,
+                screen: &mut screen,
+                dirty: &mut dirty,
+                paused: &mut paused,
+                next: &mut next,
+                pending: &mut session.pending,
+                slot: &mut session.slot,
+                notice: &mut session.notice,
+                track: &session.track,
+                state: &session.state,
+                rig: &session.rig,
+                clock: &session.clock,
+                quit: false,
+            };
+            apply_action($action, &mut ctx);
+            if ctx.quit {
+                exit.write(AppExit::Success);
+            }
+        }};
+    }
+    let mut changed = false;
+    match *screen {
+        MenuScreen::Main => {
+            for event in wheel.read() {
+                if event.y > 0.0 {
+                    cycle_route(&mut settings, &routes, -1);
+                    changed = true;
+                } else if event.y < 0.0 {
+                    cycle_route(&mut settings, &routes, 1);
+                    changed = true;
+                }
+            }
+            if keys.just_pressed(KeyCode::ArrowLeft) {
+                cycle_route(&mut settings, &routes, -1);
+                changed = true;
+            }
+            if keys.just_pressed(KeyCode::ArrowRight) {
+                cycle_route(&mut settings, &routes, 1);
+                changed = true;
+            }
+            if keys.just_pressed(KeyCode::ArrowUp) {
+                cycle_train(&mut settings, &trains, -1);
+                changed = true;
+            }
+            if keys.just_pressed(KeyCode::ArrowDown) {
+                cycle_train(&mut settings, &trains, 1);
+                changed = true;
+            }
+            if keys.just_pressed(KeyCode::KeyM) {
+                settings.drive_mode = settings.drive_mode.next(1);
+                changed = true;
+            }
+            if keys.just_pressed(KeyCode::BracketLeft) {
+                drive::cycle_start(&mut settings, -1);
+                changed = true;
+            }
+            if keys.just_pressed(KeyCode::BracketRight) {
+                drive::cycle_start(&mut settings, 1);
+                changed = true;
+            }
+            if keys.just_pressed(KeyCode::KeyV) {
+                settings.explore_reverse = !settings.explore_reverse;
+                changed = true;
+            }
+            if keys.just_pressed(KeyCode::Enter) || keys.just_pressed(KeyCode::NumpadEnter) {
+                act!(MenuAction::Start);
+            }
+            if keys.just_pressed(KeyCode::F9) {
+                act!(MenuAction::ResumeSaved);
+            }
+            if keys.just_pressed(KeyCode::F2) || keys.just_pressed(KeyCode::Tab) {
+                act!(MenuAction::Screen(MenuScreen::Settings));
+            }
+            if keys.just_pressed(KeyCode::Escape) {
+                exit.write(AppExit::Success);
+            }
+        }
+        MenuScreen::Settings => {
+            for _ in wheel.read() {}
+            if keys.just_pressed(KeyCode::Escape) || keys.just_pressed(KeyCode::Backspace) {
+                act!(MenuAction::Screen(MenuScreen::Main));
+            }
+            if keys.just_pressed(KeyCode::KeyB) {
+                act!(MenuAction::BrowseFolder);
+            }
+            if keys.just_pressed(KeyCode::KeyG) {
+                settings.quality = settings.quality.next(1);
+                changed = true;
+            }
+            if keys.just_pressed(KeyCode::Minus) {
+                settings.master_volume = (settings.master_volume - 0.1).clamp(0.0, 1.0);
+                changed = true;
+            }
+            if keys.just_pressed(KeyCode::Equal) {
+                settings.master_volume = (settings.master_volume + 0.1).clamp(0.0, 1.0);
+                changed = true;
+            }
+            if keys.just_pressed(KeyCode::Comma) {
+                settings.mouse_sensitivity = (settings.mouse_sensitivity - 0.1).clamp(0.2, 4.0);
+                changed = true;
+            }
+            if keys.just_pressed(KeyCode::Period) {
+                settings.mouse_sensitivity = (settings.mouse_sensitivity + 0.1).clamp(0.2, 4.0);
+                changed = true;
+            }
+            if keys.just_pressed(KeyCode::KeyL) {
+                settings.enforce_speed_limit = !settings.enforce_speed_limit;
+                changed = true;
+            }
+            if keys.just_pressed(KeyCode::KeyK) {
+                settings.aws_enabled = !settings.aws_enabled;
+                changed = true;
+            }
+            if keys.just_pressed(KeyCode::F7) {
+                settings.time_of_day = (settings.time_of_day - 0.5).rem_euclid(24.0);
+                changed = true;
+            }
+            if keys.just_pressed(KeyCode::F8) {
+                settings.time_of_day = (settings.time_of_day + 0.5).rem_euclid(24.0);
+                changed = true;
+            }
+            if keys.just_pressed(KeyCode::KeyY) {
+                settings.weather = settings.weather.next(1);
+                changed = true;
+            }
+            if keys.just_pressed(KeyCode::F5) {
+                rescan_folder(&settings, &mut routes, &mut trains, &mut scan);
+                changed = true;
+            }
+        }
+        MenuScreen::Browser => {
+            let mut ui_changed = false;
+            for event in wheel.read() {
+                if event.y > 0.0 {
+                    browser.move_selection(-2);
+                    ui_changed = true;
+                } else if event.y < 0.0 {
+                    browser.move_selection(2);
+                    ui_changed = true;
+                }
+            }
+            if keys.just_pressed(KeyCode::ArrowUp) {
+                browser.move_selection(-1);
+                ui_changed = true;
+            }
+            if keys.just_pressed(KeyCode::ArrowDown) {
+                browser.move_selection(1);
+                ui_changed = true;
+            }
+            if keys.just_pressed(KeyCode::PageUp) {
+                browser.move_selection(-(BROWSER_ROWS as i32));
+                ui_changed = true;
+            }
+            if keys.just_pressed(KeyCode::PageDown) {
+                browser.move_selection(BROWSER_ROWS as i32);
+                ui_changed = true;
+            }
+            if keys.just_pressed(KeyCode::Enter) || keys.just_pressed(KeyCode::NumpadEnter) {
+                if let Some(entry) = browser.entries.get(browser.selected) {
+                    let path = entry.path.clone();
+                    browser.enter(path);
+                }
+                ui_changed = true;
+            }
+            if keys.just_pressed(KeyCode::Backspace) {
+                browser.go_up();
+                ui_changed = true;
+            }
+            if keys.just_pressed(KeyCode::Space) {
+                act!(MenuAction::BrowserSelect);
+                settings.save();
+            }
+            if keys.just_pressed(KeyCode::Escape) {
+                act!(MenuAction::BrowserCancel);
+            }
+            if ui_changed {
+                dirty.changed();
+            }
+        }
+    }
+    if changed {
+        dirty.changed();
+        settings.sanitize();
+        settings.save();
+    }
+}
