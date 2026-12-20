@@ -559,6 +559,30 @@ fn collect_trk_files(folder: &Path, out: &mut Vec<PathBuf>, depth: usize) {
     }
 }
 
+/// Turn literal escape sequences such as `\n` inside a quoted `.trk`
+/// description into real text.
+fn unescape_description(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        match chars.next() {
+            Some('n') | Some('r') | Some('t') => out.push(' '),
+            Some('"') => out.push('"'),
+            Some('\\') => out.push('\\'),
+            Some(other) => {
+                out.push('\\');
+                out.push(other);
+            }
+            None => out.push('\\'),
+        }
+    }
+    out
+}
+
 pub fn route_info(folder: &Path) -> Result<OpenRailsRoute, String> {
     let trk =
         find_trk(folder).ok_or_else(|| format!("no .trk route file in {}", folder.display()))?;
@@ -572,6 +596,7 @@ pub fn route_info(folder: &Path) -> Result<OpenRailsRoute, String> {
         names.iter().find_map(|name| {
             root.find(name)
                 .and_then(|n| n.first_arg())
+                .map(unescape_description)
                 .filter(|s| !s.trim().is_empty())
                 .map(|s| s.trim().to_string())
         })
@@ -634,8 +659,9 @@ pub use track::{load_route_track, load_route_track_with};
 pub use trains::load_trains;
 #[allow(unused_imports)]
 pub use world::{
-    SceneryItem, SceneryItems, SceneryKind, TerrainGrid, align_scenery, classify_shape,
-    shape_definitions, world_scenery, world_summary, world_terrain,
+    SceneryItem, SceneryItems, SceneryKind, TerrainGrid, TerrainTile, TerrainTiles, align_scenery,
+    classify_shape, decode_terrain_tile_name, load_terrain_tiles, rail_height_at_s,
+    real_point_at_s, shape_definitions, world_scenery, world_summary, world_terrain,
 };
 
 #[cfg(test)]
