@@ -1,6 +1,11 @@
 use super::util::*;
 use super::*;
 
+/// Length of the stretch of track (either side of the train) that gets
+/// OpenRails scenery objects. The scenery is rebuilt when the world window
+/// moves by `WINDOW_SHIFT_M`.
+pub(super) const SCENERY_WINDOW_M: f32 = 500.0;
+
 /// Draw the scenery objects read from OpenRails `.w` files as simple
 /// procedural shapes: conifers, bushes, small buildings and crates. The cloud
 /// of objects is moved so its centre sits at the middle of the loaded track,
@@ -15,18 +20,45 @@ pub(super) fn spawn_openrails_scenery(
     items: &[openrails::SceneryItem],
     quality: Quality,
     folder: Option<&Path>,
+    center: f32,
+    shape_cache: &mut HashMap<String, Option<Vec<(Handle<Mesh>, Handle<StandardMaterial>)>>>,
 ) {
     use openrails::SceneryKind;
     if items.is_empty() {
         return;
     }
-    let mut sum = Vec2::ZERO;
-    for item in items {
-        sum += Vec2::new(item.position[0], item.position[2]);
+    let anchored = track.world_anchor.is_some();
+    let limit = match quality {
+        Quality::Low => 50,
+        Quality::Medium => 110,
+        Quality::High => 200,
+    };
+    // Pick the objects to draw: on a real route only the window of track
+    // around the train, nearest first. Sample routes keep the old cloud.
+    let mut chosen: Vec<&openrails::SceneryItem> = Vec::new();
+    if anchored {
+        let mut near: Vec<&openrails::SceneryItem> = items
+            .iter()
+            .filter(|item| {
+                (item.s - center).abs() <= SCENERY_WINDOW_M && item.lateral.abs() <= 150.0
+            })
+            .collect();
+        near.sort_by(|a, b| (a.s - center).abs().total_cmp(&(b.s - center).abs()));
+        chosen.extend(near.into_iter().take(limit));
+    } else {
+        for item in items.iter().take(2000) {
+            if chosen.len() >= limit {
+                break;
+            }
+            let pos = Vec3::new(item.position[0], 0.0, item.position[2]);
+            let sample = track.sample(item.s);
+            let offset = pos - sample.position;
+            if item.lateral.abs() > 150.0 || offset.length() > 420.0 {
+                continue;
+            }
+            chosen.push(item);
+        }
     }
-    let centre = sum / items.len() as f32;
-    let mid = track.sample(track.length * 0.5).position;
-    let shift = Vec2::new(mid.x - centre.x, mid.z - centre.y);
 
     // Route terrain heights from `terrain.ron`, when the route has one.
     let terrain = folder.and_then(|folder| match openrails::world_terrain(folder) {
@@ -38,11 +70,6 @@ pub(super) fn spawn_openrails_scenery(
         }
     });
 
-    let limit = match quality {
-        Quality::Low => 50,
-        Quality::Medium => 110,
-        Quality::High => 200,
-    };
     let bark = plain(materials, Color::srgb(0.30, 0.20, 0.11), 0.0, 0.9);
     let pine = plain(materials, Color::srgb(0.07, 0.22, 0.09), 0.0, 0.92);
     let leaf = plain(materials, Color::srgb(0.15, 0.32, 0.10), 0.0, 0.9);
@@ -59,47 +86,41 @@ pub(super) fn spawn_openrails_scenery(
     let bush_mesh = meshes.add(Sphere::new(0.9).mesh().uv(8, 6));
     let crate_mesh = meshes.add(Cuboid::new(2.0, 2.0, 2.0));
 
-    // Shapes parsed from real `.s` files, cached by shape name. Each entry
-    // holds one mesh and material per shape material. `None` means the shape
-    // could not be read and the stand-in is used.
-    let mut shape_cache: HashMap<String, Option<Vec<(Handle<Mesh>, Handle<StandardMaterial>)>>> =
-        HashMap::new();
+    let mid = track.sample(track.length * 0.5).position;
     let mut shapes_drawn = 0usize;
     let mut stand_ins = 0usize;
 
     let (mut planted, mut trees, mut bushes, mut buildings, mut boxes) = (0, 0, 0, 0, 0);
-    for item in items.iter().take(2000) {
-        if planted >= limit {
-            break;
-        }
-        let pos = Vec3::new(item.position[0] + shift.x, 0.0, item.position[2] + shift.y);
-        let s = track.nearest_s(pos);
+    for item in chosen {
+        let s = item.s.clamp(0.0, track.length);
         let sample = track.sample(s);
-        let offset = pos - sample.position;
-        let lateral = offset.dot(sample.right());
-        // Keep the scenery near the line, where this game draws terrain.
-        if lateral.abs() > 150.0 || offset.length() > 420.0 {
-            continue;
-        }
+        let lateral = item.lateral;
         let terrain_h = terrain
             .as_ref()
             .map(|g| {
                 g.height_at(
-                    (pos.x - mid.x) / g.width_m + 0.5,
-                    (pos.z - mid.z) / g.depth_m + 0.5,
+                    (item.position[0] - mid.x) / g.width_m + 0.5,
+                    (item.position[2] - mid.z) / g.depth_m + 0.5,
                 )
             })
             .unwrap_or(0.0);
-        let ground_y = sample.position.y
-            + terrain_offset(s, lateral)
-            + item.position[1].clamp(-1.0, 6.0)
-            + terrain_h;
+        // Real world Y is an absolute height from another grid; the baked
+        // track has its own heights, so objects sit on the local ground.
+        let y_extra = if anchored {
+            0.0
+        } else {
+            item.position[1].clamp(-1.0, 6.0)
+        };
+        let ground_y = sample.position.y + terrain_offset(s, lateral) + y_extra + terrain_h;
+        let pos = Vec3::new(item.position[0], 0.0, item.position[2]);
         let root = commands
             .spawn((
                 Transform::from_translation(Vec3::new(pos.x, ground_y, pos.z))
                     .with_rotation(Quat::from_rotation_y(item.yaw))
                     .with_scale(Vec3::splat(item.scale)),
                 Visibility::default(),
+                SceneryRoot,
+                crate::settings::SessionEntity,
             ))
             .id();
         planted += 1;
@@ -210,15 +231,14 @@ pub(super) fn spawn_openrails_scenery(
             }
         }
     }
-    // Ground for the OpenRails tile that holds the kept scenery: a heightfield
-    // from the route terrain data when present, else a flat plane.
-    if folder.is_some() && planted > 0 {
-        let mid = track.sample(track.length * 0.5).position;
-        let ground = plain(materials, Color::srgb(0.24, 0.34, 0.17), 0.0, 0.95);
-        let drawn_m = 1400.0_f32;
-        let mut placed_heightfield = false;
+    // Heightfield ground from terrain.ron when the route has one. Real
+    // routes use the procedural ground of the terrain window instead.
+    if folder.is_some() {
         if let Some(grid) = terrain.as_ref() {
             if grid.width_m >= 200.0 && grid.depth_m >= 200.0 {
+                let mid = track.sample(track.length * 0.5).position;
+                let ground = plain(materials, Color::srgb(0.24, 0.34, 0.17), 0.0, 0.95);
+                let drawn_m = 1400.0_f32;
                 let cells = match quality {
                     Quality::Low => 24,
                     Quality::Medium => 40,
@@ -227,9 +247,10 @@ pub(super) fn spawn_openrails_scenery(
                 let mesh = terrain_mesh(grid, drawn_m, drawn_m, cells);
                 commands.spawn((
                     Mesh3d(meshes.add(mesh)),
-                    MeshMaterial3d(ground.clone()),
+                    MeshMaterial3d(ground),
                     Transform::from_xyz(mid.x, mid.y - 1.35, mid.z),
                     NotShadowCaster,
+                    crate::settings::SessionEntity,
                 ));
                 info!(
                     "OpenRails terrain: heightfield ground from terrain.ron ({}x{} samples, {} x {} m, drawn {:.0} m, {cells}x{cells} cells)",
@@ -242,38 +263,28 @@ pub(super) fn spawn_openrails_scenery(
                         grid.nx, grid.nz, grid.width_m, grid.depth_m
                     ),
                 );
-                placed_heightfield = true;
             }
-        }
-        if !placed_heightfield {
-            commands.spawn((
-                Mesh3d(meshes.add(Cuboid::new(drawn_m, 0.05, drawn_m))),
-                MeshMaterial3d(ground),
-                Transform::from_xyz(mid.x, mid.y - 1.35, mid.z),
-                NotShadowCaster,
-            ));
+        } else {
             info!(
-                "OpenRails terrain: flat ground plane (fallback: no usable terrain.ron heights; drawn {:.0} m)",
-                drawn_m
+                "OpenRails terrain: procedural ground (no terrain.ron heights; Open Rails .t terrain is not read)"
             );
             crate::content::info(
                 "Terrain",
-                format!(
-                    "flat ground plane, {:.0} m wide (no terrain.ron heights; Open Rails .t terrain is not read)",
-                    drawn_m
-                ),
+                "procedural ground from the terrain window (no terrain.ron heights; Open Rails .t terrain is not read)",
             );
         }
     }
     info!(
-        "OpenRails scenery: drew {planted} of {} objects ({shapes_drawn} from .s shapes, {stand_ins} stand-ins: {trees} trees, {bushes} bushes, {buildings} buildings, {boxes} boxes); roads stay counted only",
-        items.len()
+        "OpenRails scenery: drew {planted} of {} objects around {:.0} m ({shapes_drawn} from .s shapes, {stand_ins} stand-ins: {trees} trees, {bushes} bushes, {buildings} buildings, {boxes} boxes); roads stay counted only",
+        items.len(),
+        center
     );
     crate::content::info(
         "Scenery",
         format!(
-            "drew {planted} of {} objects from .w world files ({shapes_drawn} from .s shapes, {stand_ins} stand-ins: {trees} tree, {bushes} bush, {buildings} building, {boxes} box); objects beyond 150 m sideways / 420 m along, or above the quality cap, are skipped",
-            items.len()
+            "drew {planted} of {} objects from .w world files near the train ({shapes_drawn} from .s shapes, {stand_ins} stand-ins: {trees} tree, {bushes} bush, {buildings} building, {boxes} box); a {:.0} m window around the train, up to 150 m sideways and the quality cap are used",
+            items.len(),
+            SCENERY_WINDOW_M
         ),
     );
 }
