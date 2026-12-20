@@ -80,10 +80,7 @@ pub fn update_menu_labels(
                 }
             }
             MenuLabel::TrainDesc => {
-                if let Some(train) = trains
-
-
-.trains.get(settings.selected_train) {
+                if let Some(train) = trains.trains.get(settings.selected_train) {
                     text.0 = train.description.clone();
                 }
             }
