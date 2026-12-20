@@ -239,7 +239,7 @@ pub fn update_signals(
                 }
             }
             // Next signal aspect changed: bell cue.
-            if let (Some((now_i, _)), Some(now_aspect)) = (now, next_aspect) {
+            if let (Some((now_i, _)), Some(now_aspect)) = (next, next_aspect) {
                 let changed = match prev_next {
                     Some((old_i, old_aspect)) => *old_i != now_i || *old_aspect != now_aspect,
                     None => true,
