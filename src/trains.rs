@@ -6,6 +6,7 @@
 
 use bevy::prelude::*;
 use serde::Deserialize;
+use std::path::PathBuf;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 pub enum TrainKind {
@@ -61,6 +62,14 @@ pub struct VehicleSpec {
     pub length_m: f32,
     pub livery: Livery,
     pub label: String,
+    /// MSTS / OpenRails shape file name (`.s`) from the `.eng` or `.wag`.
+    /// Built-in trains have no shape and are drawn from code.
+    #[serde(default)]
+    pub shape: Option<String>,
+    /// Folder that holds the `.eng` / `.wag` and its shape and texture
+    /// files. Used with `shape`.
+    #[serde(default)]
+    pub shape_folder: Option<PathBuf>,
 }
 
 /// Real-world performance figures for the whole consist.
