@@ -1,4 +1,4 @@
-// Cedar Valley Line - the hand-made route for stage 1 of linux-trainsim.
+// Cedar Valley Line - the hand-made route for linux-trainsim.
 //
 // Each segment is driven in order. "length_m" is the distance along the track.
 // "curve" is Straight, Left(radius_m: R) or Right(radius_m: R), where R is in metres.
@@ -6,6 +6,20 @@
 (
     name: "Cedar Valley Line",
     description: "A short single-track branch line: a level start, a climb through a left-hand curve, a rolling descent and a gentle run to the terminus.",
+    // Line speed limit in km/h and the speed signs along the line.
+    speed_limit_kmh: 100.0,
+    speed_limits: [
+        (at_m: 0.0, limit_kmh: 40.0, label: "Cedar Vale station"),
+        (at_m: 260.0, limit_kmh: 100.0, label: "Line limit"),
+        (at_m: 1600.0, limit_kmh: 60.0, label: "Valley curve"),
+        (at_m: 2350.0, limit_kmh: 100.0, label: "Line limit"),
+        (at_m: 3900.0, limit_kmh: 40.0, label: "Cedar Terminus"),
+    ],
+    stations: [
+        (name: "Cedar Vale", at_m: 95.0),
+        (name: "Mill Halt", at_m: 2520.0),
+        (name: "Cedar Terminus", at_m: 4420.0),
+    ],
     segments: [
         // Level start beside the station.
         (

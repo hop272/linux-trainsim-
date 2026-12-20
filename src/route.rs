@@ -1,8 +1,7 @@
 //! Route data and the track centre line.
 //!
-//! Built-in routes are read from `assets/route.ron` and `assets/routes/` at
-//! compile time, so the binary always contains exactly the routes that are in
-//! the repository. OpenRails route folders are loaded from disk.
+//! The route is read from `assets/route.ron` at compile time, so the binary
+//! always contains exactly the route that is in the repository.
 
 use bevy::{
     log::error,
@@ -50,7 +49,38 @@ impl RouteCatalog {
                 Err(error) => error!("Built-in route is invalid: {error}"),
             }
         }
-        Self { routes }
+        let mut catalog = Self { routes };
+        // Ship a small self-made OpenRails sample route when the game is run
+        // from the repository (or next to its assets folder).
+        catalog.add_openrails(std::path::Path::new("assets/openrails/SampleLine"));
+        catalog
+    }
+
+    /// Add OpenRails routes from a route folder or a folder of routes.
+    /// Returns how many routes were added.
+    pub fn add_openrails(&mut self, folder: &std::path::Path) -> usize {
+        let mut added = 0;
+        for path in crate::openrails::scan_routes(folder) {
+            if self.routes.iter().any(|route| {
+                matches!(&route.source, RouteSource::OpenRails(existing) if *existing == path)
+            }) {
+                continue;
+            }
+            match crate::openrails::route_info(&path) {
+                Ok(info) => {
+                    self.routes.push(RouteInfo {
+                        name: info.name,
+                        description: info.description,
+                        source: RouteSource::OpenRails(path),
+                    });
+                    added += 1;
+                }
+                Err(error) => {
+                    bevy::log::warn!("Skipping OpenRails folder {}: {error}", path.display());
+                }
+            }
+        }
+        added
     }
 
     /// Build the track for a route chosen by index.
@@ -71,6 +101,9 @@ impl RouteCatalog {
 /// a little so that the samples cover the whole route evenly.
 const SAMPLE_SPACING_M: f32 = 2.0;
 
+/// Speed limit used when a route file does not give one, in km/h.
+pub const DEFAULT_LIMIT_KMH: f32 = 100.0;
+
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RouteFile {
@@ -78,6 +111,50 @@ struct RouteFile {
     #[serde(default)]
     description: String,
     segments: Vec<SegmentFile>,
+    /// Line speed limit for the whole route, in km/h.
+    #[serde(default = "default_limit_kmh")]
+    speed_limit_kmh: f32,
+    /// Speed limit changes along the route (lineside speed signs).
+    #[serde(default)]
+    speed_limits: Vec<SpeedLimitFile>,
+    /// Named places along the route, used for the free camera jump key.
+    #[serde(default)]
+    stations: Vec<StationFile>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SpeedLimitFile {
+    at_m: f32,
+    limit_kmh: f32,
+    #[serde(default)]
+    label: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StationFile {
+    name: String,
+    at_m: f32,
+}
+
+fn default_limit_kmh() -> f32 {
+    DEFAULT_LIMIT_KMH
+}
+
+/// A speed limit zone that starts at `at_m` metres along the route.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SpeedLimit {
+    pub at_m: f32,
+    pub limit_kmh: f32,
+    pub label: String,
+}
+
+/// A named place along the route.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Station {
+    pub name: String,
+    pub at_m: f32,
 }
 
 #[derive(Debug, Deserialize)]
@@ -146,6 +223,12 @@ pub struct TrackPath {
     pub description: String,
     pub length: f32,
     pub step_len: f32,
+    /// Line speed limit from the route file, in km/h.
+    pub default_limit_kmh: f32,
+    /// Speed limit zones sorted by `at_m`. The first one starts at 0 m.
+    pub speed_limits: Vec<SpeedLimit>,
+    /// Named stations sorted by `at_m`.
+    pub stations: Vec<Station>,
     steps: Vec<TrackSample>,
     segment_ends: Vec<f32>,
     segment_names: Vec<String>,
@@ -164,50 +247,130 @@ impl TrackPath {
         if file.segments.is_empty() {
             return Err("route has no segments".to_string());
         }
+        let mut parts = Vec::with_capacity(file.segments.len());
+        for segment in &file.segments {
+            let curvature = segment
+                .curve
+                .curvature()
+                .map_err(|e| format!("segment '{}': {e}", segment.name))?;
+            parts.push((
+                segment.name.clone(),
+                segment.length_m,
+                curvature,
+                segment.grade_percent,
+            ));
+        }
+        let default_limit = file.speed_limit_kmh;
+        if !default_limit.is_finite() || default_limit <= 0.0 {
+            return Err(format!("speed_limit_kmh must be > 0, got {default_limit}"));
+        }
+        let mut limits = Vec::with_capacity(file.speed_limits.len());
+        for limit in &file.speed_limits {
+            if !limit.at_m.is_finite() || limit.at_m < 0.0 {
+                return Err(format!("speed limit at_m must be >= 0, got {}", limit.at_m));
+            }
+            if !limit.limit_kmh.is_finite() || limit.limit_kmh <= 0.0 {
+                return Err(format!("speed limit must be > 0, got {}", limit.limit_kmh));
+            }
+            limits.push(SpeedLimit {
+                at_m: limit.at_m,
+                limit_kmh: limit.limit_kmh,
+                label: limit.label.clone(),
+            });
+        }
+        let mut stations = Vec::with_capacity(file.stations.len());
+        for station in &file.stations {
+            if !station.at_m.is_finite() || station.at_m < 0.0 {
+                return Err(format!(
+                    "station '{}': at_m must be >= 0, got {}",
+                    station.name, station.at_m
+                ));
+            }
+            stations.push(Station {
+                name: station.name.clone(),
+                at_m: station.at_m,
+            });
+        }
+        Self::from_parts_profile(
+            file.name,
+            file.description,
+            parts,
+            default_limit,
+            limits,
+            stations,
+        )
+    }
+
+    /// Build a track from plain pieces: `(name, length_m, curvature, grade_percent)`.
+    /// Positive curvature turns left. Uses the default line limit and no
+    /// stations.
+    pub fn from_parts(
+        name: String,
+        description: String,
+        segments: Vec<(String, f32, f32, f32)>,
+    ) -> Result<Self, String> {
+        Self::from_parts_profile(
+            name,
+            description,
+            segments,
+            DEFAULT_LIMIT_KMH,
+            Vec::new(),
+            Vec::new(),
+        )
+    }
+
+    /// Like `from_parts`, with speed limit zones and stations.
+    pub fn from_parts_profile(
+        name: String,
+        description: String,
+        segments: Vec<(String, f32, f32, f32)>,
+        default_limit_kmh: f32,
+        mut speed_limits: Vec<SpeedLimit>,
+        mut stations: Vec<Station>,
+    ) -> Result<Self, String> {
+        if segments.is_empty() {
+            return Err("route has no segments".to_string());
+        }
 
         // Start state of every segment: position, heading, elevation, curvature.
-        let mut starts: Vec<(Vec3, f32, f32, f32)> = Vec::with_capacity(file.segments.len());
-        let mut segment_ends = Vec::with_capacity(file.segments.len());
-        let mut segment_names = Vec::with_capacity(file.segments.len());
+        let mut starts: Vec<(Vec3, f32, f32, f32)> = Vec::with_capacity(segments.len());
+        let mut segment_ends = Vec::with_capacity(segments.len());
+        let mut segment_names = Vec::with_capacity(segments.len());
         let mut position = Vec3::ZERO;
         let mut heading = 0.0;
         let mut elevation = 0.0;
         let mut total = 0.0;
 
-        for (index, segment) in file.segments.iter().enumerate() {
-            if !segment.length_m.is_finite() || segment.length_m <= 0.0 {
+        for (segment_name, length_m, curvature, grade_percent) in &segments {
+            let (length_m, curvature, grade_percent) = (*length_m, *curvature, *grade_percent);
+            if !length_m.is_finite() || length_m <= 0.0 {
                 return Err(format!(
-                    "segment '{0}': length_m must be > 0, got {1}",
-                    segment.name, segment.length_m
+                    "segment '{segment_name}': length_m must be > 0, got {length_m}"
                 ));
             }
-            if !segment.grade_percent.is_finite() || segment.grade_percent.abs() > 20.0 {
+            if !grade_percent.is_finite() || grade_percent.abs() > 20.0 {
                 return Err(format!(
-                    "segment '{0}': grade_percent must be between -20 and 20, got {1}",
-                    segment.name, segment.grade_percent
+                    "segment '{segment_name}': grade_percent must be between -20 and 20, got {grade_percent}"
                 ));
             }
-            let curvature = segment
-                .curve
-                .curvature()
-                .map_err(|e| format!("segment '{}': {e}", segment.name))?;
-
+            if !curvature.is_finite() {
+                return Err(format!("segment '{segment_name}': curvature is not valid"));
+            }
             starts.push((position, heading, elevation, curvature));
             let (next_position, next_heading, next_elevation) = advance(
                 position,
                 heading,
                 elevation,
                 curvature,
-                segment.grade_percent,
-                segment.length_m,
+                grade_percent,
+                length_m,
             );
             position = next_position;
             heading = next_heading;
             elevation = next_elevation;
-            total += segment.length_m;
+            total += length_m;
             segment_ends.push(total);
-            segment_names.push(segment.name.clone());
-            let _ = index;
+            segment_names.push(segment_name.clone());
         }
 
         if !total.is_finite() || total <= 0.0 {
@@ -221,8 +384,7 @@ impl TrackPath {
 
         for sample_index in 0..=sample_count {
             let s = sample_index as f32 * step_len;
-            while segment_index + 1 < file.segments.len() && s >= segment_ends[segment_index] - 1e-4
-            {
+            while segment_index + 1 < segments.len() && s >= segment_ends[segment_index] - 1e-4 {
                 segment_index += 1;
             }
             let segment_start_s = if segment_index == 0 {
@@ -230,34 +392,123 @@ impl TrackPath {
             } else {
                 segment_ends[segment_index - 1]
             };
-            let segment = &file.segments[segment_index];
-            let (start_position, start_heading, start_elevation, curvature) = starts[segment_index];
-            let distance_in_segment = (s - segment_start_s).clamp(0.0, segment.length_m);
+            let (segment_name, length_m, curvature, grade_percent) = &segments[segment_index];
+            let (length_m, curvature, grade_percent) = (*length_m, *curvature, *grade_percent);
+            let _ = segment_name;
+            let (start_position, start_heading, start_elevation, _) = starts[segment_index];
+            let distance_in_segment = (s - segment_start_s).clamp(0.0, length_m);
             let (p, h, y) = advance(
                 start_position,
                 start_heading,
                 start_elevation,
                 curvature,
-                segment.grade_percent,
+                grade_percent,
                 distance_in_segment,
             );
             steps.push(TrackSample {
                 position: Vec3::new(p.x, y, p.z),
                 heading: h,
-                grade_percent: segment.grade_percent,
+                grade_percent,
                 curvature,
             });
         }
 
+        // Speed limit zones: sorted, clamped to the line, starting at 0 m.
+        speed_limits.sort_by(|a, b| a.at_m.total_cmp(&b.at_m));
+        for limit in &mut speed_limits {
+            limit.at_m = limit.at_m.clamp(0.0, total);
+        }
+        let mut merged: Vec<SpeedLimit> = Vec::new();
+        for limit in speed_limits {
+            if let Some(last) = merged.last_mut() {
+                if (last.at_m - limit.at_m).abs() < 0.5 {
+                    *last = limit;
+                    continue;
+                }
+            }
+            merged.push(limit);
+        }
+        if merged.first().is_none_or(|first| first.at_m > 0.5) {
+            merged.insert(
+                0,
+                SpeedLimit {
+                    at_m: 0.0,
+                    limit_kmh: default_limit_kmh,
+                    label: "Line limit".to_string(),
+                },
+            );
+        } else {
+            merged[0].at_m = 0.0;
+        }
+        stations.sort_by(|a, b| a.at_m.total_cmp(&b.at_m));
+        for station in &mut stations {
+            station.at_m = station.at_m.clamp(0.0, total);
+        }
+        stations.dedup_by(|a, b| (a.at_m - b.at_m).abs() < 1.0);
+
         Ok(Self {
-            name: file.name,
-            description: file.description,
+            name,
+            description,
             length: total,
             step_len,
+            default_limit_kmh,
+            speed_limits: merged,
+            stations,
             steps,
             segment_ends,
             segment_names,
         })
+    }
+
+    /// Speed limit zone that applies at distance `s` along the route.
+    pub fn speed_limit_at(&self, s: f32) -> &SpeedLimit {
+        let mut current = &self.speed_limits[0];
+        for limit in &self.speed_limits {
+            if limit.at_m <= s + 0.01 {
+                current = limit;
+            } else {
+                break;
+            }
+        }
+        current
+    }
+
+    /// Next speed limit change ahead of `s`: `(at_m, limit_kmh, label)`.
+    /// `None` when there is no further change before the end of the line.
+    pub fn next_speed_limit(&self, s: f32) -> Option<&SpeedLimit> {
+        self.speed_limits.iter().find(|l| l.at_m > s + 0.5)
+    }
+
+    /// Next station ahead of `s`.
+    pub fn next_station(&self, s: f32) -> Option<&Station> {
+        self.stations
+            .iter()
+            .find(|station| station.at_m > s + 5.0)
+            .or_else(|| self.stations.first())
+    }
+
+    /// Next speed limit sign ahead of `s`.
+    pub fn next_limit_sign(&self, s: f32) -> Option<&SpeedLimit> {
+        self.speed_limits
+            .iter()
+            .find(|limit| limit.at_m > s + 5.0)
+            .or_else(|| self.speed_limits.iter().find(|limit| limit.at_m > 1.0))
+    }
+
+    /// Distance along the route that is nearest to a world position.
+    pub fn nearest_s(&self, position: Vec3) -> f32 {
+        let mut best = 0usize;
+        let mut best_distance = f32::INFINITY;
+        for (index, step) in self.steps.iter().enumerate() {
+            let dx = step.position.x - position.x;
+            let dz = step.position.z - position.z;
+            let d = dx * dx + dz * dz;
+            if d < best_distance {
+                best_distance = d;
+                best = index;
+            }
+        }
+        best as f32 * self.step_len
     }
 
     /// Sample the track at a distance `s` from the start. Values outside the
@@ -374,6 +625,31 @@ mod tests {
         let second = catalog.load_track(1).expect("second route must load");
         assert_eq!(second.name, "Pennine Moors Line");
         assert!(second.length > 5800.0);
+    }
+
+    #[test]
+    fn speed_limits_and_stations_follow_the_route_data() {
+        let track = TrackPath::load_default().unwrap();
+        assert!((track.default_limit_kmh - 100.0).abs() < 0.01);
+        assert!((track.speed_limit_at(0.0).limit_kmh - 40.0).abs() < 0.01);
+        assert!((track.speed_limit_at(300.0).limit_kmh - 100.0).abs() < 0.01);
+        assert!((track.speed_limit_at(1700.0).limit_kmh - 60.0).abs() < 0.01);
+        let next = track.next_speed_limit(300.0).unwrap();
+        assert!((next.at_m - 1600.0).abs() < 0.01);
+        assert!((next.limit_kmh - 60.0).abs() < 0.01);
+        assert!(track.next_speed_limit(track.length).is_none());
+        assert_eq!(track.stations.len(), 3);
+        assert_eq!(track.next_station(0.0).unwrap().name, "Cedar Vale");
+        assert_eq!(track.next_station(1000.0).unwrap().name, "Mill Halt");
+        // A route with no limit data keeps the line limit for the whole route.
+        let plain = r#"(name: "x", segments: [(name: "a", length_m: 10.0, curve: Straight, grade_percent: 0.0)])"#;
+        let plain = TrackPath::from_ron(plain).unwrap();
+        assert_eq!(plain.speed_limits.len(), 1);
+        assert!((plain.speed_limits[0].limit_kmh - DEFAULT_LIMIT_KMH).abs() < 0.01);
+        // Second built-in route has its own limits.
+        let second = RouteCatalog::builtin().load_track(1).unwrap();
+        assert!((second.speed_limit_at(100.0).limit_kmh - 50.0).abs() < 0.01);
+        assert!((second.speed_limit_at(3000.0).limit_kmh - 65.0).abs() < 0.01);
     }
 
     #[test]
