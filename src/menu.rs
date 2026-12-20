@@ -2,6 +2,11 @@
 
 use bevy::{
     app::AppExit,
+    ecs::system::SystemParam,
+    input::{
+        ButtonState,
+        keyboard::{Key, KeyboardInput},
+    },
     picking::hover::Hovered,
     prelude::*,
     ui::Pressed,
@@ -9,8 +14,12 @@ use bevy::{
 };
 
 use crate::{
-    route::RouteCatalog,
+    camera::CameraRig,
+    drive::{self, DriveMode},
+    route::{RouteCatalog, TrackPath},
+    save::{self, PendingLoad, SaveData, SaveNotice, SaveSlotState, SessionClock},
     settings::{AppState, Paused, Settings},
+    train::TrainState,
     trains::TrainCatalog,
 };
 
@@ -28,6 +37,13 @@ pub struct MenuDirty(pub bool);
 #[derive(Resource, Default, Debug)]
 pub struct OpenRailsScan(pub String);
 
+/// Text-entry state for the OpenRails folder path in Settings.
+#[derive(Resource, Default, Debug)]
+pub struct FolderEdit {
+    pub active: bool,
+    pub text: String,
+}
+
 #[derive(Component)]
 pub struct MenuRoot;
 
@@ -41,11 +57,20 @@ pub struct MenuCamera;
 enum MenuAction {
     CycleRoute(i32),
     CycleTrain(i32),
+    CycleMode(i32),
+    CycleStart(i32),
+    ToggleDirection,
     Screen(MenuScreen),
     CycleQuality(i32),
     Volume(f32),
     Sensitivity(f32),
+    ToggleEnforce,
+    EditFolder,
+    SaveFolder,
+    CancelFolder,
     Start,
+    ResumeSaved,
+    SaveSession,
     Resume,
     Restart,
     BackToMenu,
@@ -64,10 +89,18 @@ pub enum MenuLabel {
     RouteDesc,
     TrainName,
     TrainDesc,
+    ModeName,
+    ModeDesc,
+    StartPoint,
+    Direction,
     Quality,
     Volume,
     Sensitivity,
+    Enforce,
     OpenRails,
+    FolderInput,
+    ResumeInfo,
+    SaveNoticeLabel,
 }
 
 const BG: Color = Color::srgb(0.035, 0.055, 0.085);
@@ -106,14 +139,32 @@ Q / E         free camera down / up
 MENU
 Left / Right  pick route
 Up / Down     pick train
+M             drive mode
+[ / ]         Explore start point
+V             Explore direction
 Enter         start
+F9            resume last save
 F2            settings
 Esc           back / quit
 
+PAUSE
+Esc / Enter   resume
+F6            save session
+Backspace     restart
+
+SPEED LIMITS
+Current limit and next limit show bottom left.
+Over the limit the speed turns amber, then red.
+Overspeed only warns; the light brake assist can
+be switched off in Settings (L). It never stops you.
+
 OPENRAILS
-Put a route or ROUTES folder path in the openrails_folder
-setting of settings.ron, then press F5 in Settings to
-load its routes (.trk) and trains (.eng, .wag).";
+Settings: click Edit path, type or paste a route or
+ROUTES folder, press Enter (or Apply) to load, F5
+reloads. Routes (.trk) and trains (.eng, .wag) load;
+.w scenery draws as simple trees, bushes and
+buildings (first 50-200 near the line); roads are
+only counted.";
 
 // --- Lifecycle --------------------------------------------------------------
 
@@ -124,7 +175,9 @@ pub fn enter_menu(
     trains: Res<TrainCatalog>,
     mut screen: ResMut<MenuScreen>,
     mut dirty: ResMut<MenuDirty>,
+    mut slot: ResMut<SaveSlotState>,
 ) {
+    slot.refresh();
     settings.sanitize();
     if !routes.routes.is_empty() {
         settings.selected_route %= routes.routes.len();
@@ -234,7 +287,7 @@ fn build_main(root: &mut ChildSpawnerCommands) {
     heading(root, "LINUX TRAINSIM", 64.0, ACCENT);
     heading(
         root,
-        "Pick a route and a train. There is no timetable and no speed limit.",
+        "Pick a route, a train and a drive mode. No timetable is forced; speed limits only warn.",
         22.0,
         TEXT_DIM,
     );
@@ -343,6 +396,124 @@ fn build_main(root: &mut ChildSpawnerCommands) {
             MenuLabel::TrainDesc,
         ));
 
+        // Drive mode selector.
+        panel
+            .spawn((
+                Node {
+                    width: percent(100),
+                    flex_direction: FlexDirection::Row,
+                    align_items: AlignItems::Center,
+                    column_gap: px(12),
+                    padding: UiRect::axes(px(12), px(8)),
+                    border_radius: BorderRadius::all(px(10)),
+                    margin: UiRect {
+                        top: px(8),
+                        ..default()
+                    },
+                    ..default()
+                },
+                BackgroundColor(ROW_BG),
+            ))
+            .with_children(|row| {
+                row.spawn((
+                    Text::new("MODE"),
+                    TextFont::from_font_size(24.0),
+                    TextColor(ACCENT),
+                    Node {
+                        width: px(120),
+                        ..default()
+                    },
+                ));
+                plain_button(row, "<", MenuAction::CycleMode(-1), false);
+                row.spawn((
+                    Text::new(""),
+                    TextFont::from_font_size(24.0),
+                    TextColor(TEXT_MAIN),
+                    MenuLabel::ModeName,
+                    Node {
+                        flex_grow: 1.0,
+                        ..default()
+                    },
+                ));
+                plain_button(row, ">", MenuAction::CycleMode(1), false);
+            });
+        panel.spawn((
+            Text::new(""),
+            TextFont::from_font_size(17.0),
+            TextColor(TEXT_DIM),
+            MenuLabel::ModeDesc,
+        ));
+
+        // Explore Route start point and direction.
+        panel
+            .spawn((
+                Node {
+                    width: percent(100),
+                    flex_direction: FlexDirection::Row,
+                    align_items: AlignItems::Center,
+                    column_gap: px(10),
+                    padding: UiRect::axes(px(12), px(8)),
+                    border_radius: BorderRadius::all(px(10)),
+                    margin: UiRect {
+                        top: px(8),
+                        ..default()
+                    },
+                    ..default()
+                },
+                BackgroundColor(ROW_BG),
+            ))
+            .with_children(|row| {
+                row.spawn((
+                    Text::new("START"),
+                    TextFont::from_font_size(22.0),
+                    TextColor(ACCENT),
+                    Node {
+                        width: px(120),
+                        ..default()
+                    },
+                ));
+                plain_button(row, "<", MenuAction::CycleStart(-1), false);
+                row.spawn((
+                    Text::new(""),
+                    TextFont::from_font_size(22.0),
+                    TextColor(TEXT_MAIN),
+                    MenuLabel::StartPoint,
+                    Node {
+                        flex_grow: 1.0,
+                        ..default()
+                    },
+                ));
+                plain_button(row, ">", MenuAction::CycleStart(1), false);
+                row.spawn((
+                    Text::new("DIRECTION"),
+                    TextFont::from_font_size(22.0),
+                    TextColor(ACCENT),
+                ));
+                row.spawn((
+                    Button,
+                    ActivateOnPress,
+                    MenuButton {
+                        action: MenuAction::ToggleDirection,
+                        primary: false,
+                    },
+                    Node {
+                        padding: UiRect::axes(px(14), px(8)),
+                        justify_content: JustifyContent::Center,
+                        border_radius: BorderRadius::all(px(10)),
+                        ..default()
+                    },
+                    BackgroundColor(BUTTON),
+                ))
+                .with_children(|b| {
+                    b.spawn((
+                        Text::new("Forward"),
+                        TextFont::from_font_size(22.0),
+                        TextColor(TEXT_MAIN),
+                        MenuLabel::Direction,
+                    ));
+                });
+            });
+
         // Main actions.
         panel
             .spawn(Node {
@@ -358,6 +529,7 @@ fn build_main(root: &mut ChildSpawnerCommands) {
             })
             .with_children(|row| {
                 plain_button(row, "START DRIVING", MenuAction::Start, true);
+                plain_button(row, "RESUME", MenuAction::ResumeSaved, false);
                 plain_button(
                     row,
                     "Settings",
@@ -366,11 +538,17 @@ fn build_main(root: &mut ChildSpawnerCommands) {
                 );
                 plain_button(row, "Quit", MenuAction::Quit, false);
             });
+        panel.spawn((
+            Text::new(""),
+            TextFont::from_font_size(16.0),
+            TextColor(TEXT_DIM),
+            MenuLabel::ResumeInfo,
+        ));
     });
 
     heading(
         root,
-        "Mouse: click.  Keyboard: Left/Right route, Up/Down train, Enter start, F2 settings, Esc quit.",
+        "Mouse: click.  Keys: Left/Right route, Up/Down train, M mode, [ / ] start, V direction, Enter start, F9 resume, F2 settings, Esc quit.",
         17.0,
         TEXT_DIM,
     );
@@ -467,6 +645,58 @@ fn build_settings(root: &mut ChildSpawnerCommands) {
                     MenuAction::Sensitivity(-0.1),
                     MenuAction::Sensitivity(0.1),
                 );
+                setting_row(
+                    left,
+                    "Speed limit assist",
+                    MenuLabel::Enforce,
+                    MenuAction::ToggleEnforce,
+                    MenuAction::ToggleEnforce,
+                );
+                // OpenRails folder: manual text entry, no folder browser.
+                left.spawn((
+                    Node {
+                        width: percent(100),
+                        flex_direction: FlexDirection::Column,
+                        row_gap: px(6),
+                        padding: UiRect::axes(px(8), px(6)),
+                        border_radius: BorderRadius::all(px(8)),
+                        ..default()
+                    },
+                    BackgroundColor(ROW_BG),
+                ))
+                .with_children(|row| {
+                    row.spawn(Node {
+                        width: percent(100),
+                        flex_direction: FlexDirection::Row,
+                        align_items: AlignItems::Center,
+                        column_gap: px(8),
+                        ..default()
+                    })
+                    .with_children(|line| {
+                        line.spawn((
+                            Text::new("OpenRails folder"),
+                            TextFont::from_font_size(22.0),
+                            TextColor(TEXT_MAIN),
+                            Node {
+                                flex_grow: 1.0,
+                                ..default()
+                            },
+                        ));
+                        plain_button(line, "Edit path", MenuAction::EditFolder, false);
+                        plain_button(line, "Apply", MenuAction::SaveFolder, false);
+                    });
+                    row.spawn((
+                        Text::new(""),
+                        TextFont::from_font_size(17.0),
+                        TextColor(ACCENT),
+                        MenuLabel::FolderInput,
+                    ));
+                });
+                left.spawn((
+                    Text::new("Click Edit path, type or paste the folder path, then Enter to save and load it, or Esc to cancel. F5 loads it again."),
+                    TextFont::from_font_size(15.0),
+                    TextColor(TEXT_DIM),
+                ));
                 left.spawn((
                     Text::new(
                         "Low quality is for laptops with integrated graphics: fewer trees, no shadows and smaller textures. High quality adds more trees, smoke and sharper shadows.",
@@ -475,7 +705,12 @@ fn build_settings(root: &mut ChildSpawnerCommands) {
                     TextColor(TEXT_DIM),
                 ));
                 left.spawn((
-                    Text::new("Keys: G quality, - / = volume, , / . sensitivity, F5 load OpenRails folder, Esc back."),
+                    Text::new("Speed limit assist On: after 3 s more than 5 km/h over the limit, a light brake (notch 2 at most) slows the train back to the limit. It never stops the train. Off: overspeed only shows a warning."),
+                    TextFont::from_font_size(15.0),
+                    TextColor(TEXT_DIM),
+                ));
+                left.spawn((
+                    Text::new("Keys: G quality, - / = volume, , / . sensitivity, L limit assist, F5 load OpenRails folder, Esc back."),
                     TextFont::from_font_size(16.0),
                     TextColor(TEXT_DIM),
                 ));
@@ -514,6 +749,9 @@ pub fn update_menu_labels(
     routes: Res<RouteCatalog>,
     trains: Res<TrainCatalog>,
     scan: Res<OpenRailsScan>,
+    slot: Res<SaveSlotState>,
+    notice: Res<SaveNotice>,
+    edit: Res<FolderEdit>,
     mut labels: Query<(&mut Text, &MenuLabel)>,
 ) {
     for (mut text, label) in &mut labels {
@@ -538,15 +776,48 @@ pub fn update_menu_labels(
                     text.0 = train.description.clone();
                 }
             }
+            MenuLabel::ModeName => text.0 = settings.drive_mode.label().to_string(),
+            MenuLabel::ModeDesc => {
+                text.0 = match settings.drive_mode {
+                    DriveMode::Explore => {
+                        "Free drive on any route: pick a start point and direction. No timetable, no speed limit enforcement unless you turn it on.".to_string()
+                    }
+                    DriveMode::Timetable => {
+                        "Timetable mode is a stub for now: no timetable is loaded and nothing forces a schedule. Start point and direction are ignored.".to_string()
+                    }
+                };
+            }
+            MenuLabel::StartPoint => {
+                let pct = settings.explore_start * 100.0;
+                text.0 = format!(
+                    "{} ({:.0}%)",
+                    drive::start_label(settings.explore_start),
+                    pct
+                );
+            }
+            MenuLabel::Direction => {
+                text.0 = if settings.explore_reverse {
+                    "Reverse".to_string()
+                } else {
+                    "Forward".to_string()
+                };
+            }
             MenuLabel::Quality => text.0 = settings.quality.label().to_string(),
             MenuLabel::Volume => {
                 text.0 = format!("{:.0}%", settings.master_volume * 100.0);
             }
             MenuLabel::Sensitivity => text.0 = format!("{:.2}x", settings.mouse_sensitivity),
+            MenuLabel::Enforce => {
+                text.0 = if settings.enforce_speed_limit {
+                    "On".to_string()
+                } else {
+                    "Off (warn)".to_string()
+                };
+            }
             MenuLabel::OpenRails => {
                 let folder = settings.openrails_folder.trim();
                 let mut line = if folder.is_empty() {
-                    "OpenRails folder: not set (edit openrails_folder in settings.ron)".to_string()
+                    "OpenRails folder: not set (use Edit path above)".to_string()
                 } else {
                     format!(
                         "OpenRails folder: {folder}  ({} routes, {} trains loaded)",
@@ -567,6 +838,30 @@ pub fn update_menu_labels(
                     line.push_str(&scan.0);
                 }
                 text.0 = line;
+            }
+            MenuLabel::FolderInput => {
+                let folder = settings.openrails_folder.trim();
+                text.0 = if edit.active {
+                    format!("{}_", edit.text)
+                } else if folder.is_empty() {
+                    "(not set) - click Edit path and type a folder path".to_string()
+                } else {
+                    folder.to_string()
+                };
+            }
+            MenuLabel::ResumeInfo => {
+                text.0 = match (&slot.summary, &slot.error) {
+                    (Some(summary), _) => format!("Resume last save: {summary}"),
+                    (None, Some(error)) => format!("Save slot: {error}"),
+                    _ => "No saved session yet.".to_string(),
+                };
+            }
+            MenuLabel::SaveNoticeLabel => {
+                text.0 = if notice.0.is_empty() {
+                    "No save made this session yet.".to_string()
+                } else {
+                    notice.0.clone()
+                };
             }
         }
     }
@@ -590,20 +885,111 @@ fn cycle_train(settings: &mut Settings, trains: &TrainCatalog, step: i32) {
     settings.selected_train = (settings.selected_train as i32 + step).rem_euclid(count) as usize;
 }
 
-fn apply_action(
-    action: MenuAction,
-    settings: &mut Settings,
-    routes: &RouteCatalog,
-    trains: &TrainCatalog,
-    screen: &mut MenuScreen,
-    dirty: &mut MenuDirty,
-    paused: &mut Paused,
-    next: &mut NextState<AppState>,
-    exit: &mut MessageWriter<AppExit>,
+/// Session resources needed by the resume and save actions. Bundled so the
+/// menu systems stay under Bevy's parameter limit.
+#[derive(SystemParam)]
+pub struct SessionRefs<'w> {
+    pending: ResMut<'w, PendingLoad>,
+    slot: ResMut<'w, SaveSlotState>,
+    notice: ResMut<'w, SaveNotice>,
+    track: Res<'w, TrackPath>,
+    state: Res<'w, TrainState>,
+    rig: Res<'w, CameraRig>,
+    clock: Res<'w, SessionClock>,
+}
+
+/// Everything a menu action may read or change.
+struct ActionCtx<'a> {
+    settings: &'a mut Settings,
+    routes: &'a mut RouteCatalog,
+    trains: &'a mut TrainCatalog,
+    edit: &'a mut FolderEdit,
+    scan: &'a mut OpenRailsScan,
+    screen: &'a mut MenuScreen,
+    dirty: &'a mut MenuDirty,
+    paused: &'a mut Paused,
+    next: &'a mut NextState<AppState>,
+    pending: &'a mut PendingLoad,
+    slot: &'a mut SaveSlotState,
+    notice: &'a mut SaveNotice,
+    track: &'a TrackPath,
+    state: &'a TrainState,
+    rig: &'a CameraRig,
+    clock: &'a SessionClock,
+    quit: bool,
+}
+
+/// Label text is shown on the main menu, in Settings and in the pause menu.
+pub fn labels_visible(state: Res<State<AppState>>) -> bool {
+    matches!(state.get(), AppState::Menu | AppState::Playing)
+}
+
+/// Save the running session to the save file and report the result.
+fn save_session(
+    settings: &Settings,
+    track: &TrackPath,
+    state: &TrainState,
+    rig: &CameraRig,
+    clock: &SessionClock,
+    notice: &mut SaveNotice,
+    slot: &mut SaveSlotState,
 ) {
+    let data = SaveData::capture(settings, track, state, rig, clock.elapsed_s);
+    match save::write_save(&data) {
+        Ok(()) => {
+            notice.0 = format!("Session saved: {}", data.summary());
+            info!("Session saved to {}", save::save_path().display());
+            slot.refresh();
+        }
+        Err(error) => {
+            notice.0 = format!("Save failed: {error}");
+            warn!("Save failed: {error}");
+        }
+    }
+}
+
+fn rescan_folder(
+    settings: &Settings,
+    routes: &mut RouteCatalog,
+    trains: &mut TrainCatalog,
+    scan: &mut OpenRailsScan,
+) {
+    let folder = settings.openrails_folder.trim().to_string();
+    if folder.is_empty() {
+        scan.0 = "No OpenRails folder set: click Edit path and type one".to_string();
+        return;
+    }
+    let path = std::path::Path::new(&folder);
+    if !path.exists() {
+        scan.0 = format!("Folder not found: {folder}");
+        return;
+    }
+    let added_routes = crate::openrails::add_openrails(routes, path);
+    let extra = crate::openrails::load_trains(path);
+    let added_trains = extra.len();
+    trains.trains.extend(extra);
+    scan.0 = format!("Loaded {added_routes} route(s) and {added_trains} train(s)");
+    info!("OpenRails rescan: {}", scan.0);
+}
+
+fn apply_action(action: MenuAction, ctx: &mut ActionCtx) {
+    let settings = &mut *ctx.settings;
+    let routes = &mut *ctx.routes;
+    let trains = &mut *ctx.trains;
+    let edit = &mut *ctx.edit;
+    let scan = &mut *ctx.scan;
+    let screen = &mut *ctx.screen;
+    let dirty = &mut *ctx.dirty;
+    let paused = &mut *ctx.paused;
+    let next = &mut *ctx.next;
     match action {
         MenuAction::CycleRoute(step) => cycle_route(settings, routes, step),
         MenuAction::CycleTrain(step) => cycle_train(settings, trains, step),
+        MenuAction::CycleMode(step) => {
+            settings.drive_mode = settings.drive_mode.next(step);
+        }
+        MenuAction::CycleStart(step) => drive::cycle_start(settings, step),
+        MenuAction::ToggleDirection => settings.explore_reverse = !settings.explore_reverse,
         MenuAction::Screen(target) => {
             *screen = target;
             dirty.changed();
@@ -615,7 +1001,46 @@ fn apply_action(
         MenuAction::Sensitivity(delta) => {
             settings.mouse_sensitivity = (settings.mouse_sensitivity + delta).clamp(0.2, 4.0);
         }
+        MenuAction::ToggleEnforce => {
+            settings.enforce_speed_limit = !settings.enforce_speed_limit;
+        }
+        MenuAction::EditFolder => {
+            edit.active = true;
+            edit.text = settings.openrails_folder.clone();
+        }
+        MenuAction::SaveFolder => {
+            settings.openrails_folder = edit.text.trim().to_string();
+            edit.active = false;
+            rescan_folder(settings, routes, trains, scan);
+        }
+        MenuAction::CancelFolder => {
+            edit.active = false;
+        }
         MenuAction::Start => next.set(AppState::Playing),
+        MenuAction::ResumeSaved => match save::read_save() {
+            Ok(data) => {
+                if let Some(index) = routes.routes.iter().position(|r| r.name == data.route_name) {
+                    settings.selected_route = index;
+                }
+                if let Some(index) = trains.trains.iter().position(|t| t.name == data.train_name) {
+                    settings.selected_train = index;
+                }
+                settings.drive_mode = DriveMode::from_key(&data.drive_mode);
+                info!("Resuming saved session: {}", data.summary());
+                ctx.pending.0 = Some(data);
+                next.set(AppState::Playing);
+            }
+            Err(error) => {
+                warn!("Resume refused: {error}");
+                ctx.slot.summary = None;
+                ctx.slot.error = Some(error);
+            }
+        },
+        MenuAction::SaveSession => {
+            save_session(
+                settings, ctx.track, ctx.state, ctx.rig, ctx.clock, ctx.notice, ctx.slot,
+            );
+        }
         MenuAction::Resume => paused.0 = false,
         MenuAction::Restart => {
             paused.0 = false;
@@ -626,7 +1051,7 @@ fn apply_action(
             next.set(AppState::Menu);
         }
         MenuAction::Quit => {
-            exit.write(AppExit::Success);
+            ctx.quit = true;
         }
     }
 }
@@ -662,28 +1087,44 @@ pub fn on_menu_activate(
     activate: On<Activate>,
     buttons: Query<&MenuButton>,
     mut settings: ResMut<Settings>,
-    routes: Res<RouteCatalog>,
-    trains: Res<TrainCatalog>,
+    mut routes: ResMut<RouteCatalog>,
+    mut trains: ResMut<TrainCatalog>,
     mut screen: ResMut<MenuScreen>,
     mut dirty: ResMut<MenuDirty>,
     mut paused: ResMut<Paused>,
     mut next: ResMut<NextState<AppState>>,
     mut exit: MessageWriter<AppExit>,
+    mut session: SessionRefs,
+    mut edit: ResMut<FolderEdit>,
+    mut scan: ResMut<OpenRailsScan>,
 ) {
     let Ok(button) = buttons.get(activate.entity) else {
         return;
     };
-    apply_action(
-        button.action,
-        &mut settings,
-        &routes,
-        &trains,
-        &mut screen,
-        &mut dirty,
-        &mut paused,
-        &mut next,
-        &mut exit,
-    );
+    let session = &mut session;
+    let mut ctx = ActionCtx {
+        settings: &mut settings,
+        routes: &mut routes,
+        trains: &mut trains,
+        edit: &mut edit,
+        scan: &mut scan,
+        screen: &mut screen,
+        dirty: &mut dirty,
+        paused: &mut paused,
+        next: &mut next,
+        pending: &mut session.pending,
+        slot: &mut session.slot,
+        notice: &mut session.notice,
+        track: &session.track,
+        state: &session.state,
+        rig: &session.rig,
+        clock: &session.clock,
+        quit: false,
+    };
+    apply_action(button.action, &mut ctx);
+    if ctx.quit {
+        exit.write(AppExit::Success);
+    }
     settings.sanitize();
     settings.save();
 }
@@ -699,7 +1140,76 @@ pub fn menu_keyboard(
     mut paused: ResMut<Paused>,
     mut next: ResMut<NextState<AppState>>,
     mut exit: MessageWriter<AppExit>,
+    mut session: SessionRefs,
+    mut edit: ResMut<FolderEdit>,
+    mut key_events: MessageReader<KeyboardInput>,
 ) {
+    // Typing a folder path takes all keys while the field is active.
+    if *screen == MenuScreen::Settings && edit.active {
+        let mut confirm = false;
+        let mut cancel = false;
+        for event in key_events.read() {
+            if event.state != ButtonState::Pressed {
+                continue;
+            }
+            match event.key_code {
+                KeyCode::Enter | KeyCode::NumpadEnter => confirm = true,
+                KeyCode::Escape => cancel = true,
+                KeyCode::Backspace => {
+                    edit.text.pop();
+                }
+                KeyCode::Space => edit.text.push(' '),
+                _ => {
+                    if let Key::Character(chars) = &event.logical_key {
+                        for ch in chars.chars() {
+                            if !ch.is_control() && edit.text.len() < 400 {
+                                edit.text.push(ch);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if confirm {
+            settings.openrails_folder = edit.text.trim().to_string();
+            edit.active = false;
+            rescan_folder(&settings, &mut routes, &mut trains, &mut scan);
+            settings.save();
+        } else if cancel {
+            edit.active = false;
+        }
+        return;
+    }
+    // Keep the key reader current when the field is not active.
+    for _ in key_events.read() {}
+    let session = &mut session;
+    macro_rules! act {
+        ($action:expr) => {{
+            let mut ctx = ActionCtx {
+                settings: &mut settings,
+                routes: &mut routes,
+                trains: &mut trains,
+                edit: &mut edit,
+                scan: &mut scan,
+                screen: &mut screen,
+                dirty: &mut dirty,
+                paused: &mut paused,
+                next: &mut next,
+                pending: &mut session.pending,
+                slot: &mut session.slot,
+                notice: &mut session.notice,
+                track: &session.track,
+                state: &session.state,
+                rig: &session.rig,
+                clock: &session.clock,
+                quit: false,
+            };
+            apply_action($action, &mut ctx);
+            if ctx.quit {
+                exit.write(AppExit::Success);
+            }
+        }};
+    }
     let mut changed = false;
     match *screen {
         MenuScreen::Main => {
@@ -719,31 +1229,30 @@ pub fn menu_keyboard(
                 cycle_train(&mut settings, &trains, 1);
                 changed = true;
             }
+            if keys.just_pressed(KeyCode::KeyM) {
+                settings.drive_mode = settings.drive_mode.next(1);
+                changed = true;
+            }
+            if keys.just_pressed(KeyCode::BracketLeft) {
+                drive::cycle_start(&mut settings, -1);
+                changed = true;
+            }
+            if keys.just_pressed(KeyCode::BracketRight) {
+                drive::cycle_start(&mut settings, 1);
+                changed = true;
+            }
+            if keys.just_pressed(KeyCode::KeyV) {
+                settings.explore_reverse = !settings.explore_reverse;
+                changed = true;
+            }
             if keys.just_pressed(KeyCode::Enter) || keys.just_pressed(KeyCode::NumpadEnter) {
-                apply_action(
-                    MenuAction::Start,
-                    &mut settings,
-                    &routes,
-                    &trains,
-                    &mut screen,
-                    &mut dirty,
-                    &mut paused,
-                    &mut next,
-                    &mut exit,
-                );
+                act!(MenuAction::Start);
+            }
+            if keys.just_pressed(KeyCode::F9) {
+                act!(MenuAction::ResumeSaved);
             }
             if keys.just_pressed(KeyCode::F2) || keys.just_pressed(KeyCode::Tab) {
-                apply_action(
-                    MenuAction::Screen(MenuScreen::Settings),
-                    &mut settings,
-                    &routes,
-                    &trains,
-                    &mut screen,
-                    &mut dirty,
-                    &mut paused,
-                    &mut next,
-                    &mut exit,
-                );
+                act!(MenuAction::Screen(MenuScreen::Settings));
             }
             if keys.just_pressed(KeyCode::Escape) {
                 exit.write(AppExit::Success);
@@ -751,17 +1260,7 @@ pub fn menu_keyboard(
         }
         MenuScreen::Settings => {
             if keys.just_pressed(KeyCode::Escape) || keys.just_pressed(KeyCode::Backspace) {
-                apply_action(
-                    MenuAction::Screen(MenuScreen::Main),
-                    &mut settings,
-                    &routes,
-                    &trains,
-                    &mut screen,
-                    &mut dirty,
-                    &mut paused,
-                    &mut next,
-                    &mut exit,
-                );
+                act!(MenuAction::Screen(MenuScreen::Main));
             }
             if keys.just_pressed(KeyCode::KeyG) {
                 settings.quality = settings.quality.next(1);
@@ -783,19 +1282,12 @@ pub fn menu_keyboard(
                 settings.mouse_sensitivity = (settings.mouse_sensitivity + 0.1).clamp(0.2, 4.0);
                 changed = true;
             }
+            if keys.just_pressed(KeyCode::KeyL) {
+                settings.enforce_speed_limit = !settings.enforce_speed_limit;
+                changed = true;
+            }
             if keys.just_pressed(KeyCode::F5) {
-                let folder = settings.openrails_folder.trim().to_string();
-                if folder.is_empty() {
-                    scan.0 = "No OpenRails folder set: edit openrails_folder in settings.ron".to_string();
-                } else {
-                    let path = std::path::Path::new(&folder);
-                    let added_routes = crate::openrails::add_openrails(&mut routes, path);
-                    let extra = crate::openrails::load_trains(path);
-                    let added_trains = extra.len();
-                    trains.trains.extend(extra);
-                    scan.0 = format!("Loaded {added_routes} route(s) and {added_trains} train(s)");
-                    info!("OpenRails rescan: {}", scan.0);
-                }
+                rescan_folder(&settings, &mut routes, &mut trains, &mut scan);
                 changed = true;
             }
         }
@@ -818,6 +1310,13 @@ pub fn pause_keys(
     keys: Res<ButtonInput<KeyCode>>,
     mut paused: ResMut<Paused>,
     mut next: ResMut<NextState<AppState>>,
+    settings: Res<Settings>,
+    track: Res<TrackPath>,
+    state: Res<TrainState>,
+    rig: Res<CameraRig>,
+    clock: Res<SessionClock>,
+    mut notice: ResMut<SaveNotice>,
+    mut slot: ResMut<SaveSlotState>,
 ) {
     if !paused.0 {
         return;
@@ -828,6 +1327,17 @@ pub fn pause_keys(
     if keys.just_pressed(KeyCode::Backspace) {
         paused.0 = false;
         next.set(AppState::Restarting);
+    }
+    if keys.just_pressed(KeyCode::F6) {
+        save_session(
+            &settings,
+            &track,
+            &state,
+            &rig,
+            &clock,
+            &mut notice,
+            &mut slot,
+        );
     }
 }
 
@@ -877,11 +1387,20 @@ pub fn sync_pause_ui(
                             },
                         ));
                         plain_button(panel, "Resume", MenuAction::Resume, true);
+                        plain_button(panel, "Save session", MenuAction::SaveSession, false);
                         plain_button(panel, "Restart", MenuAction::Restart, false);
                         plain_button(panel, "Main menu", MenuAction::BackToMenu, false);
                         plain_button(panel, "Quit", MenuAction::Quit, false);
                         panel.spawn((
-                            Text::new("Esc or Enter: resume.  Backspace: restart."),
+                            Text::new(""),
+                            TextFont::from_font_size(15.0),
+                            TextColor(ACCENT),
+                            MenuLabel::SaveNoticeLabel,
+                        ));
+                        panel.spawn((
+                            Text::new(
+                                "Esc or Enter: resume.  F6: save session.  Backspace: restart.",
+                            ),
                             TextFont::from_font_size(15.0),
                             TextColor(TEXT_DIM),
                         ));
