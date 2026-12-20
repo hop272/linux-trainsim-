@@ -38,6 +38,71 @@ pub struct MainCamera;
 #[derive(Component)]
 pub struct SkyDome;
 
+/// The sun (or moon) light, moved and coloured by `environment`.
+#[derive(Component)]
+pub struct SunLight;
+
+/// A lamp head that lights up at night.
+#[derive(Component)]
+pub struct LampHead;
+
+/// Shared material for all lineside and station lamp heads.
+#[derive(Resource)]
+pub struct NightLamp {
+    pub head: Handle<StandardMaterial>,
+}
+
+/// Lamp posts along the line and at the station. The lamp heads share one
+/// material so `environment` can turn them on at night.
+fn spawn_lamps(
+    commands: &mut Commands,
+    meshes: &mut Assets<Mesh>,
+    materials: &mut Assets<StandardMaterial>,
+    track: &TrackPath,
+) -> Handle<StandardMaterial> {
+    let post = materials.add(StandardMaterial {
+        base_color: Color::srgb(0.24, 0.26, 0.28),
+        metallic: 0.4,
+        perceptual_roughness: 0.6,
+        ..default()
+    });
+    let head = materials.add(StandardMaterial {
+        base_color: Color::srgb(0.55, 0.52, 0.42),
+        perceptual_roughness: 0.5,
+        ..default()
+    });
+    let post_mesh = meshes.add(Cylinder::new(0.075, 4.6));
+    let arm_mesh = meshes.add(Cuboid::new(0.9, 0.07, 0.07));
+    let head_mesh = meshes.add(Sphere::new(0.19).mesh().uv(10, 6));
+    let mut spots: Vec<(f32, f32)> = vec![(55.0, 4.5), (95.0, 4.5), (135.0, 4.5)];
+    let mut s = 230.0_f32;
+    let mut side = 1.0_f32;
+    while s < track.length - 30.0 {
+        spots.push((s, 5.4 * side));
+        side = -side;
+        s += 230.0;
+    }
+    for (s, lateral) in spots {
+        let root = anchor(commands, track, s, lateral, 0.0);
+        let inward = if lateral > 0.0 { -1.0_f32 } else { 1.0 };
+        commands.entity(root).with_children(|p| {
+            part(p, post_mesh.clone(), post.clone(), [0.0, 2.3, 0.0]);
+            p.spawn((
+                Mesh3d(arm_mesh.clone()),
+                MeshMaterial3d(post.clone()),
+                Transform::from_xyz(inward * 0.40, 4.55, 0.0),
+            ));
+            p.spawn((
+                Mesh3d(head_mesh.clone()),
+                MeshMaterial3d(head.clone()),
+                LampHead,
+                Transform::from_xyz(inward * 0.78, 4.42, 0.0),
+            ));
+        });
+    }
+    head
+}
+
 // --- Terrain ----------------------------------------------------------------
 
 const TERRAIN_STEP_M: f32 = 5.0;
@@ -730,6 +795,15 @@ fn spawn_openrails_scenery(
     let mid = track.sample(track.length * 0.5).position;
     let shift = Vec2::new(mid.x - centre.x, mid.z - centre.y);
 
+    // Route terrain heights from `terrain.ron`, when the route has one.
+    let terrain = folder.and_then(|folder| match openrails::world_terrain(folder) {
+        Ok(grid) => grid,
+        Err(reason) => {
+            warn!("OpenRails terrain.ron ignored: {reason}");
+            None
+        }
+    });
+
     let limit = match quality {
         Quality::Low => 50,
         Quality::Medium => 110,
@@ -751,9 +825,10 @@ fn spawn_openrails_scenery(
     let bush_mesh = meshes.add(Sphere::new(0.9).mesh().uv(8, 6));
     let crate_mesh = meshes.add(Cuboid::new(2.0, 2.0, 2.0));
 
-    // Shapes parsed from real `.s` files, cached by shape name. `None` means
-    // the shape could not be read and the stand-in is used.
-    let mut shape_cache: HashMap<String, Option<(Handle<Mesh>, Handle<StandardMaterial>)>> =
+    // Shapes parsed from real `.s` files, cached by shape name. Each entry
+    // holds one mesh and material per shape material. `None` means the shape
+    // could not be read and the stand-in is used.
+    let mut shape_cache: HashMap<String, Option<Vec<(Handle<Mesh>, Handle<StandardMaterial>)>>> =
         HashMap::new();
     let mut shapes_drawn = 0usize;
     let mut stand_ins = 0usize;
@@ -772,8 +847,19 @@ fn spawn_openrails_scenery(
         if lateral.abs() > 150.0 || offset.length() > 420.0 {
             continue;
         }
-        let ground_y =
-            sample.position.y + terrain_offset(s, lateral) + item.position[1].clamp(-1.0, 6.0);
+        let terrain_h = terrain
+            .as_ref()
+            .map(|g| {
+                g.height_at(
+                    (pos.x - mid.x) / g.width_m + 0.5,
+                    (pos.z - mid.z) / g.depth_m + 0.5,
+                )
+            })
+            .unwrap_or(0.0);
+        let ground_y = sample.position.y
+            + terrain_offset(s, lateral)
+            + item.position[1].clamp(-1.0, 6.0)
+            + terrain_h;
         let root = commands
             .spawn((
                 Transform::from_translation(Vec3::new(pos.x, ground_y, pos.z))
@@ -797,10 +883,26 @@ fn spawn_openrails_scenery(
                             data.triangle_count(),
                             data.images.len()
                         );
-                        let mesh = meshes.add(shape_mesh(&data));
-                        let material =
-                            shape_material(materials, images, folder, &data, &item.shape);
-                        Some((mesh, material))
+                        let shape_mats =
+                            shape_materials(materials, images, folder, &data, &item.shape);
+                        let parts: Vec<(Handle<Mesh>, Handle<StandardMaterial>)> =
+                            shapes::material_groups(&data)
+                                .into_iter()
+                                .map(|(material_index, indices)| {
+                                    let mesh = meshes.add(shape_mesh_part(&data, &indices));
+                                    let material = shape_mats
+                                        .get(material_index)
+                                        .cloned()
+                                        .unwrap_or_else(|| shape_mats[0].clone());
+                                    (mesh, material)
+                                })
+                                .collect();
+                        info!(
+                            "OpenRails shape {}: {} material group(s)",
+                            item.shape,
+                            parts.len()
+                        );
+                        Some(parts)
                     }
                     Err(reason) => {
                         warn!(
@@ -811,12 +913,12 @@ fn spawn_openrails_scenery(
                     }
                 }
             });
-            if let Some((mesh, material)) = entry.clone() {
-                commands.entity(root).insert((
-                    Mesh3d(mesh),
-                    MeshMaterial3d(material),
-                    Transform::default(),
-                ));
+            if let Some(parts) = entry.clone() {
+                commands.entity(root).with_children(|p| {
+                    for (mesh, material) in parts {
+                        p.spawn((Mesh3d(mesh), MeshMaterial3d(material), Transform::default()));
+                    }
+                });
                 shapes_drawn += 1;
                 drew_shape = true;
             }
@@ -848,6 +950,7 @@ fn spawn_openrails_scenery(
                     box_part(p, meshes, &roof, [8.8, 0.5, 6.8], [0.0, 4.85, 0.0]);
                     box_part(p, meshes, &glass, [1.2, 2.2, 0.14], [-2.0, 1.2, 3.02]);
                     box_part(p, meshes, &glass, [1.5, 1.1, 0.14], [1.8, 2.6, 3.02]);
+                    box_part(p, meshes, &glass, [0.9, 2.2, 0.14], [-2.0, 1.2, 3.02]);
                     box_part(p, meshes, &glass, [1.5, 1.1, 0.14], [-2.5, 2.7, -3.02]);
                 });
             }
@@ -859,20 +962,46 @@ fn spawn_openrails_scenery(
             }
         }
     }
-    // Ground plane for the OpenRails tile that holds the kept scenery, so the
-    // imported objects stand on open ground beyond the track-side terrain.
+    // Ground for the OpenRails tile that holds the kept scenery: a heightfield
+    // from the route terrain data when present, else a flat plane.
     if folder.is_some() && planted > 0 {
         let mid = track.sample(track.length * 0.5).position;
         let ground = plain(materials, Color::srgb(0.24, 0.34, 0.17), 0.0, 0.95);
-        commands.spawn((
-            Mesh3d(meshes.add(Cuboid::new(1400.0, 0.05, 1400.0))),
-            MeshMaterial3d(ground),
-            Transform::from_xyz(mid.x, mid.y - 1.35, mid.z),
-            NotShadowCaster,
-        ));
-        info!(
-            "OpenRails terrain: one ground plane from the .w tile bounds (2048 m tile, drawn 1400 m)"
-        );
+        let drawn_m = 1400.0_f32;
+        let mut placed_heightfield = false;
+        if let Some(grid) = terrain.as_ref() {
+            if grid.width_m >= 200.0 && grid.depth_m >= 200.0 {
+                let cells = match quality {
+                    Quality::Low => 24,
+                    Quality::Medium => 40,
+                    Quality::High => 56,
+                };
+                let mesh = terrain_mesh(grid, drawn_m, drawn_m, cells);
+                commands.spawn((
+                    Mesh3d(meshes.add(mesh)),
+                    MeshMaterial3d(ground.clone()),
+                    Transform::from_xyz(mid.x, mid.y - 1.35, mid.z),
+                    NotShadowCaster,
+                ));
+                info!(
+                    "OpenRails terrain: heightfield ground from terrain.ron ({}x{} samples, {} x {} m, drawn {:.0} m, {cells}x{cells} cells)",
+                    grid.nx, grid.nz, grid.width_m, grid.depth_m, drawn_m
+                );
+                placed_heightfield = true;
+            }
+        }
+        if !placed_heightfield {
+            commands.spawn((
+                Mesh3d(meshes.add(Cuboid::new(drawn_m, 0.05, drawn_m))),
+                MeshMaterial3d(ground),
+                Transform::from_xyz(mid.x, mid.y - 1.35, mid.z),
+                NotShadowCaster,
+            ));
+            info!(
+                "OpenRails terrain: flat ground plane (fallback: no usable terrain.ron heights; drawn {:.0} m)",
+                drawn_m
+            );
+        }
     }
     info!(
         "OpenRails scenery: drew {planted} of {} objects ({shapes_drawn} from .s shapes, {stand_ins} stand-ins: {trees} trees, {bushes} bushes, {buildings} buildings, {boxes} boxes); roads stay counted only",
@@ -880,8 +1009,61 @@ fn spawn_openrails_scenery(
     );
 }
 
-/// Build a Bevy mesh from parsed `.s` shape data.
-fn shape_mesh(shape: &ShapeData) -> Mesh {
+/// Build a heightfield mesh for `drawn_w` by `drawn_d` metres centred on the
+/// track middle, sampled from the route terrain grid.
+fn terrain_mesh(grid: &openrails::TerrainGrid, drawn_w: f32, drawn_d: f32, cells: usize) -> Mesh {
+    let n = cells + 1;
+    let mut positions: Vec<[f32; 3]> = Vec::with_capacity(n * n);
+    let mut uvs: Vec<[f32; 2]> = Vec::with_capacity(n * n);
+    for iz in 0..n {
+        for ix in 0..n {
+            let x = -drawn_w * 0.5 + drawn_w * ix as f32 / cells as f32;
+            let z = -drawn_d * 0.5 + drawn_d * iz as f32 / cells as f32;
+            let h = grid.height_at(x / grid.width_m + 0.5, z / grid.depth_m + 0.5);
+            positions.push([x, h, z]);
+            uvs.push([x / TEXTURE_METRES, z / TEXTURE_METRES]);
+        }
+    }
+    let mut normals: Vec<[f32; 3]> = Vec::with_capacity(n * n);
+    for iz in 0..n {
+        for ix in 0..n {
+            let at = |x: usize, z: usize| {
+                let x = x.min(n - 1);
+                let z = z.min(n - 1);
+                positions[z * n + x][1]
+            };
+            let dx =
+                (at(ix + 1, iz) - at(ix.saturating_sub(1), iz)) / (2.0 * drawn_w / cells as f32);
+            let dz =
+                (at(ix, iz + 1) - at(ix, iz.saturating_sub(1))) / (2.0 * drawn_d / cells as f32);
+            let normal = Vec3::new(-dx, 1.0, -dz).normalize();
+            normals.push([normal.x, normal.y, normal.z]);
+        }
+    }
+    let mut indices: Vec<u32> = Vec::with_capacity(cells * cells * 6);
+    for iz in 0..cells {
+        for ix in 0..cells {
+            let a = (iz * n + ix) as u32;
+            let b = a + 1;
+            let d = a + n as u32;
+            let e = d + 1;
+            indices.extend_from_slice(&[a, d, b, b, d, e]);
+        }
+    }
+    let mut mesh = Mesh::new(
+        PrimitiveTopology::TriangleList,
+        RenderAssetUsages::default(),
+    );
+    mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, positions);
+    mesh.insert_attribute(Mesh::ATTRIBUTE_NORMAL, normals);
+    mesh.insert_attribute(Mesh::ATTRIBUTE_UV_0, uvs);
+    mesh.insert_indices(Indices::U32(indices));
+    mesh
+}
+
+/// Build a Bevy mesh from parsed `.s` shape data, using only the triangles
+/// in `indices` (one material group).
+fn shape_mesh_part(shape: &ShapeData, indices: &[u32]) -> Mesh {
     let mut mesh = Mesh::new(
         PrimitiveTopology::TriangleList,
         RenderAssetUsages::default(),
@@ -914,55 +1096,84 @@ fn shape_mesh(shape: &ShapeData) -> Mesh {
     };
     mesh.insert_attribute(Mesh::ATTRIBUTE_NORMAL, normals);
     mesh.insert_attribute(Mesh::ATTRIBUTE_UV_0, shape.uvs.clone());
-    mesh.insert_indices(Indices::U32(shape.indices.clone()));
+    mesh.insert_indices(Indices::U32(indices.to_vec()));
     mesh
 }
 
-/// Material for a shape: its CC0 PPM texture when the route folder has one,
-/// else a plain colour chosen from the shape name.
-fn shape_material(
+/// One material per image of a shape: its route texture (PPM, DDS or ACE)
+/// when one can be read, else a plain colour chosen from the image name.
+/// Anything unsupported is logged with the reason.
+fn shape_materials(
     materials: &mut Assets<StandardMaterial>,
     images: &mut Assets<Image>,
     folder: &Path,
     shape: &ShapeData,
     shape_name: &str,
+) -> Vec<Handle<StandardMaterial>> {
+    let names: Vec<String> = if shape.images.is_empty() {
+        vec![shape_name.to_string()]
+    } else {
+        shape.images.clone()
+    };
+    names
+        .iter()
+        .enumerate()
+        .map(|(index, texture)| {
+            match shapes::load_route_texture(folder, texture) {
+                Ok(Some((width, height, pixels))) => {
+                    let image = Image::new(
+                        Extent3d {
+                            width,
+                            height,
+                            depth_or_array_layers: 1,
+                        },
+                        TextureDimension::D2,
+                        pixels,
+                        TextureFormat::Rgba8UnormSrgb,
+                        RenderAssetUsages::RENDER_WORLD | RenderAssetUsages::MAIN_WORLD,
+                    );
+                    let handle = images.add(image);
+                    info!(
+                        "OpenRails shape {shape_name}: texture {texture} ({}x{})",
+                        width, height
+                    );
+                    materials.add(StandardMaterial {
+                        base_color: Color::WHITE,
+                        base_color_texture: Some(handle),
+                        perceptual_roughness: 0.85,
+                        cull_mode: None,
+                        ..default()
+                    })
+                }
+                Ok(None) => {
+                    info!(
+                        "OpenRails shape {shape_name}: no texture file for {texture}, using a plain colour"
+                    );
+                    plain_shape_material(materials, texture, index)
+                }
+                Err(reason) => {
+                    warn!(
+                        "OpenRails shape {shape_name}: texture {texture} not used ({reason}), using a plain colour"
+                    );
+                    plain_shape_material(materials, texture, index)
+                }
+            }
+        })
+        .collect()
+}
+
+fn plain_shape_material(
+    materials: &mut Assets<StandardMaterial>,
+    name: &str,
+    index: usize,
 ) -> Handle<StandardMaterial> {
-    if let Some((width, height, pixels)) = shape
-        .images
-        .first()
-        .and_then(|texture| shapes::load_cc0_texture(folder, texture))
-    {
-        let image = Image::new(
-            Extent3d {
-                width,
-                height,
-                depth_or_array_layers: 1,
-            },
-            TextureDimension::D2,
-            pixels,
-            TextureFormat::Rgba8UnormSrgb,
-            RenderAssetUsages::RENDER_WORLD | RenderAssetUsages::MAIN_WORLD,
-        );
-        let handle = images.add(image);
-        info!(
-            "OpenRails shape {shape_name}: CC0 texture {} ({}x{})",
-            shape.images[0], width, height
-        );
-        return materials.add(StandardMaterial {
-            base_color: Color::WHITE,
-            base_color_texture: Some(handle),
-            perceptual_roughness: 0.85,
-            cull_mode: None,
-            ..default()
-        });
-    }
     let palette = [
         Color::srgb(0.58, 0.33, 0.24),
         Color::srgb(0.72, 0.68, 0.58),
         Color::srgb(0.45, 0.47, 0.50),
         Color::srgb(0.16, 0.34, 0.16),
     ];
-    let hash: usize = shape_name.bytes().map(|b| b as usize).sum();
+    let hash: usize = name.bytes().map(|b| b as usize).sum::<usize>() + index;
     let colour = palette[hash % palette.len()];
     materials.add(StandardMaterial {
         base_color: colour,
@@ -1002,6 +1213,7 @@ pub fn setup_world(
         Quality::High => (4, 200.0),
     };
     commands.spawn((
+        SunLight,
         DirectionalLight {
             color: Color::srgb(1.0, 0.95, 0.86),
             illuminance: 34_000.0,
@@ -1051,6 +1263,8 @@ pub fn setup_world(
     );
     spawn_poles(&mut commands, &mut meshes, &mut materials, &track);
     spawn_speed_signs(&mut commands, &mut meshes, &mut materials, &track);
+    let lamp_head = spawn_lamps(&mut commands, &mut meshes, &mut materials, &track);
+    commands.insert_resource(NightLamp { head: lamp_head });
     spawn_plants(
         &mut commands,
         &mut meshes,
@@ -1145,6 +1359,28 @@ impl Lcg {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn terrain_grid_interpolates_and_mesh_uses_heights() {
+        let grid = openrails::TerrainGrid {
+            width_m: 100.0,
+            depth_m: 100.0,
+            nx: 2,
+            nz: 2,
+            heights_m: vec![0.0, 10.0, 20.0, 30.0],
+        };
+        assert!((grid.height_at(0.0, 0.0) - 0.0).abs() < 1e-4);
+        assert!((grid.height_at(1.0, 1.0) - 30.0).abs() < 1e-4);
+        assert!((grid.height_at(0.5, 0.5) - 15.0).abs() < 1e-4);
+        let mesh = terrain_mesh(&grid, 100.0, 100.0, 4);
+        let positions = mesh
+            .attribute(Mesh::ATTRIBUTE_POSITION)
+            .and_then(|a| a.as_float3())
+            .expect("positions");
+        assert_eq!(positions.len(), 25);
+        let max_y = positions.iter().map(|p| p[1]).fold(f32::MIN, f32::max);
+        assert!((max_y - 30.0).abs() < 1e-3, "max height {max_y}");
+    }
 
     #[test]
     fn terrain_shelf_is_below_rail_top_and_valley_rises() {
