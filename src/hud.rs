@@ -7,6 +7,7 @@ use crate::{
     camera::CameraRig,
     route::TrackPath,
     settings::Settings,
+    signals::{Aspect, AwsState, SignalState},
     train::{MAX_BRAKE, MAX_THROTTLE, Reverser, TrainState},
 };
 
@@ -19,6 +20,9 @@ pub(crate) enum HudField {
     Warning,
     Throttle,
     Brake,
+    Signal,
+    Switch,
+    Aws,
     Status,
 }
 
@@ -117,6 +121,24 @@ pub fn setup_hud(mut commands: Commands, track: Res<TrackPath>) {
                 },
                 HudField::Warning,
             ));
+            panel.spawn((
+                Text::new("SIGNAL  --"),
+                TextFont::from_font_size(20.0),
+                TextColor(TEXT_DIM),
+                HudField::Signal,
+            ));
+            panel.spawn((
+                Text::new("SWITCH  none"),
+                TextFont::from_font_size(17.0),
+                TextColor(TEXT_DIM),
+                HudField::Switch,
+            ));
+            panel.spawn((
+                Text::new(""),
+                TextFont::from_font_size(18.0),
+                TextColor(Color::srgb(1.0, 0.85, 0.10)),
+                HudField::Aws,
+            ));
 
             panel.spawn((
                 Text::new("THROTTLE  [........]  0/8"),
@@ -200,6 +222,8 @@ pub fn update_hud(
     track: Res<TrackPath>,
     camera_rig: Res<CameraRig>,
     settings: Res<Settings>,
+    signals: Res<SignalState>,
+    aws: Res<AwsState>,
     mut fields: Query<(&mut Text, &mut TextColor, &HudField)>,
 ) {
     let grade = track
@@ -294,6 +318,36 @@ pub fn update_hud(
         String::new()
     };
 
+    // Signal ahead, the next switch and the AWS / switch notice lines.
+    let signal_text = match (signals.next_index, signals.next_aspect) {
+        (Some(index), Some(aspect)) => format!(
+            "SIGNAL  {}  in {:.0} m  ({} of {})",
+            aspect.label().to_uppercase(),
+            signals.next_distance_m.max(0.0),
+            index + 1,
+            track.signals.len()
+        ),
+        _ => "SIGNAL  none ahead on this line".to_string(),
+    };
+    let signal_colour = signals.next_aspect.map(Aspect::colour).unwrap_or(TEXT_DIM);
+    let switch_text = match &signals.next_switch {
+        Some((name, distance, branch)) => format!(
+            "SWITCH  {name} in {:.0} m  [{}]  (G to change)",
+            distance.max(0.0),
+            if *branch { "BRANCH" } else { "NORMAL" }
+        ),
+        None => "SWITCH  none on this line".to_string(),
+    };
+    let aws_text = if aws.active {
+        "AWS  SUNFLOWER  - press X to cancel".to_string()
+    } else if !signals.notice.is_empty() {
+        signals.notice.clone()
+    } else if settings.aws_enabled {
+        "AWS  on  (no warning now)".to_string()
+    } else {
+        String::new()
+    };
+
     for (mut text, mut color, field) in &mut fields {
         match field {
             HudField::Title => {
@@ -327,6 +381,23 @@ pub fn update_hud(
             HudField::Brake => {
                 text.0 = format!("BRAKE     {brake_bar}     {brake_on}/{MAX_BRAKE}");
             }
+            HudField::Signal => {
+                text.0 = signal_text.clone();
+                color.0 = signal_colour;
+            }
+            HudField::Switch => {
+                text.0 = switch_text.clone();
+                color.0 = if signals
+                    .next_switch
+                    .as_ref()
+                    .is_some_and(|(_, _, branch)| *branch)
+                {
+                    AMBER
+                } else {
+                    TEXT_DIM
+                };
+            }
+            HudField::Aws => text.0 = aws_text.clone(),
             HudField::Status => text.0 = status.clone(),
         }
     }

@@ -65,6 +65,7 @@ enum MenuAction {
     Volume(f32),
     Sensitivity(f32),
     ToggleEnforce,
+    ToggleAws,
     EditFolder,
     SaveFolder,
     CancelFolder,
@@ -97,6 +98,7 @@ pub enum MenuLabel {
     Volume,
     Sensitivity,
     Enforce,
+    Aws,
     OpenRails,
     FolderInput,
     ResumeInfo,
@@ -652,6 +654,13 @@ fn build_settings(root: &mut ChildSpawnerCommands) {
                     MenuAction::ToggleEnforce,
                     MenuAction::ToggleEnforce,
                 );
+                setting_row(
+                    left,
+                    "AWS signal warning",
+                    MenuLabel::Aws,
+                    MenuAction::ToggleAws,
+                    MenuAction::ToggleAws,
+                );
                 // OpenRails folder: manual text entry, no folder browser.
                 left.spawn((
                     Node {
@@ -710,7 +719,12 @@ fn build_settings(root: &mut ChildSpawnerCommands) {
                     TextColor(TEXT_DIM),
                 ));
                 left.spawn((
-                    Text::new("Keys: G quality, - / = volume, , / . sensitivity, L limit assist, F5 load OpenRails folder, Esc back."),
+                    Text::new("AWS signal warning On: passing a Caution or Danger signal sounds a horn and shows the sunflower lamp on the HUD. Press X while driving to cancel it. Off by default: signals only show."),
+                    TextFont::from_font_size(15.0),
+                    TextColor(TEXT_DIM),
+                ));
+                left.spawn((
+                    Text::new("Keys: G quality, - / = volume, , / . sensitivity, L limit assist, K AWS warning, F5 load OpenRails folder, Esc back."),
                     TextFont::from_font_size(16.0),
                     TextColor(TEXT_DIM),
                 ));
@@ -812,6 +826,13 @@ pub fn update_menu_labels(
                     "On".to_string()
                 } else {
                     "Off (warn)".to_string()
+                };
+            }
+            MenuLabel::Aws => {
+                text.0 = if settings.aws_enabled {
+                    "On".to_string()
+                } else {
+                    "Off".to_string()
                 };
             }
             MenuLabel::OpenRails => {
@@ -1003,6 +1024,9 @@ fn apply_action(action: MenuAction, ctx: &mut ActionCtx) {
         }
         MenuAction::ToggleEnforce => {
             settings.enforce_speed_limit = !settings.enforce_speed_limit;
+        }
+        MenuAction::ToggleAws => {
+            settings.aws_enabled = !settings.aws_enabled;
         }
         MenuAction::EditFolder => {
             edit.active = true;
@@ -1284,6 +1308,10 @@ pub fn menu_keyboard(
             }
             if keys.just_pressed(KeyCode::KeyL) {
                 settings.enforce_speed_limit = !settings.enforce_speed_limit;
+                changed = true;
+            }
+            if keys.just_pressed(KeyCode::KeyK) {
+                settings.aws_enabled = !settings.aws_enabled;
                 changed = true;
             }
             if keys.just_pressed(KeyCode::F5) {

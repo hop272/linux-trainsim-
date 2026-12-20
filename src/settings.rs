@@ -72,6 +72,12 @@ pub struct Settings {
     /// When true, a long overspeed applies light automatic braking down to
     /// the limit. When false, overspeed only shows a warning.
     pub enforce_speed_limit: bool,
+    /// When true, passing a Caution or Danger signal sounds a horn and shows
+    /// the AWS sunflower lamp on the HUD. Off by default.
+    pub aws_enabled: bool,
+    /// Names of switches set to their branch. Empty means all switches are
+    /// normal. The route is rebuilt with these switch positions on restart.
+    pub branch_switches: Vec<String>,
 }
 
 impl Default for Settings {
@@ -87,6 +93,8 @@ impl Default for Settings {
             explore_start: 0.0,
             explore_reverse: false,
             enforce_speed_limit: true,
+            aws_enabled: false,
+            branch_switches: Vec::new(),
         }
     }
 }

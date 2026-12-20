@@ -4,13 +4,51 @@ A small, open-ended train simulator for Linux, written in Rust with Bevy
 0.20.1 and Vulkan. Pick a route, a train and a drive mode, and drive freely.
 There is no timetable to obey, no account, no network and no server.
 
-This is **stage 3**. On top of stage 2 (cameras, menu, sound, real British
-trains, PBR graphics, OpenRails loading) it adds drive modes, speed limits,
-save and resume, a usable free camera, and a more tolerant OpenRails loader
-that also draws simple scenery from `.w` files.
+This is **stage 4**. On top of stage 3 (drive modes, speed limits, save and
+resume, free camera, simple `.w` scenery) it adds real `.tdb` track topology
+with switches, block signals with an optional AWS warning, parsed `.s`
+shapes with CC0 PPM textures, a cab interior, and the North Pennine Main
+Line route.
 
 ## Features
 
+- **Stage 4: track topology and switches.** OpenRails `.tdb` files are read
+  as a graph of track nodes and pins (`TrackNode`, `TrPins`, `Pin`,
+  `TrVectorNode`, `TrJunctionNode`, `TrEndNode`) and the running path is
+  planned through the graph, not in file order. Built-in routes plan the
+  same way: a switch branch either replaces a piece of main line (a passing
+  loop) or ends the line (a dead-end siding). The HUD shows the next switch
+  with its distance and position. Key `G` sets that switch to Normal or
+  Branch and saves it; the route is rebuilt with the new switch positions on
+  the next restart (pause, `Backspace`).
+- **Signals.** Each route has signal sites. A signal protects the block up
+  to the next signal: Danger when the player's train is in that block or a
+  train ahead stands in it, Caution when the next signal is not Green or a
+  switch in the block is set to Branch, else Green. Round posts and heads
+  are built in code, the lamp colour follows the aspect, and the HUD shows
+  the next signal's aspect and distance. A short horn cue sounds when the
+  next aspect changes. Signals never stop the train.
+- **AWS signal warning.** Off by default. Settings: **AWS signal warning**
+  (key `K`) or click it. On: passing a Caution or Danger signal sounds a
+  horn and shows `AWS SUNFLOWER - press X to cancel` on the HUD (and the
+  sunflower lamp in the cab panel). `X` cancels it.
+- **Real OpenRails shapes.** `.s` text shapes are parsed: `points`,
+  `normals`, `uv_points`, `image_names` / `images`, and `indexed_trilist`
+  primitives (`vertex_idxs`, `tex_idxs`). The shape's own size and position
+  are used. A shape image uses `textures/<name>.ppm` when the route folder
+  has a `textures/CC0.txt` (or `CC0.txt`) marker; otherwise a plain colour
+  is used. Shapes that cannot be parsed fall back to the old stand-in and
+  the log gives the reason. A ground plane is drawn from the `.w` tile
+  bounds under the kept scenery.
+- **Cab interior.** Cab view has a desk, instrument binnacle, window frame
+  and side panels, a throttle handle and a brake handle that move with the
+  controls, a speedometer with a moving needle, and a signal / AWS lamp
+  panel. All parts are light boxes, cylinders and small spheres.
+- **North Pennine Main Line.** A second self-made built-in route (CC0):
+  20.0 km, two stations plus Fell End, a passing loop (Ribble Bridge Loop)
+  and a siding junction (Highside Junction), a 125 mph (201 km/h) line with
+  two 40 mph (64 km/h) restrictions, 11 signals and one standing train
+  ahead for the signal logic.
 - **Drive modes.** *Explore Route* (free drive on any route: pick the start
   point in 8 steps along the line and the direction, forward or reverse; no
   timetable, no schedule) and a *Timetable* stub that stores an entry list
@@ -104,7 +142,7 @@ sudo pacman -S --needed base-devel clang pkgconf rustup \
     libxkbcommon wayland libx11 libxcursor libxi libxrandr libxinerama \
     alsa-lib vulkan-radeon
 rustup default stable
-git clone -b stage-3 https://github.com/hop272/linux-trainsim-.git
+git clone -b stage-4 https://github.com/hop272/linux-trainsim-.git
 cd linux-trainsim-
 cargo run --release
 ```
@@ -120,7 +158,7 @@ sudo apt install build-essential pkg-config libasound2-dev \
     libxrandr-dev libxinerama-dev libvulkan1 mesa-vulkan-drivers
 ```
 
-Install Rust with `rustup` if needed, then clone `-b stage-3` and run
+Install Rust with `rustup` if needed, then clone `-b stage-4` and run
 `cargo run --release`. On the laptop start with Low or Medium quality
 (Settings, or `G` in Settings).
 
@@ -130,7 +168,8 @@ Install Rust with `rustup` if needed, then clone `-b stage-3` and run
 cargo test
 ```
 
-The 33 tests cover route parsing, geometry and speed limits, train physics,
+The 43 tests cover route parsing, geometry and speed limits, switch planning,
+track node graphs, signal aspects, shape parsing, PPM textures, train physics,
 reverser, camera angles and free camera jumps, menu cycling, settings,
 drive modes and Explore starts, save round trip and refusal of old, damaged
 and out-of-range saves, generated audio, procedural noise, train specs, and
@@ -148,6 +187,8 @@ order, tile-named `.w` with positioned scenery) and section parsers.
 | `D` / `Right` | Apply brake |
 | `R` | Reverser: Forward, Neutral, Reverse |
 | `Space` | Horn |
+| `G` | Set the next switch to Normal or Branch (applies on restart) |
+| `X` | Cancel the AWS sunflower warning |
 | `Esc` | Pause / resume in game; back / quit in menu |
 | `1`..`6` | Camera: cab, chase, side, overhead, trackside, free |
 | `C` | Toggle cab / chase |
@@ -170,6 +211,7 @@ order, tile-named `.w` with positioned scenery) and section parsers.
 | Main menu: `F2` / `Tab` | Settings |
 | Settings: `G`, `-`/`=`, `,`/`.` | Quality, volume, mouse sensitivity |
 | Settings: `L` | Speed limit assist on / off |
+| Settings: `K` | AWS signal warning on / off (off by default) |
 | Settings: `F5` | Rescan the OpenRails folder |
 | Pause: `Esc` / `Enter` | Resume |
 | Pause: `F6` | Save session |
@@ -187,8 +229,12 @@ menu or Quit.
 2. The routes and trains are added to the pickers and the log shows the
    counts. `F5` loads the folder again after changing files on disk.
 3. New routes start at their first section. World files are read at
-   session start: the log shows object counts and how many scenery shapes
-   were drawn. Build a session from the menu with the route selected.
+   session start: the log shows object counts, how many scenery objects were
+   drawn from real `.s` shapes (points and triangles), how many fell back to
+   stand-ins and why, and which CC0 textures were used. Build a session from
+   the menu with the route selected. Switches on an OpenRails route are the
+   `TrJunctionNode` switches in its `.tdb`; set one by name from `G` while
+   driving when it is the next switch ahead.
 
 The sample is in the repository at `assets/openrails/SampleLine` and is
 added automatically when you run from the repo folder. Type
@@ -197,22 +243,33 @@ the sample train.
 
 ## Known limits
 
-- `.s` shape geometry, roads and terrain from `.w` files are not rendered.
-  Scenery is drawn as simple procedural stand-ins chosen by shape name,
-  shifted near the loaded track line, and skipped when farther than about
-  150 m to the side.
-- Real MSTS `.tdb` topology (switches, junctions, sidings) is not followed:
-  sections run in `TrackNode`/`TrVectorSection` order, then by index.
-- The OpenRails folder field is manual typing (no folder browser); paste
-  paths or type them. There is no file picker.
+- `.s` shapes: text shapes with `points` and `indexed_trilist` primitives are
+  drawn. Binary shapes and shapes with other primitive layouts fall back to
+  the simple stand-in with a log line. Shape matrices and animations are not
+  applied, and only one material per shape is used (its first image).
+- Textures: only PPM (P6) files in a CC0-marked `textures` folder are used.
+  `.ace` and `.dds` textures are not read.
+- Roads and track shapes from `.w` files stay counted only. Terrain is a
+  flat ground plane from the tile bounds, not a height field from the `.w`
+  file.
+- Scenery is kept only near the loaded track line (about 150 m to the side,
+  420 m along) and capped at 50 / 110 / 200 objects for Low / Medium / High.
+- A switch set with `G` applies when the route is rebuilt (restart from
+  pause, or a new session), not while the train is moving over it.
+- Signal logic is simple block logic. There is no interlocking, no route
+  setting and no signal for reverse running beyond the next signal behind
+  the train. Signals never stop the train.
+- The cab interior is static apart from the two handles, the speedometer
+  needle and the lamp colours. It is only visible in Cab view.
+- The OpenRails folder field is manual typing (no folder browser).
 - Timetable mode is a stub and has no timetable file format yet. It never
   forces a schedule.
 - `.eng` / `.wag` trains use the built-in vehicle meshes and diesel sound.
 - Audio needs a working ALSA/PipeWire device; without one the game runs
   silently.
 - Everything was verified headless with Xvfb and software Vulkan
-  (llvmpipe). Real GPU frame rate, sound output and how the lighting looks
-  on the RX 7600 and the laptop need checking on real hardware.
+  (llvmpipe). Real GPU frame rate, how the cab and lighting look, and sound
+  output on the RX 7600 and the laptop need checking on real hardware.
 
 ## Credits
 

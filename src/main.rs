@@ -7,6 +7,7 @@
 #![allow(dead_code)]
 
 mod audio;
+mod cab;
 mod camera;
 mod drive;
 mod graphics;
@@ -16,6 +17,9 @@ mod openrails;
 mod route;
 mod save;
 mod settings;
+mod shapes;
+mod signals;
+mod topology;
 mod train;
 mod trains;
 mod world;
@@ -78,6 +82,9 @@ fn main() {
         .init_resource::<drive::Timetable>()
         .init_resource::<drive::OverspeedState>()
         .init_resource::<openrails::SceneryItems>()
+        .init_resource::<world::RouteFolder>()
+        .init_resource::<signals::SignalState>()
+        .init_resource::<signals::AwsState>()
         .init_resource::<save::SessionClock>()
         .init_resource::<save::PendingLoad>()
         .init_resource::<save::SaveSlotState>()
@@ -110,7 +117,12 @@ fn main() {
             OnEnter(AppState::Playing),
             (
                 prepare_session,
-                (world::setup_world, train::spawn_train, hud::setup_hud),
+                (
+                    world::setup_world,
+                    train::spawn_train,
+                    hud::setup_hud,
+                    cab::setup_cab,
+                ),
                 tag_session_entities,
                 (audio::setup_audio, graphics::setup_effects),
             )
@@ -124,6 +136,10 @@ fn main() {
                 handle_driving_input,
                 drive::speed_limit_assist,
                 drive_train,
+                signals::update_signals,
+                signals::update_signal_lamps,
+                cab::update_cab,
+                cab::update_cab_controls,
                 audio::update_audio,
                 update_vehicle_transforms,
                 graphics::update_effects,
@@ -150,6 +166,7 @@ fn prepare_session(
     mut clock: ResMut<save::SessionClock>,
     mut notice: ResMut<save::SaveNotice>,
     mut scenery: ResMut<openrails::SceneryItems>,
+    mut folder: ResMut<world::RouteFolder>,
 ) {
     notice.0.clear();
     let resuming = pending.0.take();
@@ -163,11 +180,15 @@ fn prepare_session(
                 .or(Some(data.route_index))
         })
         .unwrap_or(settings.selected_route);
-    match routes.load_track(route_index) {
+    match routes.load_track_with(route_index, &settings.branch_switches) {
         Ok(loaded) => {
             info!(
-                "Starting on route: {} ({})",
-                loaded.name, loaded.description
+                "Starting on route: {} ({}) - {} switch(es), {} signal(s), switches set to branch: {:?}",
+                loaded.name,
+                loaded.description,
+                loaded.switches.len(),
+                loaded.signals.len(),
+                settings.branch_switches
             );
             *track = loaded;
         }
@@ -180,13 +201,15 @@ fn prepare_session(
     }
     // Scenery objects to draw for this route (OpenRails world files only).
     let mut scenery_items = Vec::new();
+    folder.0 = None;
     if let Some(route) = routes.routes.get(route_index) {
-        if let RouteSource::OpenRails(folder) = &route.source {
-            scenery_items = openrails::world_scenery(folder);
+        if let RouteSource::OpenRails(route_folder) = &route.source {
+            scenery_items = openrails::world_scenery(route_folder);
+            folder.0 = Some(route_folder.clone());
             info!(
                 "OpenRails world: {} scenery object(s) found in {}",
                 scenery_items.len(),
-                folder.display()
+                route_folder.display()
             );
         }
     }
@@ -275,6 +298,8 @@ fn cleanup_session(
     for entity in &entities {
         commands.entity(entity).try_despawn();
     }
+    commands.remove_resource::<cab::CabScene>();
+    commands.remove_resource::<signals::SignalMaterials>();
     paused.0 = false;
     clock.elapsed_s = 0.0;
 }

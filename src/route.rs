@@ -12,6 +12,7 @@ use std::path::PathBuf;
 
 pub const ROUTE_RON: &str = include_str!("../assets/route.ron");
 pub const PENNINE_RON: &str = include_str!("../assets/routes/pennine.ron");
+pub const NORTHLINE_RON: &str = include_str!("../assets/routes/northline.ron");
 
 /// Where a route comes from.
 #[allow(dead_code)]
@@ -39,7 +40,7 @@ pub struct RouteCatalog {
 impl RouteCatalog {
     pub fn builtin() -> Self {
         let mut routes = Vec::new();
-        for ron in [ROUTE_RON, PENNINE_RON] {
+        for ron in [ROUTE_RON, PENNINE_RON, NORTHLINE_RON] {
             match TrackPath::from_ron(ron) {
                 Ok(track) => routes.push(RouteInfo {
                     name: track.name,
@@ -83,16 +84,24 @@ impl RouteCatalog {
         added
     }
 
-    /// Build the track for a route chosen by index.
+    /// Build the track for a route chosen by index, with every switch normal.
     pub fn load_track(&self, index: usize) -> Result<TrackPath, String> {
+        self.load_track_with(index, &[])
+    }
+
+    /// Build the track for a route chosen by index. Switch names in
+    /// `branches` are set to their branch; all other switches are normal.
+    pub fn load_track_with(&self, index: usize, branches: &[String]) -> Result<TrackPath, String> {
         let info = self
             .routes
             .get(index)
             .or_else(|| self.routes.first())
             .ok_or_else(|| "no routes are available".to_string())?;
         match &info.source {
-            RouteSource::Builtin(ron) => TrackPath::from_ron(ron),
-            RouteSource::OpenRails(folder) => crate::openrails::load_route_track(folder),
+            RouteSource::Builtin(ron) => TrackPath::from_ron_with(ron, branches),
+            RouteSource::OpenRails(folder) => {
+                crate::openrails::load_route_track_with(folder, branches)
+            }
         }
     }
 }
@@ -120,6 +129,73 @@ struct RouteFile {
     /// Named places along the route, used for the free camera jump key.
     #[serde(default)]
     stations: Vec<StationFile>,
+    /// Signals along the route. When empty, a default set is placed before
+    /// each speed-limit change and each station.
+    #[serde(default)]
+    signals: Vec<SignalFile>,
+    /// Switches: a branch that leaves the main line at `at_m`. With
+    /// `rejoin_m` > 0 the branch is a loop that rejoins the main line there;
+    /// with `rejoin_m` 0 the branch is a dead-end siding and ends the path.
+    #[serde(default)]
+    switches: Vec<SwitchFile>,
+    /// Other trains standing on the line, used by the signal aspect logic.
+    #[serde(default)]
+    trains_ahead: Vec<AheadFile>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SignalFile {
+    name: String,
+    at_m: f32,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SwitchFile {
+    name: String,
+    at_m: f32,
+    #[serde(default = "default_branch_label")]
+    branch_label: String,
+    #[serde(default)]
+    rejoin_m: f32,
+    segments: Vec<SegmentFile>,
+}
+
+fn default_branch_label() -> String {
+    "Branch".to_string()
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AheadFile {
+    at_m: f32,
+    length_m: f32,
+}
+
+/// A switch on a built-in route. Its branch is baked into the track when the
+/// switch is set to Branch.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RouteSwitch {
+    pub name: String,
+    pub at_m: f32,
+    pub branch_label: String,
+    /// 0.0 for a dead-end siding, else the metre where the loop rejoins.
+    pub rejoin_m: f32,
+}
+
+/// A signal placed at `at_m` metres along the route.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SignalSite {
+    pub name: String,
+    pub at_m: f32,
+}
+
+/// Another train standing on the line; it blocks signals in its block.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AheadTrain {
+    pub at_m: f32,
+    pub length_m: f32,
 }
 
 #[derive(Debug, Deserialize)]
@@ -140,6 +216,68 @@ struct StationFile {
 
 fn default_limit_kmh() -> f32 {
     DEFAULT_LIMIT_KMH
+}
+
+/// Internal route piece used while planning switches.
+#[derive(Debug, Clone)]
+struct Part {
+    name: String,
+    len: f32,
+    curv: f32,
+    grade: f32,
+}
+
+fn parse_parts(segments: &[SegmentFile], prefix: &str) -> Result<Vec<Part>, String> {
+    let mut parts = Vec::with_capacity(segments.len());
+    for segment in segments {
+        let curvature = segment
+            .curve
+            .curvature()
+            .map_err(|e| format!("{prefix}segment '{}': {e}", segment.name))?;
+        if !segment.length_m.is_finite() || segment.length_m <= 0.0 {
+            return Err(format!(
+                "{prefix}segment '{}': length_m must be > 0, got {}",
+                segment.name, segment.length_m
+            ));
+        }
+        if !segment.grade_percent.is_finite() || segment.grade_percent.abs() > 20.0 {
+            return Err(format!(
+                "{prefix}segment '{}': grade_percent must be between -20 and 20, got {}",
+                segment.name, segment.grade_percent
+            ));
+        }
+        parts.push(Part {
+            name: segment.name.clone(),
+            len: segment.length_m,
+            curv: curvature,
+            grade: segment.grade_percent,
+        });
+    }
+    Ok(parts)
+}
+
+/// Cut the part `[from, to]` out of a list of parts, keeping curves and grades.
+fn slice_parts(parts: &[Part], from: f32, to: f32) -> Vec<Part> {
+    let mut out = Vec::new();
+    let mut start = 0.0f32;
+    for part in parts {
+        let end = start + part.len;
+        let lo = start.max(from);
+        let hi = end.min(to);
+        if hi > lo + 1e-3 {
+            out.push(Part {
+                name: part.name.clone(),
+                len: hi - lo,
+                curv: part.curv,
+                grade: part.grade,
+            });
+        }
+        start = end;
+        if start >= to {
+            break;
+        }
+    }
+    out
 }
 
 /// A speed limit zone that starts at `at_m` metres along the route.
@@ -229,6 +367,12 @@ pub struct TrackPath {
     pub speed_limits: Vec<SpeedLimit>,
     /// Named stations sorted by `at_m`.
     pub stations: Vec<Station>,
+    /// Switches sorted by `at_m`.
+    pub switches: Vec<RouteSwitch>,
+    /// Signals sorted by `at_m`.
+    pub signals: Vec<SignalSite>,
+    /// Other trains on the line, for the signal aspect logic.
+    pub trains_ahead: Vec<AheadTrain>,
     steps: Vec<TrackSample>,
     segment_ends: Vec<f32>,
     segment_names: Vec<String>,
@@ -240,26 +384,22 @@ impl TrackPath {
         Self::from_ron(ROUTE_RON)
     }
 
-    /// Parse RON route data and bake it into evenly spaced samples.
+    /// Parse RON route data and bake it into evenly spaced samples, with
+    /// every switch normal.
     pub fn from_ron(source: &str) -> Result<Self, String> {
+        Self::from_ron_with(source, &[])
+    }
+
+    /// Like `from_ron`, but switch names in `branches` are set to their
+    /// branch. A loop replaces the main line from `at_m` to `rejoin_m`; a
+    /// dead-end siding ends the line.
+    pub fn from_ron_with(source: &str, branches: &[String]) -> Result<Self, String> {
         let file: RouteFile =
             ron::from_str(source).map_err(|e| format!("route data is not valid RON: {e}"))?;
         if file.segments.is_empty() {
             return Err("route has no segments".to_string());
         }
-        let mut parts = Vec::with_capacity(file.segments.len());
-        for segment in &file.segments {
-            let curvature = segment
-                .curve
-                .curvature()
-                .map_err(|e| format!("segment '{}': {e}", segment.name))?;
-            parts.push((
-                segment.name.clone(),
-                segment.length_m,
-                curvature,
-                segment.grade_percent,
-            ));
-        }
+        let main_parts = parse_parts(&file.segments, "")?;
         let default_limit = file.speed_limit_kmh;
         if !default_limit.is_finite() || default_limit <= 0.0 {
             return Err(format!("speed_limit_kmh must be > 0, got {default_limit}"));
@@ -291,14 +431,132 @@ impl TrackPath {
                 at_m: station.at_m,
             });
         }
-        Self::from_parts_profile(
+
+        // Switches: validate and build the branch segments.
+        let mut switches: Vec<(RouteSwitch, Vec<Part>)> = Vec::new();
+        let total_main: f32 = main_parts.iter().map(|p| p.len).sum();
+        for sw in &file.switches {
+            if sw.name.trim().is_empty() {
+                return Err("switch name must not be empty".to_string());
+            }
+            if !sw.at_m.is_finite() || sw.at_m <= 1.0 || sw.at_m >= total_main - 1.0 {
+                return Err(format!(
+                    "switch '{}': at_m must be inside the line, got {}",
+                    sw.name, sw.at_m
+                ));
+            }
+            if !sw.rejoin_m.is_finite() || sw.rejoin_m < 0.0 {
+                return Err(format!(
+                    "switch '{}': rejoin_m must be >= 0, got {}",
+                    sw.name, sw.rejoin_m
+                ));
+            }
+            if sw.rejoin_m > 0.0 && (sw.rejoin_m <= sw.at_m + 1.0 || sw.rejoin_m > total_main) {
+                return Err(format!(
+                    "switch '{}': rejoin_m {} must be after at_m {} and on the line",
+                    sw.name, sw.rejoin_m, sw.at_m
+                ));
+            }
+            if sw.segments.is_empty() {
+                return Err(format!("switch '{}': branch has no segments", sw.name));
+            }
+            let branch = parse_parts(&sw.segments, &format!("switch '{}' ", sw.name))?;
+            switches.push((
+                RouteSwitch {
+                    name: sw.name.clone(),
+                    at_m: sw.at_m,
+                    branch_label: sw.branch_label.clone(),
+                    rejoin_m: sw.rejoin_m,
+                },
+                branch,
+            ));
+        }
+        switches.sort_by(|a, b| a.0.at_m.total_cmp(&b.0.at_m));
+
+        // Plan the path: cut the main line at each switch and add either the
+        // main line piece or the branch.
+        let mut planned: Vec<Part> = Vec::new();
+        let mut pos = 0.0f32;
+        for (switch, branch_parts) in &switches {
+            let at = switch.at_m;
+            if at <= pos + 0.5 || at >= total_main - 0.5 {
+                continue;
+            }
+            planned.extend(slice_parts(&main_parts, pos, at));
+            let taken = branches.iter().any(|b| *b == switch.name);
+            let has_rejoin = switch.rejoin_m > at + 0.5;
+            if taken {
+                planned.extend(branch_parts.clone());
+                pos = if has_rejoin {
+                    switch.rejoin_m
+                } else {
+                    total_main
+                };
+            } else if has_rejoin {
+                planned.extend(slice_parts(&main_parts, at, switch.rejoin_m));
+                pos = switch.rejoin_m;
+            } else {
+                planned.extend(slice_parts(&main_parts, at, total_main));
+                pos = total_main;
+            }
+        }
+        if pos < total_main {
+            planned.extend(slice_parts(&main_parts, pos, total_main));
+        }
+        let parts: Vec<(String, f32, f32, f32)> = planned
+            .into_iter()
+            .map(|p| (p.name, p.len, p.curv, p.grade))
+            .collect();
+
+        let mut track = Self::from_parts_profile(
             file.name,
             file.description,
             parts,
             default_limit,
             limits,
             stations,
-        )
+        )?;
+        let total = track.length;
+        track.switches = switches
+            .into_iter()
+            .map(|(s, _)| RouteSwitch {
+                at_m: s.at_m.min(total),
+                rejoin_m: if s.rejoin_m > 0.0 {
+                    s.rejoin_m.min(total)
+                } else {
+                    0.0
+                },
+                ..s
+            })
+            .collect();
+        if !file.signals.is_empty() {
+            let mut signals = Vec::new();
+            for signal in &file.signals {
+                if !signal.at_m.is_finite() || signal.at_m < 0.0 {
+                    return Err(format!(
+                        "signal '{}': at_m must be >= 0, got {}",
+                        signal.name, signal.at_m
+                    ));
+                }
+                signals.push(SignalSite {
+                    name: signal.name.clone(),
+                    at_m: signal.at_m.min(total),
+                });
+            }
+            signals.sort_by(|a, b| a.at_m.total_cmp(&b.at_m));
+            signals.dedup_by(|a, b| (a.at_m - b.at_m).abs() < 20.0);
+            track.signals = signals;
+        }
+        for ahead in &file.trains_ahead {
+            if !ahead.at_m.is_finite() || ahead.at_m < 0.0 || !ahead.length_m.is_finite() {
+                return Err("train ahead has an invalid position".to_string());
+            }
+            track.trains_ahead.push(AheadTrain {
+                at_m: ahead.at_m.min(total),
+                length_m: ahead.length_m.max(0.0),
+            });
+        }
+        Ok(track)
     }
 
     /// Build a track from plain pieces: `(name, length_m, curvature, grade_percent)`.
@@ -446,6 +704,36 @@ impl TrackPath {
         }
         stations.dedup_by(|a, b| (a.at_m - b.at_m).abs() < 1.0);
 
+        // Default signals: before each speed-limit change and each station.
+        // Routes with their own signal list replace these later.
+        let mut signal_points: Vec<f32> = Vec::new();
+        for limit in merged.iter().skip(1) {
+            if limit.at_m > 180.0 {
+                signal_points.push(limit.at_m - 100.0);
+            }
+        }
+        for station in &stations {
+            if station.at_m > 90.0 {
+                signal_points.push(station.at_m - 60.0);
+            }
+        }
+        if signal_points.is_empty() {
+            signal_points.push((total * 0.25).min(total));
+        }
+        signal_points.sort_by(f32::total_cmp);
+        let mut signals: Vec<SignalSite> = Vec::new();
+        for at_m in signal_points {
+            if let Some(last) = signals.last() {
+                if (at_m - last.at_m).abs() < 40.0 {
+                    continue;
+                }
+            }
+            signals.push(SignalSite {
+                name: format!("Signal {}", signals.len() + 1),
+                at_m,
+            });
+        }
+
         Ok(Self {
             name,
             description,
@@ -454,6 +742,9 @@ impl TrackPath {
             default_limit_kmh,
             speed_limits: merged,
             stations,
+            switches: Vec::new(),
+            signals,
+            trains_ahead: Vec::new(),
             steps,
             segment_ends,
             segment_names,
@@ -658,5 +949,52 @@ mod tests {
         assert!(TrackPath::from_ron(bad).is_err());
         let empty = r#"(name: "x", segments: [])"#;
         assert!(TrackPath::from_ron(empty).is_err());
+    }
+
+    #[test]
+    fn northline_has_stations_switches_limits_and_signals() {
+        let track = TrackPath::from_ron(NORTHLINE_RON).unwrap();
+        assert!(track.length > 15_000.0, "length {}", track.length);
+        assert!(track.stations.len() >= 2);
+        assert_eq!(track.switches.len(), 2);
+        assert!(
+            track
+                .speed_limits
+                .iter()
+                .any(|l| (l.limit_kmh - 201.0).abs() < 0.5)
+        );
+        assert!(
+            track
+                .speed_limits
+                .iter()
+                .any(|l| (l.limit_kmh - 64.0).abs() < 0.5)
+        );
+        assert!(!track.signals.is_empty());
+        assert_eq!(track.trains_ahead.len(), 1);
+    }
+
+    #[test]
+    fn switch_branch_replaces_loop_and_siding_ends_the_line() {
+        let main = TrackPath::from_ron(NORTHLINE_RON).unwrap();
+        let looped =
+            TrackPath::from_ron_with(NORTHLINE_RON, &["Ribble Bridge Loop".to_string()]).unwrap();
+        // The passing loop is the same length as the main piece it replaces.
+        assert!((looped.length - main.length).abs() < 1.0);
+        // The loop road swings away from the main line.
+        assert!(
+            looped
+                .sample(4500.0)
+                .position
+                .distance(main.sample(4500.0).position)
+                > 50.0
+        );
+        // The dead-end siding ends the line at 11000 + 800 m.
+        let siding =
+            TrackPath::from_ron_with(NORTHLINE_RON, &["Highside Junction".to_string()]).unwrap();
+        assert!((siding.length - 11_800.0).abs() < 1.0, "{}", siding.length);
+        // Unknown switch names change nothing.
+        let unknown =
+            TrackPath::from_ron_with(NORTHLINE_RON, &["No Such Switch".to_string()]).unwrap();
+        assert!((unknown.length - main.length).abs() < 0.01);
     }
 }
