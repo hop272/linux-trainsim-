@@ -1,10 +1,10 @@
 //! OpenRails / MSTS content loading (runtime, no conversion step).
 //!
 //! The loader reads the text block format used by MSTS and OpenRails:
-//! - route file `.trk` (name, description, TrackDB, MaxLineSpeed)
-//! - track database `.tdb` (TrackNode and TrVectorSection order)
-//! - track section data `*.tsection.dat` (real section and curve blocks, or flat layout)
-//! - world files `.w` (TrackObj, RoadObj, Static scenery) for counts and scenery drawing
+//! - route file `.trk` (name, description, TrackDB)
+//! - track database `.tdb` (TrackNode order)
+//! - track section data `*.tsection.dat` (length, curvature, grade)
+//! - world files `.w` (TrackObj, RoadObj, Static scenery) for a scenery summary
 //! - shape files `.s` / `.sd` (scanned for names)
 //! - train files `.eng` and `.wag` (mass, power, tractive effort, speed, brake)
 //!
