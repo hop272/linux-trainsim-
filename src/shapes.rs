@@ -1,18 +1,21 @@
-//! MSTS `.s` shape reader for OpenRails scenery.
+//! MSTS / OpenRails `.s` shape and texture readers.
 //!
-//! Reads the text shape layout: `points ( n x y z ... )`,
-//! `uv_points ( n u v ... )`, `normals ( n x y z ... )`,
-//! `image_names` / `images ( n "name" ... )` and `primitives` holding
-//! `indexed_trilist` blocks with `vertex_idxs`, `uv_idxs` and `tex_idxs`.
-//! Where a shape is binary, has no points or no triangles, loading fails with
-//! a reason and the caller keeps the simple stand-in.
+//! Shapes:
+//! - Text shapes: `points`, `uv_points`, `normals`, `image_names` / `images`
+//!   and `indexed_trilist` primitives (`vertex_idxs`, `tex_idxs`).
+//! - Binary SIMISA shapes (`SIMISA@F` compressed or `SIMISA@@` plain with a
+//!   `b` sub-header): parsed following the Open Rails `ShapeFile.cs` layout:
+//!   points, uv_points, normals, matrices + hierarchy, images, textures,
+//!   prim_states, vtx_states, lod_controls -> distance level 0 -> sub_objects
+//!   -> geometry nodes -> vertices -> indexed_trilist primitives. Each
+//!   primitive is transformed by the matrix chain of its vertex state.
+//! - Shapes with no points or no triangles fail with a reason.
 //!
-//! Textures: a shape image name such as `brick.ace` uses
-//! `textures/brick.ppm` when the route folder marks that folder as CC0
-//! (`textures/CC0.txt` or `CC0.txt` in the route folder). PPM (P6) is a
-//! plain open format and needs no extra crate.
+//! Textures: `.ace` (compressed or plain, raw DXT/565/5551/4444 or structured
+//! channels), `.dds` (DXT1/3/5 or 32-bit), `.png` and CC0-marked `.ppm`.
+//! Search is case-insensitive and recursive.
 
-use crate::openrails::{Node, parse_text, read_text};
+use crate::openrails::{Node, parse_text};
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -112,6 +115,38 @@ pub fn parse_shape(text: &str, name: &str) -> Result<ShapeData, String> {
         }
     }
 
+    // Open Rails shapes list textures with `iImage`, where `tex_idxs` points
+    // at the texture list, not straight at the image list. Build that map
+    // when the shape has a `textures` block.
+    let mut tex_to_image: Vec<usize> = Vec::new();
+    for textures in all_blocks(&root, "textures") {
+        for texture in textures.children.iter().filter(|c| {
+            c.name.eq_ignore_ascii_case("texture") || c.name.eq_ignore_ascii_case("texture_node")
+        }) {
+            // `iImage` is usually a bare name followed by its number in
+            // the same block, e.g. `texture ( iImage 1 FilterMode ( 0 ) )`.
+            let mut image = texture
+                .child("iImage")
+                .and_then(|n| n.numbers().first().copied())
+                .map(|v| v.max(0.0) as usize);
+            if image.is_none() {
+                if let Some(pos) = texture
+                    .args
+                    .iter()
+                    .position(|a| a.eq_ignore_ascii_case("iImage"))
+                {
+                    image = texture
+                        .args
+                        .get(pos + 1)
+                        .and_then(|v| v.parse::<f32>().ok())
+                        .map(|v| v.max(0.0) as usize);
+                }
+            }
+            let image = image.unwrap_or(tex_to_image.len());
+            tex_to_image.push(image);
+        }
+    }
+
     let mut indices: Vec<u32> = Vec::new();
     let mut tri_material: Vec<Option<usize>> = Vec::new();
     let mut primitives = 0usize;
@@ -126,7 +161,14 @@ pub fn parse_shape(text: &str, name: &str) -> Result<ShapeData, String> {
         let material = list
             .child("tex_idxs")
             .and_then(|t| counted(t).first().copied())
-            .map(|m| m.max(0.0) as usize);
+            .map(|m| {
+                let m = m.max(0.0) as usize;
+                if tex_to_image.is_empty() {
+                    m
+                } else {
+                    tex_to_image.get(m).copied().unwrap_or(0)
+                }
+            });
         let mut list_indices: Vec<u32> = Vec::new();
         for value in raw {
             if !value.is_finite() || value < 0.0 || value as usize >= positions.len() {
@@ -173,33 +215,157 @@ pub fn parse_shape(text: &str, name: &str) -> Result<ShapeData, String> {
     })
 }
 
-/// Find a shape file by name in a route folder or its `shapes` folder.
-pub fn find_shape(folder: &Path, shape_name: &str) -> Option<PathBuf> {
-    let direct = folder.join(shape_name);
-    if direct.is_file() {
-        return Some(direct);
+/// Parse a shape from its raw file bytes: text (UTF-8 / UTF-16LE) or binary
+/// SIMISA (`SIMISA@F` compressed or `SIMISA@@` plain with a `b` sub-header).
+pub fn parse_shape_bytes(bytes: &[u8], name: &str) -> Result<ShapeData, String> {
+    if bytes.len() >= 2 && bytes[0] == 0xFF && bytes[1] == 0xFE {
+        let units: Vec<u16> = bytes[2..]
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        return parse_shape(&String::from_utf16_lossy(&units), name);
     }
-    for sub in ["shapes", "Shapes", "SHAPES"] {
-        let candidate = folder.join(sub).join(shape_name);
-        if candidate.is_file() {
-            return Some(candidate);
+    if bytes.len() >= 16 && &bytes[0..6] == b"SIMISA" {
+        let payload = crate::simisa::decompress_simisa(bytes)?;
+        if payload.len() >= 16 {
+            let sub = &payload[0..16];
+            if sub[7] == b'b' {
+                let offset = if sub[5] == b'w' { 300 } else { 0 };
+                return parse_binary_shape(&payload[16..], name, offset);
+            }
+            if sub[7] == b't' {
+                // Keep the header words: the text parser ignores bare tokens
+                // and this works even when the sub-header line is shorter
+                // than 16 bytes.
+                let text = String::from_utf8_lossy(&payload).into_owned();
+                return parse_shape(&text, name);
+            }
+            // Uncompressed text without the text sub-header.
+            if payload[0] == 0xFF && payload[1] == 0xFE {
+                let units: Vec<u16> = payload[2..]
+                    .chunks_exact(2)
+                    .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                    .collect();
+                return parse_shape(&String::from_utf16_lossy(&units), name);
+            }
+            let text = String::from_utf8_lossy(&payload).into_owned();
+            if text.contains("shape") {
+                return parse_shape(&text, name);
+            }
+            // A binary stream without a sub-header: try the raw binary layout.
+            return parse_binary_shape(&payload, name, 0);
+        }
+        let text = String::from_utf8_lossy(&payload).into_owned();
+        return parse_shape(&text, name);
+    }
+    // Uncompressed text shape with or without the SIMISA line.
+    if bytes.iter().take(64).any(|&b| b == 0) {
+        return parse_binary_shape(bytes, name, 0);
+    }
+    parse_shape(&String::from_utf8_lossy(bytes), name)
+}
+
+/// Triangle index lists grouped by image (material) index, in image order.
+/// Shapes without material data give one group with all triangles.
+pub fn material_groups(shape: &ShapeData) -> Vec<(usize, Vec<u32>)> {
+    let image_count = shape.images.len().max(1);
+    let mut out: Vec<(usize, Vec<u32>)> = Vec::new();
+    for (tri_index, tri) in shape.indices.chunks_exact(3).enumerate() {
+        let material = shape
+            .tri_material
+            .get(tri_index)
+            .and_then(|m| *m)
+            .unwrap_or(0);
+        let material = if material < image_count { material } else { 0 };
+        match out.iter_mut().find(|(index, _)| *index == material) {
+            Some((_, list)) => list.extend_from_slice(tri),
+            None => out.push((material, tri.to_vec())),
         }
     }
-    let wanted = shape_name.to_ascii_lowercase();
-    let mut dirs = vec![folder.to_path_buf()];
-    dirs.push(folder.join("shapes"));
-    for dir in dirs {
-        if let Ok(entries) = std::fs::read_dir(&dir) {
-            for entry in entries.flatten() {
-                let path = entry.path();
-                if path.is_file()
-                    && path
-                        .file_name()
-                        .and_then(|n| n.to_str())
-                        .is_some_and(|n| n.to_ascii_lowercase() == wanted)
-                {
-                    return Some(path);
+    out.sort_by_key(|(index, _)| *index);
+    out
+}
+
+/// Look for a file in `dir` (and under it, depth 6) by name, ignoring case.
+fn find_file_ci(dir: &Path, file_name: &str, depth: usize) -> Option<PathBuf> {
+    let wanted = file_name.to_ascii_lowercase();
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        let mut dirs = Vec::new();
+        let mut files = Vec::new();
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                dirs.push(path);
+            } else if path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.to_ascii_lowercase() == wanted)
+            {
+                files.push(path);
+            }
+        }
+        files.sort();
+        if let Some(found) = files.into_iter().next() {
+            return Some(found);
+        }
+        if depth >= 6 {
+            return None;
+        }
+        dirs.sort();
+        for sub in dirs {
+            if let Some(found) = find_file_ci(&sub, file_name, depth + 1) {
+                return Some(found);
+            }
+        }
+    }
+    None
+}
+
+fn plain_shape_name(shape_name: &str) -> String {
+    shape_name
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(shape_name)
+        .to_string()
+}
+
+/// Find a shape file by name in a route folder or any folder below it
+/// (case-insensitive), e.g. `Shapes/`, `shapes/` or a nested folder.
+pub fn find_shape(folder: &Path, shape_name: &str) -> Option<PathBuf> {
+    find_shape_in(std::slice::from_ref(&folder.to_path_buf()), shape_name)
+}
+
+/// Find a shape file by name in one of several roots (for trains: the train
+/// folder, its `Shapes` folder and the route folder).
+pub fn find_shape_in(roots: &[PathBuf], shape_name: &str) -> Option<PathBuf> {
+    let wanted = plain_shape_name(shape_name);
+    for root in roots {
+        let direct = root.join(&wanted);
+        if direct.is_file() {
+            return Some(direct);
+        }
+        for sub in ["shapes", "Shapes", "SHAPES"] {
+            let candidate = root.join(sub).join(&wanted);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    for root in roots {
+        if let Some(found) = find_file_ci(root, &wanted, 0) {
+            return Some(found);
+        }
+        // OpenRails also looks in <base>/GLOBAL/Shapes for shared shapes.
+        let mut ancestor = root.parent();
+        for _ in 0..4 {
+            if let Some(dir) = ancestor {
+                for sub in ["GLOBAL/Shapes", "Global/Shapes", "global/shapes"] {
+                    let candidate = dir.join(sub).join(&wanted);
+                    if candidate.is_file() {
+                        return Some(candidate);
+                    }
                 }
+                ancestor = dir.parent();
             }
         }
     }
@@ -208,146 +374,35 @@ pub fn find_shape(folder: &Path, shape_name: &str) -> Option<PathBuf> {
 
 /// Load and parse a shape from a route folder.
 pub fn load_shape(folder: &Path, shape_name: &str) -> Result<ShapeData, String> {
-    let path = find_shape(folder, shape_name)
+    load_shape_in(std::slice::from_ref(&folder.to_path_buf()), shape_name)
+}
+
+/// Load and parse a shape found under one of `roots`.
+pub fn load_shape_in(roots: &[PathBuf], shape_name: &str) -> Result<ShapeData, String> {
+    let path = find_shape_in(roots, shape_name)
         .ok_or_else(|| format!("shape file {shape_name} not found"))?;
-    let text = read_text(&path)?;
-    parse_shape(&text, shape_name)
+    let bytes = std::fs::read(&path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    parse_shape_bytes(&bytes, shape_name)
 }
 
-// --- CC0 PPM textures -------------------------------------------------------
+#[path = "shapes_ace.rs"]
+mod ace;
+#[path = "shapes_binary.rs"]
+mod binary;
+#[path = "shapes_png.rs"]
+mod png;
+#[path = "shapes_texfind.rs"]
+mod texfind;
 
-/// Read a binary PPM (P6) image into RGBA8 pixels and its width and height.
-pub fn parse_ppm(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
-    let mut pos = 0usize;
-    let mut tokens: Vec<String> = Vec::new();
-    while tokens.len() < 4 && pos < bytes.len() {
-        // Skip white space and comments.
-        while pos < bytes.len() && (bytes[pos].is_ascii_whitespace() || bytes[pos] == b'#') {
-            if bytes[pos] == b'#' {
-                while pos < bytes.len() && bytes[pos] != b'\n' {
-                    pos += 1;
-                }
-            } else {
-                pos += 1;
-            }
-        }
-        let start = pos;
-        while pos < bytes.len() && !bytes[pos].is_ascii_whitespace() {
-            pos += 1;
-        }
-        if start == pos {
-            break;
-        }
-        tokens.push(String::from_utf8_lossy(&bytes[start..pos]).into_owned());
-    }
-    if tokens.len() < 4 || tokens[0] != "P6" || tokens[3] != "255" {
-        return None;
-    }
-    let width: u32 = tokens[1].parse().ok()?;
-    let height: u32 = tokens[2].parse().ok()?;
-    if width == 0 || height == 0 || width > 4096 || height > 4096 {
-        return None;
-    }
-    // One white space character separates the header from the raw pixels.
-    pos += 1;
-    let count = (width as usize) * (height as usize);
-    if bytes.len() < pos + count * 3 {
-        return None;
-    }
-    let mut pixels = Vec::with_capacity(count * 4);
-    for i in 0..count {
-        let base = pos + i * 3;
-        pixels.extend_from_slice(&[bytes[base], bytes[base + 1], bytes[base + 2], 255]);
-    }
-    Some((width, height, pixels))
-}
+use binary::parse_binary_shape;
 
-/// Look for a CC0-marked PPM texture for a shape image name such as
-/// `brick.ace`: `textures/brick.ppm`, or `brick.ppm` beside a `CC0.txt`
-/// marker in the route folder.
-pub fn load_cc0_texture(folder: &Path, texture_name: &str) -> Option<(u32, u32, Vec<u8>)> {
-    let marker = folder.join("textures/CC0.txt").is_file() || folder.join("CC0.txt").is_file();
-    if !marker {
-        return None;
-    }
-    let stem = Path::new(texture_name)
-        .file_stem()
-        .and_then(|s| s.to_str())?
-        .to_ascii_lowercase();
-    let wanted = format!("{stem}.ppm");
-    for dir in [folder.join("textures"), folder.to_path_buf()] {
-        let Ok(entries) = std::fs::read_dir(&dir) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.is_file()
-                && path
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .is_some_and(|n| n.to_ascii_lowercase() == wanted)
-            {
-                if let Ok(bytes) = std::fs::read(&path) {
-                    if let Some(image) = parse_ppm(&bytes) {
-                        return Some(image);
-                    }
-                }
-            }
-        }
-    }
-    None
-}
+#[allow(unused_imports)]
+pub use ace::{parse_ace, parse_dds, parse_ppm};
+#[allow(unused_imports)]
+pub use png::{parse_png, placeholder_texture};
+#[allow(unused_imports)]
+pub use texfind::{load_cc0_texture, load_route_texture, load_route_texture_in};
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn quad_shape() -> String {
-        "SIMISA@@@@@@@@@@JINX0T1t______\n\
-shape ( \"Test box\"\n\
-  points ( 4 0 0 0  2 0 0  2 1 0  0 1 0 )\n\
-  image_names ( 1 \"brick.ace\" )\n\
-  primitives ( 1\n\
-    indexed_trilist ( 0 0 vertex_idxs ( 6 0 1 2 0 2 3 )             tex_idxs ( 1 0 ) )\n\
-  )\n\
-)\n"
-        .to_string()
-    }
-
-    #[test]
-    fn parses_points_images_and_triangles() {
-        let shape = parse_shape(&quad_shape(), "test.s").unwrap();
-        assert_eq!(shape.positions.len(), 4);
-        assert_eq!(shape.triangle_count(), 2);
-        assert_eq!(shape.indices, vec![0, 1, 2, 0, 2, 3]);
-        assert_eq!(shape.images, vec!["brick.ace".to_string()]);
-        assert_eq!(shape.tri_material, vec![Some(0), Some(0)]);
-        assert_eq!(shape.uvs.len(), 4);
-    }
-
-    #[test]
-    fn broken_shapes_give_a_reason() {
-        assert!(parse_shape("shape ( \"empty\" )", "a.s").is_err());
-        let bad = "shape ( points ( 3 0 0 0 1 0 0 1 1 0 ) primitives ( 1 indexed_trilist ( 0 0 vertex_idxs ( 3 0 1 9 ) ) ) )";
-        let error = parse_shape(bad, "bad.s").unwrap_err();
-        assert!(error.contains("outside"), "{error}");
-    }
-
-    #[test]
-    fn ppm_texture_is_decoded_only_when_marked_cc0() {
-        let ppm = b"P6\n2 1\n255\n\xff\x00\x00\x00\xff\x00";
-        let (w, h, pixels) = parse_ppm(ppm).unwrap();
-        assert_eq!((w, h, pixels.len()), (2, 1, 8));
-        assert_eq!(&pixels[0..4], &[255, 0, 0, 255]);
-
-        let dir = std::env::temp_dir().join(format!("lts_shape_tex_{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(dir.join("textures")).unwrap();
-        std::fs::write(dir.join("textures/brick.ppm"), ppm).unwrap();
-        // Without the CC0 marker the texture is not used.
-        assert!(load_cc0_texture(&dir, "brick.ace").is_none());
-        std::fs::write(dir.join("textures/CC0.txt"), "CC0 1.0\n").unwrap();
-        assert!(load_cc0_texture(&dir, "brick.ace").is_some());
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-}
+#[path = "shapes_tests.rs"]
+mod tests;

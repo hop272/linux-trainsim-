@@ -1,0 +1,428 @@
+//! Time of day, weather and night lighting.
+//!
+//! The time of day (0 to 24 hours) moves the sun, changes its colour and
+//! strength, the ambient light, the sky tint and the fog. The weather adds
+//! rain (darker sky, shorter fog, falling rain streaks) or fog (pale sky,
+//! very short fog distance, low mist layer). At night the sun becomes a weak
+//! blue moon light, the lineside and station lamps light up, and the
+//! headlights, signal lamps and cab instruments show their glow.
+
+use bevy::{light::NotShadowCaster, prelude::*};
+use std::f32::consts::PI;
+
+use crate::{
+    route::TrackPath,
+    settings::{Quality, SessionEntity, Settings, Weather, format_time_of_day},
+    world::{MainCamera, NightLamp, SkyDome, SunLight},
+};
+
+/// Time step for the time-of-day keys and buttons, in hours.
+pub const TIME_STEP_HOURS: f32 = 0.5;
+
+fn smooth(t: f32) -> f32 {
+    let t = t.clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+fn mix(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
+    [
+        a[0] + (b[0] - a[0]) * t,
+        a[1] + (b[1] - a[1]) * t,
+        a[2] + (b[2] - a[2]) * t,
+    ]
+}
+
+/// Sun height for a time of day: +1 at noon, 0 at 06:00 and 18:00, below 0 at night.
+pub fn sun_altitude(time_of_day: f32) -> f32 {
+    let t = time_of_day.rem_euclid(24.0);
+    ((t - 6.0) / 12.0 * PI).sin()
+}
+
+/// 0 at full day, 1 at full night.
+pub fn night_factor(time_of_day: f32) -> f32 {
+    1.0 - smooth((sun_altitude(time_of_day) + 0.16) / 0.34)
+}
+
+/// Everything the frame needs for lighting and weather, in one value.
+#[derive(Debug, Clone, Copy)]
+pub struct EnvironmentLook {
+    pub night: f32,
+    /// Colour of the sky, fog and horizon.
+    pub sky: [f32; 3],
+    pub sun_colour: [f32; 3],
+    pub sun_illuminance: f32,
+    pub sun_to: Vec3,
+    pub ambient_colour: [f32; 3],
+    pub ambient_brightness: f32,
+    pub fog_start: f32,
+    pub fog_end: f32,
+    pub lamp_glow: f32,
+    pub sky_tint: [f32; 3],
+}
+
+pub fn look(settings: &Settings, quality: Quality) -> EnvironmentLook {
+    let t = settings.time_of_day.rem_euclid(24.0);
+    let alt: f32 = sun_altitude(t);
+    let day = smooth((alt + 0.02) / 0.28);
+    let night = 1.0 - smooth((alt + 0.16) / 0.34);
+    let dl = 0.03 + 0.97 * day;
+
+    let day_sky = [0.72, 0.80, 0.86];
+    let dusk_sky = [0.86, 0.52, 0.34];
+    let night_sky = [0.025, 0.035, 0.07];
+    let mut sky = mix(
+        night_sky,
+        mix(dusk_sky, day_sky, day),
+        smooth((alt + 0.20) / 0.24),
+    );
+    let mut sun_colour = mix([1.0, 0.60, 0.36], [1.0, 0.95, 0.86], smooth(alt / 0.55));
+    let mut light: f32 = 1.0;
+    match settings.weather {
+        Weather::Clear => {}
+        Weather::Rain => {
+            sky = mix(
+                sky,
+                [0.30 * dl + 0.02, 0.33 * dl + 0.025, 0.36 * dl + 0.035],
+                0.78,
+            );
+            sun_colour = mix(sun_colour, [0.72, 0.76, 0.84], 0.6);
+            light = 0.34;
+        }
+        Weather::Fog => {
+            sky = mix(
+                sky,
+                [0.62 * dl + 0.02, 0.64 * dl + 0.025, 0.67 * dl + 0.035],
+                0.74,
+            );
+            sun_colour = mix(sun_colour, [0.86, 0.88, 0.90], 0.5);
+            light = 0.52;
+        }
+    }
+
+    // Sun path: rises in the east (+X) at 06:00, sets in the west at 18:00.
+    let theta = ((t.clamp(6.0, 18.0) - 6.0) / 12.0) * PI;
+    let sun_to = if night > 0.6 {
+        // Moon: a fixed light high in the south-west.
+        Vec3::new(-0.35, 0.72, 0.42).normalize()
+    } else {
+        let elev: f32 = alt.max(0.10_f32) + 0.05;
+        Vec3::new(theta.cos(), elev, 0.35 * theta.sin() + 0.18).normalize()
+    };
+    let sun_illuminance = if night > 0.6 {
+        900.0_f32 * light.max(0.5_f32)
+    } else {
+        34_000.0 * day * light + 900.0 * (1.0 - day)
+    };
+    if night > 0.6 {
+        sun_colour = [0.55, 0.66, 0.95];
+    }
+
+    let day_ambient = [0.72, 0.80, 0.95];
+    let night_ambient = [0.30, 0.38, 0.62];
+    let ambient_colour = mix(night_ambient, day_ambient, day);
+    let ambient_brightness = 520.0 * (0.12 + 0.88 * day) * (0.55 + 0.45 * light);
+
+    let (fog_start, fog_end) = match quality {
+        Quality::Low => (100.0, 600.0),
+        Quality::Medium => (150.0, 950.0),
+        Quality::High => (180.0, 1400.0),
+    };
+    let (start_scale, end_scale) = match settings.weather {
+        Weather::Clear => (1.0, 1.0),
+        Weather::Rain => (0.45, 0.55),
+        Weather::Fog => (0.20, 0.28),
+    };
+    let fog_start = fog_start * start_scale * (1.0 - 0.25 * night);
+    let fog_end = (fog_end * end_scale * (1.0 - 0.25 * night)).max(60.0);
+
+    let sky_tint = match settings.weather {
+        Weather::Clear => mix(
+            [0.07, 0.09, 0.20],
+            mix([1.0, 0.74, 0.58], [1.0, 1.0, 1.0], day),
+            day,
+        ),
+        Weather::Rain => mix([0.05, 0.06, 0.10], [0.62, 0.66, 0.70], day),
+        Weather::Fog => mix([0.06, 0.07, 0.10], [0.86, 0.88, 0.90], day),
+    };
+
+    EnvironmentLook {
+        night,
+        sky,
+        sun_colour,
+        sun_illuminance,
+        sun_to,
+        ambient_colour,
+        ambient_brightness,
+        fog_start: fog_start.max(10.0),
+        fog_end: fog_end.max(fog_start + 40.0),
+        lamp_glow: smooth((night - 0.25) / 0.45),
+        sky_tint,
+    }
+}
+
+/// Rain streaks that fall around the camera, one parent holding all drops.
+#[derive(Component)]
+pub struct RainRoot;
+
+#[derive(Component)]
+pub struct RainDrop {
+    speed: f32,
+}
+
+/// Low mist sheet shown in fog weather.
+#[derive(Component)]
+pub struct MistLayer;
+
+/// Build the rain and mist objects for the session. They are shown only in
+/// the matching weather.
+pub fn setup_environment(
+    mut commands: Commands,
+    mut meshes: ResMut<Assets<Mesh>>,
+    mut materials: ResMut<Assets<StandardMaterial>>,
+    settings: Res<Settings>,
+) {
+    let drops = match settings.quality {
+        Quality::Low => 36,
+        Quality::Medium => 80,
+        Quality::High => 130,
+    };
+    let streak = meshes.add(Cuboid::new(0.014, 0.62, 0.014));
+    let drop_mat = materials.add(StandardMaterial {
+        base_color: Color::srgba(0.72, 0.80, 0.92, 0.42),
+        alpha_mode: AlphaMode::Blend,
+        unlit: true,
+        fog_enabled: false,
+        ..default()
+    });
+    let mut seed = 0x1234_5678_9ABC_DEF1_u64;
+    let mut next = move || {
+        seed = seed
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        ((seed >> 40) as u32) as f32 / ((1_u32 << 24) as f32)
+    };
+    commands
+        .spawn((
+            SessionEntity,
+            RainRoot,
+            Transform::default(),
+            Visibility::Hidden,
+        ))
+        .with_children(|root| {
+            for _ in 0..drops {
+                let x = next() * 30.0 - 15.0;
+                let y = next() * 17.0;
+                let z = -next() * 26.0 + 6.0;
+                root.spawn((
+                    RainDrop {
+                        speed: 11.0 + next() * 5.0,
+                    },
+                    Mesh3d(streak.clone()),
+                    MeshMaterial3d(drop_mat.clone()),
+                    Transform::from_xyz(x, y, z).with_rotation(Quat::from_rotation_z(0.12)),
+                    NotShadowCaster,
+                ));
+            }
+        });
+
+    // Mist: a thin, wide, almost clear sheet near the ground.
+    let mist_mesh = meshes.add(Cuboid::new(140.0, 0.03, 140.0));
+    let mist_mat = materials.add(StandardMaterial {
+        base_color: Color::srgba(0.82, 0.85, 0.88, 0.16),
+        alpha_mode: AlphaMode::Blend,
+        unlit: true,
+        fog_enabled: false,
+        cull_mode: None,
+        ..default()
+    });
+    commands.spawn((
+        SessionEntity,
+        MistLayer,
+        Mesh3d(mist_mesh),
+        MeshMaterial3d(mist_mat),
+        Transform::from_xyz(0.0, -1.0, 0.0),
+        Visibility::Hidden,
+        NotShadowCaster,
+    ));
+}
+
+/// Keys in a driving session: F7 / F8 move the time back / forward by half
+/// an hour, Y moves the weather on.
+pub fn environment_input(keys: Res<ButtonInput<KeyCode>>, mut settings: ResMut<Settings>) {
+    let mut changed = false;
+    if keys.just_pressed(KeyCode::F7) {
+        settings.time_of_day = (settings.time_of_day - TIME_STEP_HOURS).rem_euclid(24.0);
+        changed = true;
+    }
+    if keys.just_pressed(KeyCode::F8) {
+        settings.time_of_day = (settings.time_of_day + TIME_STEP_HOURS).rem_euclid(24.0);
+        changed = true;
+    }
+    if keys.just_pressed(KeyCode::KeyY) {
+        settings.weather = settings.weather.next(1);
+        changed = true;
+    }
+    if changed {
+        settings.sanitize();
+        settings.save();
+        info!(
+            "Environment: {} , {}",
+            format_time_of_day(settings.time_of_day),
+            settings.weather.label()
+        );
+    }
+}
+
+/// Apply the time of day and weather to the light, sky, fog, lamps and rain.
+#[allow(clippy::too_many_arguments)]
+pub fn update_environment(
+    time: Res<Time>,
+    settings: Res<Settings>,
+    track: Res<TrackPath>,
+    lamp: Option<Res<NightLamp>>,
+    mut clear: ResMut<ClearColor>,
+    mut ambient: ResMut<GlobalAmbientLight>,
+    mut materials: ResMut<Assets<StandardMaterial>>,
+    mut suns: Query<(&mut DirectionalLight, &mut Transform), With<SunLight>>,
+    skies: Query<&MeshMaterial3d<StandardMaterial>, With<SkyDome>>,
+    mut fogs: Query<&mut DistanceFog, With<MainCamera>>,
+    cameras: Query<&GlobalTransform, With<MainCamera>>,
+    mut roots: Query<
+        (&mut Transform, &mut Visibility),
+        (With<RainRoot>, Without<MistLayer>, Without<SunLight>),
+    >,
+    mut drops: Query<
+        (&RainDrop, &mut Transform),
+        (Without<RainRoot>, Without<MistLayer>, Without<SunLight>),
+    >,
+    mut mist: Query<
+        (&mut Transform, &mut Visibility),
+        (
+            With<MistLayer>,
+            Without<RainRoot>,
+            Without<RainDrop>,
+            Without<SunLight>,
+        ),
+    >,
+) {
+    let look = look(&settings, settings.quality);
+    let sky = Color::srgb(look.sky[0], look.sky[1], look.sky[2]);
+    clear.0 = sky;
+    ambient.color = Color::srgb(
+        look.ambient_colour[0],
+        look.ambient_colour[1],
+        look.ambient_colour[2],
+    );
+    ambient.brightness = look.ambient_brightness;
+
+    for (mut light, mut transform) in &mut suns {
+        light.color = Color::srgb(look.sun_colour[0], look.sun_colour[1], look.sun_colour[2]);
+        light.illuminance = look.sun_illuminance;
+        light.shadow_maps_enabled = settings.quality != Quality::Low;
+        *transform = Transform::from_xyz(0.0, 60.0, 0.0).looking_to(-look.sun_to, Vec3::Y);
+    }
+    if let Ok(handle) = skies.single() {
+        if let Some(mut material) = materials.get_mut(&handle.0) {
+            material.base_color = Color::srgb(look.sky_tint[0], look.sky_tint[1], look.sky_tint[2]);
+        }
+    }
+    for mut fog in &mut fogs {
+        fog.color = sky;
+        fog.falloff = FogFalloff::Linear {
+            start: look.fog_start,
+            end: look.fog_end,
+        };
+    }
+    if let Some(lamp) = lamp.as_ref() {
+        if let Some(mut material) = materials.get_mut(&lamp.head) {
+            let glow = look.lamp_glow;
+            material.base_color =
+                Color::srgb(0.55 + 0.35 * glow, 0.52 + 0.30 * glow, 0.42 + 0.2 * glow);
+            material.emissive = LinearRgba::new(9.0 * glow, 7.4 * glow, 4.2 * glow, 1.0);
+        }
+    }
+
+    let camera = cameras.single().ok().map(|c| c.translation());
+    let dt = time.delta_secs().min(0.1);
+
+    // Rain follows the camera and falls while the weather is Rain.
+    let raining = settings.weather == Weather::Rain;
+    for (mut transform, mut visibility) in &mut roots {
+        *visibility = if raining {
+            Visibility::Visible
+        } else {
+            Visibility::Hidden
+        };
+        if let Some(camera) = camera {
+            transform.translation = camera;
+        }
+    }
+    if raining {
+        for (drop, mut transform) in &mut drops {
+            transform.translation.y -= drop.speed * dt;
+            transform.translation.x -= 0.6 * dt;
+            if transform.translation.y < -3.0 {
+                transform.translation.y += 19.0;
+            }
+        }
+    }
+
+    // Mist follows the camera at a low height.
+    let foggy = settings.weather == Weather::Fog;
+    for (mut transform, mut visibility) in &mut mist {
+        *visibility = if foggy {
+            Visibility::Visible
+        } else {
+            Visibility::Hidden
+        };
+        if let (true, Some(camera)) = (foggy, camera) {
+            let ground = track
+                .sample(track.nearest_s(Vec3::new(camera.x, 0.0, camera.z)))
+                .position
+                .y;
+            transform.translation = Vec3::new(camera.x, ground + 0.9, camera.z);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sun_and_night_follow_the_time_of_day() {
+        assert!(sun_altitude(12.0) > 0.95);
+        assert!(sun_altitude(0.0) < -0.2);
+        assert!(night_factor(12.0) < 0.01);
+        assert!(night_factor(0.0) > 0.99);
+        let noon = look(&Settings::default(), Quality::Medium);
+        let mut night_settings = Settings::default();
+        night_settings.time_of_day = 0.5;
+        let midnight = look(&night_settings, Quality::Medium);
+        assert!(noon.sun_illuminance > midnight.sun_illuminance * 10.0);
+        assert!(noon.ambient_brightness > midnight.ambient_brightness * 3.0);
+        assert!(midnight.lamp_glow > 0.9);
+        assert!(noon.lamp_glow < 0.05);
+        // Dusk is between day and night, but warm.
+        let mut dusk_settings = Settings::default();
+        dusk_settings.time_of_day = 17.6;
+        let dusk = look(&dusk_settings, Quality::Medium);
+        assert!(dusk.night > 0.05 && dusk.night < 0.98);
+        assert!(dusk.sun_colour[0] > dusk.sun_colour[2]);
+    }
+
+    #[test]
+    fn weather_changes_fog_distance_and_sky() {
+        let mut settings = Settings::default();
+        let clear = look(&settings, Quality::High);
+        settings.weather = Weather::Rain;
+        let rain = look(&settings, Quality::High);
+        settings.weather = Weather::Fog;
+        let fog = look(&settings, Quality::High);
+        assert!(rain.fog_end < clear.fog_end);
+        assert!(fog.fog_end < rain.fog_end);
+        assert!(rain.sun_illuminance < clear.sun_illuminance);
+        assert!((rain.sky[0] - clear.sky[0]).abs() > 0.05);
+        assert!(fog.fog_start < clear.fog_start);
+    }
+}

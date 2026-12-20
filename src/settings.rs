@@ -76,8 +76,56 @@ pub struct Settings {
     /// the AWS sunflower lamp on the HUD. Off by default.
     pub aws_enabled: bool,
     /// Names of switches set to their branch. Empty means all switches are
-    /// normal. The route is rebuilt with these switch positions on restart.
+    /// normal.
     pub branch_switches: Vec<String>,
+    /// Time of day in hours, 0.0 to 24.0. 12.0 is noon.
+    pub time_of_day: f32,
+    /// Weather: clear, overcast with rain, or fog.
+    pub weather: Weather,
+}
+
+/// Weather states for the driving environment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Weather {
+    Clear,
+    Rain,
+    Fog,
+}
+
+impl Default for Weather {
+    fn default() -> Self {
+        Weather::Clear
+    }
+}
+
+impl Weather {
+    pub fn label(self) -> &'static str {
+        match self {
+            Weather::Clear => "Clear",
+            Weather::Rain => "Overcast, rain",
+            Weather::Fog => "Fog",
+        }
+    }
+
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Weather::Clear => "CLEAR",
+            Weather::Rain => "RAIN",
+            Weather::Fog => "FOG",
+        }
+    }
+
+    pub fn next(self, step: i32) -> Self {
+        let order = [Weather::Clear, Weather::Rain, Weather::Fog];
+        let current = order.iter().position(|w| *w == self).unwrap_or(0) as i32;
+        order[(current + step).rem_euclid(3) as usize]
+    }
+}
+
+/// Format a time of day in hours as `HH:MM`.
+pub fn format_time_of_day(hours: f32) -> String {
+    let total_minutes = (hours.rem_euclid(24.0) * 60.0).round() as u32 % (24 * 60);
+    format!("{:02}:{:02}", total_minutes / 60, total_minutes % 60)
 }
 
 impl Default for Settings {
@@ -95,6 +143,8 @@ impl Default for Settings {
             enforce_speed_limit: true,
             aws_enabled: false,
             branch_switches: Vec::new(),
+            time_of_day: 10.5,
+            weather: Weather::Clear,
         }
     }
 }
@@ -171,6 +221,11 @@ impl Settings {
             self.explore_start.clamp(0.0, 1.0)
         } else {
             0.0
+        };
+        self.time_of_day = if self.time_of_day.is_finite() {
+            self.time_of_day.rem_euclid(24.0)
+        } else {
+            10.5
         };
     }
 }
