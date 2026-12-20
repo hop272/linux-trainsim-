@@ -4,10 +4,11 @@ A small, open-ended train simulator for Linux, written in Rust with Bevy
 0.20.1 and Vulkan. Pick a route, a train and a drive mode, and drive freely.
 There is no timetable to obey, no account, no network and no server.
 
-This is **stage 3**. On top of stage 2 (cameras, menu, sound, real British
-trains, PBR graphics, OpenRails loading) it adds drive modes, speed limits,
-save and resume, a usable free camera, and a more tolerant OpenRails loader
-that also draws simple scenery from `.w` files.
+This is **stage 4**. On top of stage 3 (drive modes, speed limits, save and
+resume, free camera, simple `.w` scenery) it adds real `.tdb` track topology
+with switches, block signals with an optional AWS warning, parsed `.s`
+shapes with CC0 PPM textures, a cab interior, and the North Pennine Main
+Line route.
 
 ## Features
 
@@ -141,7 +142,7 @@ sudo pacman -S --needed base-devel clang pkgconf rustup \
     libxkbcommon wayland libx11 libxcursor libxi libxrandr libxinerama \
     alsa-lib vulkan-radeon
 rustup default stable
-git clone -b stage-3 https://github.com/hop272/linux-trainsim-.git
+git clone -b stage-4 https://github.com/hop272/linux-trainsim-.git
 cd linux-trainsim-
 cargo run --release
 ```
@@ -157,7 +158,7 @@ sudo apt install build-essential pkg-config libasound2-dev \
     libxrandr-dev libxinerama-dev libvulkan1 mesa-vulkan-drivers
 ```
 
-Install Rust with `rustup` if needed, then clone `-b stage-3` and run
+Install Rust with `rustup` if needed, then clone `-b stage-4` and run
 `cargo run --release`. On the laptop start with Low or Medium quality
 (Settings, or `G` in Settings).
 
