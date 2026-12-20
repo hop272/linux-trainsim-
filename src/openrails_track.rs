@@ -44,6 +44,34 @@ pub(super) fn section_from_node(node: &Node) -> Option<(usize, f32, f32, f32)> {
             }
         }
     }
+    // Route-specific tsection.dat layout (OpenRails RouteTrackSection):
+    //   TrackSection ( SectionCurve ( flag ) index a b )
+    // b == 0 is a straight of length a; otherwise a is the signed angle in
+    // radians and b the radius in metres (negative angle turns right).
+    if node.child("SectionCurve").is_some() {
+        let values = node.numbers();
+        if let [index, a, b, ..] = values.as_slice() {
+            if index.is_finite() && *index >= 0.0 && a.is_finite() && b.is_finite() {
+                let index = *index as usize;
+                if b.abs() < 1e-6 {
+                    if *a > 0.0 {
+                        return Some((index, *a, 0.0, 0.0));
+                    }
+                } else {
+                    let radius = b.abs();
+                    let length = a.abs() * radius;
+                    if length > 0.0 && radius > 0.0 {
+                        let curvature = if *a > 0.0 {
+                            1.0 / radius
+                        } else {
+                            -1.0 / radius
+                        };
+                        return Some((index, length, curvature, 0.0));
+                    }
+                }
+            }
+        }
+    }
     // Flat layout: TrackSection ( index length curvature grade ).
     let values = node.numbers();
     if values.len() >= 4 && values[1] > 0.0 {
@@ -215,12 +243,16 @@ pub fn load_route_track_with(folder: &Path, branches: &[String]) -> Result<Track
     // Plan the running path through the .tdb track node graph (junctions,
     // loops, sidings) instead of taking sections in file order.
     let mut order: Vec<usize> = Vec::new();
+    let mut planned_order = false;
     let mut junction_count = 0usize;
+    let mut world_anchor: Option<([f32; 2], [f32; 2])> = None;
     if let Some(tdb_path) = tdb.as_deref() {
         match crate::topology::tdb_plan(tdb_path, branches) {
             Ok(plan) => {
                 order = plan.sections;
+                planned_order = plan.linked && !order.is_empty();
                 junction_count = plan.junctions;
+                world_anchor = plan.anchor;
             }
             Err(error) => {
                 bevy::log::warn!(
@@ -233,16 +265,29 @@ pub fn load_route_track_with(folder: &Path, branches: &[String]) -> Result<Track
         order = read_tdb_order(tdb.as_deref());
     }
     let mut ordered: Vec<(usize, f32, f32, f32)> = Vec::with_capacity(sections.len());
-    for index in order {
-        if let Some(section) = sections.iter().find(|s| s.0 == index) {
-            if !ordered.iter().any(|s| s.0 == index) {
+    if order.is_empty() {
+        // No usable .tdb order: keep the old behaviour and use every section.
+        ordered.extend_from_slice(&sections);
+    } else {
+        // Real routes have their own section list in the .tdb. Sections from
+        // tsection.dat that the route does not use must not be added, or the
+        // line becomes tens of times too long. The same section index can be
+        // used many times along the route, so every placement is kept.
+        for index in order {
+            if let Some(section) = sections.iter().find(|s| s.0 == index) {
                 ordered.push(*section);
             }
         }
-    }
-    for section in &sections {
-        if !ordered.iter().any(|s| s.0 == section.0) {
-            ordered.push(*section);
+        if ordered.is_empty() {
+            ordered.extend_from_slice(&sections);
+        } else if !planned_order {
+            // The order came from a short section list, not a planned .tdb
+            // graph: keep the old behaviour and add the remaining sections.
+            for section in &sections {
+                if !ordered.iter().any(|s| s.0 == section.0) {
+                    ordered.push(*section);
+                }
+            }
         }
     }
     let total_m: f32 = ordered.iter().map(|s| s.1).sum();
@@ -275,7 +320,8 @@ pub fn load_route_track_with(folder: &Path, branches: &[String]) -> Result<Track
     ron.push_str("])");
 
     let (world_track, roads, scenery) = world_summary(folder);
-    let track = TrackPath::from_ron(&ron).map_err(|e| format!("OpenRails track: {e}"))?;
+    let mut track = TrackPath::from_ron(&ron).map_err(|e| format!("OpenRails track: {e}"))?;
+    track.world_anchor = world_anchor;
     bevy::log::info!(
         "OpenRails route {}: {} sections, {:.0} m, {junction_count} junction(s); world: {world_track} track, {roads} road, {scenery} scenery objects; {} shapes",
         info.name,

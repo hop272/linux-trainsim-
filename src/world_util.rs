@@ -2,6 +2,27 @@ use super::*;
 
 // --- Terrain ----------------------------------------------------------------
 
+/// Length of the stretch of track that gets procedural geometry behind and
+/// ahead of the train. Long real routes have hundreds of kilometres of track;
+/// building sleepers, terrain rows and poles for the whole line at once would
+/// create millions of entities and run out of memory. Only a window around
+/// the train is built; `stream_world_window` moves it as the train drives.
+pub(super) const WINDOW_BACK_M: f32 = 600.0;
+pub(super) const WINDOW_AHEAD_M: f32 = 1900.0;
+/// Move the window once the train is this far from the window centre.
+pub(super) const WINDOW_SHIFT_M: f32 = 450.0;
+
+/// Start and end distance along the track of the window around `center`.
+pub(super) fn window_range(length: f32, center: f32) -> (f32, f32) {
+    let from = (center - WINDOW_BACK_M).clamp(0.0, length);
+    let to = (center + WINDOW_AHEAD_M).clamp(0.0, length);
+    if from >= to {
+        (0.0, length)
+    } else {
+        (from, to)
+    }
+}
+
 pub(super) const TERRAIN_STEP_M: f32 = 5.0;
 pub(super) const TERRAIN_HALF_WIDTH_M: f32 = 260.0;
 pub(super) const TERRAIN_COLUMNS: usize = 21;
@@ -94,6 +115,7 @@ pub(super) fn anchor(
             Transform::from_translation(Vec3::new(p.x, ground, p.z))
                 .with_rotation(Quat::from_rotation_y(sample.heading + yaw_extra)),
             Visibility::default(),
+            RouteWindow,
         ))
         .id()
 }

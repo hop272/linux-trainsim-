@@ -634,8 +634,8 @@ pub use track::{load_route_track, load_route_track_with};
 pub use trains::load_trains;
 #[allow(unused_imports)]
 pub use world::{
-    SceneryItem, SceneryItems, SceneryKind, TerrainGrid, classify_shape, shape_definitions,
-    world_scenery, world_summary, world_terrain,
+    SceneryItem, SceneryItems, SceneryKind, TerrainGrid, align_scenery, classify_shape,
+    shape_definitions, world_scenery, world_summary, world_terrain,
 };
 
 #[cfg(test)]
