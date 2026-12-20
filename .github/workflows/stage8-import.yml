@@ -25,6 +25,5 @@ jobs:
           git config user.email noreply@freebuff.com
           git add AGENTS.md src assets/sounds
           git rm -f stage8-ready.txt .github/workflows/stage8-import.yml
-          git commit -m "Stage 8: real OpenRails routes and train consist, real terrain and scenery, sound, menu and loading" -m "Apply Stage 8 source changes and add ready-made sound files." -m "🤖 Generated with Freebuff
-Co-Authored-By: Freebuff <noreply@freebuff.com>"
+          git commit -m "Stage 8: real OpenRails routes and train consist, real terrain and scenery, sound, menu and loading" -m "Apply Stage 8 source changes and add ready-made sound files." -m "🤖 Generated with Freebuff" -m "Co-Authored-By: Freebuff <noreply@freebuff.com>"
           git push origin HEAD:stage-7
