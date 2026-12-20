@@ -13,6 +13,7 @@
 //! MSTS or OpenRails content is included.
 
 use bevy::prelude::Resource;
+use serde::Deserialize;
 
 use crate::{
     route::{RouteCatalog, RouteInfo, RouteSource, TrackPath},
@@ -304,7 +305,7 @@ fn quantity_tonnes(s: &str) -> Option<f32> {
     let t = s.trim().to_ascii_lowercase();
     let value: f32 = t
         .trim_end_matches(|c: char| {
-            c.is_ascii_alphabetic() || c == '/' || c == '_' || c.is_whitespace()
+            c.is_ascii_alphabetic() || c == '/' || c == '_' || c == ' ' || c.is_whitespace()
         })
         .parse()
         .ok()?;
@@ -910,6 +911,103 @@ pub fn shape_definitions(folder: &Path) -> Vec<String> {
         }
     }
     out
+}
+
+// --- Terrain heights --------------------------------------------------------
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TerrainFileData {
+    width_m: f32,
+    depth_m: f32,
+    nx: usize,
+    nz: usize,
+    heights_m: Vec<f32>,
+}
+
+/// Heights of a route terrain grid: `nx` rows across (X) and `nz` columns
+/// along (Z) over an area `width_m` by `depth_m` metres, centred on the
+/// middle of the loaded track. Heights are metres relative to that middle.
+///
+/// Open Rails itself stores terrain in binary `.t` files. This game does not
+/// read that binary layout; it reads `terrain.ron` in the route folder, which
+/// holds the same height grid and falls back to a flat plane when missing.
+#[derive(Debug, Clone)]
+pub struct TerrainGrid {
+    pub width_m: f32,
+    pub depth_m: f32,
+    pub nx: usize,
+    pub nz: usize,
+    pub heights_m: Vec<f32>,
+}
+
+impl TerrainGrid {
+    /// Height at `u` across (0..1, X) and `v` along (0..1, Z), bilinear.
+    pub fn height_at(&self, u: f32, v: f32) -> f32 {
+        if self.nx < 2 || self.nz < 2 || self.heights_m.len() != self.nx * self.nz {
+            return 0.0;
+        }
+        let fx = (u.clamp(0.0, 1.0) * (self.nx - 1) as f32).clamp(0.0, (self.nx - 1) as f32);
+        let fz = (v.clamp(0.0, 1.0) * (self.nz - 1) as f32).clamp(0.0, (self.nz - 1) as f32);
+        let x0 = (fx.floor() as usize).min(self.nx - 2);
+        let z0 = (fz.floor() as usize).min(self.nz - 2);
+        let tx = fx - x0 as f32;
+        let tz = fz - z0 as f32;
+        let at = |x: usize, z: usize| self.heights_m[z * self.nx + x];
+        let a = at(x0, z0) * (1.0 - tx) + at(x0 + 1, z0) * tx;
+        let b = at(x0, z0 + 1) * (1.0 - tx) + at(x0 + 1, z0 + 1) * tx;
+        a * (1.0 - tz) + b * tz
+    }
+}
+
+/// Read `terrain.ron` from a route folder (or its `terrain` sub-folder).
+/// `Ok(None)` means the route has no terrain file; `Err` gives the reason a
+/// file that exists could not be used.
+pub fn world_terrain(folder: &Path) -> Result<Option<TerrainGrid>, String> {
+    let candidates = [
+        folder.join("terrain.ron"),
+        folder.join("terrain/terrain.ron"),
+    ];
+    let Some(path) = candidates.into_iter().find(|p| p.is_file()) else {
+        return Ok(None);
+    };
+    let text = read_text(&path).map_err(|e| format!("cannot read terrain.ron: {e}"))?;
+    let data: TerrainFileData =
+        ron::from_str(&text).map_err(|e| format!("terrain.ron is not valid: {e}"))?;
+    if data.nx < 2 || data.nz < 2 || data.nx > 257 || data.nz > 257 {
+        return Err(format!("grid size {}x{} is out of range", data.nx, data.nz));
+    }
+    if data.heights_m.len() != data.nx * data.nz {
+        return Err(format!(
+            "{} heights given, expected {} for a {}x{} grid",
+            data.heights_m.len(),
+            data.nx * data.nz,
+            data.nx,
+            data.nz
+        ));
+    }
+    if !(data.width_m.is_finite() && data.depth_m.is_finite())
+        || data.width_m <= 0.0
+        || data.depth_m <= 0.0
+        || data.width_m > 20_000.0
+        || data.depth_m > 20_000.0
+    {
+        return Err("terrain size is not valid".to_string());
+    }
+    if data
+        .heights_m
+        .iter()
+        .any(|h| !h.is_finite() || h.abs() > 400.0)
+    {
+        return Err("a terrain height is not finite or is over 400 m".to_string());
+    }
+    Ok(Some(TerrainGrid {
+        width_m: data.width_m,
+        depth_m: data.depth_m,
+        nx: data.nx,
+        nz: data.nz,
+        heights_m: data.heights_m,
+    }))
 }
 
 // --- Train loading (.eng / .wag) --------------------------------------------
