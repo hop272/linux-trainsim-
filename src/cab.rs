@@ -23,6 +23,8 @@ pub struct CabScene {
     throttle: Entity,
     brake: Entity,
     needle: Entity,
+    throttle_bar: Entity,
+    brake_bar: Entity,
     signal_lamps: [Entity; 3],
     aws_lamp: Entity,
     green: Handle<StandardMaterial>,
@@ -67,8 +69,12 @@ pub fn setup_cab(
     let frame_mat = mat(&mut materials, Color::srgb(0.10, 0.11, 0.12), 0.0, 0.9);
     let lever_mat = mat(&mut materials, Color::srgb(0.75, 0.22, 0.16), 0.0, 0.45);
     let knob_mat = mat(&mut materials, Color::srgb(0.05, 0.05, 0.05), 0.0, 0.5);
-    let face_mat = mat(&mut materials, Color::srgb(0.90, 0.90, 0.85), 0.12, 0.5);
-    let needle_mat = mat(&mut materials, Color::srgb(0.85, 0.10, 0.08), 0.6, 0.4);
+    let face_mat = mat(&mut materials, Color::srgb(0.92, 0.91, 0.84), 0.45, 0.5);
+    let tick_mat = mat(&mut materials, Color::srgb(0.96, 0.96, 0.92), 0.9, 0.5);
+    let needle_mat = mat(&mut materials, Color::srgb(0.90, 0.10, 0.08), 1.1, 0.4);
+    let throttle_bar_mat = mat(&mut materials, Color::srgb(1.0, 0.66, 0.12), 1.6, 0.5);
+    let brake_bar_mat = mat(&mut materials, Color::srgb(1.0, 0.24, 0.18), 1.6, 0.5);
+    let bar_back_mat = mat(&mut materials, Color::srgb(0.04, 0.04, 0.045), 0.0, 0.8);
     let green = mat(&mut materials, Color::srgb(0.2, 0.92, 0.38), 4.0, 0.5);
     let amber = mat(&mut materials, Color::srgb(1.0, 0.66, 0.12), 4.0, 0.5);
     let danger = mat(&mut materials, Color::srgb(1.0, 0.22, 0.18), 4.4, 0.5);
@@ -84,14 +90,19 @@ pub fn setup_cab(
     let side = box_mesh(&mut meshes, 0.07, 1.5, 2.3);
     let handle = box_mesh(&mut meshes, 0.065, 0.34, 0.065);
     let knob = meshes.add(Sphere::new(0.055).mesh().uv(10, 6));
-    let needle = box_mesh(&mut meshes, 0.022, 0.25, 0.012);
-    let face = meshes.add(Cylinder::new(0.155, 0.03));
+    let needle = box_mesh(&mut meshes, 0.030, 0.20, 0.014);
+    let face = meshes.add(Cylinder::new(0.23, 0.03));
+    let tick = box_mesh(&mut meshes, 0.022, 0.05, 0.014);
+    let bar_back = box_mesh(&mut meshes, 0.13, 0.36, 0.02);
+    let bar_fill = box_mesh(&mut meshes, 0.09, 0.32, 0.02);
     let lamp = meshes.add(Sphere::new(0.055).mesh().uv(10, 6));
     let aws_ball = meshes.add(Sphere::new(0.075).mesh().uv(10, 6));
 
     let mut throttle = Entity::PLACEHOLDER;
     let mut brake = Entity::PLACEHOLDER;
     let mut needle_pivot = Entity::PLACEHOLDER;
+    let mut throttle_bar = Entity::PLACEHOLDER;
+    let mut brake_bar = Entity::PLACEHOLDER;
     let mut lamps = [Entity::PLACEHOLDER; 3];
     let mut aws_lamp = Entity::PLACEHOLDER;
 
@@ -176,26 +187,61 @@ pub fn setup_cab(
             })
             .id();
 
-        // Speedometer face and needle on the binnacle.
+        // Large, lit speedometer face with tick marks and needle.
+        let centre = Vec3::new(-0.72, -0.10, 0.0);
         cab.spawn((
             Mesh3d(face.clone()),
             MeshMaterial3d(face_mat.clone()),
-            Transform::from_xyz(-0.72, -0.16, 1.535)
+            Transform::from_xyz(centre.x, centre.y, 1.535)
                 .with_rotation(Quat::from_rotation_x(std::f32::consts::FRAC_PI_2)),
         ));
+        for step in 0..=8 {
+            let angle = 2.1 - 4.2 * step as f32 / 8.0;
+            let radius = 0.205;
+            let x = centre.x - angle.sin() * radius;
+            let y = centre.y + angle.cos() * radius;
+            cab.spawn((
+                Mesh3d(tick.clone()),
+                MeshMaterial3d(tick_mat.clone()),
+                Transform::from_xyz(x, y, 1.554).with_rotation(Quat::from_rotation_z(angle)),
+            ));
+        }
         needle_pivot = cab
             .spawn((
-                Transform::from_xyz(-0.72, -0.16, 1.558),
+                Transform::from_xyz(centre.x, centre.y, 1.562),
                 Visibility::default(),
             ))
             .with_children(|pivot| {
                 pivot.spawn((
                     Mesh3d(needle.clone()),
                     MeshMaterial3d(needle_mat.clone()),
-                    Transform::from_xyz(0.0, 0.10, 0.0),
+                    Transform::from_xyz(0.0, 0.09, 0.0),
                 ));
             })
             .id();
+
+        // Throttle bar (amber) and brake bar (red) on the binnacle, left and
+        // right of the speedometer. Both are lit so they read at night.
+        for (x, material, slot) in [
+            (-0.28, throttle_bar_mat.clone(), &mut throttle_bar),
+            (0.34, brake_bar_mat.clone(), &mut brake_bar),
+        ] {
+            cab.spawn((
+                Mesh3d(bar_back.clone()),
+                MeshMaterial3d(bar_back_mat.clone()),
+                Transform::from_xyz(x, -0.21, 1.538),
+            ));
+            *slot = cab
+                .spawn((Transform::from_xyz(x, -0.37, 1.552), Visibility::default()))
+                .with_children(|pivot| {
+                    pivot.spawn((
+                        Mesh3d(bar_fill.clone()),
+                        MeshMaterial3d(material.clone()),
+                        Transform::from_xyz(0.0, 0.16, 0.0),
+                    ));
+                })
+                .id();
+        }
 
         // Signal panel: green, caution, danger lamps.
         for (index, x) in [-0.18, 0.02, 0.22].into_iter().enumerate() {
@@ -222,6 +268,8 @@ pub fn setup_cab(
         throttle,
         brake,
         needle: needle_pivot,
+        throttle_bar,
+        brake_bar,
         signal_lamps: lamps,
         aws_lamp,
         green,
@@ -280,6 +328,12 @@ pub fn update_cab_controls(
     let speed_fraction = (state.speed_kmh() / 200.0).clamp(0.0, 1.0);
     if let Ok(mut transform) = transforms.get_mut(scene.needle) {
         transform.rotation = Quat::from_rotation_z(2.1 - 4.2 * speed_fraction);
+    }
+    if let Ok(mut transform) = transforms.get_mut(scene.throttle_bar) {
+        transform.scale = Vec3::new(1.0, throttle_fraction.max(0.04), 1.0);
+    }
+    if let Ok(mut transform) = transforms.get_mut(scene.brake_bar) {
+        transform.scale = Vec3::new(1.0, brake_fraction.max(0.04), 1.0);
     }
     let aspect = signals.next_aspect;
     for (index, aspect_kind) in [Aspect::Green, Aspect::Caution, Aspect::Danger]

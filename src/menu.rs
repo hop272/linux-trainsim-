@@ -18,7 +18,7 @@ use crate::{
     drive::{self, DriveMode},
     route::{RouteCatalog, TrackPath},
     save::{self, PendingLoad, SaveData, SaveNotice, SaveSlotState, SessionClock},
-    settings::{AppState, Paused, Settings},
+    settings::{AppState, Paused, Settings, format_time_of_day},
     train::TrainState,
     trains::TrainCatalog,
 };
@@ -66,6 +66,8 @@ enum MenuAction {
     Sensitivity(f32),
     ToggleEnforce,
     ToggleAws,
+    TimeStep(i32),
+    CycleWeather(i32),
     EditFolder,
     SaveFolder,
     CancelFolder,
@@ -99,6 +101,8 @@ pub enum MenuLabel {
     Sensitivity,
     Enforce,
     Aws,
+    TimeOfDay,
+    Weather,
     OpenRails,
     FolderInput,
     ResumeInfo,
@@ -159,6 +163,11 @@ Current limit and next limit show bottom left.
 Over the limit the speed turns amber, then red.
 Overspeed only warns; the light brake assist can
 be switched off in Settings (L). It never stops you.
+
+TIME AND WEATHER
+F7 / F8   time of day back / forward (30 min)
+Y         weather: clear, rain, fog
+Pause menu: time and weather buttons
 
 OPENRAILS
 Settings: click Edit path, type or paste a route or
@@ -661,6 +670,20 @@ fn build_settings(root: &mut ChildSpawnerCommands) {
                     MenuAction::ToggleAws,
                     MenuAction::ToggleAws,
                 );
+                setting_row(
+                    left,
+                    "Time of day",
+                    MenuLabel::TimeOfDay,
+                    MenuAction::TimeStep(-1),
+                    MenuAction::TimeStep(1),
+                );
+                setting_row(
+                    left,
+                    "Weather",
+                    MenuLabel::Weather,
+                    MenuAction::CycleWeather(-1),
+                    MenuAction::CycleWeather(1),
+                );
                 // OpenRails folder: manual text entry, no folder browser.
                 left.spawn((
                     Node {
@@ -724,7 +747,7 @@ fn build_settings(root: &mut ChildSpawnerCommands) {
                     TextColor(TEXT_DIM),
                 ));
                 left.spawn((
-                    Text::new("Keys: G quality, - / = volume, , / . sensitivity, L limit assist, K AWS warning, F5 load OpenRails folder, Esc back."),
+                    Text::new("Keys: G quality, - / = volume, , / . sensitivity, L limit assist, K AWS warning, F7 / F8 time of day, Y weather, F5 load OpenRails folder, Esc back."),
                     TextFont::from_font_size(16.0),
                     TextColor(TEXT_DIM),
                 ));
@@ -835,6 +858,10 @@ pub fn update_menu_labels(
                     "Off".to_string()
                 };
             }
+            MenuLabel::TimeOfDay => {
+                text.0 = format_time_of_day(settings.time_of_day);
+            }
+            MenuLabel::Weather => text.0 = settings.weather.label().to_string(),
             MenuLabel::OpenRails => {
                 let folder = settings.openrails_folder.trim();
                 let mut line = if folder.is_empty() {
@@ -1027,6 +1054,14 @@ fn apply_action(action: MenuAction, ctx: &mut ActionCtx) {
         }
         MenuAction::ToggleAws => {
             settings.aws_enabled = !settings.aws_enabled;
+        }
+        MenuAction::TimeStep(step) => {
+            settings.time_of_day = (settings.time_of_day
+                + step as f32 * crate::environment::TIME_STEP_HOURS)
+                .rem_euclid(24.0);
+        }
+        MenuAction::CycleWeather(step) => {
+            settings.weather = settings.weather.next(step);
         }
         MenuAction::EditFolder => {
             edit.active = true;
@@ -1314,6 +1349,18 @@ pub fn menu_keyboard(
                 settings.aws_enabled = !settings.aws_enabled;
                 changed = true;
             }
+            if keys.just_pressed(KeyCode::F7) {
+                settings.time_of_day = (settings.time_of_day - 0.5).rem_euclid(24.0);
+                changed = true;
+            }
+            if keys.just_pressed(KeyCode::F8) {
+                settings.time_of_day = (settings.time_of_day + 0.5).rem_euclid(24.0);
+                changed = true;
+            }
+            if keys.just_pressed(KeyCode::KeyY) {
+                settings.weather = settings.weather.next(1);
+                changed = true;
+            }
             if keys.just_pressed(KeyCode::F5) {
                 rescan_folder(&settings, &mut routes, &mut trains, &mut scan);
                 changed = true;
@@ -1416,6 +1463,29 @@ pub fn sync_pause_ui(
                         ));
                         plain_button(panel, "Resume", MenuAction::Resume, true);
                         plain_button(panel, "Save session", MenuAction::SaveSession, false);
+                        panel
+                            .spawn(Node {
+                                flex_direction: FlexDirection::Row,
+                                column_gap: px(8),
+                                ..default()
+                            })
+                            .with_children(|row| {
+                                plain_button(row, "Time -", MenuAction::TimeStep(-1), false);
+                                plain_button(row, "Time +", MenuAction::TimeStep(1), false);
+                                plain_button(row, "Weather", MenuAction::CycleWeather(1), false);
+                            });
+                        panel.spawn((
+                            Text::new(""),
+                            TextFont::from_font_size(17.0),
+                            TextColor(TEXT_DIM),
+                            MenuLabel::TimeOfDay,
+                        ));
+                        panel.spawn((
+                            Text::new(""),
+                            TextFont::from_font_size(17.0),
+                            TextColor(TEXT_DIM),
+                            MenuLabel::Weather,
+                        ));
                         plain_button(panel, "Restart", MenuAction::Restart, false);
                         plain_button(panel, "Main menu", MenuAction::BackToMenu, false);
                         plain_button(panel, "Quit", MenuAction::Quit, false);

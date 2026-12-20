@@ -393,12 +393,16 @@ pub fn update_effects(
         *visibility = Visibility::Visible;
     }
 
-    // Exhaust smoke: thick at High, light at Medium, off at Low.
+    // Exhaust smoke: thick at High, light at Medium, off at Low. Electric
+    // trains make no exhaust.
     let interval = match settings.quality {
         Quality::High => 0.075,
         Quality::Medium => 0.22,
         Quality::Low => return,
     };
+    if state.train.kind == crate::trains::TrainKind::Electric {
+        return;
+    }
     assets.smoke_clock += dt;
     if assets.smoke_clock >= interval {
         assets.smoke_clock -= interval;
