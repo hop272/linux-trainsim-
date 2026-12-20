@@ -142,10 +142,14 @@ fn surface(
             ]);
         }
     }
-    (
-        images.add(image(size, colour, true)),
-        images.add(image(size, normal, false)),
-    )
+    // Surface maps must repeat across large terrain and track meshes.
+    let mut sampler = bevy::image::ImageSamplerDescriptor::linear();
+    sampler.set_address_mode(bevy::image::ImageAddressMode::Repeat);
+    let mut colour = image(size, colour, true);
+    colour.sampler = bevy::image::ImageSampler::Descriptor(sampler.clone());
+    let mut normal = image(size, normal, false);
+    normal.sampler = bevy::image::ImageSampler::Descriptor(sampler);
+    (images.add(colour), images.add(normal))
 }
 
 fn sky_image(images: &mut Assets<Image>) -> Handle<Image> {
@@ -393,12 +397,16 @@ pub fn update_effects(
         *visibility = Visibility::Visible;
     }
 
-    // Exhaust smoke: thick at High, light at Medium, off at Low.
+    // Exhaust smoke: thick at High, light at Medium, off at Low. Electric
+    // trains make no exhaust.
     let interval = match settings.quality {
         Quality::High => 0.075,
         Quality::Medium => 0.22,
         Quality::Low => return,
     };
+    if state.train.kind == crate::trains::TrainKind::Electric {
+        return;
+    }
     assets.smoke_clock += dt;
     if assets.smoke_clock >= interval {
         assets.smoke_clock -= interval;

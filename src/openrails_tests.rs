@@ -1,0 +1,390 @@
+use super::track::section_from_node;
+use super::*;
+
+fn sample_route() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("assets/openrails/SampleLine")
+}
+
+fn sample_trains() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("assets/openrails/Trains/Sample")
+}
+
+#[test]
+fn parses_blocks_args_and_children() {
+    let nodes = parse_text(
+        "SIMISA@@@@@@@@@@JINX0T1t______\ninclude ( \"a.tdb\" )\nTrackDB ( TrackNodes ( 2 ) TrackNode ( 0 TrackSection ( 3 ) ) )",
+    );
+    let root = Node {
+        name: String::new(),
+        args: vec![],
+        children: nodes,
+    };
+    let db = root.find("TrackDB").expect("TrackDB");
+    assert_eq!(db.child("TrackNodes").unwrap().numbers(), vec![2.0]);
+    assert_eq!(db.find("TrackSection").unwrap().numbers(), vec![3.0]);
+}
+
+#[test]
+fn decodes_utf16_and_units() {
+    assert_eq!(quantity_kw("2.5MW"), Some(2500.0));
+    assert_eq!(quantity_kn("409 kN"), Some(409.0));
+    assert_eq!(quantity_kn("300000N"), Some(300.0));
+    assert_eq!(quantity_tonnes("125t"), Some(125.0));
+    assert!((quantity_kmh("90mph").unwrap() - 144.84).abs() < 0.05);
+    assert_eq!(quantity_kmh("145 km/h"), Some(145.0));
+    assert_eq!(parse_text("A ( 1 )")[0].numbers(), vec![1.0]);
+}
+
+#[test]
+fn bundled_sample_route_loads() {
+    let folder = sample_route();
+    assert!(!scan_routes(&folder).is_empty());
+    let info = route_info(&folder).unwrap();
+    assert_eq!(info.name, "Sample OpenRails Line");
+    let track = load_route_track(&folder).unwrap();
+    assert!(
+        (track.length - 2200.0).abs() < 1.0,
+        "length {}",
+        track.length
+    );
+    let end = track.sample(track.length);
+    assert!(end.position.x.abs() > 5.0 || end.position.z.abs() > 100.0);
+    let (t, r, s) = world_summary(&folder);
+    assert_eq!((t, r, s), (1, 1, 2));
+    let shapes = shape_definitions(&folder);
+    assert!(shapes.contains(&"sample.s".to_string()));
+    assert!(shapes.contains(&"sample_tree.s".to_string()));
+    // The sample route takes its line limit from MaxLineSpeed (100).
+    assert!((track.speed_limit_at(0.0).limit_kmh - 100.0).abs() < 0.01);
+    // Two placed scenery objects: a building and a tree.
+    let scenery = world_scenery(&folder);
+    assert_eq!(scenery.len(), 2);
+    assert_eq!(scenery[0].kind, SceneryKind::Building);
+    assert_eq!(scenery[1].kind, SceneryKind::Tree);
+}
+
+#[test]
+fn reads_real_layout_tsection_trk_tdb_and_world_files() {
+    // Build a small route in the real MSTS / OpenRails layout:
+    // - UTF-16LE .trk file with nested Route blocks
+    // - tsection.dat with SectionSize and SectionCurve children,
+    //   plus a _Skip block that must be ignored
+    // - .tdb ordering the sections through TrackNode
+    // - a tile-named world file with positioned Static objects
+    let dir = std::env::temp_dir().join(format!("lts_real_layout_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+
+    let trk = "SIMISA@@@@@@@@@@JINX0T1t______\n".to_string()
+        + "include ( \"Real.tdb\" )\n"
+        + "Route (\n"
+        + "  RouteID ( \"RealLayout\" )\n"
+        + "  Name ( \"Real Layout Line\" )\n"
+        + "  Description ( \"Test route in real layout\" )\n"
+        + "  TrackDB ( \"Real.tdb\" )\n"
+        + "  MaxLineSpeed ( 75 )\n"
+        + ")\n";
+    let mut bytes = vec![0xFF, 0xFE];
+    for unit in trk.encode_utf16() {
+        bytes.extend_from_slice(&unit.to_le_bytes());
+    }
+    fs::write(dir.join("Real.trk"), bytes).unwrap();
+
+    let tsection = "SIMISA@@@@@@@@@@JINX0D0t______\n\
+TrackSections ( 4\n\
+  _Skip (\n\
+TrackSection ( 99 SectionSize ( 1.435 9999.0 ) )\n\
+  )\n\
+  TrackSection ( 10 SectionSize ( 1.435 100.0 ) )\n\
+  TrackSection ( 11 SectionCurve ( 500.0 20.0 ) )\n\
+  TrackSection ( 12 SectionSize ( 1.0 50.0 ) )\n\
+)\n";
+    fs::write(dir.join("Real.tsection.dat"), tsection).unwrap();
+
+    let tdb = "SIMISA@@@@@@@@@@JINX0T1t______\n\
+TrackDB (\n\
+  TrackNodes ( 2\n\
+TrackNode ( 0 TrackSection ( 11 ) )\n\
+TrackNode ( 1 TrackSection ( 10 ) )\n\
+  )\n\
+)\n";
+    fs::write(dir.join("Real.tdb"), tdb).unwrap();
+
+    let world = "SIMISA@@@@@@@@@@JINX0T1t______\n\
+World (\n\
+  WorldObjects ( 4\n\
+TrackObj ( UiD ( 1 ) FileName ( \"track.s\" ) SectionIdx ( 0 0 0 0 0 0 ) )\n\
+RoadObj ( UiD ( 2 ) FileName ( \"road.s\" ) )\n\
+Static ( UiD ( 3 ) FileName ( \"StationHouse.s\" ) Position ( 10.0 0.0 20.0 ) QDirection ( 0 0.7071 0 0.7071 ) ScaleRange ( 1.0 1.0 ) )\n\
+Static ( UiD ( 4 ) FileName ( \"oak_tree.s\" ) Position ( -15.0 2.0 5.0 ) )\n\
+  )\n\
+)\n";
+    fs::write(dir.join("w000001-000002.w"), world).unwrap();
+
+    let info = route_info(&dir).unwrap();
+    assert_eq!(info.name, "Real Layout Line");
+    let track = load_route_track(&dir).unwrap();
+    // Curve 500 m, 20 degrees = 174.53 m; then the 100 m and 50 m straights.
+    // The section in _Skip (9999 m) must not be part of the route.
+    let expected = 500.0 * 20.0_f32.to_radians() + 100.0 + 50.0;
+    assert!(
+        (track.length - expected).abs() < 0.5,
+        "length {} expected {expected}",
+        track.length
+    );
+    assert!((track.speed_limit_at(0.0).limit_kmh - 75.0).abs() < 0.01);
+    let (t, r, s) = world_summary(&dir);
+    assert_eq!((t, r, s), (1, 1, 2));
+    let scenery = world_scenery(&dir);
+    assert_eq!(scenery.len(), 2);
+    assert_eq!(scenery[0].kind, SceneryKind::Building);
+    assert_eq!(scenery[1].kind, SceneryKind::Tree);
+    // Tile w000001-000002 is at (2048, -4096) m; the house is 10 m and 20 m in.
+    assert!((scenery[0].position[0] - 2058.0).abs() < 0.01);
+    assert!((scenery[0].position[2] - (-4076.0)).abs() < 0.01);
+    assert!((scenery[1].scale - 1.0).abs() < 0.01);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn section_layouts_and_shape_kinds() {
+    let flat = parse_text("TrackSection ( 3 120.0 0.002 1.5 )");
+    assert_eq!(section_from_node(&flat[0]), Some((3, 120.0, 0.002, 1.5)));
+    let straight = parse_text("TrackSection ( 4 SectionSize ( 1.435 25.0 ) )");
+    assert_eq!(section_from_node(&straight[0]), Some((4, 25.0, 0.0, 0.0)));
+    // Route-specific tsection.dat layout used by real routes.
+    let route_straight = parse_text("TrackSection ( SectionCurve ( 0 ) 40125 53.13 0 )");
+    assert_eq!(
+        section_from_node(&route_straight[0]),
+        Some((40125, 53.13, 0.0, 0.0))
+    );
+    let route_curve = parse_text("TrackSection ( SectionCurve ( 1 ) 40126 -0.5 370 )");
+    let (route_index, route_length, route_curvature, route_grade) =
+        section_from_node(&route_curve[0]).unwrap();
+    assert_eq!(route_index, 40126);
+    assert!((route_length - 185.0).abs() < 0.01);
+    assert!((route_curvature + 1.0 / 370.0).abs() < 1e-6);
+    assert_eq!(route_grade, 0.0);
+    let curve = parse_text("TrackSection ( 5 SectionCurve ( 200.0 10.0 ) )");
+    let (index, length, curvature, grade) = section_from_node(&curve[0]).unwrap();
+    assert_eq!(index, 5);
+    assert!((length - 200.0_f32 * 10.0_f32.to_radians()).abs() < 0.01);
+    assert!((curvature - 1.0 / 200.0).abs() < 1e-6);
+    assert_eq!(grade, 0.0);
+    // Empty or broken sections give None instead of a bad value.
+    let broken = parse_text("TrackSection ( 6 SectionCurve ( 0 10 ) )");
+    assert_eq!(section_from_node(&broken[0]), None);
+    assert_eq!(classify_shape("birch_tree_1.s"), SceneryKind::Tree);
+    assert_eq!(classify_shape("hedge_row.s"), SceneryKind::Bush);
+    assert_eq!(classify_shape("StationBuilding.s"), SceneryKind::Building);
+    assert_eq!(classify_shape("SK_1m_fence.s"), SceneryKind::Box);
+}
+
+#[test]
+fn bundled_sample_train_loads() {
+    let trains = load_trains(&sample_trains());
+    assert_eq!(trains.len(), 1);
+    let spec = &trains[0].spec;
+    assert!(spec.name.contains("Sample OpenRails Diesel"));
+    assert!(
+        (spec.mass_kg - (125.0 + 70.0) * 1000.0).abs() < 1.0,
+        "mass {}",
+        spec.mass_kg
+    );
+    assert!((spec.power_kw - 1800.0).abs() < 1.0);
+    assert!((spec.max_tractive_kn - 300.0).abs() < 1.0);
+    assert!((spec.max_speed_kmh - 90.0 * 1.609_344).abs() < 0.1);
+    assert_eq!(spec.vehicles.len(), 2);
+    assert!(spec.consist_length_m() > 30.0);
+    // The sample has no Shape block, so the built-in vehicle mesh is used.
+    assert!(spec.vehicles[0].shape.is_none());
+    assert!((spec.vehicles[0].length_m - 18.0).abs() < 0.01);
+    assert!((spec.vehicles[1].length_m - 12.1).abs() < 0.01);
+}
+
+#[test]
+fn folder_scan_finds_nested_routes_trains_and_compressed_trk() {
+    let dir = std::env::temp_dir().join(format!("lts_folder_scan_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(dir.join("ROUTES/My Route/Sub")).unwrap();
+    fs::create_dir_all(dir.join("ROUTES/Other")).unwrap();
+    fs::create_dir_all(dir.join("ROUTES/Zipped")).unwrap();
+    fs::create_dir_all(dir.join("TRAINS/TRAINSET/Diesel")).unwrap();
+    fs::create_dir_all(dir.join("Empty")).unwrap();
+
+    fs::write(
+        dir.join("ROUTES/My Route/Sub/Real.trk"),
+        "SIMISA@@@@@@@@@@JINX0T1t______\nRoute ( Name ( \"Nested Line\" ) Description ( \"Nested test\" ) )\n",
+    )
+    .unwrap();
+    // A .trk file in an OpenRails-like folder two levels down.
+    fs::write(
+        dir.join("ROUTES/Other/O.trk"),
+        "Route ( Name ( \"Other Line\" ) )\n",
+    )
+    .unwrap();
+    // Compressed SIMISA@F text with a zlib stream (stored blocks).
+    let body = b"JINX0T1t______\nRoute ( Name ( \"Zipped Line\" ) )\n";
+    let mut compressed = Vec::from(*b"SIMISA@F");
+    compressed.extend_from_slice(&(body.len() as u32).to_le_bytes());
+    compressed.extend_from_slice(b"@@@@");
+    compressed.extend_from_slice(&crate::simisa::zlib_stored(body));
+    fs::write(dir.join("ROUTES/Zipped/Z.trk"), compressed).unwrap();
+
+    fs::write(
+        dir.join("TRAINS/TRAINSET/Diesel/D.eng"),
+        "Engine ( \"Folder Diesel\" Type ( Diesel ) )\n\
+EngineID ( \"Folder Diesel\" 1234 )\n\
+Mass ( 125t )\n\
+MaxPower ( 1800kW )\n\
+MaxTractiveEffort ( 300kN )\n\
+MaxVelocity ( 90mph )\n\
+MaxBrakingForce ( 280kN )\n\
+Wagon ( \"Folder Diesel\" WagonShape ( \"diesel.s\" ) Size ( 3.0 4.2 21.5 ) )\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("TRAINS/TRAINSET/Diesel/D.wag"),
+        "Wagon ( \"Folder Hopper\" Mass ( 70t ) MaxBrakingForce ( 200kN ) Shape ( \"hopper.s\" ) Size ( 3.0m 3.5m 14.2m ) )\n",
+    )
+    .unwrap();
+
+    let folders = scan_routes(&dir);
+    assert_eq!(folders.len(), 3, "{folders:?}");
+    assert!(folders.contains(&dir.join("ROUTES/My Route/Sub")));
+    assert!(folders.contains(&dir.join("ROUTES/Zipped")));
+
+    let mut routes = RouteCatalog { routes: Vec::new() };
+    let mut trains = TrainCatalog { trains: Vec::new() };
+    let findings = load_folder(&dir, &mut routes, &mut trains);
+    assert_eq!(findings.found_routes, 3);
+    assert_eq!(findings.added_routes, 3);
+    assert_eq!(findings.found_trains, 1);
+    assert_eq!(findings.added_trains, 1);
+    assert!(
+        findings.message.contains("Found 3 route(s) and 1 train(s)"),
+        "{}",
+        findings.message
+    );
+    let names: Vec<&str> = routes.routes.iter().map(|r| r.name.as_str()).collect();
+    assert!(names.contains(&"Nested Line"), "{names:?}");
+    assert!(names.contains(&"Other Line"), "{names:?}");
+    assert!(names.contains(&"Zipped Line"), "{names:?}");
+
+    assert_eq!(trains.trains.len(), 1);
+    let train = &trains.trains[0];
+    assert!(train.name.contains("Folder Diesel"));
+    let loco = &train.spec.vehicles[0];
+    assert_eq!(loco.shape.as_deref(), Some("diesel.s"));
+    assert_eq!(
+        loco.shape_folder.as_deref(),
+        Some(dir.join("TRAINS/TRAINSET/Diesel").as_path())
+    );
+    assert!((loco.length_m - 21.5).abs() < 0.01, "{}", loco.length_m);
+    let wagon = &train.spec.vehicles[1];
+    assert_eq!(wagon.shape.as_deref(), Some("hopper.s"));
+    assert!((wagon.length_m - 14.2).abs() < 0.01, "{}", wagon.length_m);
+
+    // A second scan does not make duplicates.
+    let again = load_folder(&dir, &mut routes, &mut trains);
+    assert_eq!(again.added_routes, 0);
+    assert_eq!(routes.routes.len(), 3);
+    assert_eq!(trains.trains.len(), 1);
+    assert!(again.message.contains("Found 3 route(s) and 1 train(s)"));
+
+    // An empty folder gives a clear line to show in the menu.
+    let none = load_folder(&dir.join("Empty"), &mut routes, &mut trains);
+    assert_eq!(none.found_routes, 0);
+    assert!(none.message.contains("Nothing found"), "{}", none.message);
+    assert!(none.message.contains("no .trk route file"));
+    // Trains from a folder with no routes are still reported.
+    let trains_only = load_folder(&dir.join("TRAINS"), &mut routes, &mut trains);
+    assert_eq!(trains_only.found_routes, 0);
+    assert_eq!(trains_only.found_trains, 1);
+    assert!(trains_only.message.contains("no .trk route file"));
+    assert!(trains_only.message.contains("Found 1 train(s)"));
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn utf16_text_without_bom_and_missing_folder_are_handled() {
+    let dir = std::env::temp_dir().join(format!("lts_utf16_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let text = "Route ( Name ( \"Wide Line\" ) )";
+    let mut bytes = Vec::new();
+    for unit in text.encode_utf16() {
+        bytes.extend_from_slice(&unit.to_le_bytes());
+    }
+    fs::write(dir.join("Wide.trk"), bytes).unwrap();
+    let info = route_info(&dir).unwrap();
+    assert_eq!(info.name, "Wide Line");
+
+    let mut routes = RouteCatalog { routes: Vec::new() };
+    let mut trains = TrainCatalog { trains: Vec::new() };
+    let missing = load_folder(&dir.join("does-not-exist"), &mut routes, &mut trains);
+    assert!(
+        missing.message.contains("Folder not found"),
+        "{}",
+        missing.message
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn terrain_tile_name_decodes_to_world_tile_coordinates() {
+    assert_eq!(decode_terrain_tile_name("-01b5e210"), Some((-12886, 14743)));
+    assert_eq!(decode_terrain_tile_name("-01b5ac0c"), Some((-12832, 14734)));
+    assert_eq!(decode_terrain_tile_name("bad"), None);
+    assert_eq!(decode_terrain_tile_name("-1234"), None);
+}
+
+#[test]
+fn consist_file_builds_full_train_rake() {
+    let dir = std::env::temp_dir().join(format!("lts_consist_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(dir.join("TRAINS/TRAINSET/SetOne")).unwrap();
+    fs::create_dir_all(dir.join("TRAINS/consists")).unwrap();
+    fs::write(
+        dir.join("TRAINS/TRAINSET/SetOne/Loco.eng"),
+        "Engine ( \"Loco One\" Type ( Diesel ) )\nEngineID ( \"Loco One\" 5817 )\nMass ( 120t )\nMaxPower ( 3300kW )\nMaxTractiveEffort ( 600kN )\nMaxVelocity ( 70mph )\nMaxBrakingForce ( 250kN )\nWagon ( \"Loco One\" WagonShape ( \"loco.s\" ) Size ( 3.0 4.2 22.0 ) )\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("TRAINS/TRAINSET/SetOne/Loco2.eng"),
+        "Engine ( \"Loco Two\" Type ( Diesel ) )\nEngineID ( \"Loco Two\" 5818 )\nMass ( 120t )\nMaxPower ( 3300kW )\nMaxTractiveEffort ( 600kN )\nMaxVelocity ( 70mph )\nMaxBrakingForce ( 250kN )\nWagon ( \"Loco Two\" WagonShape ( \"loco2.s\" ) Size ( 3.0 4.2 22.0 ) )\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("TRAINS/TRAINSET/SetOne/Box.wag"),
+        "Wagon ( \"Box Car\" Mass ( 30t ) MaxBrakingForce ( 80kN ) Shape ( \"box.s\" ) Size ( 3.0 3.8 18.0 ) )\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("TRAINS/consists/Test Train.con"),
+        "SIMISA@@@@@@@@@@JINX0D0t______\nTrain (\n TrainCfg ( \"Test Train\" MaxVelocity ( 31.2 0.27 ) Serial ( 1 )\n Engine ( UiD ( 68 ) EngineData ( Loco SetOne ) )\n Engine ( UiD ( 69 ) EngineData ( Loco2 SetOne ) )\n Wagon ( UiD ( 14 ) WagonData ( Box SetOne ) )\n)\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("TRAINS/consists/Test Train AI.con"),
+        "Train ( TrainCfg ( \"AI Copy\" ) Engine ( EngineData ( Loco SetOne ) ) )\n",
+    )
+    .unwrap();
+    let trains = load_trains(&dir);
+    let consist = trains
+        .iter()
+        .find(|t| t.name == "Test Train (OpenRails)")
+        .expect("consist should load");
+    assert_eq!(consist.spec.vehicles.len(), 3);
+    assert_eq!(consist.spec.vehicles[0].kind, VehicleKind::Loco);
+    assert_eq!(consist.spec.vehicles[1].kind, VehicleKind::Loco);
+    assert_eq!(consist.spec.vehicles[2].kind, VehicleKind::Wagon);
+    assert_eq!(consist.spec.vehicles[2].shape.as_deref(), Some("box.s"));
+    assert_eq!(consist.spec.number, "5817");
+    assert!((consist.spec.mass_kg - 270_000.0).abs() < 1.0);
+    assert!((consist.spec.power_kw - 6600.0).abs() < 1.0);
+    assert!((consist.spec.max_speed_kmh - 70.0 * 1.609_344).abs() < 0.5);
+    assert!(trains.iter().all(|t| !t.name.contains("AI Copy")));
+    let _ = fs::remove_dir_all(&dir);
+}

@@ -4,98 +4,63 @@ A small, open-ended train simulator for Linux, written in Rust with Bevy
 0.20.1 and Vulkan. Pick a route, a train and a drive mode, and drive freely.
 There is no timetable to obey, no account, no network and no server.
 
-This is **stage 3**. On top of stage 2 (cameras, menu, sound, real British
-trains, PBR graphics, OpenRails loading) it adds drive modes, speed limits,
-save and resume, a usable free camera, and a more tolerant OpenRails loader
-that also draws simple scenery from `.w` files.
+This is **stage 6**. It does not add new trains, routes or scenery. It makes
+OpenRails / MSTS content load, fixes the menus, and adds sound checks and a
+content report:
 
-## Features
+- **Real OpenRails routes and trains.** Real `ROUTES` / `TRAINS` folder
+  layouts load: `.trk` files at any depth, `.tdb`, `tsection.dat`,
+  `.w` world files, binary SIMISA `.s` shapes (with matrices, materials and
+  textures), `.sd` files, `.ace` textures (compressed `SIMISA@F`, DXT1/3/5,
+  16-bit colour and structured channels), `.dds` and `.png` textures, and
+  `.eng` / `.wag` trains that draw their own shape meshes and textures. A box
+  with no texture is the last resort, and the log and content report say why.
+- **Folder browser.** Settings has a **Browse...** button (key `B`). Browse
+  the file system, open folders, and click **Use this folder**. The folder
+  is remembered. The browser shows what was found and shows an error line
+  when nothing was found.
+- **Route and train lists.** The main menu shows all routes (built-in and
+  OpenRails) by their real names in a clickable list, and all trains in a
+  second list. Routes found in the picked folder appear there at once.
+- **Menus that fit.** Main menu, Settings, folder browser, pause menu and
+  the content report page are laid out for 1280x720 and larger screens
+  (1920x1080, 2560x1440), with wrapped text and scrolling lists.
+- **Sound.** Diesel engine idle and load, electric hum, wind ambience, brake
+  squeal, horn on `Space`, AWS warning tone, signal cue and rail-joint clacks
+  all play through Bevy audio (ALSA / PipeWire). `alsa-lib` is needed (see
+  below). The content report has an `Audio` line.
+- **Content report.** The pause menu has **Content report (F10)**. It shows
+  what loaded, what failed and why: folder, routes, trains, shapes, textures,
+  scenery, terrain and audio. The same lines are printed to the log.
 
-- **Drive modes.** *Explore Route* (free drive on any route: pick the start
-  point in 8 steps along the line and the direction, forward or reverse; no
-  timetable, no schedule) and a *Timetable* stub that stores an entry list
-  but never forces a schedule yet.
-- **Speed limits.** Per-route data: a line limit (`speed_limit_kmh`), limit
-  zones (`speed_limits`) and named places (`stations`). Round lineside speed
-  signs stand at the start of each zone. The HUD shows the current limit,
-  the next limit and its distance, and warns on overspeed: speed turns amber
-  over the limit, red more than 5 km/h over, with an `OVERSPEED` line.
-  Settings has a **Speed limit assist** switch (key `L`). On: after 3 s
-  more than 5 km/h over, a light brake (notch 2 at most) slows the train
-  back to the limit and releases once within 1 km/h. It never stops the
-  train. Off: overspeed only warns.
-- **Save and resume.** Pause menu: **Save session** (or `F6` in pause).
-  Main menu: **RESUME** (or `F9`) with a one-line summary of the last save,
-  or the reason it cannot be used. A save stores route, train, position,
-  speed, throttle, brake, reverser, camera view and angles, drive mode and
-  in-game driving time. Format version 1; old, missing-version, damaged or
-  out-of-range saves are refused with a message and the game keeps running.
-- **Cameras.** Six views on `1`..`6`: cab, chase, side, overhead,
-  trackside, free. Right mouse looks/orbits, wheel zooms. `C` toggles
-  cab/chase, `B` snaps behind the train, `T` changes trackside spot.
-  Free camera is built for looking around the route: `I` / `K` fly along
-  the track line at 40 m/s looking along it, `J` / `L` strafe, `Q` / `E`
-  move down/up, hold `Shift` for 4x speed, the wheel moves 9 m per step.
-  `N` jumps to the next station, `M` to the next speed limit sign.
-- **Menu.** Main menu: route, train, drive mode, Explore start and
-  direction, Start, Resume, Settings, Quit. Settings: quality (Low /
-  Medium / High), sound volume, mouse sensitivity, speed limit assist,
-  OpenRails folder with a text-entry field, controls list. Pause menu
-  (Esc): resume, save session, restart, main menu, quit. Settings and the
-  save live in `~/.config/linux-trainsim/` (`settings.ron`, `save.ron`),
-  or `$XDG_CONFIG_HOME` / `$LINUX_TRAINSIM_CONFIG_DIR`.
-- **Audio.** Diesel idle and load loops that follow throttle and speed,
-  wind that rises with speed, brake squeal at low speed under braking,
-  horn on `Space`, and wheel clacks over rail joints every 18 m. Horn and
-  clacks are positional 3D sounds at the locomotive. All sounds are
-  generated in code as WAV data; no binary audio files.
-- **Real trains** (`assets/trains.ron`): GBRf Class 66 66752 with eight
-  HOA hoppers; InterCity 125 HST (43159 + 43160, four Mk3 coaches);
-  Northern Class 158 158 752 + 158 851. Real mass, power, tractive effort,
-  brake force and maximum speed drive the physics; each vehicle is a
-  detailed multi-part mesh built in code.
-- **Graphics.** PBR textures (base colour and normal maps) for ballast,
-  rail, sleepers, grass and gravel, generated in code; sky dome with
-  clouds and sun glow; sun with cascaded shadows; fog and haze; station,
-  water tower, barn, poles and wires; layered conifers, broadleaf trees
-  and bushes; speed limit signs; exhaust smoke; two spot headlights.
-  Low / Medium / High scale all of this for the RX 7600 desktop and the
-  Ryzen 7 8440HS laptop.
-- **OpenRails / MSTS compatibility.** Routes and trains load at run time
-  from a folder set in Settings (no hand-editing of files needed):
-  - `<route>.trk`: name, description, `TrackDB`, `MaxLineSpeed` (becomes
-    the route line limit). UTF-16LE/BE or UTF-8.
-  - `tsection.dat` files: reads the real MSTS/OpenRails layout
-    `TrackSection ( index SectionSize ( gauge length ) )` and
-    `TrackSection ( index SectionCurve ( radius angle_deg ) )`, plus the
-    flat sample layout `TrackSection ( index length curvature grade )`.
-    Reads `OpenRails/tsection.dat` overlay, `GLOBAL/tsection.dat` next to
-    the routes folder and local `*tsection*.dat`, ignores `_Skip` blocks,
-    and lets later files replace sections by index.
-  - `.tdb`: `TrackNode` order and `TrVectorSection` references.
-  - `.w` world files: `TrackObj`, `RoadObj` and `Static` objects. Static
-    scenery is **drawn** as simple procedural shapes chosen from the
-    shape name: conifers, bushes, small buildings and crates (first
-    50/110/200 near the line for Low/Medium/High), using the tile offset
-    from `w<X>+<Z>.w` names, `Position`, `QDirection` facing and
-    `ScaleRange` size. The scenery cloud is shifted so its centre sits at
-    the middle of the loaded track. Roads and track shapes stay counted
-    in the log only.
-  - `.sd` / `.s`: shape names are collected; `.s` geometry itself is not
-    rendered (this game has no TextMate shape renderer).
-  - `.eng` / `.wag`: mass, power, tractive effort, maximum speed and
-    brake force with unit conversion; loaded engines become drivable
-    trains with their wagons.
+## Features from earlier stages (still here)
 
-  A self-made CC0 sample ships in `assets/openrails/SampleLine` (2.2 km,
-  ten sections, a placed building and a tree) and
-  `assets/openrails/Trains/Sample` (a diesel and a hopper). No
-  copyrighted MSTS or OpenRails content is included.
+- **Time of day and weather.** Settings, pause menu, or `F7` / `F8` for
+  time; `Y` or the pause menu for Clear, Overcast with rain, or Fog.
+- **Signals, AWS and switches.** Block signals with aspects, AWS signal
+  warning (Settings or `K`; `X` cancels), and `G` to set the next switch.
+- **Speed limits.** The HUD shows the current limit, the next limit and its
+  distance. Overspeed only warns; the light brake assist can be turned off
+  (`L`). It never stops you.
+- **Save and resume.** Pause menu **Save session** (`F6`), main menu
+  **RESUME** (`F9`). Format version 1; bad saves are refused with a reason.
+- **Cameras.** `1`..`6`: cab, chase, side, overhead, trackside, free.
+  Right mouse looks or orbits, wheel zooms. `C` toggles cab/chase, `B`
+  snaps behind the train, `T` changes the trackside spot. In free view,
+  `I` / `K` fly along the line, `J` / `L` strafe, `Q` / `E` move down/up,
+  `Shift` is 4x, `N` jumps to the next station, `M` to the next limit sign.
+- **Built-in routes and trains.** Three self-made built-in routes (Cedar
+  Valley Line, Pennine Moors Line, North Pennine Main Line) and five
+  self-made trains (GBRf Class 66 with HOA hoppers, InterCity 125 HST,
+  Northern Class 158, Avanti Class 390 Pendolino, BR green Class 08).
+- **Self-made OpenRails sample.** `assets/openrails/SampleLine` (2.2 km) and
+  `assets/openrails/Trains/Sample` are added when the game runs from the
+  repository. No copyrighted MSTS or OpenRails content is included.
 
 ## Build and run on Linux
 
-Tested on CachyOS (Arch-based) with a Radeon RX 7600. The game is
-Linux-only and needs a working Vulkan driver.
+Tested on CachyOS (Arch-based) with a Radeon RX 7600. The game is Linux-only
+and needs a working Vulkan driver.
 
 ### CachyOS / Arch
 
@@ -104,13 +69,15 @@ sudo pacman -S --needed base-devel clang pkgconf rustup \
     libxkbcommon wayland libx11 libxcursor libxi libxrandr libxinerama \
     alsa-lib vulkan-radeon
 rustup default stable
-git clone -b stage-3 https://github.com/hop272/linux-trainsim-.git
+git clone -b stage-6 https://github.com/hop272/linux-trainsim-.git
 cd linux-trainsim-
 cargo run --release
 ```
 
-`alsa-lib` is needed for sound (Bevy audio). If the window does not open,
-check your Vulkan driver (`vulkaninfo`).
+**Sound needs `alsa-lib`.** Install it with `sudo pacman -S alsa-lib` (the
+command above already includes it). Without it, Bevy audio cannot open a
+sound device and the game runs silently. PipeWire or PulseAudio with ALSA
+support also works, because Bevy audio uses the ALSA interface.
 
 ### Ubuntu / Debian (including the laptop)
 
@@ -120,101 +87,138 @@ sudo apt install build-essential pkg-config libasound2-dev \
     libxrandr-dev libxinerama-dev libvulkan1 mesa-vulkan-drivers
 ```
 
-Install Rust with `rustup` if needed, then clone `-b stage-3` and run
+Install Rust with `rustup` if needed, then clone `-b stage-6` and run
 `cargo run --release`. On the laptop start with Low or Medium quality
 (Settings, or `G` in Settings).
 
-### Tests
+### Checks
 
 ```sh
+cargo fmt --all --check
+cargo check --all-targets
+cargo build
 cargo test
 ```
 
-The 33 tests cover route parsing, geometry and speed limits, train physics,
-reverser, camera angles and free camera jumps, menu cycling, settings,
-drive modes and Explore starts, save round trip and refusal of old, damaged
-and out-of-range saves, generated audio, procedural noise, train specs, and
-the OpenRails loader: sample content, a constructed real-layout route
-(UTF-16 `.trk`, `SectionSize`/`SectionCurve` sections, `_Skip`, `.tdb`
-order, tile-named `.w` with positioned scenery) and section parsers.
+The tests are self-contained and use only synthetic, self-made fixtures.
 
-## Controls
+## How to use OpenRails content
 
-| Key | Action |
-| --- | --- |
-| `W` / `Up` | Throttle up (8 notches) |
-| `S` / `Down` | Throttle down |
-| `A` / `Left` | Release brake (5 notches) |
-| `D` / `Right` | Apply brake |
-| `R` | Reverser: Forward, Neutral, Reverse |
-| `Space` | Horn |
-| `Esc` | Pause / resume in game; back / quit in menu |
-| `1`..`6` | Camera: cab, chase, side, overhead, trackside, free |
-| `C` | Toggle cab / chase |
-| `B` | Snap chase camera behind train |
-| `T` | Next trackside spot |
-| Right mouse | Look in cab / orbit in chase and free |
-| Mouse wheel | Zoom; in free view moves along the look direction |
-| Free view: `I` / `K` | Fly along the track line forward / backward (40 m/s) |
-| Free view: `J` / `L` | Strafe left / right |
-| Free view: `Q` / `E` | Move down / up |
-| Free view: `Shift` | 4x faster movement |
-| Free view: `N` / `M` | Jump to the next station / next speed limit sign |
-| Main menu: `Left`/`Right` | Pick route |
-| Main menu: `Up`/`Down` | Pick train |
-| Main menu: `M` | Drive mode: Explore Route / Timetable |
-| Main menu: `[` / `]` | Explore start point (8 steps along the line) |
-| Main menu: `V` | Explore direction: Forward / Reverse |
-| Main menu: `Enter` | Start driving |
-| Main menu: `F9` | Resume the last saved session |
-| Main menu: `F2` / `Tab` | Settings |
-| Settings: `G`, `-`/`=`, `,`/`.` | Quality, volume, mouse sensitivity |
-| Settings: `L` | Speed limit assist on / off |
-| Settings: `F5` | Rescan the OpenRails folder |
-| Pause: `Esc` / `Enter` | Resume |
-| Pause: `F6` | Save session |
-| Pause: `Backspace` | Restart |
+1. Start the game. Go to **Settings** (`F2`), then click **Browse...** in the
+   OpenRails folder row (or press `B`).
+2. The folder browser opens at the saved folder, or at your home folder if
+   none is saved. Click a folder to open it, `.. (up one folder)` or
+   **Up one level** to go up, or press `Enter` on a folder.
+3. Point the browser at the folder that holds `ROUTES` and `TRAINS` (for
+   example the OpenRails content root), or at one route folder that holds a
+   `.trk` file. A folder with a `.trk` inside is marked
+   `[route found here]`; one with a `ROUTES` sub-folder is marked
+   `[Routes folder]`.
+4. Click **Use this folder** (or press `Space`). The line at the top shows
+   what was found, for example `Found 2 route(s) and 1 train(s) in ...`, or
+   an error line such as `No .trk route file found ...`.
+5. Click **Cancel** or press `Esc` to go back to Settings. The folder is
+   saved in `settings.ron` and is loaded again at the next start.
+6. Go back to the main menu. The route list shows every built-in route and
+   every route found in the folder, by its real route name, marked
+   `[OpenRails]`. Click a route to select it. Click a train in the train
+   list to select it; trains from the folder are marked `(OpenRails)`.
+7. Press **Start driving** (or `Enter`).
+8. While driving, press `Esc`, then `F10` (or click **Content report**) to
+   see what loaded and what failed. The same lines are in the log window
+   where you started the game.
 
-In the pause menu you can also click Resume, Save session, Restart, Main
-menu or Quit.
+The self-made sample is at `assets/openrails/SampleLine` and
+`assets/openrails/Trains/Sample`. Pick `assets/openrails` in the browser to
+load both the sample route and the sample train.
 
-## Using OpenRails / MSTS content
+### Sound check on a desktop
 
-1. Open Settings. Click **Edit path** in the OpenRails folder row, type or
-   paste the path to a route folder (one containing a `.trk` file) or a
-   routes folder whose immediate sub-folders each contain a `.trk` file,
-   then press `Enter` (or click **Apply**). `Esc` cancels the edit.
-2. The routes and trains are added to the pickers and the log shows the
-   counts. `F5` loads the folder again after changing files on disk.
-3. New routes start at their first section. World files are read at
-   session start: the log shows object counts and how many scenery shapes
-   were drawn. Build a session from the menu with the route selected.
+1. Install `alsa-lib` (`sudo pacman -S alsa-lib` on CachyOS).
+2. In Settings, set **Sound volume** above 0 (default is 80%).
+3. Start a session. You should hear the engine idle and wind ambience at
+   once, the engine note rise with `W` and speed, and rail clacks as you
+   move.
+4. Press `Space` to hear the horn.
+5. Turn **AWS signal warning** on in Settings (`K`) and drive past a
+   Caution or Danger signal. You should hear the two-tone AWS warning and
+   see the sunflower lamp on the HUD. `X` cancels it.
+6. If you hear nothing, check the log for `Audio ready: 8 generated sounds`
+   and `No audio device found` from Bevy audio.
 
-The sample is in the repository at `assets/openrails/SampleLine` and is
-added automatically when you run from the repo folder. Type
-`assets/openrails` in the folder field to load both the sample route and
-the sample train.
+## Using OpenRails / MSTS content: what is read
+
+- `ROUTES` / `TRAINS` layouts. `.trk` files are found at any depth under the
+  picked folder (up to eight folder levels, hidden folders skipped), so
+  `ROUTES/<Route>/<Route>.trk` and `ROUTES/<Route>/Sub/<Route>.trk` both
+  work. Route names come from the `.trk` `Name` block.
+- `.trk`, `.tdb`, `tsection.dat` and `.w`: UTF-16LE/BE, UTF-8, and
+  `SIMISA@F` compressed text. `tsection.dat` is read from
+  `OpenRails/tsection.dat`, the route folder, `GLOBAL/tsection.dat` next to
+  the routes folder, and local `*tsection*.dat` files.
+- `.w` world files: `Static` scenery objects are drawn from their `.s`
+  shapes with their position, facing and scale when the shape can be read
+  (first 50 / 110 / 200 objects near the line for Low / Medium / High,
+  within 150 m to the side and 420 m along). `TrackObj` and `RoadObj` stay
+  counted in the log.
+- `.s` shapes: text shapes and binary SIMISA shapes (`SIMISA@@` with a
+  binary sub-header, or `SIMISA@F` compressed). Binary shapes read points,
+  UV points, normals, matrices and the matrix hierarchy, images, textures,
+  primitive states, vertex states, the first distance level, sub-objects,
+  vertices and `indexed_trilist` primitives. Each texture uses its own mesh
+  and material.
+- `.sd` descriptor files are scanned for shape names; the shape itself is
+  looked up by file name recursively under the route folder, `Shapes`
+  folders, `GLOBAL/Shapes`, and (for trains) the train folder and the route
+  folder.
+- `.ace` textures: `SIMISA@F` compressed, `SIMISA@@` uncompressed, or raw
+  body; channel table; `RawData` DXT1, DXT3, DXT5, BGR565, BGRA5551 and
+  BGRA4444 (full-size mip); and structured channel data (1-bit or 8-bit
+  Red / Green / Blue / Alpha / Mask channels). Missing or unreadable
+  textures draw as a visible magenta and grey checker pattern and add a
+  `Textures:` line to the report. `.dds` (DXT1/3/5 or 32-bit) and `.png`
+  (8/16-bit, non-interlaced) are read too. `.ppm` is only used in a folder
+  with a `CC0.txt` marker.
+- `.eng` / `.wag`: mass, power, tractive effort, maximum speed, brake force,
+  `WagonShape` (or `Shape`) and `Size ( width height length )`. Each vehicle
+  with a shape draws the shape's own meshes and textures, fitted to the
+  vehicle length. When a shape cannot be read or has no triangles, the
+  vehicle falls back to the code-built box and the report gives the reason.
+  Trains are still driven by the game's own physics.
 
 ## Known limits
 
-- `.s` shape geometry, roads and terrain from `.w` files are not rendered.
-  Scenery is drawn as simple procedural stand-ins chosen by shape name,
-  shifted near the loaded track line, and skipped when farther than about
-  150 m to the side.
-- Real MSTS `.tdb` topology (switches, junctions, sidings) is not followed:
-  sections run in `TrackNode`/`TrVectorSection` order, then by index.
-- The OpenRails folder field is manual typing (no folder browser); paste
-  paths or type them. There is no file picker.
-- Timetable mode is a stub and has no timetable file format yet. It never
-  forces a schedule.
-- `.eng` / `.wag` trains use the built-in vehicle meshes and diesel sound.
-- Audio needs a working ALSA/PipeWire device; without one the game runs
-  silently.
-- Everything was verified headless with Xvfb and software Vulkan
-  (llvmpipe). Real GPU frame rate, sound output and how the lighting looks
-  on the RX 7600 and the laptop need checking on real hardware.
+- `.s` shapes: lod level 0 only, `indexed_trilist` primitives only, no
+  animations, no skinning, no interlaced PNG, no ACE formats outside the
+  list above. Text `.s` files with `matrix` blocks are not transformed.
+- `.w` files must be text (UTF-16 or `SIMISA@F` compressed text); binary
+  world files are not read. Scenery is kept only near the loaded track line
+  (about 150 m to the side, 420 m along) and is capped at 50 / 110 / 200
+  objects. Roads and track shapes from `.w` files stay counted only.
+- Terrain: Open Rails binary `.t` terrain files are not read. Heightfield
+  terrain comes from `terrain.ron`; without it the ground is a flat plane.
+  Real routes therefore draw their own shapes over a flat ground.
+- Textures that are missing or unreadable show the checker pattern, not a
+  plain colour. A shape whose texture is a different file type (for example
+  `.bmp` or `.tga`) needs conversion to `.png` or `.dds`.
+- `.eng` consists: wagons are taken from the `.wag` files beside the engine
+  in the same trainset folder; `.con` consist files are not read. All
+  OpenRails trains use diesel sound and the built-in physics.
+- Routes found in the picked folder join the built-in routes. The sample
+  route in the repository is always added when the game runs from the repo
+  folder.
+- The OpenRails folder field is now the folder browser; there is no typed
+  path box.
+- Signal logic is simple block logic; there is no interlocking. Signals
+  never stop the train. Timetable mode is a stub.
+- Audio needs a working ALSA / PipeWire device. Without one the game runs
+  silently (`No audio device found` in the log).
+- Everything was checked headless with Xvfb and software Vulkan (llvmpipe),
+  with synthetic fixtures only. Real GPU frame rate, a real desktop, real
+  sound output and real BNSF Starter Route content need checking on your
+  own machine.
 
 ## Credits
 
-See [CREDITS.md](CREDITS.md). All game content is self-made or generated
-in code and is CC0; no copyrighted MSTS/OpenRails content is included.
+See [CREDITS.md](CREDITS.md). All content is self-made or generated in code
+and is CC0; no copyrighted MSTS/OpenRails content is included.

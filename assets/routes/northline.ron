@@ -1,0 +1,76 @@
+// Self-made sample route (CC0). Not real railway data: names, distances and
+// speeds are invented to show the stage 4 features working.
+// 20.0 km main line: two stations, one passing loop, one dead-end siding
+// junction, a 125 mph (201 km/h) section and a 40 mph (64 km/h) restriction.
+(
+    name: "North Pennine Main Line",
+    description: "Self-made CC0 sample route: 20.0 km, 2 stations, a passing loop and a siding junction, 125 mph line with a 40 mph restriction.",
+    speed_limit_kmh: 201.0,
+    segments: [
+        (name: "Ribble Bridge", length_m: 1800.0, curve: Straight, grade_percent: 0.0),
+        (name: "Ribble curve", length_m: 1200.0, curve: Right(radius_m: 1400.0), grade_percent: 0.5),
+        (name: "Ribble straight", length_m: 2000.0, curve: Straight, grade_percent: 0.8),
+        (name: "Moorfoot bank", length_m: 2400.0, curve: Left(radius_m: 2200.0), grade_percent: 0.6),
+        (name: "Moorfoot station", length_m: 1600.0, curve: Straight, grade_percent: 0.0),
+        (name: "Highside cutting", length_m: 2200.0, curve: Right(radius_m: 1800.0), grade_percent: -0.7),
+        (name: "Highside junction", length_m: 1800.0, curve: Straight, grade_percent: -0.4),
+        (name: "Scar Top climb", length_m: 2600.0, curve: Left(radius_m: 1600.0), grade_percent: 1.2),
+        (name: "Scar Top moor", length_m: 1800.0, curve: Straight, grade_percent: 0.3),
+        (name: "Fell End descent", length_m: 1400.0, curve: Right(radius_m: 2000.0), grade_percent: -0.9),
+        (name: "Fell End", length_m: 1200.0, curve: Straight, grade_percent: 0.0),
+    ],
+    speed_limits: [
+        (at_m: 6200.0, limit_kmh: 64.0, label: "40 mph restriction (Moorfoot)"),
+        (at_m: 9800.0, limit_kmh: 201.0, label: "125 mph line"),
+        (at_m: 12800.0, limit_kmh: 64.0, label: "40 mph restriction (Highside)"),
+        (at_m: 14800.0, limit_kmh: 201.0, label: "125 mph line"),
+        (at_m: 16600.0, limit_kmh: 129.0, label: "80 mph approach (Fell End)"),
+    ],
+    stations: [
+        (name: "Ribble Bridge", at_m: 1500.0),
+        (name: "Moorfoot Central", at_m: 7200.0),
+        (name: "Fell End", at_m: 18500.0),
+    ],
+    // A passing loop: joins back at 5200 m, same length as the main line piece.
+    switches: [
+        (
+            name: "Ribble Bridge Loop",
+            at_m: 3900.0,
+            branch_label: "Loop (passing loop)",
+            rejoin_m: 5200.0,
+            segments: [
+                (name: "Loop points", length_m: 120.0, curve: Left(radius_m: 420.0), grade_percent: 0.0),
+                (name: "Loop road", length_m: 1060.0, curve: Straight, grade_percent: 0.0),
+                (name: "Loop trailing points", length_m: 120.0, curve: Right(radius_m: 420.0), grade_percent: 0.0),
+            ],
+        ),
+        (
+            name: "Highside Junction",
+            at_m: 11000.0,
+            branch_label: "Siding (dead end)",
+            rejoin_m: 0.0,
+            segments: [
+                (name: "Siding points", length_m: 100.0, curve: Right(radius_m: 380.0), grade_percent: 0.0),
+                (name: "Goods siding", length_m: 700.0, curve: Straight, grade_percent: 0.2),
+            ],
+        ),
+    ],
+    signals: [
+        (name: "Moorfoot home", at_m: 2600.0),
+        (name: "Ribble Bridge loop exit", at_m: 5450.0),
+        (name: "Moorfoot station starter", at_m: 6000.0),
+        (name: "40 mph restriction board", at_m: 6250.0),
+        (name: "Moorfoot east", at_m: 7900.0),
+        (name: "Highside distant", at_m: 9900.0),
+        (name: "Highside junction home", at_m: 10900.0),
+        (name: "40 mph restriction board", at_m: 12850.0),
+        (name: "Scar Top distant", at_m: 14700.0),
+        (name: "Fell End home", at_m: 16500.0),
+        (name: "Fell End starter", at_m: 19000.0),
+    ],
+    // One standing train for the aspect logic: it makes the signals before it
+    // show Caution and Danger.
+    trains_ahead: [
+        (at_m: 15600.0, length_m: 80.0),
+    ],
+)

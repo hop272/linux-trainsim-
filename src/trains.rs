@@ -6,12 +6,17 @@
 
 use bevy::prelude::*;
 use serde::Deserialize;
+use std::path::PathBuf;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 pub enum TrainKind {
     DieselLoco,
     Hst,
     Dmu,
+    /// Electric locomotive or EMU: no diesel sound, electric hum instead.
+    Electric,
+    /// Small shunter: slow and heavy.
+    Shunter,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -45,6 +50,10 @@ pub enum Livery {
     Intercity,
     Northern,
     Coal,
+    /// Silver body, red doors and stripe, dark window band.
+    Pendolino,
+    /// BR green with a yellow warning panel.
+    BrGreen,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -53,6 +62,14 @@ pub struct VehicleSpec {
     pub length_m: f32,
     pub livery: Livery,
     pub label: String,
+    /// MSTS / OpenRails shape file name (`.s`) from the `.eng` or `.wag`.
+    /// Built-in trains have no shape and are drawn from code.
+    #[serde(default)]
+    pub shape: Option<String>,
+    /// Folder that holds the `.eng` / `.wag` and its shape and texture
+    /// files. Used with `shape`.
+    #[serde(default)]
+    pub shape_folder: Option<PathBuf>,
 }
 
 /// Real-world performance figures for the whole consist.
@@ -140,19 +157,36 @@ mod tests {
     #[test]
     fn catalog_has_two_locomotives_and_a_dmu_with_real_specs() {
         let catalog = TrainCatalog::builtin();
-        assert_eq!(catalog.trains.len(), 3);
+        assert_eq!(catalog.trains.len(), 5);
         let kinds: Vec<TrainKind> = catalog.trains.iter().map(|t| t.spec.kind).collect();
         assert!(kinds.contains(&TrainKind::DieselLoco));
         assert!(kinds.contains(&TrainKind::Hst));
         assert!(kinds.contains(&TrainKind::Dmu));
+        assert!(kinds.contains(&TrainKind::Electric));
+        assert!(kinds.contains(&TrainKind::Shunter));
         for train in &catalog.trains {
             let spec = &train.spec;
-            assert!(spec.mass_kg > 50_000.0, "{} mass", spec.name);
+            let min_mass = if spec.kind == TrainKind::Shunter {
+                40_000.0
+            } else {
+                50_000.0
+            };
+            assert!(spec.mass_kg > min_mass, "{} mass", spec.name);
             assert!(spec.power_kw > 100.0, "{} power", spec.name);
             assert!(spec.max_tractive_kn > 10.0, "{} tractive effort", spec.name);
             assert!(spec.max_brake_kn > 10.0, "{} brake force", spec.name);
-            assert!(spec.max_speed_kmh > 80.0, "{} max speed", spec.name);
-            assert!(spec.vehicles.len() >= 2, "{} consist", spec.name);
+            let min_speed = if spec.kind == TrainKind::Shunter {
+                20.0
+            } else {
+                80.0
+            };
+            assert!(spec.max_speed_kmh > min_speed, "{} max speed", spec.name);
+            let min_cars = if spec.kind == TrainKind::Shunter {
+                1
+            } else {
+                2
+            };
+            assert!(spec.vehicles.len() >= min_cars, "{} consist", spec.name);
             let length = spec.consist_length_m();
             assert!(
                 spec.vehicle_center_offset(spec.vehicles.len() - 1) < length,
@@ -168,5 +202,21 @@ mod tests {
         assert_eq!(class66.max_speed_kmh, 120.0);
         assert_eq!(class66.power_kw, 2460.0);
         assert_eq!(class66.max_tractive_kn, 409.0);
+        // The electric unit tops the 125 mph (201 km/h) range.
+        let electric = catalog
+            .trains
+            .iter()
+            .find(|t| t.spec.kind == TrainKind::Electric)
+            .expect("electric train");
+        assert!((electric.spec.max_speed_kmh - 201.0).abs() < 0.5);
+        assert!(electric.spec.power_kw > 4000.0);
+        // The shunter is slow and heavy for its size.
+        let shunter = catalog
+            .trains
+            .iter()
+            .find(|t| t.spec.kind == TrainKind::Shunter)
+            .expect("shunter");
+        assert!(shunter.spec.max_speed_kmh <= 40.0);
+        assert!(shunter.spec.max_tractive_kn > 100.0);
     }
 }
