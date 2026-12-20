@@ -6,7 +6,10 @@
 //! are positional (3D) sounds played at the locomotive.
 
 use bevy::{
-    audio::{AudioPlayer, AudioSink, AudioSinkPlayback, AudioSource, PlaybackSettings, SpatialListener, Volume},
+    audio::{
+        AudioPlayer, AudioSink, AudioSinkPlayback, AudioSource, PlaybackSettings, SpatialListener,
+        Volume,
+    },
     prelude::*,
 };
 use std::f32::consts::TAU;
@@ -16,7 +19,8 @@ use crate::{
     camera::MainCamera,
     route::TrackPath,
     settings::{Paused, SessionEntity, Settings},
-    train::{LOCO_CENTER_OFFSET, TrainState},
+    train::TrainState,
+    trains::TrainKind,
 };
 
 const SAMPLE_RATE: u32 = 22_050;
@@ -28,7 +32,11 @@ pub struct AudioBank {
     pub wind: Handle<AudioSource>,
     pub squeal: Handle<AudioSource>,
     pub horn: Handle<AudioSource>,
+    /// AWS warning tone played when the train passes a Caution or Danger signal.
+    pub aws: Handle<AudioSource>,
     pub clack: Handle<AudioSource>,
+    /// Electric traction hum (overhead line), used instead of diesel sound.
+    pub hum: Handle<AudioSource>,
 }
 
 #[derive(Component, Clone, Copy, Debug)]
@@ -37,6 +45,7 @@ pub enum LoopKind {
     EngineLoad,
     Wind,
     BrakeSqueal,
+    ElectricHum,
 }
 
 #[derive(Resource, Debug, Default)]
@@ -89,7 +98,7 @@ fn generate(seconds: f32, mut sample: impl FnMut(f32, &mut u64) -> f32) -> Audio
     }
 }
 
-pub fn generate_sounds() -> [AudioSource; 6] {
+pub fn generate_sounds() -> [AudioSource; 8] {
     // All loop frequencies complete a whole number of cycles per loop.
     let idle = generate(2.0, |t, rng| {
         // Slow, lumpy diesel idle with a light mechanical rattle.
@@ -127,9 +136,30 @@ pub fn generate_sounds() -> [AudioSource; 6] {
     });
     let horn = generate(1.2, |t, _| {
         // Two-tone British diesel horn.
-        let envelope = ((t / 1.2).clamp(0.0, 1.0) * std::f32::consts::PI).sin().powf(0.35);
-        let tone = |f: f32| (TAU * f * t).sin() + 0.4 * (TAU * 2.0 * f * t).sin() + 0.2 * (TAU * 3.0 * f * t).sin();
+        let envelope = ((t / 1.2).clamp(0.0, 1.0) * std::f32::consts::PI)
+            .sin()
+            .powf(0.35);
+        let tone = |f: f32| {
+            (TAU * f * t).sin() + 0.4 * (TAU * 2.0 * f * t).sin() + 0.2 * (TAU * 3.0 * f * t).sin()
+        };
         envelope * (0.33 * tone(311.0) + 0.30 * tone(370.0))
+    });
+    let aws = generate(1.0, |t, _| {
+        // British AWS warning tone: a rapid two-tone horn repeated twice.
+        let mut value = 0.0;
+        for start in [0.0_f32, 0.5] {
+            let u = t - start;
+            if u >= 0.0 && u < 0.32 {
+                let envelope = ((u / 0.32) * std::f32::consts::PI).sin().powf(0.5);
+                let tone = |f: f32| {
+                    (TAU * f * u).sin()
+                        + 0.35 * (TAU * 2.0 * f * u).sin()
+                        + 0.15 * (TAU * 3.0 * f * u).sin()
+                };
+                value += envelope * (0.34 * tone(760.0) + 0.30 * tone(960.0));
+            }
+        }
+        value
     });
     let clack = generate(0.26, |t, rng| {
         // Wheel over a rail joint: two low thumps and a short metallic rattle.
@@ -137,13 +167,24 @@ pub fn generate_sounds() -> [AudioSource; 6] {
         for start in [0.0_f32, 0.095] {
             let u = t - start;
             if u >= 0.0 && u < 0.13 {
-                value += (-u * 34.0).exp() * (0.55 * (TAU * 68.0 * u).sin() + 0.30 * (TAU * 130.0 * u).sin())
+                value += (-u * 34.0).exp()
+                    * (0.55 * (TAU * 68.0 * u).sin() + 0.30 * (TAU * 130.0 * u).sin())
                     + (-u * 60.0).exp() * 0.18 * lcg(rng);
             }
         }
         value
     });
-    [idle, load, wind, squeal, horn, clack]
+    let hum = generate(2.0, |t, rng| {
+        // Electric traction hum: low transformer drone with a rising inverter
+        // whine and a little air noise.
+        0.34 * (TAU * 100.0 * t).sin()
+            + 0.22 * (TAU * 200.0 * t + 0.4 * (TAU * 5.0 * t).sin()).sin()
+            + 0.14 * (TAU * 300.0 * t).sin()
+            + 0.10 * (TAU * 600.0 * t + 0.8 * (TAU * 10.0 * t).sin()).sin()
+            + 0.06 * (TAU * 1200.0 * t).sin()
+            + 0.02 * lcg(rng)
+    });
+    [idle, load, wind, squeal, horn, aws, clack, hum]
 }
 
 // --- Setup and update -------------------------------------------------------
@@ -153,24 +194,31 @@ pub fn setup_audio(
     mut sources: ResMut<Assets<AudioSource>>,
     settings: Res<Settings>,
 ) {
-    let [idle, load, wind, squeal, horn, clack] = generate_sounds();
+    let [idle, load, wind, squeal, horn, aws, clack, hum] = generate_sounds();
     let bank = AudioBank {
         idle: sources.add(idle),
         load: sources.add(load),
         wind: sources.add(wind),
         squeal: sources.add(squeal),
         horn: sources.add(horn),
+        aws: sources.add(aws),
         clack: sources.add(clack),
+        hum: sources.add(hum),
     };
 
-    // One positional listener at the camera and one-moving source at the loco.
-    commands.spawn((SessionEntity, SpatialListener::new(6.0), Transform::default()));
+    // One positional listener at the camera and one moving source at the loco.
+    commands.spawn((
+        SessionEntity,
+        SpatialListener::new(6.0),
+        Transform::default(),
+    ));
 
     let loops = [
         (LoopKind::EngineIdle, bank.idle.clone()),
         (LoopKind::EngineLoad, bank.load.clone()),
         (LoopKind::Wind, bank.wind.clone()),
         (LoopKind::BrakeSqueal, bank.squeal.clone()),
+        (LoopKind::ElectricHum, bank.hum.clone()),
     ];
     for (kind, handle) in loops {
         commands.spawn((
@@ -185,7 +233,17 @@ pub fn setup_audio(
         ));
     }
 
-    info!("Audio ready: 6 generated sounds, master volume {:.0}%", settings.master_volume * 100.0);
+    info!(
+        "Audio ready: 8 generated sounds, master volume {:.0}%",
+        settings.master_volume * 100.0
+    );
+    crate::content::info(
+        "Audio",
+        format!(
+            "8 generated sounds (engine idle/load, wind, squeal, horn, AWS, rail clack, electric hum); master volume {:.0}%; sound device is opened by Bevy audio (ALSA/PipeWire)",
+            settings.master_volume * 100.0
+        ),
+    );
     commands.insert_resource(bank);
     commands.insert_resource(ClackTracker::default());
 }
@@ -203,16 +261,27 @@ pub fn update_audio(
     bank: Option<Res<AudioBank>>,
     mut tracker: ResMut<ClackTracker>,
     mut loops: Query<(&LoopKind, &mut AudioSink)>,
-    cameras: Query<&GlobalTransform, (With<MainCamera>, Without<LoopKind>)>,
-    mut listeners: Query<&mut Transform, (With<SpatialListener>, Without<MainCamera>, Without<LoopKind>)>,
+    mut cameras: Query<&GlobalTransform, (With<MainCamera>, Without<LoopKind>)>,
+    mut listeners: Query<
+        &mut Transform,
+        (
+            With<SpatialListener>,
+            Without<MainCamera>,
+            Without<LoopKind>,
+        ),
+    >,
 ) {
     let Some(bank) = bank else {
         return;
     };
-    let master = if paused.0 { 0.0 } else { settings.master_volume.clamp(0.0, 1.0) };
+    let master = if paused.0 {
+        0.0
+    } else {
+        settings.master_volume.clamp(0.0, 1.0)
+    };
 
     // Put the listener at the camera.
-    if let Ok(camera) = cameras.single() {
+    if let Ok(camera) = cameras.single_mut() {
         if let Ok(mut listener) = listeners.single_mut() {
             *listener = camera.compute_transform();
         }
@@ -222,26 +291,34 @@ pub fn update_audio(
     let throttle = state.throttle_fraction();
     let brake = state.brake_fraction();
     // Engine note rises with throttle and with road speed.
-    let engine_speed = 0.85 + 0.55 * throttle + 0.35 * (kmh / 145.0).min(1.0) + 0.15 * state.reverser.sign().abs();
+    let engine_speed =
+        0.85 + 0.55 * throttle + 0.35 * (kmh / 145.0).min(1.0) + 0.15 * state.reverser.sign().abs();
+    let electric = state.train.kind == TrainKind::Electric;
     let idle_volume = 0.42 * (1.0 - 0.55 * throttle) + 0.12 * (1.0 - (kmh / 40.0).min(1.0));
     let load_volume = 0.20 + 0.55 * throttle + 0.18 * (kmh / 120.0).min(1.0);
-    let wind_volume = 0.30 * (kmh / 140.0).min(1.0).powf(1.4);
-    let squeal_amount = (brake - 0.15).max(0.0) * (1.0 - (kmh / 42.0).clamp(0.0, 1.0)) * (kmh / 4.0).clamp(0.0, 1.0);
+    let hum_volume = 0.12 + 0.30 * throttle + 0.22 * (kmh / 200.0).min(1.0);
+    let hum_speed = 0.75 + 0.7 * throttle + 0.45 * (kmh / 200.0).min(1.0);
+    // Wind is the background ambience: always a light bed, rising with speed.
+    let wind_volume = 0.05 + 0.28 * (kmh / 140.0).min(1.0).powf(1.4);
+    let squeal_amount = (brake - 0.15).max(0.0)
+        * (1.0 - (kmh / 42.0).clamp(0.0, 1.0))
+        * (kmh / 4.0).clamp(0.0, 1.0);
     let squeal_volume = 0.55 * squeal_amount;
 
     for (kind, mut sink) in &mut loops {
         let (volume, speed) = match kind {
-            LoopKind::EngineIdle => (idle_volume, engine_speed),
-            LoopKind::EngineLoad => (load_volume, engine_speed),
+            LoopKind::EngineIdle => (if electric { 0.0 } else { idle_volume }, engine_speed),
+            LoopKind::EngineLoad => (if electric { 0.0 } else { load_volume }, engine_speed),
             LoopKind::Wind => (wind_volume, 0.8 + 0.5 * (kmh / 140.0).min(1.0)),
             LoopKind::BrakeSqueal => (squeal_volume, 0.85 + 0.3 * brake),
+            LoopKind::ElectricHum => (if electric { hum_volume } else { 0.0 }, hum_speed),
         };
         sink.set_volume(Volume::Linear((volume * master).clamp(0.0, 1.0)));
         sink.set_speed(speed.clamp(0.5, 2.2));
     }
 
     let loco_pos = track
-        .sample((state.s_front - LOCO_CENTER_OFFSET).max(0.0))
+        .sample((state.s_front - state.loco_center_offset).max(0.0))
         .position
         + Vec3::Y * 1.5;
 
@@ -267,7 +344,9 @@ pub fn update_audio(
         tracker.initialized = true;
     }
     let joint = 18.0_f32;
-    if (s - tracker.last_s).abs() < 5.0 && ((s / joint).floor() - (tracker.last_s / joint).floor()).abs() >= 1.0 {
+    if (s - tracker.last_s).abs() < 5.0
+        && ((s / joint).floor() - (tracker.last_s / joint).floor()).abs() >= 1.0
+    {
         let level = (0.25 + 0.65 * (kmh / 100.0).min(1.0)) * master;
         if level > 0.02 && kmh > 1.0 {
             commands.spawn((
@@ -301,7 +380,8 @@ mod tests {
             assert_eq!(&bytes[0..4], b"RIFF");
             assert_eq!(&bytes[8..12], b"WAVE");
             assert_eq!(&bytes[36..40], b"data");
-            let data_len = u32::from_le_bytes([bytes[40], bytes[41], bytes[42], bytes[43]]) as usize;
+            let data_len =
+                u32::from_le_bytes([bytes[40], bytes[41], bytes[42], bytes[43]]) as usize;
             assert_eq!(data_len, bytes.len() - 44);
             // At least some samples must be clearly non-zero.
             let peak = bytes[44..]

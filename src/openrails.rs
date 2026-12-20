@@ -12,9 +12,13 @@
 //! The sample in `assets/openrails/` is self-made and CC0; no copyrighted
 //! MSTS or OpenRails content is included.
 
+use bevy::prelude::Resource;
+use serde::Deserialize;
+
 use crate::{
+    content,
     route::{RouteCatalog, RouteInfo, RouteSource, TrackPath},
-    trains::{Livery, TrainInfo, TrainKind, TrainSpec, VehicleKind, VehicleSpec},
+    trains::{Livery, TrainCatalog, TrainInfo, TrainKind, TrainSpec, VehicleKind, VehicleSpec},
 };
 use std::{
     fs,
@@ -50,6 +54,11 @@ impl Node {
     }
 
     pub fn collect<'a>(&'a self, name: &str, out: &mut Vec<&'a Node>) {
+        // MSTS and OpenRails files wrap disabled content in `_Skip ( ... )`.
+        // Never look inside those blocks.
+        if self.name.eq_ignore_ascii_case("_Skip") {
+            return;
+        }
         if self.name.eq_ignore_ascii_case(name) {
             out.push(self);
         }
@@ -94,6 +103,7 @@ fn tokenize(text: &str) -> Vec<Token> {
             let mut word = String::new();
             while let Some(ch) = chars.next() {
                 if ch == '"' {
+                    // "" inside a quoted string is an escaped quote.
                     if chars.peek() == Some(&'"') {
                         chars.next();
                         word.push('"');
@@ -140,6 +150,7 @@ fn parse_sequence(tokens: &[Token], index: &mut usize, inside_group: bool, out: 
             }
             Token::Open => {
                 *index += 1;
+                // A bare group without a name: skip it.
                 let mut ignored = Vec::new();
                 parse_sequence(tokens, index, true, &mut ignored);
             }
@@ -193,9 +204,22 @@ fn parse_group(tokens: &[Token], index: &mut usize, node: &mut Node) {
     }
 }
 
-/// Read a text file, handling UTF-16LE/BE (MSTS/OpenRails) and UTF-8.
+/// Read a text file, handling compressed `SIMISA@F` wrappers, the SIMISA
+/// header, UTF-16LE/BE (MSTS/OpenRails) and UTF-8.
 pub fn read_text(path: &Path) -> Result<String, String> {
-    let bytes = fs::read(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    let raw = fs::read(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    let mut bytes = crate::simisa::decompress_simisa(&raw)
+        .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    // A decompressed stream starts with the sub-header token, for example
+    // `JINX0T1t______`. Drop that one token (and only that token) so the
+    // text parser sees the file contents.
+    if bytes.starts_with(b"JINX") {
+        if let Some(end) = bytes.iter().position(|b| b.is_ascii_whitespace()) {
+            if end <= 40 {
+                bytes.drain(..end);
+            }
+        }
+    }
     if bytes.len() >= 2 && bytes[0] == 0xFF && bytes[1] == 0xFE {
         let units: Vec<u16> = bytes[2..]
             .chunks_exact(2)
@@ -206,6 +230,13 @@ pub fn read_text(path: &Path) -> Result<String, String> {
         let units: Vec<u16> = bytes[2..]
             .chunks_exact(2)
             .map(|c| u16::from_be_bytes([c[0], c[1]]))
+            .collect();
+        Ok(String::from_utf16_lossy(&units))
+    } else if bytes.len() >= 8 && bytes[1] == 0 && bytes[3] == 0 && bytes[5] == 0 && bytes[7] == 0 {
+        // UTF-16LE text without a byte-order mark.
+        let units: Vec<u16> = bytes
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
             .collect();
         Ok(String::from_utf16_lossy(&units))
     } else {
@@ -241,7 +272,7 @@ fn files_with_extension(folder: &Path, ext: &str) -> Vec<PathBuf> {
 
 fn files_recursive(folder: &Path, ext: &str, out: &mut Vec<PathBuf>, depth: usize) {
     out.extend(files_with_extension(folder, ext));
-    if depth >= 6 {
+    if depth >= 8 {
         return;
     }
     if let Ok(entries) = fs::read_dir(folder) {
@@ -256,17 +287,15 @@ fn files_recursive(folder: &Path, ext: &str, out: &mut Vec<PathBuf>, depth: usiz
 
 // --- Units ------------------------------------------------------------------
 
-fn number_prefix(t: &str) -> Option<f32> {
-    t.trim_end_matches(|c: char| {
-        c.is_ascii_alphabetic() || c == '/' || c == '_' || c.is_whitespace()
-    })
-    .parse()
-    .ok()
-}
-
+/// Parse a number with an optional unit and convert to the requested base unit.
 fn quantity_kw(s: &str) -> Option<f32> {
     let t = s.trim().to_ascii_lowercase();
-    let value = number_prefix(&t)?;
+    let value: f32 = t
+        .trim_end_matches(|c: char| {
+            c.is_ascii_alphabetic() || c == '/' || c == '_' || c.is_whitespace()
+        })
+        .parse()
+        .ok()?;
     if t.contains("mw") {
         Some(value * 1000.0)
     } else if t.contains("hp") {
@@ -278,7 +307,12 @@ fn quantity_kw(s: &str) -> Option<f32> {
 
 fn quantity_kn(s: &str) -> Option<f32> {
     let t = s.trim().to_ascii_lowercase();
-    let value = number_prefix(&t)?;
+    let value: f32 = t
+        .trim_end_matches(|c: char| {
+            c.is_ascii_alphabetic() || c == '/' || c == '_' || c.is_whitespace()
+        })
+        .parse()
+        .ok()?;
     if t.ends_with('n') && !t.ends_with("kn") {
         Some(value / 1000.0)
     } else if t.contains("lbf") {
@@ -290,7 +324,12 @@ fn quantity_kn(s: &str) -> Option<f32> {
 
 fn quantity_tonnes(s: &str) -> Option<f32> {
     let t = s.trim().to_ascii_lowercase();
-    let value = number_prefix(&t)?;
+    let value: f32 = t
+        .trim_end_matches(|c: char| {
+            c.is_ascii_alphabetic() || c == '/' || c == '_' || c == ' ' || c.is_whitespace()
+        })
+        .parse()
+        .ok()?;
     if t.ends_with("kg") {
         Some(value / 1000.0)
     } else if t.contains("lb") {
@@ -302,7 +341,12 @@ fn quantity_tonnes(s: &str) -> Option<f32> {
 
 fn quantity_kmh(s: &str) -> Option<f32> {
     let t = s.trim().to_ascii_lowercase();
-    let value = number_prefix(&t)?;
+    let value: f32 = t
+        .trim_end_matches(|c: char| {
+            c.is_ascii_alphabetic() || c == '/' || c == '_' || c.is_whitespace()
+        })
+        .parse()
+        .ok()?;
     if t.contains("mph") {
         Some(value * 1.609_344)
     } else if t.contains("m/s") || t.contains("mps") {
@@ -320,6 +364,151 @@ fn node_quantity(root: &Node, name: &str, convert: fn(&str) -> Option<f32>) -> O
 
 // --- Route loading ----------------------------------------------------------
 
+/// Add every OpenRails route found under `folder` (a route folder, a
+/// `ROUTES` folder, or a game folder that holds `ROUTES`) to the catalog.
+/// Returns how many routes were added.
+pub fn add_openrails(catalog: &mut RouteCatalog, folder: &Path) -> usize {
+    let mut added = 0;
+    for path in scan_routes(folder) {
+        if catalog.routes.iter().any(
+            |route| matches!(&route.source, RouteSource::OpenRails(existing) if *existing == path),
+        ) {
+            continue;
+        }
+        match route_info(&path) {
+            Ok(info) => {
+                catalog.routes.push(RouteInfo {
+                    name: info.name,
+                    description: info.description,
+                    source: RouteSource::OpenRails(path),
+                });
+                added += 1;
+            }
+            Err(error) => {
+                content::problem("Routes", format!("{} skipped: {error}", path.display()));
+            }
+        }
+    }
+    added
+}
+
+/// What a folder scan found. `message` is a short line for the settings
+/// screen; the full detail is in the content report.
+#[derive(Debug, Clone, Default)]
+pub struct FolderFindings {
+    pub found_routes: usize,
+    pub found_trains: usize,
+    pub added_routes: usize,
+    pub added_trains: usize,
+    pub message: String,
+}
+
+/// Scan a folder picked by the player for routes and trains, add new ones to
+/// the catalogs, and write the result to the content report.
+pub fn load_folder(
+    folder: &Path,
+    routes: &mut RouteCatalog,
+    trains: &mut TrainCatalog,
+) -> FolderFindings {
+    content::clear("Folder");
+    content::clear("Routes");
+    content::clear("Trains");
+    let mut findings = FolderFindings::default();
+    let display = folder.display();
+    if !folder.exists() {
+        let message = format!("Folder not found: {display}");
+        content::problem("Folder", &message);
+        findings.message = message;
+        return findings;
+    }
+    if !folder.is_dir() {
+        let message =
+            format!("Not a folder: {display}. Pick the folder that holds ROUTES and TRAINS.");
+        content::problem("Folder", &message);
+        findings.message = message;
+        return findings;
+    }
+
+    // Routes: every `.trk` at any depth; the folder that holds it is the route.
+    let route_folders = scan_routes(folder);
+    findings.found_routes = route_folders.len();
+    for path in &route_folders {
+        if routes.routes.iter().any(
+            |route| matches!(&route.source, RouteSource::OpenRails(existing) if *existing == *path),
+        ) {
+            continue;
+        }
+        match route_info(path) {
+            Ok(info) => {
+                content::info("Routes", format!("{} [{}]", info.name, path.display()));
+                routes.routes.push(RouteInfo {
+                    name: info.name,
+                    description: info.description,
+                    source: RouteSource::OpenRails(path.clone()),
+                });
+                findings.added_routes += 1;
+            }
+            Err(error) => {
+                content::problem("Routes", format!("{} skipped: {error}", path.display()));
+            }
+        }
+    }
+
+    // Trains: replace the OpenRails trains from a previous scan so a re-scan
+    // does not make duplicates.
+    trains
+        .trains
+        .retain(|train| !train.name.ends_with(" (OpenRails)"));
+    let found = load_trains(folder);
+    findings.found_trains = found.len();
+    for train in &found {
+        let shapes: Vec<String> = train
+            .spec
+            .vehicles
+            .iter()
+            .map(|v| {
+                v.shape
+                    .clone()
+                    .unwrap_or_else(|| "(no shape: box fallback)".to_string())
+            })
+            .collect();
+        content::info(
+            "Trains",
+            format!(
+                "{}: {} vehicle(s); shapes: {}",
+                train.name,
+                shapes.len(),
+                shapes.join(", ")
+            ),
+        );
+    }
+    findings.added_trains = found.len();
+    trains.trains.extend(found);
+
+    findings.message = if findings.found_routes == 0 && findings.found_trains == 0 {
+        let message = format!(
+            "Nothing found in {display}: no .trk route file and no .eng train file (also looked in subfolders). Pick the folder that holds ROUTES and TRAINS."
+        );
+        content::problem("Folder", &message);
+        message
+    } else if findings.found_routes == 0 {
+        let message = format!(
+            "Found {} train(s), but no .trk route file under {display}. Pick the folder that holds ROUTES.",
+            findings.found_trains
+        );
+        content::problem("Folder", &message);
+        message
+    } else {
+        let message = format!(
+            "Found {} route(s) and {} train(s) in {display}.",
+            findings.found_routes, findings.found_trains
+        );
+        content::info("Folder", &message);
+        message
+    };
+    findings
+}
+
 /// Route summary found in a folder or a `.trk` file.
 #[derive(Debug, Clone)]
 pub struct OpenRailsRoute {
@@ -329,11 +518,74 @@ pub struct OpenRailsRoute {
 }
 
 fn find_trk(folder: &Path) -> Option<PathBuf> {
-    files_with_extension(folder, "trk").into_iter().next()
+    if let Some(trk) = files_with_extension(folder, "trk").into_iter().next() {
+        return Some(trk);
+    }
+    let mut files = Vec::new();
+    collect_trk_files(folder, &mut files, 0);
+    files.sort();
+    files.into_iter().next()
+}
+
+/// All `.trk` files under `folder`, at any depth up to 8. Hidden folders and
+/// symlinked folders are skipped.
+fn collect_trk_files(folder: &Path, out: &mut Vec<PathBuf>, depth: usize) {
+    if depth > 8 {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(folder) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let hidden = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.starts_with('.'));
+        if hidden {
+            continue;
+        }
+        if path.is_dir() {
+            if !path.is_symlink() {
+                collect_trk_files(&path, out, depth + 1);
+            }
+        } else if path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("trk"))
+        {
+            out.push(path);
+        }
+    }
+}
+
+/// Turn literal escape sequences such as `\n` inside a quoted `.trk`
+/// description into real text.
+fn unescape_description(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        match chars.next() {
+            Some('n') | Some('r') | Some('t') => out.push(' '),
+            Some('"') => out.push('"'),
+            Some('\\') => out.push('\\'),
+            Some(other) => {
+                out.push('\\');
+                out.push(other);
+            }
+            None => out.push('\\'),
+        }
+    }
+    out
 }
 
 pub fn route_info(folder: &Path) -> Result<OpenRailsRoute, String> {
-    let trk = find_trk(folder).ok_or_else(|| format!("no .trk route file in {}", folder.display()))?;
+    let trk =
+        find_trk(folder).ok_or_else(|| format!("no .trk route file in {}", folder.display()))?;
     let nodes = parse_file(&trk)?;
     let root = Node {
         name: String::new(),
@@ -344,6 +596,7 @@ pub fn route_info(folder: &Path) -> Result<OpenRailsRoute, String> {
         names.iter().find_map(|name| {
             root.find(name)
                 .and_then(|n| n.first_arg())
+                .map(unescape_description)
                 .filter(|s| !s.trim().is_empty())
                 .map(|s| s.trim().to_string())
         })
@@ -363,446 +616,54 @@ pub fn route_info(folder: &Path) -> Result<OpenRailsRoute, String> {
     })
 }
 
-/// Find route folders: the folder itself if it has a `.trk`, otherwise its
-/// immediate sub-folders (an OpenRails `ROUTES` folder).
+/// Find route folders under `folder`: the folder that holds each `.trk`
+/// file at any depth (the folder itself, `<ROUTES>/<RouteName>/`, or a
+/// deeper subfolder). Real content uses `ROUTES/<RouteName>/<file>.trk`.
 pub fn scan_routes(folder: &Path) -> Vec<PathBuf> {
-    if find_trk(folder).is_some() {
-        return vec![folder.to_path_buf()];
-    }
-    let mut out = Vec::new();
-    if let Ok(entries) = fs::read_dir(folder) {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.is_dir() && find_trk(&path).is_some() {
-                out.push(path);
-            }
-        }
-    }
-    out.sort();
-    out
-}
-
-/// Add every OpenRails route found in `folder` (a route folder or a folder of
-/// routes) to the catalog. Returns how many routes were added.
-pub fn add_openrails(catalog: &mut RouteCatalog, folder: &Path) -> usize {
-    let mut added = 0;
-    for path in scan_routes(folder) {
-        if catalog.routes.iter().any(|route| {
-            matches!(&route.source, RouteSource::OpenRails(existing) if *existing == path)
-        }) {
-            continue;
-        }
-        match route_info(&path) {
-            Ok(info) => {
-                catalog.routes.push(RouteInfo {
-                    name: info.name,
-                    description: info.description,
-                    source: RouteSource::OpenRails(path),
-                });
-                added += 1;
-            }
-            Err(error) => {
-                bevy::log::warn!("Skipping OpenRails folder {}: {error}", path.display());
-            }
-        }
-    }
-    added
-}
-
-/// One track section: `(index, length in metres, curvature in rad/m (+ left), grade in %)`.
-fn read_sections(folder: &Path, tdb: Option<&Path>) -> Result<Vec<(usize, f32, f32, f32)>, String> {
-    let mut sections = Vec::new();
-    let mut candidates: Vec<PathBuf> = Vec::new();
-    files_recursive(folder, "dat", &mut candidates, 0);
-    candidates.retain(|p| {
-        p.file_name()
-            .and_then(|n| n.to_str())
-            .is_some_and(|n| n.to_ascii_lowercase().contains("tsection"))
-    });
-    for path in candidates {
-        let Ok(nodes) = parse_file(&path) else {
-            continue;
-        };
-        let mut found = Vec::new();
-        for node in &nodes {
-            node.collect("TrackSection", &mut found);
-        }
-        for node in found {
-            let values = node.numbers();
-            // Layout: ( index length curvature grade ).
-            if values.len() >= 4 && values[1] > 0.0 {
-                sections.push((values[0] as usize, values[1], values[2], values[3]));
-            }
-        }
-        if !sections.is_empty() {
-            break;
-        }
-    }
-    if sections.is_empty() {
-        if let Some(tdb_path) = tdb {
-            if let Ok(nodes) = parse_file(tdb_path) {
-                let mut found = Vec::new();
-                for node in &nodes {
-                    node.collect("TrackSection", &mut found);
-                }
-                for node in found {
-                    let values = node.numbers();
-                    if values.len() >= 4 && values[1] > 0.0 {
-                        sections.push((values[0] as usize, values[1], values[2], values[3]));
-                    }
-                }
-            }
-        }
-    }
-    if sections.is_empty() {
-        return Err(format!(
-            "no track sections found in {} (expected *.tsection.dat with TrackSection ( index length curvature grade ) blocks)",
-            folder.display()
-        ));
-    }
-    sections.sort_by_key(|s| s.0);
-    Ok(sections)
-}
-
-/// Order of section indices from the track database, if it has TrackNode blocks.
-fn read_tdb_order(tdb: Option<&Path>) -> Vec<usize> {
-    let Some(path) = tdb else {
-        return Vec::new();
-    };
-    let Ok(nodes) = parse_file(path) else {
-        return Vec::new();
-    };
-    let mut out = Vec::new();
-    let mut track_nodes = Vec::new();
-    for node in &nodes {
-        node.collect("TrackNode", &mut track_nodes);
-    }
-    for track_node in track_nodes {
-        if let Some(section) = track_node.child("TrackSection") {
-            if let Some(index) = section.numbers().first() {
-                out.push(*index as usize);
-            }
-        }
-    }
-    out
-}
-
-/// Load an OpenRails route folder as a track for driving.
-pub fn load_route_track(folder: &Path) -> Result<TrackPath, String> {
-    let info = route_info(folder)?;
-    let trk = find_trk(folder).ok_or_else(|| "no .trk route file".to_string())?;
-    let trk_nodes = parse_file(&trk)?;
-    let root = Node {
-        name: String::new(),
-        args: Vec::new(),
-        children: trk_nodes,
-    };
-    let tdb_name = root
-        .find("TrackDB")
-        .and_then(|n| n.first_arg())
-        .map(|s| s.to_string());
-    let tdb = tdb_name
-        .as_deref()
-        .map(|name| folder.join(name.replace('\\', "/")))
-        .filter(|p| p.is_file())
-        .or_else(|| files_with_extension(folder, "tdb").into_iter().next());
-
-    let sections = read_sections(folder, tdb.as_deref())?;
-    let order = read_tdb_order(tdb.as_deref());
-    let mut ordered: Vec<(usize, f32, f32, f32)> = Vec::with_capacity(sections.len());
-    for index in order {
-        if let Some(section) = sections.iter().find(|s| s.0 == index) {
-            if !ordered.iter().any(|s| s.0 == index) {
-                ordered.push(*section);
-            }
-        }
-    }
-    for section in &sections {
-        if !ordered.iter().any(|s| s.0 == section.0) {
-            ordered.push(*section);
-        }
-    }
-    let total_m: f32 = ordered.iter().map(|s| s.1).sum();
-
-    // Build the track through the RON route format, so the same baking code
-    // is used for built-in and OpenRails routes.
-    let escape = |text: &str| text.replace('\\', "\\\\").replace('"', "\\\"");
-    let mut ron = format!(
-        "(name: \"{}\", description: \"{}\", segments: [\n",
-        escape(&info.name),
-        escape(&info.description)
-    );
-    for (index, length, curvature, grade) in &ordered {
-        let curve = if curvature.abs() < 1e-7 {
-            "Straight".to_string()
-        } else if *curvature > 0.0 {
-            format!("Left(radius_m: {:.3})", 1.0 / curvature)
-        } else {
-            format!("Right(radius_m: {:.3})", 1.0 / -curvature)
-        };
-        ron.push_str(&format!(
-            "    (name: \"Section {index}\", length_m: {length}, curve: {curve}, grade_percent: {grade}),\n"
-        ));
-    }
-    ron.push_str("])");
-
-    let (world_track, roads, scenery) = world_summary(folder);
-    let track = TrackPath::from_ron(&ron).map_err(|e| format!("OpenRails track: {e}"))?;
-    bevy::log::info!(
-        "OpenRails route {}: {} sections, {:.0} m; world: {world_track} track, {roads} road, {scenery} scenery objects; {} shapes",
-        info.name,
-        ordered.len(),
-        total_m,
-        shape_definitions(folder).len()
-    );
-    Ok(track)
-}
-
-// --- World / scenery summary ------------------------------------------------
-
-/// Count TrackObj, RoadObj and Static objects in every `.w` file under `folder`.
-pub fn world_summary(folder: &Path) -> (usize, usize, usize) {
     let mut files = Vec::new();
-    files_recursive(folder, "w", &mut files, 0);
-    let (mut track, mut roads, mut scenery) = (0, 0, 0);
+    collect_trk_files(folder, &mut files, 0);
+    files.sort();
+    let mut folders: Vec<PathBuf> = Vec::new();
     for file in files {
-        let Ok(nodes) = parse_file(&file) else {
-            continue;
-        };
-        for node in &nodes {
-            let mut found = Vec::new();
-            node.collect("TrackObj", &mut found);
-            track += found.len();
-            let mut found = Vec::new();
-            node.collect("RoadObj", &mut found);
-            roads += found.len();
-            let mut found = Vec::new();
-            node.collect("Static", &mut found);
-            scenery += found.len();
-        }
-    }
-    (track, roads, scenery)
-}
-
-/// Names of shapes referenced by `.sd` definition files in the folder.
-pub fn shape_definitions(folder: &Path) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut files = Vec::new();
-    files_recursive(folder, "sd", &mut files, 0);
-    for file in files {
-        let Ok(nodes) = parse_file(&file) else {
-            continue;
-        };
-        for node in &nodes {
-            if let Some(shape) = node.find("Shape") {
-                if let Some(arg) = shape.first_arg() {
-                    if !out.iter().any(|s| s == arg) {
-                        out.push(arg.to_string());
-                    }
-                }
+        if let Some(parent) = file.parent() {
+            let parent = parent.to_path_buf();
+            if !folders.contains(&parent) {
+                folders.push(parent);
             }
         }
     }
-    out
-}
-
-// --- Train loading (.eng / .wag) --------------------------------------------
-
-fn parse_engine_spec(path: &Path, wagons: &[(String, f32, f32)]) -> Result<TrainInfo, String> {
-    let nodes = parse_file(path)?;
-    let root = Node {
-        name: String::new(),
-        args: Vec::new(),
-        children: nodes,
-    };
-    let engine = root
-        .find("Engine")
-        .or_else(|| root.find("Diesel"))
-        .or_else(|| root.find("Electric"))
-        .or_else(|| root.find("Steam"))
-        .ok_or_else(|| format!("{}: no Engine block", path.display()))?;
-    let name = engine.first_arg().map(|s| s.to_string()).unwrap_or_else(|| {
-        path.file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or("OpenRails engine")
-            .to_string()
+    // Shallowest first, then by path.
+    folders.sort_by(|a, b| {
+        a.components()
+            .count()
+            .cmp(&b.components().count())
+            .then_with(|| a.cmp(b))
     });
-    let number = root
-        .find("EngineID")
-        .and_then(|n| n.args.get(1).cloned())
-        .unwrap_or_else(|| {
-            path.file_stem()
-                .and_then(|s| s.to_str())
-                .unwrap_or("OR")
-                .to_string()
-        });
-    let loco_mass_t = node_quantity(&root, "Mass", quantity_tonnes)
-        .unwrap_or(120.0)
-        .max(1.0);
-    let power_kw = node_quantity(&root, "MaxPower", quantity_kw)
-        .unwrap_or(1500.0)
-        .max(50.0);
-    let traction_kn = node_quantity(&root, "MaxTractiveEffort", quantity_kn)
-        .unwrap_or(250.0)
-        .max(10.0);
-    let max_speed_kmh = node_quantity(&root, "MaxVelocity", quantity_kmh)
-        .unwrap_or(100.0)
-        .clamp(20.0, 350.0);
-    let brake_loco_kn = node_quantity(&root, "MaxBrakingForce", quantity_kn)
-        .unwrap_or(180.0)
-        .max(10.0);
-
-    let mut vehicles = vec![VehicleSpec {
-        kind: VehicleKind::Loco,
-        length_m: 18.0,
-        livery: Livery::Gbrf,
-        label: number.clone(),
-    }];
-    let mut mass_kg = loco_mass_t * 1000.0;
-    let mut brake_kn = brake_loco_kn * 1000.0;
-    for (wagon_name, wagon_mass_t, wagon_brake_kn) in wagons.iter().take(8) {
-        vehicles.push(VehicleSpec {
-            kind: VehicleKind::Wagon,
-            length_m: 12.1,
-            livery: Livery::Coal,
-            label: wagon_name.clone(),
-        });
-        mass_kg += wagon_mass_t * 1000.0;
-        brake_kn += wagon_brake_kn * 1000.0;
-    }
-    // Specs are expressed as totals for the whole consist.
-    let brake_total_kn = brake_kn / 1000.0;
-    let description = format!(
-        "OpenRails train from {}. {} kW, {:.0} kN tractive effort, {:.1} t total, {:.0} km/h, {:.0} kN brake. {} wagon(s).",
-        path.file_name().and_then(|s| s.to_str()).unwrap_or("?"),
-        power_kw,
-        traction_kn,
-        mass_kg / 1000.0,
-        max_speed_kmh,
-        brake_total_kn,
-        wagons.len().min(8)
-    );
-    Ok(TrainInfo {
-        name: format!("{name} (OpenRails)"),
-        description,
-        spec: TrainSpec {
-            name,
-            number,
-            description: String::new(),
-            kind: TrainKind::DieselLoco,
-            mass_kg,
-            power_kw,
-            max_tractive_kn: traction_kn,
-            max_brake_kn: brake_total_kn,
-            max_speed_kmh,
-            vehicles,
-        },
-    })
+    folders
 }
 
-/// Load every `.eng` train in a folder (with the `.wag` files beside it).
-pub fn load_trains(folder: &Path) -> Vec<TrainInfo> {
-    let mut engines = Vec::new();
-    files_recursive(folder, "eng", &mut engines, 0);
-    let mut out = Vec::new();
-    for engine in engines {
-        let parent = engine.parent().unwrap_or(folder);
-        let wagons: Vec<(String, f32, f32)> = files_with_extension(parent, "wag")
-            .iter()
-            .filter_map(|path| {
-                let nodes = parse_file(path).ok()?;
-                let root = Node {
-                    name: String::new(),
-                    args: Vec::new(),
-                    children: nodes,
-                };
-                let name = root
-                    .find("Wagon")
-                    .and_then(|n| n.first_arg())
-                    .map(|s| s.to_string())
-                    .unwrap_or_else(|| {
-                        path.file_stem()
-                            .and_then(|s| s.to_str())
-                            .unwrap_or("Wagon")
-                            .to_string()
-                    });
-                let mass = node_quantity(&root, "Mass", quantity_tonnes).unwrap_or(30.0);
-                let brake = node_quantity(&root, "MaxBrakingForce", quantity_kn).unwrap_or(40.0);
-                Some((name, mass, brake))
-            })
-            .collect();
-        match parse_engine_spec(&engine, &wagons) {
-            Ok(info) => out.push(info),
-            Err(error) => bevy::log::warn!("Skipping OpenRails train: {error}"),
-        }
-    }
-    out
-}
+// Implementation is split over these files so no single file is very large.
+// They are child modules of `openrails`, so `crate::openrails::...` paths and
+// the public API stay exactly the same.
+
+#[path = "openrails_track.rs"]
+mod track;
+#[path = "openrails_trains.rs"]
+mod trains;
+#[path = "openrails_world.rs"]
+mod world;
+
+#[allow(unused_imports)]
+pub use track::{load_route_track, load_route_track_with};
+#[allow(unused_imports)]
+pub use trains::load_trains;
+#[allow(unused_imports)]
+pub use world::{
+    SceneryItem, SceneryItems, SceneryKind, TerrainGrid, TerrainTile, TerrainTiles, align_scenery,
+    classify_shape, decode_terrain_tile_name, load_terrain_tiles, rail_height_at_s,
+    real_point_at_s, shape_definitions, world_scenery, world_summary, world_terrain,
+};
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn sample_route() -> PathBuf {
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("assets/openrails/SampleLine")
-    }
-
-    fn sample_trains() -> PathBuf {
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("assets/openrails/Trains/Sample")
-    }
-
-    #[test]
-    fn parses_blocks_args_and_children() {
-        let nodes = parse_text(
-            "SIMISA@@@@@@@@@@JINX0T1t______\ninclude ( \"a.tdb\" )\nTrackDB ( TrackNodes ( 2 ) TrackNode ( 0 TrackSection ( 3 ) ) )",
-        );
-        let root = Node {
-            name: String::new(),
-            args: vec![],
-            children: nodes,
-        };
-        let db = root.find("TrackDB").expect("TrackDB");
-        assert_eq!(db.child("TrackNodes").unwrap().numbers(), vec![2.0]);
-        assert_eq!(db.find("TrackSection").unwrap().numbers(), vec![3.0]);
-    }
-
-    #[test]
-    fn decodes_utf16_and_units() {
-        assert_eq!(quantity_kw("2.5MW"), Some(2500.0));
-        assert_eq!(quantity_kn("409 kN"), Some(409.0));
-        assert_eq!(quantity_kn("300000N"), Some(300.0));
-        assert_eq!(quantity_tonnes("125t"), Some(125.0));
-        assert!((quantity_kmh("90mph").unwrap() - 144.84).abs() < 0.05);
-        assert_eq!(quantity_kmh("145 km/h"), Some(145.0));
-        assert_eq!(parse_text("A ( 1 )")[0].numbers(), vec![1.0]);
-    }
-
-    #[test]
-    fn bundled_sample_route_loads() {
-        let folder = sample_route();
-        assert!(!scan_routes(&folder).is_empty());
-        let info = route_info(&folder).unwrap();
-        assert_eq!(info.name, "Sample OpenRails Line");
-        let track = load_route_track(&folder).unwrap();
-        assert!((track.length - 2200.0).abs() < 1.0, "length {}", track.length);
-        let end = track.sample(track.length);
-        assert!(end.position.x.abs() > 5.0 || end.position.z.abs() > 100.0);
-        let (t, r, s) = world_summary(&folder);
-        assert_eq!((t, r, s), (1, 1, 2));
-        assert_eq!(shape_definitions(&folder), vec!["sample.s".to_string()]);
-    }
-
-    #[test]
-    fn bundled_sample_train_loads() {
-        let trains = load_trains(&sample_trains());
-        assert_eq!(trains.len(), 1);
-        let spec = &trains[0].spec;
-        assert!(spec.name.contains("Sample OpenRails Diesel"));
-        assert!((spec.mass_kg - (125.0 + 70.0) * 1000.0).abs() < 1.0, "mass {}", spec.mass_kg);
-        assert!((spec.power_kw - 1800.0).abs() < 1.0);
-        assert!((spec.max_tractive_kn - 300.0).abs() < 1.0);
-        assert!((spec.max_speed_kmh - 90.0 * 1.609_344).abs() < 0.1);
-        assert_eq!(spec.vehicles.len(), 2);
-        assert!(spec.consist_length_m() > 30.0);
-    }
-}
+#[path = "openrails_tests.rs"]
+mod tests;

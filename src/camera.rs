@@ -45,6 +45,31 @@ impl CameraMode {
             CameraMode::Free => "Free cam",
         }
     }
+
+    /// Short name used in the save file.
+    pub fn key(self) -> &'static str {
+        match self {
+            CameraMode::Cab => "Cab",
+            CameraMode::Chase => "Chase",
+            CameraMode::Side => "Side",
+            CameraMode::Overhead => "Overhead",
+            CameraMode::Trackside => "Trackside",
+            CameraMode::Free => "Free",
+        }
+    }
+
+    /// Read a camera name from the save file. Unknown names give None.
+    pub fn from_key(key: &str) -> Option<Self> {
+        match key {
+            "Cab" => Some(CameraMode::Cab),
+            "Chase" => Some(CameraMode::Chase),
+            "Side" => Some(CameraMode::Side),
+            "Overhead" => Some(CameraMode::Overhead),
+            "Trackside" => Some(CameraMode::Trackside),
+            "Free" => Some(CameraMode::Free),
+            _ => None,
+        }
+    }
 }
 
 pub use crate::world::MainCamera;
@@ -131,6 +156,8 @@ fn trackside_pose(track: &TrackPath, state: &TrainState, spot: usize) -> (Vec3, 
     let anchors = trackside_anchors(track, state);
     let s = anchors[spot % anchors.len()];
     let sample = track.sample(s);
+    // Left-hand side of the track, raised on the bank. A side view keeps the
+    // whole train in frame as it passes.
     let target = train_center(track, state) + Vec3::Y * 2.2;
     let lateral = match spot % 3 {
         0 => -13.0,
@@ -183,6 +210,7 @@ pub fn camera_pose(rig: &CameraRig, state: &TrainState, track: &TrackPath) -> (V
                 + right * rig.chase_yaw.sin() * cp
                 + Vec3::Y * rig.chase_pitch.sin())
                 * rig.chase_distance;
+            // Never let the camera sink below the ground behind the train.
             let mut eye = target + offset;
             let eye_s = (front - state.consist_length - 14.0).max(0.3);
             let ground = track.sample(eye_s).position.y + 1.2;
@@ -196,6 +224,7 @@ pub fn camera_pose(rig: &CameraRig, state: &TrainState, track: &TrackPath) -> (V
             let eye = eye_sample.position + Vec3::Y * 2.92;
             let cab_forward = Vec3::new(eye_sample.heading.sin(), 0.0, eye_sample.heading.cos());
             let cab_right = eye_sample.right();
+            // Positive cab yaw looks left; positive cab pitch looks up.
             let dir = cab_forward * rig.cab_yaw.cos() * rig.cab_pitch.cos()
                 - cab_right * rig.cab_yaw.sin() * rig.cab_pitch.cos()
                 + Vec3::Y * rig.cab_pitch.sin();
@@ -225,12 +254,50 @@ pub fn camera_pose(rig: &CameraRig, state: &TrainState, track: &TrackPath) -> (V
     }
 }
 
-/// Handle camera keys and mouse look.
+/// Free camera speeds in metres per second (before the Shift boost).
+const FLY_SPEED_MPS: f32 = 40.0;
+const STRAFE_SPEED_MPS: f32 = 24.0;
+const LIFT_SPEED_MPS: f32 = 18.0;
+const BOOST: f32 = 4.0;
+
+/// Free camera pose at distance `s` along the route: beside the track on the
+/// left, raised, looking along the line in the chosen direction.
+fn free_pose_at(track: &TrackPath, s: f32, forward: bool) -> (Vec3, f32, f32) {
+    let sample = track.sample(s.clamp(0.0, track.length));
+    let eye = sample.position - sample.right() * 14.0 + Vec3::Y * 9.0;
+    let yaw = if forward {
+        sample.heading
+    } else {
+        sample.heading + std::f32::consts::PI
+    };
+    (eye, yaw, -0.16)
+}
+
+/// Distance along the route to jump to for the next station.
+fn next_station_jump_s(track: &TrackPath, from_s: f32) -> f32 {
+    // Offset past the pose point, so pressing the key again moves on.
+    match track.next_station(from_s + 45.0) {
+        Some(station) => (station.at_m - 35.0).clamp(0.0, track.length),
+        None => (from_s + 400.0).min(track.length),
+    }
+}
+
+/// Distance along the route to jump to for the next speed limit sign.
+fn next_sign_jump_s(track: &TrackPath, from_s: f32) -> f32 {
+    match track.next_limit_sign(from_s + 45.0) {
+        Some(limit) => (limit.at_m - 40.0).clamp(0.0, track.length),
+        None => (from_s + 400.0).min(track.length),
+    }
+}
+
+/// Handle camera keys and mouse look. `sensitivity` is the user setting.
+#[allow(clippy::too_many_arguments)]
 pub fn camera_input(
     keys: Res<ButtonInput<KeyCode>>,
     mouse_buttons: Res<ButtonInput<MouseButton>>,
     mut motion: MessageReader<MouseMotion>,
     mut wheel: MessageReader<MouseWheel>,
+    time: Res<Time>,
     track: Res<TrackPath>,
     state: Res<TrainState>,
     mut rig: ResMut<CameraRig>,
@@ -300,22 +367,74 @@ pub fn camera_input(
             }
         }
         CameraMode::Free => {
+            let dt = time.delta_secs().clamp(0.0, 0.1);
             let (default_eye, _) = free_start(&track, &state);
             let mut eye = rig.free_pos.unwrap_or(default_eye);
             if looking {
                 rig.free_yaw -= delta.x * sens;
                 rig.free_pitch = (rig.free_pitch + delta.y * sens).clamp(-1.45, 1.45);
             }
-            let dir = direction_from_angles(rig.free_yaw, rig.free_pitch);
-            if scroll != 0.0 {
-                eye += dir * scroll * 4.0;
+            let boost = if keys.pressed(KeyCode::ShiftLeft) || keys.pressed(KeyCode::ShiftRight) {
+                BOOST
+            } else {
+                1.0
+            };
+            // I / K fly along the track line, keeping the current side offset
+            // and height, and look along the line.
+            let flying_forward = keys.pressed(KeyCode::KeyI);
+            let flying_back = keys.pressed(KeyCode::KeyK);
+            if flying_forward || flying_back {
+                let s_now = track.nearest_s(eye);
+                let sample_now = track.sample(s_now);
+                let height = (eye.y - sample_now.position.y).clamp(3.0, 250.0);
+                let lateral = (eye - sample_now.position)
+                    .dot(sample_now.right())
+                    .clamp(-60.0, 60.0);
+                let sign = if flying_forward { 1.0 } else { -1.0 };
+                let s_next = (s_now + sign * FLY_SPEED_MPS * boost * dt).clamp(0.0, track.length);
+                let next = track.sample(s_next);
+                eye = next.position + next.right() * lateral + Vec3::Y * height;
+                rig.free_yaw = if sign > 0.0 {
+                    next.heading
+                } else {
+                    next.heading + std::f32::consts::PI
+                };
+                rig.free_pitch = -0.14;
+            } else {
+                // Mouse wheel moves along the view direction.
+                let dir = direction_from_angles(rig.free_yaw, rig.free_pitch);
+                if scroll != 0.0 {
+                    eye += dir * scroll * 9.0 * boost;
+                }
+                // Q / E move down and up. J / L strafe left and right.
+                if keys.pressed(KeyCode::KeyE) {
+                    eye.y += LIFT_SPEED_MPS * boost * dt;
+                }
+                if keys.pressed(KeyCode::KeyQ) {
+                    eye.y -= LIFT_SPEED_MPS * boost * dt;
+                }
+                let right = Vec3::new(-rig.free_yaw.cos(), 0.0, rig.free_yaw.sin());
+                if keys.pressed(KeyCode::KeyL) {
+                    eye += right * STRAFE_SPEED_MPS * boost * dt;
+                }
+                if keys.pressed(KeyCode::KeyJ) {
+                    eye -= right * STRAFE_SPEED_MPS * boost * dt;
+                }
             }
-            // Q and E move the free camera down and up.
-            if keys.pressed(KeyCode::KeyE) {
-                eye.y += 18.0 * 0.016;
+            // N jumps to the next station, M to the next speed limit sign.
+            if keys.just_pressed(KeyCode::KeyN) {
+                let s = next_station_jump_s(&track, track.nearest_s(eye));
+                let (pose, yaw, pitch) = free_pose_at(&track, s, true);
+                eye = pose;
+                rig.free_yaw = yaw;
+                rig.free_pitch = pitch;
             }
-            if keys.pressed(KeyCode::KeyQ) {
-                eye.y -= 18.0 * 0.016;
+            if keys.just_pressed(KeyCode::KeyM) {
+                let s = next_sign_jump_s(&track, track.nearest_s(eye));
+                let (pose, yaw, pitch) = free_pose_at(&track, s, true);
+                eye = pose;
+                rig.free_yaw = yaw;
+                rig.free_pitch = pitch;
             }
             rig.free_pos = Some(eye);
         }
@@ -350,7 +469,28 @@ mod tests {
         let (yaw, pitch) = look_angles(from, to);
         let dir = direction_from_angles(yaw, pitch);
         let expected = (to - from).normalize();
-        assert!(dir.distance(expected) < 1e-4, "dir {dir:?}, expected {expected:?}");
+        assert!(
+            dir.distance(expected) < 1e-4,
+            "dir {dir:?}, expected {expected:?}"
+        );
+    }
+
+    #[test]
+    fn free_camera_jumps_to_stations_and_signs() {
+        let track = TrackPath::load_default().unwrap();
+        // From the start, the next station jump lands just before Cedar Vale.
+        let s = next_station_jump_s(&track, 0.0);
+        assert!((s - (95.0 - 35.0)).abs() < 0.01);
+        // After the last station it wraps to the first one.
+        let wrapped = next_station_jump_s(&track, 4490.0);
+        assert!((wrapped - 60.0).abs() < 0.01);
+        // From 300 m the next sign is the 60 km/h zone at 1600 m.
+        let sign_s = next_sign_jump_s(&track, 300.0);
+        assert!((sign_s - (1600.0 - 40.0)).abs() < 0.01);
+        assert!(next_sign_jump_s(&track, sign_s) > sign_s);
+        let (eye, _, _) = free_pose_at(&track, 500.0, true);
+        assert!((track.nearest_s(eye) - 500.0).abs() < 8.0);
+        assert!(eye.y > track.sample(500.0).position.y + 5.0);
     }
 
     #[test]

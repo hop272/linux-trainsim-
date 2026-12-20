@@ -142,10 +142,14 @@ fn surface(
             ]);
         }
     }
-    (
-        images.add(image(size, colour, true)),
-        images.add(image(size, normal, false)),
-    )
+    // Surface maps must repeat across large terrain and track meshes.
+    let mut sampler = bevy::image::ImageSamplerDescriptor::linear();
+    sampler.set_address_mode(bevy::image::ImageAddressMode::Repeat);
+    let mut colour = image(size, colour, true);
+    colour.sampler = bevy::image::ImageSampler::Descriptor(sampler.clone());
+    let mut normal = image(size, normal, false);
+    normal.sampler = bevy::image::ImageSampler::Descriptor(sampler);
+    (images.add(colour), images.add(normal))
 }
 
 fn sky_image(images: &mut Assets<Image>) -> Handle<Image> {
@@ -156,7 +160,7 @@ fn sky_image(images: &mut Assets<Image>) -> Handle<Image> {
     let horizon = [0.80, 0.86, 0.88];
     let ground = [0.36, 0.42, 0.36];
     for y in 0..h {
-        let v = y as f32 / (h - 1) as f32;
+        let v = y as f32 / (h - 1) as f32; // 0 top, 1 bottom
         for x in 0..w {
             let u = x as f32 / w as f32;
             let mut c = if v < 0.45 {
@@ -232,7 +236,11 @@ pub fn make_textures(images: &mut Assets<Image>, quality: Quality) -> Textures {
     let grass = surface(images, size, 2.2, |u, v| {
         let patch = fbm(u, v, 4, 41, 3);
         let blades = noise(u, v, 64, 42) * 0.55 + noise(u, v, 24, 43) * 0.45;
-        let base = mix([0.12, 0.24, 0.06], [0.34, 0.44, 0.14], patch.clamp(0.0, 1.0));
+        let base = mix(
+            [0.12, 0.24, 0.06],
+            [0.34, 0.44, 0.14],
+            patch.clamp(0.0, 1.0),
+        );
         let dry = ((patch - 0.62) * 3.0).clamp(0.0, 1.0);
         let base = mix(base, [0.48, 0.43, 0.20], dry * 0.5);
         let shade = 0.72 + 0.55 * blades;
@@ -358,10 +366,7 @@ pub fn update_effects(
     settings: Res<Settings>,
     assets: Option<ResMut<EffectAssets>>,
     mut headlights: Query<(&Headlight, &mut Transform), Without<SmokePuff>>,
-    mut puffs: Query<
-        (Entity, &mut SmokePuff, &mut Transform, &mut Visibility),
-        Without<Headlight>,
-    >,
+    mut puffs: Query<(Entity, &mut SmokePuff, &mut Transform, &mut Visibility), Without<Headlight>>,
 ) {
     let Some(mut assets) = assets else {
         return;
@@ -392,12 +397,16 @@ pub fn update_effects(
         *visibility = Visibility::Visible;
     }
 
-    // Exhaust smoke: thick at High, light at Medium, off at Low.
+    // Exhaust smoke: thick at High, light at Medium, off at Low. Electric
+    // trains make no exhaust.
     let interval = match settings.quality {
         Quality::High => 0.075,
         Quality::Medium => 0.22,
         Quality::Low => return,
     };
+    if state.train.kind == crate::trains::TrainKind::Electric {
+        return;
+    }
     assets.smoke_clock += dt;
     if assets.smoke_clock >= interval {
         assets.smoke_clock -= interval;
