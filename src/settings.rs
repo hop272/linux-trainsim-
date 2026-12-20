@@ -1,0 +1,174 @@
+//! App state, player settings and settings saved on disk.
+
+use bevy::prelude::*;
+use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
+
+/// Marks an entity that belongs to the running driving session. All of these
+/// are removed when the player returns to the menu or restarts.
+#[derive(Component)]
+pub struct SessionEntity;
+
+#[derive(States, Default, Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum AppState {
+    #[default]
+    Menu,
+    Playing,
+    /// One-frame state used to rebuild the running session (restart).
+    Restarting,
+}
+
+/// Graphic detail level. Low targets laptops with integrated graphics.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Quality {
+    Low,
+    Medium,
+    High,
+}
+
+impl Default for Quality {
+    fn default() -> Self {
+        Quality::Medium
+    }
+}
+
+impl Quality {
+    pub fn label(self) -> &'static str {
+        match self {
+            Quality::Low => "Low",
+            Quality::Medium => "Medium",
+            Quality::High => "High",
+        }
+    }
+
+    pub fn next(self, step: i32) -> Self {
+        let order = [Quality::Low, Quality::Medium, Quality::High];
+        let current = order.iter().position(|q| *q == self).unwrap_or(1) as i32;
+        order[(current + step).rem_euclid(3) as usize]
+    }
+}
+
+/// Player settings. Saved as RON under the user's config directory.
+#[derive(Resource, Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Settings {
+    pub quality: Quality,
+    /// Master volume, 0.0 to 1.0.
+    pub master_volume: f32,
+    /// Mouse look multiplier, 0.2 to 4.0.
+    pub mouse_sensitivity: f32,
+    pub selected_route: usize,
+    pub selected_train: usize,
+    /// Folder that holds OpenRails / MSTS content to load.
+    pub openrails_folder: String,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            quality: Quality::Medium,
+            master_volume: 0.8,
+            mouse_sensitivity: 1.0,
+            selected_route: 0,
+            selected_train: 0,
+            openrails_folder: String::new(),
+        }
+    }
+}
+
+impl Settings {
+    pub fn config_path() -> PathBuf {
+        if let Ok(dir) = std::env::var("LINUX_TRAINSIM_CONFIG_DIR") {
+            return PathBuf::from(dir).join("settings.ron");
+        }
+        let base = std::env::var("XDG_CONFIG_HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(|_| {
+                let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
+                PathBuf::from(home).join(".config")
+            });
+        base.join("linux-trainsim").join("settings.ron")
+    }
+
+    pub fn load() -> Self {
+        let path = Self::config_path();
+        match std::fs::read_to_string(&path) {
+            Ok(text) => match ron::from_str::<Settings>(&text) {
+                Ok(mut settings) => {
+                    settings.sanitize();
+                    settings
+                }
+                Err(error) => {
+                    warn!("Ignoring invalid settings file {}: {error}", path.display());
+                    Settings::default()
+                }
+            },
+            Err(_) => Settings::default(),
+        }
+    }
+
+    pub fn save(&self) {
+        let path = Self::config_path();
+        if let Some(parent) = path.parent() {
+            if let Err(error) = std::fs::create_dir_all(parent) {
+                warn!("Could not create settings folder {}: {error}", parent.display());
+                return;
+            }
+        }
+        match ron::ser::to_string_pretty(self, ron::ser::PrettyConfig::default()) {
+            Ok(text) => {
+                if let Err(error) = std::fs::write(&path, text) {
+                    warn!("Could not save settings to {}: {error}", path.display());
+                }
+            }
+            Err(error) => warn!("Could not encode settings: {error}"),
+        }
+    }
+
+    pub fn sanitize(&mut self) {
+        self.master_volume = if self.master_volume.is_finite() {
+            self.master_volume.clamp(0.0, 1.0)
+        } else {
+            0.8
+        };
+        self.mouse_sensitivity = if self.mouse_sensitivity.is_finite() {
+            self.mouse_sensitivity.clamp(0.2, 4.0)
+        } else {
+            1.0
+        };
+    }
+}
+
+/// True when the player is in a driving session and not in the pause menu.
+#[derive(Resource, Default, Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Paused(pub bool);
+
+pub fn gameplay_active(state: Res<State<AppState>>, paused: Res<Paused>) -> bool {
+    *state.get() == AppState::Playing && !paused.0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quality_cycles_through_all_levels() {
+        assert_eq!(Quality::Low.next(1), Quality::Medium);
+        assert_eq!(Quality::Medium.next(1), Quality::High);
+        assert_eq!(Quality::High.next(1), Quality::Low);
+        assert_eq!(Quality::Low.next(-1), Quality::High);
+    }
+
+    #[test]
+    fn settings_round_trip_through_ron() {
+        let mut settings = Settings::default();
+        settings.quality = Quality::High;
+        settings.mouse_sensitivity = 1.7;
+        settings.selected_route = 1;
+        let text = ron::ser::to_string_pretty(&settings, ron::ser::PrettyConfig::default()).unwrap();
+        let back: Settings = ron::from_str(&text).unwrap();
+        assert_eq!(back.quality, Quality::High);
+        assert!((back.mouse_sensitivity - 1.7).abs() < 1e-5);
+        assert_eq!(back.selected_route, 1);
+    }
+}

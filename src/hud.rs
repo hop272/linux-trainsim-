@@ -1,11 +1,11 @@
-//! Minimal head-up display: speed, throttle, brake and a controls hint.
+//! Head-up display: speed, throttle, brake and a controls hint.
 
 use bevy::prelude::*;
 
 use crate::{
+    camera::CameraRig,
     route::TrackPath,
     train::{MAX_BRAKE, MAX_THROTTLE, Reverser, TrainState},
-    world::CameraMode,
 };
 
 #[derive(Component)]
@@ -151,7 +151,12 @@ pub fn setup_hud(mut commands: Commands, track: Res<TrackPath>) {
                      A / Left    brake release\n\
                      D / Right   brake apply\n\
                      R           reverser\n\
-                     C           camera\n\
+                     C           cab / chase\n\
+                     1-6         views: cab, chase, side,\n\
+                                 overhead, trackside, free\n\
+                     right mouse look / orbit, wheel zoom\n\
+                     B           snap chase behind train\n\
+                     T           next trackside spot\n\
                      Esc         quit",
                 ),
                 TextFont::from_font_size(16.0),
@@ -163,7 +168,7 @@ pub fn setup_hud(mut commands: Commands, track: Res<TrackPath>) {
 pub fn update_hud(
     state: Res<TrainState>,
     track: Res<TrackPath>,
-    camera_mode: Res<CameraMode>,
+    camera_rig: Res<CameraRig>,
     mut fields: Query<(&mut Text, &HudField)>,
 ) {
     let grade = track.sample((state.s_front - 6.0).max(0.0)).grade_percent;
@@ -176,20 +181,20 @@ pub fn update_hud(
         format!(
             "END OF LINE  |  {}  |  {}",
             state.reverser.label(),
-            camera_mode.label()
+            camera_rig.mode.label()
         )
     } else if at_rear_limit && state.throttle > 0 && state.reverser != Reverser::Forward {
         format!(
             "START OF LINE  |  {}  |  {}",
             state.reverser.label(),
-            camera_mode.label()
+            camera_rig.mode.label()
         )
     } else {
         format!(
             "{}  |  Grade {:+.1}%  |  {}",
             state.reverser.label(),
             grade,
-            camera_mode.label()
+            camera_rig.mode.label()
         )
     };
 

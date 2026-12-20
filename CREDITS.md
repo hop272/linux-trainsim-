@@ -1,0 +1,59 @@
+# Credits and licences
+
+linux-trainsim is open source. All content in this repository is either
+written for this project or generated in code. No copyrighted MSTS or
+OpenRails content is included.
+
+## Code and libraries (open source crates)
+
+| Project | Licence | Use |
+| --- | --- | --- |
+| [Bevy](https://bevyengine.org) 0.20.1 | MIT OR Apache-2.0 | Engine: rendering, UI, audio, input, windowing |
+| [ron](https://github.com/ron-rs/ron) 0.12.3 | MIT OR Apache-2.0 | Route and train data files |
+| [serde](https://serde.rs) 1.0.230 | MIT OR Apache-2.0 | Data file decoding |
+| Rust standard library and the crates Bevy pulls in | MIT OR Apache-2.0 (see each crate) | Build and run time |
+
+The game links against system libraries (Vulkan loader, X11, Wayland,
+ALSA, libxkbcommon). These are not bundled with this repository.
+
+## Game content (all self-made or generated, CC0 1.0)
+
+The following were made by this project and are released under
+[CC0 1.0 Universal](https://creativecommons.org/publicdomain/zero/1.0/):
+
+- **Train models** (`src/train.rs`): the GBRf Class 66 with HOA hoppers,
+  the InterCity 125 HST (two Class 43 power cars and four Mk3 coaches),
+  and the Northern Class 158 two-car DMU are built as multi-part meshes in
+  code (no downloaded glTF models). Liveries are approximate
+  interpretations; no trade marks or logos are included.
+- **Train specs** (`assets/trains.ron`): powertrain, mass, tractive
+  effort, brake force and maximum speeds are real published figures
+  (rounded; from public class references such as Wikipedia class pages
+  and Railway Performance Society data). Facts are not copyrightable and
+  no text was copied from those sources.
+- **Audio** (`src/audio.rs`): diesel idle, diesel under load, wind, brake
+  squeal, two-tone horn and rail-joint clack. All six sounds are
+  synthesized in code as 16-bit WAV data at session start. No recorded
+  files are shipped.
+- **Textures and sky** (`src/graphics.rs`): ballast, rail, sleeper,
+  grass, gravel (base colour and normal maps) and the sky gradient with
+  clouds and sun glow. All are generated in code with value noise.
+- **Routes** (`assets/route.ron`, `assets/routes/pennine.ron`): Cedar
+  Valley Line and Pennine Moors Line, written for this project.
+- **World scenery** (`src/world.rs`): terrain, station, water tower,
+  barn, telegraph poles, trees and bushes, all built in code.
+- **OpenRails loader and sample** (`src/openrails.rs`,
+  `assets/openrails/`): the loader is original code. The sample route
+  `SampleLine` (2.2 km) and the sample train (`SampleDiesel.eng`,
+  `SampleHopper.wag`) were written for this project and are CC0. They
+  follow the *format* of MSTS/OpenRails text files; no MSTS or OpenRails
+  files, shapes, routes or trains are redistributed.
+
+## Not included
+
+- No MSTS or OpenRails routes, trains, sounds, shapes, textures or other
+  assets are included or downloaded. The loader only reads files the user
+  already has on their own computer.
+- Microsoft Train Simulator, Open Rails and railway company names and
+  logos are the property of their owners. They are used here only as
+  factual references (class names, numbers and specifications).

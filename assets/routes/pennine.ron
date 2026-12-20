@@ -1,0 +1,16 @@
+// Pennine Moors Line - a second built-in route for stage 2.
+// A longer run across high moorland: a steady climb, a summit and a long descent.
+(
+    name: "Pennine Moors Line",
+    description: "A 5.9 km moorland branch: a long climb to the high moor, a sweeping summit curve and a fast descent to the valley terminus.",
+    segments: [
+        (name: "Moorland Junction", length_m: 500.0, curve: Straight, grade_percent: 0.0),
+        (name: "Rise to the Moors", length_m: 900.0, curve: Left(radius_m: 700.0), grade_percent: 1.2),
+        (name: "High Moor Straight", length_m: 800.0, curve: Straight, grade_percent: 1.8),
+        (name: "Windy Corner", length_m: 700.0, curve: Right(radius_m: 480.0), grade_percent: 0.6),
+        (name: "Summit Curve", length_m: 650.0, curve: Left(radius_m: 900.0), grade_percent: -0.4),
+        (name: "Grainby Descent", length_m: 1100.0, curve: Right(radius_m: 750.0), grade_percent: -1.5),
+        (name: "Valley Floor", length_m: 800.0, curve: Straight, grade_percent: -0.7),
+        (name: "Moorside Terminus", length_m: 450.0, curve: Left(radius_m: 800.0), grade_percent: 0.0),
+    ],
+)
