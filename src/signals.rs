@@ -22,8 +22,8 @@ use std::collections::HashMap;
 use crate::{
     audio::AudioBank,
     route::TrackPath,
-    settings::Settings,
-    train::{Reverser, TrainState},
+    settings::{AppState, Settings},
+    train::{KeepState, ReloadKeep, Reverser, TrainState},
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -186,6 +186,8 @@ pub fn update_signals(
     bank: Option<Res<AudioBank>>,
     keys: Res<ButtonInput<KeyCode>>,
     mut commands: Commands,
+    mut reload: ResMut<ReloadKeep>,
+    mut next_state: ResMut<NextState<AppState>>,
     mut previous: Local<Option<(f32, Vec<Aspect>, Option<(usize, Aspect)>)>>,
 ) {
     let forward = state.reverser == Reverser::Forward;
@@ -237,7 +239,7 @@ pub fn update_signals(
                 }
             }
             // Next signal aspect changed: bell cue.
-            if let (Some((now_i, _)), Some(now_aspect)) = (next, next_aspect) {
+            if let (Some((now_i, _)), Some(now_aspect)) = (now, next_aspect) {
                 let changed = match prev_next {
                     Some((old_i, old_aspect)) => *old_i != now_i || *old_aspect != now_aspect,
                     None => true,
@@ -266,8 +268,12 @@ pub fn update_signals(
     }
 
     // Switch picker: G sets the next switch to Normal or Branch and saves.
+    // When the switch is still ahead of the train the path ahead is rebuilt
+    // straight away and the train keeps its place, speed and controls. When
+    // the train is on or past the switch, the current path is kept and the
+    // new position takes effect at the next switch.
     if keys.just_pressed(KeyCode::KeyG) {
-        if let Some((index, dist)) = next_switch(&track, state.s_front, forward) {
+        if let Some((index, _dist)) = next_switch(&track, state.s_front, forward) {
             let sw = &track.switches[index];
             let position = settings
                 .branch_switches
@@ -285,12 +291,33 @@ pub fn update_signals(
             } else {
                 "Normal"
             };
+            let ahead_m = if forward {
+                sw.at_m - state.s_front
+            } else {
+                state.s_front - sw.at_m
+            };
             signal_state.picked = index;
-            signal_state.notice = format!(
-                "Switch '{}' (in {:.0} m) set to {} - restart from pause (Backspace) to apply",
-                sw.name, dist, label
-            );
-            info!("{}", signal_state.notice);
+            if ahead_m > 25.0 {
+                reload.0 = Some(KeepState {
+                    s_front: state.s_front,
+                    speed_mps: state.speed_mps,
+                    throttle: state.throttle,
+                    brake: state.brake,
+                    reverser: state.reverser,
+                });
+                signal_state.notice = format!(
+                    "Switch '{}' set to {} - path ahead rebuilt now (in {:.0} m)",
+                    sw.name, label, ahead_m
+                );
+                info!("Live switch change: {}", signal_state.notice);
+                next_state.set(AppState::Restarting);
+            } else {
+                signal_state.notice = format!(
+                    "Switch '{}' set to {} - train is on or past it: takes effect at the next switch",
+                    sw.name, label
+                );
+                info!("Live switch change deferred: {}", signal_state.notice);
+            }
         }
     }
 }
