@@ -1,10 +1,12 @@
-//! Head-up display: speed, throttle, brake and a controls hint.
+//! Head-up display: speed, speed limit and next limit, throttle, brake,
+//! overspeed warning and a controls hint.
 
 use bevy::prelude::*;
 
 use crate::{
     camera::CameraRig,
     route::TrackPath,
+    settings::Settings,
     train::{MAX_BRAKE, MAX_THROTTLE, Reverser, TrainState},
 };
 
@@ -13,6 +15,8 @@ pub(crate) enum HudField {
     Title,
     SpeedKmh,
     SpeedMph,
+    Limit,
+    Warning,
     Throttle,
     Brake,
     Status,
@@ -22,6 +26,8 @@ const PANEL_BG: Color = Color::srgba(0.015, 0.025, 0.045, 0.78);
 const TEXT_MAIN: Color = Color::srgb(0.95, 0.96, 0.98);
 const TEXT_DIM: Color = Color::srgb(0.68, 0.74, 0.82);
 const ACCENT: Color = Color::srgb(0.95, 0.72, 0.24);
+const AMBER: Color = Color::srgb(1.0, 0.62, 0.10);
+const RED: Color = Color::srgb(1.0, 0.28, 0.22);
 
 pub fn setup_hud(mut commands: Commands, track: Res<TrackPath>) {
     let title = format!("{}  |  0%", track.name.to_uppercase());
@@ -33,7 +39,7 @@ pub fn setup_hud(mut commands: Commands, track: Res<TrackPath>) {
                 position_type: PositionType::Absolute,
                 left: px(22),
                 bottom: px(22),
-                width: px(400),
+                width: px(420),
                 padding: UiRect {
                     left: px(20),
                     right: px(20),
@@ -83,12 +89,33 @@ pub fn setup_hud(mut commands: Commands, track: Res<TrackPath>) {
                 TextColor(TEXT_MAIN),
                 Node {
                     margin: UiRect {
-                        bottom: px(8),
+                        bottom: px(4),
                         ..default()
                     },
                     ..default()
                 },
                 HudField::SpeedMph,
+            ));
+
+            // Current limit and the next change ahead.
+            panel.spawn((
+                Text::new("LIMIT  100 km/h   |   NEXT  --"),
+                TextFont::from_font_size(21.0),
+                TextColor(ACCENT),
+                HudField::Limit,
+            ));
+            panel.spawn((
+                Text::new(""),
+                TextFont::from_font_size(22.0),
+                TextColor(AMBER),
+                Node {
+                    margin: UiRect {
+                        bottom: px(4),
+                        ..default()
+                    },
+                    ..default()
+                },
+                HudField::Warning,
             ));
 
             panel.spawn((
@@ -157,9 +184,12 @@ pub fn setup_hud(mut commands: Commands, track: Res<TrackPath>) {
                      right mouse look / orbit, wheel zoom\n\
                      B           snap chase behind train\n\
                      T           next trackside spot\n\
-                     Esc         quit",
+                     Free cam: I/K fly along line, J/L\n\
+                     strafe, Q/E down/up, Shift fast,\n\
+                     N next station, M next speed sign\n\
+                     Esc         pause (save / resume)",
                 ),
-                TextFont::from_font_size(16.0),
+                TextFont::from_font_size(15.0),
                 TextColor(TEXT_DIM),
             ));
         });
@@ -169,9 +199,12 @@ pub fn update_hud(
     state: Res<TrainState>,
     track: Res<TrackPath>,
     camera_rig: Res<CameraRig>,
-    mut fields: Query<(&mut Text, &HudField)>,
+    settings: Res<Settings>,
+    mut fields: Query<(&mut Text, &mut TextColor, &HudField)>,
 ) {
-    let grade = track.sample((state.s_front - 6.0).max(0.0)).grade_percent;
+    let grade = track
+        .sample((state.s_front - state.loco_center_offset).max(0.0))
+        .grade_percent;
     let progress = (state.s_front / track.length.max(1.0) * 100.0).clamp(0.0, 100.0);
 
     let at_front_limit = state.s_front >= track.length - 0.05;
@@ -211,13 +244,85 @@ pub fn update_hud(
         ".".repeat(MAX_BRAKE as usize - brake_on)
     );
 
-    for (mut text, field) in &mut fields {
+    // Speed limits: current zone and the next change in the travel direction.
+    let current_limit = track.speed_limit_at(state.s_front).limit_kmh;
+    let next = if state.reverser == Reverser::Reverse {
+        track
+            .speed_limits
+            .iter()
+            .rev()
+            .find(|limit| limit.at_m < state.s_front - 0.5)
+            .map(|limit| {
+                (
+                    state.s_front - limit.at_m,
+                    limit.limit_kmh,
+                    limit.label.clone(),
+                )
+            })
+    } else {
+        track
+            .next_speed_limit(state.s_front)
+            .map(|limit| {
+                (
+                    limit.at_m - state.s_front,
+                    limit.limit_kmh,
+                    limit.label.clone(),
+                )
+            })
+    };
+    let limit_text = match next {
+        Some((distance, limit, _)) => format!(
+            "LIMIT  {current_limit:.0} km/h   |   NEXT {limit:.0} in {:.0} m",
+            distance.max(0.0)
+        ),
+        None => format!("LIMIT  {current_limit:.0} km/h   |   NEXT none on this line"),
+    };
+    let speed_kmh = state.speed_kmh();
+    let excess = speed_kmh - current_limit;
+    let warning_text = if excess > 0.5 {
+        if excess > 5.0 {
+            format!(
+                "OVERSPEED  +{excess:.0} km/h  ({})",
+                if settings.enforce_speed_limit {
+                    "light brake assist"
+                } else {
+                    "warning only"
+                }
+            )
+        } else {
+            format!("OVERSPEED  +{excess:.0} km/h")
+        }
+    } else {
+        String::new()
+    };
+
+    for (mut text, mut color, field) in &mut fields {
         match field {
             HudField::Title => {
-                text.0 = format!("{}  |  {:.0}%", track.name.to_uppercase(), progress);
+                text.0 = format!(
+                    "{}  |  {}  |  {:.0}%  |  {}",
+                    track.name.to_uppercase(),
+                    state.train.number,
+                    progress,
+                    settings.drive_mode.label()
+                );
             }
-            HudField::SpeedKmh => text.0 = format!("{:.0}", state.speed_kmh()),
+            HudField::SpeedKmh => {
+                text.0 = format!("{speed_kmh:.0}");
+                color.0 = if excess > 5.0 {
+                    RED
+                } else if excess > 0.5 {
+                    AMBER
+                } else {
+                    TEXT_MAIN
+                };
+            }
             HudField::SpeedMph => text.0 = format!("{:.0} mph", state.speed_mph()),
+            HudField::Limit => text.0 = limit_text.clone(),
+            HudField::Warning => {
+                text.0 = warning_text.clone();
+                color.0 = if excess > 5.0 { RED } else { AMBER };
+            }
             HudField::Throttle => {
                 text.0 = format!("THROTTLE  {throttle_bar}  {throttle_on}/{MAX_THROTTLE}");
             }
