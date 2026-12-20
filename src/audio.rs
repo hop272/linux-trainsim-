@@ -32,6 +32,8 @@ pub struct AudioBank {
     pub wind: Handle<AudioSource>,
     pub squeal: Handle<AudioSource>,
     pub horn: Handle<AudioSource>,
+    /// AWS warning tone played when the train passes a Caution or Danger signal.
+    pub aws: Handle<AudioSource>,
     pub clack: Handle<AudioSource>,
     /// Electric traction hum (overhead line), used instead of diesel sound.
     pub hum: Handle<AudioSource>,
@@ -96,7 +98,7 @@ fn generate(seconds: f32, mut sample: impl FnMut(f32, &mut u64) -> f32) -> Audio
     }
 }
 
-pub fn generate_sounds() -> [AudioSource; 7] {
+pub fn generate_sounds() -> [AudioSource; 8] {
     // All loop frequencies complete a whole number of cycles per loop.
     let idle = generate(2.0, |t, rng| {
         // Slow, lumpy diesel idle with a light mechanical rattle.
@@ -142,6 +144,23 @@ pub fn generate_sounds() -> [AudioSource; 7] {
         };
         envelope * (0.33 * tone(311.0) + 0.30 * tone(370.0))
     });
+    let aws = generate(1.0, |t, _| {
+        // British AWS warning tone: a rapid two-tone horn repeated twice.
+        let mut value = 0.0;
+        for start in [0.0_f32, 0.5] {
+            let u = t - start;
+            if u >= 0.0 && u < 0.32 {
+                let envelope = ((u / 0.32) * std::f32::consts::PI).sin().powf(0.5);
+                let tone = |f: f32| {
+                    (TAU * f * u).sin()
+                        + 0.35 * (TAU * 2.0 * f * u).sin()
+                        + 0.15 * (TAU * 3.0 * f * u).sin()
+                };
+                value += envelope * (0.34 * tone(760.0) + 0.30 * tone(960.0));
+            }
+        }
+        value
+    });
     let clack = generate(0.26, |t, rng| {
         // Wheel over a rail joint: two low thumps and a short metallic rattle.
         let mut value = 0.0;
@@ -165,7 +184,7 @@ pub fn generate_sounds() -> [AudioSource; 7] {
             + 0.06 * (TAU * 1200.0 * t).sin()
             + 0.02 * lcg(rng)
     });
-    [idle, load, wind, squeal, horn, clack, hum]
+    [idle, load, wind, squeal, horn, aws, clack, hum]
 }
 
 // --- Setup and update -------------------------------------------------------
@@ -175,13 +194,14 @@ pub fn setup_audio(
     mut sources: ResMut<Assets<AudioSource>>,
     settings: Res<Settings>,
 ) {
-    let [idle, load, wind, squeal, horn, clack, hum] = generate_sounds();
+    let [idle, load, wind, squeal, horn, aws, clack, hum] = generate_sounds();
     let bank = AudioBank {
         idle: sources.add(idle),
         load: sources.add(load),
         wind: sources.add(wind),
         squeal: sources.add(squeal),
         horn: sources.add(horn),
+        aws: sources.add(aws),
         clack: sources.add(clack),
         hum: sources.add(hum),
     };
@@ -214,8 +234,15 @@ pub fn setup_audio(
     }
 
     info!(
-        "Audio ready: 7 generated sounds, master volume {:.0}%",
+        "Audio ready: 8 generated sounds, master volume {:.0}%",
         settings.master_volume * 100.0
+    );
+    crate::content::info(
+        "Audio",
+        format!(
+            "8 generated sounds (engine idle/load, wind, squeal, horn, AWS, rail clack, electric hum); master volume {:.0}%; sound device is opened by Bevy audio (ALSA/PipeWire)",
+            settings.master_volume * 100.0
+        ),
     );
     commands.insert_resource(bank);
     commands.insert_resource(ClackTracker::default());
@@ -271,7 +298,8 @@ pub fn update_audio(
     let load_volume = 0.20 + 0.55 * throttle + 0.18 * (kmh / 120.0).min(1.0);
     let hum_volume = 0.12 + 0.30 * throttle + 0.22 * (kmh / 200.0).min(1.0);
     let hum_speed = 0.75 + 0.7 * throttle + 0.45 * (kmh / 200.0).min(1.0);
-    let wind_volume = 0.30 * (kmh / 140.0).min(1.0).powf(1.4);
+    // Wind is the background ambience: always a light bed, rising with speed.
+    let wind_volume = 0.05 + 0.28 * (kmh / 140.0).min(1.0).powf(1.4);
     let squeal_amount = (brake - 0.15).max(0.0)
         * (1.0 - (kmh / 42.0).clamp(0.0, 1.0))
         * (kmh / 4.0).clamp(0.0, 1.0);

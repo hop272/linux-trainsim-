@@ -9,6 +9,7 @@
 mod audio;
 mod cab;
 mod camera;
+mod content;
 mod drive;
 mod environment;
 mod graphics;
@@ -20,6 +21,7 @@ mod save;
 mod settings;
 mod shapes;
 mod signals;
+mod simisa;
 mod topology;
 mod train;
 mod trains;
@@ -40,6 +42,14 @@ fn main() {
         panic!("Could not load the route data (assets/route.ron): {error}");
     });
     let settings = Settings::load();
+    content::clear_all();
+    content::info(
+        "Session",
+        format!(
+            "linux-trainsim stage 6, config {}",
+            settings::Settings::config_path().display()
+        ),
+    );
     let mut routes = RouteCatalog::builtin();
     let mut trains = TrainCatalog::builtin();
     // The self-made OpenRails sample route, when run from the repository.
@@ -47,14 +57,8 @@ fn main() {
     let openrails_folder = settings.openrails_folder.trim().to_string();
     if !openrails_folder.is_empty() {
         let path = Path::new(&openrails_folder);
-        let added_routes = openrails::add_openrails(&mut routes, path);
-        let extra_trains = openrails::load_trains(path);
-        let added_trains = extra_trains.len();
-        trains.trains.extend(extra_trains);
-        info!(
-            "OpenRails folder {}: {added_routes} route(s), {added_trains} train(s) added",
-            path.display()
-        );
+        let findings = openrails::load_folder(path, &mut routes, &mut trains);
+        info!("OpenRails folder {}: {}", path.display(), findings.message);
     }
     let state = TrainState::new(track.length, trains.trains[0].spec.clone());
 
@@ -80,16 +84,23 @@ fn main() {
         .init_resource::<menu::MenuDirty>()
         .init_resource::<menu::OpenRailsScan>()
         .init_resource::<menu::FolderEdit>()
+        .init_resource::<menu::FolderBrowser>()
+        .init_resource::<menu::ReportPage>()
+        .init_resource::<content::ContentReport>()
         .init_resource::<drive::Timetable>()
         .init_resource::<drive::OverspeedState>()
         .init_resource::<openrails::SceneryItems>()
         .init_resource::<world::RouteFolder>()
+        .init_resource::<world::RouteTerrain>()
+        .init_resource::<world::WorldWindow>()
         .init_resource::<signals::SignalState>()
         .init_resource::<train::ReloadKeep>()
         .init_resource::<signals::AwsState>()
         .init_resource::<save::SessionClock>()
         .init_resource::<save::PendingLoad>()
         .init_resource::<save::SaveSlotState>()
+        .init_resource::<world::ShapeCache>()
+        .init_resource::<world::SceneryWindow>()
         .init_resource::<save::SaveNotice>()
         .insert_resource(track)
         .insert_resource(state)
@@ -139,6 +150,8 @@ fn main() {
                 handle_driving_input,
                 drive::speed_limit_assist,
                 drive_train,
+                world::stream_world_window,
+                world::stream_world_scenery,
                 signals::update_signals,
                 signals::update_signal_lamps,
                 cab::update_cab,
@@ -172,6 +185,7 @@ fn prepare_session(
     mut notice: ResMut<save::SaveNotice>,
     mut scenery: ResMut<openrails::SceneryItems>,
     mut folder: ResMut<world::RouteFolder>,
+    mut terrain_tiles: ResMut<world::RouteTerrain>,
     mut reload: ResMut<train::ReloadKeep>,
 ) {
     notice.0.clear();
@@ -206,11 +220,17 @@ fn prepare_session(
         }
     }
     // Scenery objects to draw for this route (OpenRails world files only).
+    content::clear("Scenery");
+    content::clear("Shapes");
+    content::clear("Textures");
+    content::clear("Terrain");
+    content::info("Session", format!("start route: {}", track.name));
     let mut scenery_items = Vec::new();
     folder.0 = None;
     if let Some(route) = routes.routes.get(route_index) {
         if let RouteSource::OpenRails(route_folder) = &route.source {
             scenery_items = openrails::world_scenery(route_folder);
+            openrails::align_scenery(&track, &mut scenery_items);
             folder.0 = Some(route_folder.clone());
             info!(
                 "OpenRails world: {} scenery object(s) found in {}",
@@ -220,6 +240,17 @@ fn prepare_session(
         }
     }
     *scenery = openrails::SceneryItems(scenery_items);
+    terrain_tiles.0 = folder
+        .0
+        .as_ref()
+        .and_then(|route_folder| openrails::load_terrain_tiles(route_folder, &track));
+    if let Some(tiles) = terrain_tiles.0.as_ref() {
+        info!(
+            "OpenRails terrain: loaded {} real .t tile(s), base height {:.1} m",
+            tiles.tiles.len(),
+            tiles.base_y
+        );
+    }
     if let Some(data) = resuming {
         let train_index = trains
             .trains
