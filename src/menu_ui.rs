@@ -20,7 +20,7 @@ pub(super) fn heading(parent: &mut ChildSpawnerCommands, text: &str, size: f32, 
         TextFont::from_font_size(size),
         TextColor(color),
         Node {
-            max_width: percent(100),
+            max_width: percent(96),
             ..default()
         },
         TextLayout::justify(Justify::Center),
@@ -198,7 +198,7 @@ pub(super) fn row_style() -> Node {
 pub(super) fn label_cell(parent: &mut ChildSpawnerCommands, text: &str, width: f32) {
     parent.spawn((
         Text::new(text.to_string()),
-        TextFont::from_font_size(15.0),
+        TextFont::from_font_size(14.0),
         TextColor(ACCENT),
         Node {
             width: px(width),
@@ -208,27 +208,106 @@ pub(super) fn label_cell(parent: &mut ChildSpawnerCommands, text: &str, width: f
     ));
 }
 
+/// A short description box with a fixed height, so long text is clipped
+/// instead of pushing the rows below it off the screen.
+fn description_box(parent: &mut ChildSpawnerCommands, label: MenuLabel, height: f32) {
+    parent
+        .spawn(Node {
+            width: percent(100),
+            height: px(height),
+            overflow: Overflow::clip(),
+            ..default()
+        })
+        .with_children(|wrap| {
+            wrap.spawn((
+                Text::new(""),
+                TextFont::from_font_size(12.5),
+                TextColor(TEXT_DIM),
+                TextLayout::justify(Justify::Left),
+                label,
+                Node {
+                    width: percent(100),
+                    ..default()
+                },
+            ));
+        });
+}
+
+fn build_list(
+    parent: &mut ChildSpawnerCommands,
+    title: String,
+    prev: MenuAction,
+    next: MenuAction,
+    selected: usize,
+    rows: Vec<(String, MenuAction, bool)>,
+    empty_text: &str,
+    footer: Option<String>,
+    description: MenuLabel,
+) {
+    let count = rows.len();
+    list_header(parent, title, prev, next);
+    parent
+        .spawn((
+            Node {
+                width: percent(100),
+                height: px(LIST_ROWS as f32 * 29.0 + 12.0),
+                flex_direction: FlexDirection::Column,
+                row_gap: px(2),
+                padding: UiRect::all(px(5)),
+                border_radius: BorderRadius::all(px(8)),
+                overflow: Overflow::clip(),
+                ..default()
+            },
+            BackgroundColor(LIST_BG),
+        ))
+        .with_children(|list| {
+            if count == 0 {
+                list.spawn((
+                    Text::new(empty_text.to_string()),
+                    TextFont::from_font_size(14.0),
+                    TextColor(TEXT_DIM),
+                ));
+            }
+            for (index, (name, action, is_selected)) in rows.into_iter().enumerate() {
+                // Footer takes one row inside the fixed list box.
+                if footer.is_some() && index == LIST_ROWS {
+                    break;
+                }
+                row_button(list, &name, action, is_selected);
+            }
+            if let Some(footer) = footer {
+                list.spawn((
+                    Text::new(footer),
+                    TextFont::from_font_size(11.0),
+                    TextColor(TEXT_DIM),
+                ));
+            }
+        });
+    description_box(parent, description, 40.0);
+    let _ = selected;
+}
+
 pub(super) fn build_main(
     root: &mut ChildSpawnerCommands,
     settings: &Settings,
     routes: &RouteCatalog,
     trains: &TrainCatalog,
 ) {
-    heading(root, "LINUX TRAINSIM", 34.0, ACCENT);
+    heading(root, "LINUX TRAINSIM", 32.0, ACCENT);
     heading(
         root,
-        "Pick a route, a train and a drive mode. No timetable is forced; speed limits only warn.",
+        "Pick a route, a train and a drive mode. No timetable is forced.",
         14.0,
         TEXT_DIM,
     );
 
     root.spawn((
         Node {
-            width: px(1240),
-            max_width: percent(99),
+            width: px(1160),
+            max_width: percent(98),
             flex_direction: FlexDirection::Column,
-            row_gap: px(7),
-            padding: UiRect::all(px(13)),
+            row_gap: px(6),
+            padding: UiRect::all(px(12)),
             border_radius: BorderRadius::all(px(14)),
             ..default()
         },
@@ -255,7 +334,38 @@ pub(super) fn build_main(
                 })
                 .with_children(|col| {
                     let count = routes.routes.len();
-                    list_header(
+                    let start = list_window_start(settings.selected_route, count, LIST_ROWS);
+                    let show_footer = count > LIST_ROWS;
+                    let visible_rows = if show_footer {
+                        LIST_ROWS - 1
+                    } else {
+                        LIST_ROWS
+                    };
+                    let mut rows = Vec::new();
+                    for index in start..(start + visible_rows).min(count) {
+                        let route = &routes.routes[index];
+                        let openrails = matches!(route.source, RouteSource::OpenRails(_));
+                        let name = if openrails {
+                            format!("{}  [OpenRails]", truncate(&route.name, 42))
+                        } else {
+                            truncate(&route.name, 54)
+                        };
+                        rows.push((
+                            name,
+                            MenuAction::SelectRoute(index),
+                            index == settings.selected_route.min(count.saturating_sub(1)),
+                        ));
+                    }
+                    let footer = show_footer.then(|| {
+                        let last = (start + visible_rows).min(count);
+                        format!(
+                            "showing {}..{} of {} (Left/Right or < >)",
+                            start + 1,
+                            last,
+                            count
+                        )
+                    });
+                    build_list(
                         col,
                         format!(
                             "ROUTE  ({}/{})",
@@ -268,75 +378,12 @@ pub(super) fn build_main(
                         ),
                         MenuAction::CycleRoute(-1),
                         MenuAction::CycleRoute(1),
+                        settings.selected_route,
+                        rows,
+                        "No routes available.",
+                        footer,
+                        MenuLabel::RouteDesc,
                     );
-                    col.spawn((
-                        Node {
-                            width: percent(100),
-                            flex_direction: FlexDirection::Column,
-                            row_gap: px(2),
-                            padding: UiRect::all(px(5)),
-                            border_radius: BorderRadius::all(px(8)),
-                            ..default()
-                        },
-                        BackgroundColor(LIST_BG),
-                    ))
-                    .with_children(|list| {
-                        if count == 0 {
-                            list.spawn((
-                                Text::new("No routes available."),
-                                TextFont::from_font_size(14.0),
-                                TextColor(TEXT_DIM),
-                            ));
-                        }
-                        let start = list_window_start(settings.selected_route, count, LIST_ROWS);
-                        for index in start..(start + LIST_ROWS).min(count) {
-                            let route = &routes.routes[index];
-                            let openrails = matches!(route.source, RouteSource::OpenRails(_));
-                            let name = if openrails {
-                                format!("{}  [OpenRails]", truncate(&route.name, 44))
-                            } else {
-                                truncate(&route.name, 56)
-                            };
-                            row_button(
-                                list,
-                                &name,
-                                MenuAction::SelectRoute(index),
-                                index == settings.selected_route.min(count.saturating_sub(1)),
-                            );
-                        }
-                        if count > LIST_ROWS {
-                            let last = (start + LIST_ROWS).min(count);
-                            list.spawn((
-                                Text::new(format!(
-                                    "showing {}..{} of {} (click < > or use Left/Right)",
-                                    start + 1,
-                                    last,
-                                    count
-                                )),
-                                TextFont::from_font_size(11.0),
-                                TextColor(TEXT_DIM),
-                            ));
-                        }
-                    });
-                    col.spawn((Node {
-                        width: percent(100),
-                        height: px(46),
-                        overflow: Overflow::clip(),
-                        ..default()
-                    },))
-                        .with_children(|wrap| {
-                            wrap.spawn((
-                                Text::new(""),
-                                TextFont::from_font_size(12.5),
-                                TextColor(TEXT_DIM),
-                                TextLayout::justify(Justify::Left),
-                                MenuLabel::RouteDesc,
-                                Node {
-                                    width: percent(100),
-                                    ..default()
-                                },
-                            ));
-                        });
                 });
 
                 // Train list.
@@ -349,7 +396,38 @@ pub(super) fn build_main(
                 })
                 .with_children(|col| {
                     let count = trains.trains.len();
-                    list_header(
+                    let start = list_window_start(settings.selected_train, count, LIST_ROWS);
+                    let show_footer = count > LIST_ROWS;
+                    let visible_rows = if show_footer {
+                        LIST_ROWS - 1
+                    } else {
+                        LIST_ROWS
+                    };
+                    let mut rows = Vec::new();
+                    for index in start..(start + visible_rows).min(count) {
+                        let train = &trains.trains[index];
+                        let name = if train.name.contains("(OpenRails)") {
+                            let plain = train.name.replace(" (OpenRails)", "");
+                            format!("{}  [OpenRails]", truncate(&plain, 40))
+                        } else {
+                            truncate(&train.name, 52)
+                        };
+                        rows.push((
+                            name,
+                            MenuAction::SelectTrain(index),
+                            index == settings.selected_train.min(count.saturating_sub(1)),
+                        ));
+                    }
+                    let footer = show_footer.then(|| {
+                        let last = (start + visible_rows).min(count);
+                        format!(
+                            "showing {}..{} of {} (Up/Down or < >)",
+                            start + 1,
+                            last,
+                            count
+                        )
+                    });
+                    build_list(
                         col,
                         format!(
                             "TRAIN  ({}/{})",
@@ -362,75 +440,12 @@ pub(super) fn build_main(
                         ),
                         MenuAction::CycleTrain(-1),
                         MenuAction::CycleTrain(1),
+                        settings.selected_train,
+                        rows,
+                        "No trains available.",
+                        footer,
+                        MenuLabel::TrainDesc,
                     );
-                    col.spawn((
-                        Node {
-                            width: percent(100),
-                            flex_direction: FlexDirection::Column,
-                            row_gap: px(2),
-                            padding: UiRect::all(px(5)),
-                            border_radius: BorderRadius::all(px(8)),
-                            ..default()
-                        },
-                        BackgroundColor(LIST_BG),
-                    ))
-                    .with_children(|list| {
-                        if count == 0 {
-                            list.spawn((
-                                Text::new("No trains available."),
-                                TextFont::from_font_size(14.0),
-                                TextColor(TEXT_DIM),
-                            ));
-                        }
-                        let start = list_window_start(settings.selected_train, count, LIST_ROWS);
-                        for index in start..(start + LIST_ROWS).min(count) {
-                            let train = &trains.trains[index];
-                            let name = if train.name.contains("(OpenRails)") {
-                                let plain = train.name.replace(" (OpenRails)", "");
-                                format!("{}  [OpenRails]", truncate(&plain, 42))
-                            } else {
-                                truncate(&train.name, 54)
-                            };
-                            row_button(
-                                list,
-                                &name,
-                                MenuAction::SelectTrain(index),
-                                index == settings.selected_train.min(count.saturating_sub(1)),
-                            );
-                        }
-                        if count > LIST_ROWS {
-                            let last = (start + LIST_ROWS).min(count);
-                            list.spawn((
-                                Text::new(format!(
-                                    "showing {}..{} of {} (click < > or use Up/Down)",
-                                    start + 1,
-                                    last,
-                                    count
-                                )),
-                                TextFont::from_font_size(11.0),
-                                TextColor(TEXT_DIM),
-                            ));
-                        }
-                    });
-                    col.spawn((Node {
-                        width: percent(100),
-                        height: px(46),
-                        overflow: Overflow::clip(),
-                        ..default()
-                    },))
-                        .with_children(|wrap| {
-                            wrap.spawn((
-                                Text::new(""),
-                                TextFont::from_font_size(12.5),
-                                TextColor(TEXT_DIM),
-                                TextLayout::justify(Justify::Left),
-                                MenuLabel::TrainDesc,
-                                Node {
-                                    width: percent(100),
-                                    ..default()
-                                },
-                            ));
-                        });
                 });
             });
 
@@ -452,25 +467,6 @@ pub(super) fn build_main(
                 ));
                 plain_button(row, ">", MenuAction::CycleMode(1), false);
             });
-        panel
-            .spawn(Node {
-                width: percent(100),
-                height: px(30),
-                overflow: Overflow::clip(),
-                ..default()
-            })
-            .with_children(|wrap| {
-                wrap.spawn((
-                    Text::new(""),
-                    TextFont::from_font_size(12.5),
-                    TextColor(TEXT_DIM),
-                    MenuLabel::ModeDesc,
-                    Node {
-                        width: percent(100),
-                        ..default()
-                    },
-                ));
-            });
 
         // Explore start point and direction.
         panel
@@ -491,10 +487,10 @@ pub(super) fn build_main(
                 plain_button(row, ">", MenuAction::CycleStart(1), false);
                 row.spawn((
                     Text::new("DIRECTION"),
-                    TextFont::from_font_size(14.0),
+                    TextFont::from_font_size(13.0),
                     TextColor(ACCENT),
                     Node {
-                        margin: UiRect::left(px(12)),
+                        margin: UiRect::left(px(10)),
                         ..default()
                     },
                 ));
@@ -531,7 +527,7 @@ pub(super) fn build_main(
                 flex_direction: FlexDirection::Row,
                 justify_content: JustifyContent::Center,
                 align_items: AlignItems::Center,
-                column_gap: px(12),
+                column_gap: px(10),
                 margin: UiRect {
                     top: px(2),
                     ..default()
@@ -551,7 +547,7 @@ pub(super) fn build_main(
             });
         panel.spawn((
             Text::new(""),
-            TextFont::from_font_size(12.5),
+            TextFont::from_font_size(12.0),
             TextColor(TEXT_DIM),
             MenuLabel::ResumeInfo,
             Node {
@@ -563,7 +559,7 @@ pub(super) fn build_main(
 
     heading(
         root,
-        "Mouse: click a route or train.  Keys: Left/Right route, Up/Down train, M mode, [ / ] start, V direction, Enter start, F9 resume, F2 settings, Esc quit.",
+        "Keys: Left/Right route · Up/Down train · M mode · [ / ] start · V direction · Enter start · F2 settings · Esc quit",
         12.0,
         TEXT_DIM,
     );

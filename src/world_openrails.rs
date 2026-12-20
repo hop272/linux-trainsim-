@@ -1,14 +1,17 @@
 use super::util::*;
 use super::*;
 
-/// Length of the stretch of track (either side of the train) that gets
-/// OpenRails scenery objects. The scenery is rebuilt when the world window
-/// moves by `WINDOW_SHIFT_M`.
-pub(super) const SCENERY_WINDOW_M: f32 = 1400.0;
+/// Scenery is loaded mainly ahead of the train and kept a short way behind,
+/// then unloaded behind with a buffer as the train moves on.
+pub(super) const SCENERY_BACK_M: f32 = 500.0;
+pub(super) const SCENERY_AHEAD_M: f32 = 2300.0;
 /// Sideways distance from the track that still gets scenery objects.
 pub(super) const SCENERY_LATERAL_M: f32 = 700.0;
 /// Real terrain is drawn inside this radius around the train, in metres.
-pub(super) const TERRAIN_RADIUS_M: f32 = 1450.0;
+pub(super) const TERRAIN_RADIUS_M: f32 = 2100.0;
+/// The real terrain height is for the bare ground; the track ballast and
+/// sleepers sit above it. This drop keeps the ground under the rail top.
+const GROUND_DROP: f32 = 0.9;
 
 /// Draw the scenery objects read from OpenRails `.w` files as simple
 /// procedural shapes: conifers, bushes, small buildings and crates. The cloud
@@ -46,7 +49,8 @@ pub(super) fn spawn_openrails_scenery(
         let mut near: Vec<&openrails::SceneryItem> = items
             .iter()
             .filter(|item| {
-                (item.s - center).abs() <= SCENERY_WINDOW_M
+                item.s >= center - SCENERY_BACK_M
+                    && item.s <= center + SCENERY_AHEAD_M
                     && item.lateral.abs() <= SCENERY_LATERAL_M
             })
             .collect();
@@ -122,8 +126,8 @@ pub(super) fn spawn_openrails_scenery(
         let ground_y = if let Some(tiles) = terrain_tiles {
             tiles
                 .height_at_real(item.world[0], item.world[1])
-                .map(|h| h - openrails::rail_height_at_s(tiles, track, s) - 0.45)
-                .unwrap_or(sample.position.y - 0.45)
+                .map(|h| h - GROUND_DROP)
+                .unwrap_or(sample.position.y - GROUND_DROP)
         } else {
             let y_extra = if anchored {
                 0.0
@@ -158,6 +162,35 @@ pub(super) fn spawn_openrails_scenery(
                             data.triangle_count(),
                             data.images.len()
                         );
+                        // Some route files contain huge backdrop or broken
+                        // shapes. Skip shapes far larger than a real lineside
+                        // object so they do not cover the view.
+                        let mut min = [f32::INFINITY; 3];
+                        let mut max = [f32::NEG_INFINITY; 3];
+                        let mut bad = data.positions.is_empty();
+                        for p in &data.positions {
+                            for axis in 0..3 {
+                                if !p[axis].is_finite() {
+                                    bad = true;
+                                }
+                                min[axis] = min[axis].min(p[axis]);
+                                max[axis] = max[axis].max(p[axis]);
+                            }
+                        }
+                        let extent = if bad {
+                            f32::INFINITY
+                        } else {
+                            (0..3)
+                                .map(|axis| max[axis] - min[axis])
+                                .fold(0.0_f32, f32::max)
+                        };
+                        if extent > 500.0 {
+                            warn!(
+                                "OpenRails shape {}: extent {:.0} m is too big; skipped",
+                                item.shape, extent
+                            );
+                            return Some(Vec::new());
+                        }
                         crate::content::info(
                             "Shapes",
                             format!(
@@ -302,7 +335,7 @@ pub(super) fn spawn_openrails_scenery(
         format!(
             "drew {planted} of {} objects from .w world files near the train ({shapes_drawn} from .s shapes, {stand_ins} stand-ins: {trees} tree, {bushes} bush, {buildings} building, {boxes} box); a {:.0} m window around the train, up to {:.0} m sideways and the quality cap are used",
             items.len(),
-            SCENERY_WINDOW_M,
+            SCENERY_AHEAD_M,
             SCENERY_LATERAL_M
         ),
     );
@@ -315,9 +348,11 @@ pub(super) fn spawn_route_terrain(
     commands: &mut Commands,
     meshes: &mut Assets<Mesh>,
     materials: &mut Assets<StandardMaterial>,
+    images: &mut Assets<Image>,
     track: &TrackPath,
     tiles: Option<&openrails::TerrainTiles>,
     textures: &Textures,
+    folder: Option<&Path>,
     center: f32,
     quality: Quality,
 ) {
@@ -332,46 +367,9 @@ pub(super) fn spawn_route_terrain(
         let game_center = track.sample(center).position;
         tiles.real_from_game(game_center.x, game_center.z)
     });
-    // The baked track has zero grade, so terrain heights are given relative
-    // to the real terrain height at the track beside the train.
-    let ref_height = openrails::rail_height_at_s(tiles, track, center);
-    // One smooth rigid frame at the train: real route tangent maps to the
-    // baked track tangent there. This keeps hills and valleys natural and
-    // avoids seams where the nearest real section changes.
-    let path = &track.world_path;
-    let use_path = path.len() >= 2;
-    let sample = track.sample(center);
-    let tg = Vec2::new(sample.heading.sin(), sample.heading.cos());
-    let gr = sample.right();
-    let (p_frame, tr) = if use_path {
-        let index = path.partition_point(|(_, s0)| *s0 <= center);
-        let i = index.saturating_sub(1).min(path.len() - 1);
-        let prev = path[i.saturating_sub(1)].0;
-        let next = path[(i + 1).min(path.len() - 1)].0;
-        let mut t = Vec2::new(next[0] - prev[0], next[1] - prev[1]);
-        t = if t.length_squared() > 1e-6 {
-            t.normalize()
-        } else {
-            Vec2::new(0.0, 1.0)
-        };
-        (real_center, t)
-    } else {
-        ([0.0, 0.0], Vec2::new(0.0, 1.0))
-    };
-    let rr = Vec2::new(-tr.y, tr.x);
-    let map_to_game = |rx: f32, rz: f32| -> [f32; 2] {
-        if !use_path {
-            return tiles.game_from_real(rx, rz);
-        }
-        let vx = rx - p_frame[0];
-        let vz = rz - p_frame[1];
-        let along = vx * tr.x + vz * tr.y;
-        let lateral = vx * rr.x + vz * rr.y;
-        [
-            sample.position.x + tg.x * along + gr.x * lateral,
-            sample.position.z + tg.y * along + gr.z * lateral,
-        ]
-    };
+    // Terrain real X/Z maps to the same local frame as the track. Heights
+    // are absolute; a 0.45 m drop puts the ground just under the rail top.
+    let map_to_game = |rx: f32, rz: f32| -> [f32; 2] { tiles.game_from_real(rx, rz) };
     let min_tx = ((real_center[0] - TERRAIN_RADIUS_M + 1024.0) / 2048.0).floor() as i32;
     let max_tx = ((real_center[0] + TERRAIN_RADIUS_M + 1024.0) / 2048.0).floor() as i32;
     let min_tz = ((real_center[1] - TERRAIN_RADIUS_M + 1024.0) / 2048.0).floor() as i32;
@@ -392,7 +390,9 @@ pub(super) fn spawn_route_terrain(
         0.95,
         1.0,
     );
+    let mut terrain_mats: HashMap<String, Handle<StandardMaterial>> = HashMap::new();
     let mut drawn_tiles = 0usize;
+    let mut textured_tiles = 0usize;
     let mut drawn_triangles = 0usize;
     for tz in min_tz..=max_tz {
         for tx in min_tx..=max_tx {
@@ -403,10 +403,9 @@ pub(super) fn spawn_route_terrain(
             if n_raw < 3 || tile.heights.len() != n_raw * n_raw {
                 continue;
             }
-            let step = if matches!(quality, Quality::High) {
-                1usize
-            } else {
-                2usize
+            let step = match quality {
+                Quality::Low => 4usize,
+                Quality::Medium | Quality::High => 2usize,
             };
             let n = (n_raw - 1) / step + 1;
             let mut positions: Vec<[f32; 3]> = Vec::with_capacity(n * n);
@@ -423,13 +422,10 @@ pub(super) fn spawn_route_terrain(
                     let h = tile.heights[raw_z * n_raw + raw_x];
                     grid_h.push(h);
                     let game = map_to_game(real_x, real_z);
-                    positions.push([game[0], h - ref_height - 0.45, game[1]]);
-                    // Keep UVs small and tile-local so the repeating texture
-                    // stays sharp far from the world origin.
-                    uvs.push([
-                        raw_x as f32 * tile.sample_size / 9.0,
-                        raw_z as f32 * tile.sample_size / 9.0,
-                    ]);
+                    positions.push([game[0], h - GROUND_DROP, game[1]]);
+                    // Real TERRTEX ground textures tile every 32 m, in the
+                    // same way route terrain textures repeat in OpenRails.
+                    uvs.push([real_x / 32.0, real_z / 32.0]);
                 }
             }
             // Smooth normals from the placed game-space terrain grid.
@@ -451,6 +447,43 @@ pub(super) fn spawn_route_terrain(
                     normals.push([nrm.x, nrm.y, nrm.z]);
                 }
             }
+            // Ground material from the route TERRTEX texture named in the
+            // `.t` shader list, with the procedural grass as the fallback.
+            let ground_material = match (folder, tile.texture.as_deref()) {
+                (Some(route_folder), Some(texture_name)) => {
+                    if let Some(handle) = terrain_mats.get(texture_name).cloned() {
+                        handle
+                    } else {
+                        let loaded = shapes::load_route_texture(route_folder, texture_name)
+                            .ok()
+                            .flatten()
+                            .map(|(width, height, pixels)| {
+                                let image = Image::new(
+                                    Extent3d {
+                                        width,
+                                        height,
+                                        depth_or_array_layers: 1,
+                                    },
+                                    TextureDimension::D2,
+                                    pixels,
+                                    TextureFormat::Rgba8UnormSrgb,
+                                    RenderAssetUsages::default(),
+                                );
+                                let image = images.add(image);
+                                materials.add(StandardMaterial {
+                                    base_color_texture: Some(image),
+                                    perceptual_roughness: 0.96,
+                                    ..default()
+                                })
+                            })
+                            .unwrap_or_else(|| grass.clone());
+                        terrain_mats.insert(texture_name.to_string(), loaded.clone());
+                        loaded
+                    }
+                }
+                _ => grass.clone(),
+            };
+            let textured = tile.texture.is_some() && folder.is_some();
             let mut grass_idx: Vec<u32> = Vec::new();
             let mut rock_idx: Vec<u32> = Vec::new();
             for iz in 0..n - 1 {
@@ -492,8 +525,11 @@ pub(super) fn spawn_route_terrain(
                 ));
             };
             drawn_triangles += grass_idx.len() / 3 + rock_idx.len() / 3;
-            spawn_mesh(grass_idx, grass.clone());
+            spawn_mesh(grass_idx, ground_material);
             spawn_mesh(rock_idx, rock.clone());
+            if textured {
+                textured_tiles += 1;
+            }
             drawn_tiles += 1;
         }
     }
@@ -504,7 +540,7 @@ pub(super) fn spawn_route_terrain(
     crate::content::info(
         "Terrain",
         format!(
-            "real OpenRails .t / _y.raw heightfield: {drawn_tiles} tile(s) around the train, {drawn_triangles} triangles (grass and steep rock faces)"
+            "real OpenRails .t / _y.raw heightfield: {drawn_tiles} tile(s), {textured_tiles} with route TERRTEX texture, {drawn_triangles} triangles around the train"
         ),
     );
 }

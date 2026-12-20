@@ -406,7 +406,7 @@ pub(super) fn apply_action(action: MenuAction, ctx: &mut ActionCtx) {
             rescan_folder(settings, routes, trains, scan);
         }
         MenuAction::CancelFolder => {}
-        MenuAction::Start => next.set(AppState::Playing),
+        MenuAction::Start => next.set(AppState::Loading),
         MenuAction::ResumeSaved => match save::read_save() {
             Ok(data) => {
                 if let Some(index) = routes.routes.iter().position(|r| r.name == data.route_name) {
@@ -418,7 +418,7 @@ pub(super) fn apply_action(action: MenuAction, ctx: &mut ActionCtx) {
                 settings.drive_mode = DriveMode::from_key(&data.drive_mode);
                 info!("Resuming saved session: {}", data.summary());
                 ctx.pending.0 = Some(data);
-                next.set(AppState::Playing);
+                next.set(AppState::Loading);
             }
             Err(error) => {
                 warn!("Resume refused: {error}");

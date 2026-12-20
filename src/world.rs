@@ -199,9 +199,11 @@ pub fn setup_world(
         &mut commands,
         &mut meshes,
         &mut materials,
+        &mut images,
         &track,
         terrain.0.as_ref(),
         &textures,
+        folder.0.as_deref(),
         window_center,
         quality,
     );
@@ -338,9 +340,11 @@ pub fn stream_world_scenery(
         &mut commands,
         &mut meshes,
         &mut materials,
+        &mut images,
         &track,
         terrain.0.as_ref(),
         &textures.0,
+        folder.0.as_deref(),
         center,
         settings.quality,
     );

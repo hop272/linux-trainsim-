@@ -7,10 +7,11 @@ use super::*;
 /// building sleepers, terrain rows and poles for the whole line at once would
 /// create millions of entities and run out of memory. Only a window around
 /// the train is built; `stream_world_window` moves it as the train drives.
-pub(super) const WINDOW_BACK_M: f32 = 600.0;
-pub(super) const WINDOW_AHEAD_M: f32 = 1900.0;
-/// Move the window once the train is this far from the window centre.
-pub(super) const WINDOW_SHIFT_M: f32 = 450.0;
+pub(super) const WINDOW_BACK_M: f32 = 500.0;
+pub(super) const WINDOW_AHEAD_M: f32 = 2300.0;
+/// Move the window once the train is this far from the window centre, with
+/// a buffer behind so nothing unloads under the train.
+pub(super) const WINDOW_SHIFT_M: f32 = 350.0;
 
 /// Start and end distance along the track of the window around `center`.
 pub(super) fn window_range(length: f32, center: f32) -> (f32, f32) {

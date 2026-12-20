@@ -532,3 +532,118 @@ pub fn parse_ace(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
     }
     Ok((width, height, pixels))
 }
+
+/// Read an uncompressed Windows BMP (24-bit or 32-bit, bottom-up or
+/// top-down) into RGBA8 pixels.
+pub fn parse_bmp(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
+    if bytes.len() < 54 || &bytes[0..2] != b"BM" {
+        return Err("file is not a BMP".to_string());
+    }
+    let offset = u32::from_le_bytes([bytes[10], bytes[11], bytes[12], bytes[13]]) as usize;
+    let dib = u32::from_le_bytes([bytes[14], bytes[15], bytes[16], bytes[17]]) as usize;
+    if dib < 40 || bytes.len() < 14 + dib {
+        return Err("BMP header is too short".to_string());
+    }
+    let width = i32::from_le_bytes([bytes[18], bytes[19], bytes[20], bytes[21]]);
+    let height = i32::from_le_bytes([bytes[22], bytes[23], bytes[24], bytes[25]]);
+    let bpp = u16::from_le_bytes([bytes[28], bytes[29]]) as usize;
+    let compression = u32::from_le_bytes([bytes[30], bytes[31], bytes[32], bytes[33]]);
+    if width <= 0 || height == 0 || width > 8192 || height.abs() > 8192 {
+        return Err("BMP size is not valid".to_string());
+    }
+    if compression != 0 || (bpp != 24 && bpp != 32) {
+        return Err(format!("BMP format is not supported (bpp {bpp})"));
+    }
+    let w = width as usize;
+    let h = height.unsigned_abs() as usize;
+    let top_down = height < 0;
+    let step = bpp / 8;
+    let row = (w * step + 3) & !3;
+    if offset + row * h > bytes.len() {
+        return Err("BMP pixel data is too short".to_string());
+    }
+    let mut pixels = vec![0u8; w * h * 4];
+    for y in 0..h {
+        let src_y = if top_down { y } else { h - 1 - y };
+        let src = offset + src_y * row;
+        for x in 0..w {
+            let at = (y * w + x) * 4;
+            pixels[at] = bytes[src + x * step + 2];
+            pixels[at + 1] = bytes[src + x * step + 1];
+            pixels[at + 2] = bytes[src + x * step];
+            pixels[at + 3] = if step == 4 {
+                bytes[src + x * step + 3]
+            } else {
+                255
+            };
+        }
+    }
+    Ok((w as u32, h as u32, pixels))
+}
+
+/// Read an uncompressed Truevision TGA (24-bit, 32-bit or 16-bit true
+/// colour) into RGBA8 pixels.
+pub fn parse_tga(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
+    if bytes.len() < 18 {
+        return Err("TGA header is too short".to_string());
+    }
+    let id_len = bytes[0] as usize;
+    let map_type = bytes[1];
+    let image_type = bytes[2];
+    if map_type != 0 || (image_type != 2 && image_type != 3) {
+        return Err("TGA format is not supported".to_string());
+    }
+    let w = u16::from_le_bytes([bytes[12], bytes[13]]) as usize;
+    let h = u16::from_le_bytes([bytes[14], bytes[15]]) as usize;
+    let bpp = bytes[16] as usize;
+    let desc = bytes[17];
+    if w == 0
+        || h == 0
+        || w > 8192
+        || h > 8192
+        || !(image_type == 3 && bpp == 8)
+            && !(image_type == 2 && (bpp == 16 || bpp == 24 || bpp == 32))
+    {
+        return Err(format!(
+            "TGA size or depth is not supported ({w}x{h}, {bpp} bpp)"
+        ));
+    }
+    let step = bpp / 8;
+    let start = 18 + id_len;
+    if start + w * h * step > bytes.len() {
+        return Err("TGA pixel data is too short".to_string());
+    }
+    let top_down = desc & 0x20 != 0;
+    let right_left = desc & 0x10 != 0;
+    let mut pixels = vec![0u8; w * h * 4];
+    for y in 0..h {
+        for x in 0..w {
+            let src_x = if right_left { w - 1 - x } else { x };
+            let src_y = if top_down { y } else { h - 1 - y };
+            let p = start + (src_y * w + src_x) * step;
+            let at = (y * w + x) * 4;
+            let (r, g, b, a) = if bpp == 8 {
+                let v = bytes[p];
+                (v, v, v, 255)
+            } else if bpp == 16 {
+                let v = u16::from_le_bytes([bytes[p], bytes[p + 1]]);
+                let r = ((v >> 10) & 0x1F) as u8 * 255 / 31;
+                let g = ((v >> 5) & 0x1F) as u8 * 255 / 31;
+                let b = (v & 0x1F) as u8 * 255 / 31;
+                (r, g, b, 255)
+            } else {
+                (
+                    bytes[p + 2],
+                    bytes[p + 1],
+                    bytes[p],
+                    if step == 4 { bytes[p + 3] } else { 255 },
+                )
+            };
+            pixels[at] = r;
+            pixels[at + 1] = g;
+            pixels[at + 2] = b;
+            pixels[at + 3] = a;
+        }
+    }
+    Ok((w as u32, h as u32, pixels))
+}

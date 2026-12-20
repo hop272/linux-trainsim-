@@ -397,7 +397,7 @@ mod texfind;
 use binary::parse_binary_shape;
 
 #[allow(unused_imports)]
-pub use ace::{parse_ace, parse_dds, parse_ppm};
+pub use ace::{parse_ace, parse_bmp, parse_dds, parse_ppm, parse_tga};
 #[allow(unused_imports)]
 pub use png::{parse_png, placeholder_texture};
 #[allow(unused_imports)]

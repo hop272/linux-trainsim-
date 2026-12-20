@@ -38,7 +38,7 @@ pub fn load_route_texture_in(
     let marker = roots
         .iter()
         .any(|root| root.join("textures/CC0.txt").is_file() || root.join("CC0.txt").is_file());
-    for ext in ["ace", "dds", "png", "ppm"] {
+    for ext in ["ace", "dds", "png", "bmp", "tga", "ppm"] {
         let wanted = format!("{stem}.{ext}");
         for root in roots {
             let mut candidates: Vec<PathBuf> = Vec::new();
@@ -84,6 +84,8 @@ pub fn load_route_texture_in(
                         .unwrap_or_else(|| Err("PPM file is not valid P6".to_string())),
                     "dds" => parse_dds(&bytes),
                     "png" => parse_png(&bytes),
+                    "bmp" => parse_bmp(&bytes),
+                    "tga" => parse_tga(&bytes),
                     _ => parse_ace(&bytes),
                 };
                 match result {

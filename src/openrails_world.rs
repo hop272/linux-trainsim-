@@ -340,6 +340,9 @@ pub struct TerrainTile {
     pub sample_size: f32,
     pub sample_count: usize,
     pub heights: Vec<f32>,
+    /// First terrain texture file name from the `.t` shader list, such as
+    /// `terrain.ace` (resolved in the route TERRTEX folder).
+    pub texture: Option<String>,
 }
 
 /// All real route terrain tiles plus the mapping between real world X/Z and
@@ -455,7 +458,10 @@ pub fn real_point_at_s(track: &TrackPath, s: f32) -> Option<[f32; 2]> {
     let (p1, s1) = path[i + 1];
     let span = (s1 - s0).max(1e-3);
     let t = ((s - s0) / span).clamp(0.0, 1.0);
-    Some([p0[0] + (p1[0] - p0[0]) * t, p0[1] + (p1[1] - p0[1]) * t])
+    Some([
+        p0[0] + (p1[0] - p0[0]) * t + track.world_origin[0],
+        p0[1] + (p1[1] - p0[1]) * t + track.world_origin[1],
+    ])
 }
 
 /// Real terrain height at the real track point for distance `s` along the
@@ -484,6 +490,68 @@ fn bin_string(data: &[u8]) -> Option<String> {
         .map(|b| u16::from_le_bytes([b[0], b[1]]))
         .collect();
     Some(String::from_utf16_lossy(&units))
+}
+
+/// Bounds of one block inside a byte slice: `(token, data_start, end)`.
+fn bin_block_bounds(data: &[u8], pos: usize) -> Option<(u32, usize, usize)> {
+    if pos + 9 > data.len() {
+        return None;
+    }
+    let token = bin_u16(data, pos)? as u32;
+    let flags = bin_u16(data, pos + 2)?;
+    let length = bin_u32(data.get(pos + 4..)?)? as usize;
+    if flags > 0x20 || token > 2200 || length < 1 || pos + 8 + length > data.len() {
+        return None;
+    }
+    let label_len = *data.get(pos + 8)? as usize;
+    let start = pos + 9 + label_len * 2;
+    let end = pos + 8 + length;
+    if start > end {
+        return None;
+    }
+    Some((token, start, end))
+}
+
+/// Read the first texture file name from the `terrain_shaders` block (151)
+/// of a `.t` file. The shader list holds blocks 152 -> 153 -> 154, where
+/// each 154 block starts with a UTF-16 file name.
+fn terrain_texture_from_root(root: &BinBlock) -> Option<String> {
+    let shaders = bin_child(root, 151)?;
+    let data = &shaders.data;
+    let count = bin_i32(data)?.clamp(0, 64) as usize;
+    let mut pos = 4usize;
+    for _ in 0..count {
+        let (token, start, end) = bin_block_bounds(data, pos)?;
+        if token == 152 {
+            let body = &data[start..end];
+            let name_len = bin_u16(body, 0)? as usize;
+            let after_name = 2 + name_len * 2;
+            if let Some((tok2, s2, e2)) = bin_block_bounds(body, after_name) {
+                if tok2 == 153 {
+                    let list = &body[s2..e2];
+                    let n = bin_i32(list).unwrap_or(0).clamp(0, 16) as usize;
+                    let mut q = 4usize;
+                    for _ in 0..n {
+                        if let Some((tok3, s3, e3)) = bin_block_bounds(list, q) {
+                            if tok3 == 154 {
+                                if let Some(name) = bin_string(&list[s3..e3]) {
+                                    if !name.trim().is_empty() {
+                                        return Some(name);
+                                    }
+                                }
+                            }
+                            // Each slot has its A/B floats after the block.
+                            q = e3 + 8;
+                        } else {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        pos = end;
+    }
+    None
 }
 
 /// Read one `.t` terrain file and its `_y.raw` height samples.
@@ -521,6 +589,7 @@ fn read_terrain_tile(path: &Path) -> Result<TerrainTile, String> {
         .filter(|v| v.is_finite() && *v > 0.0)
         .unwrap_or(8.0);
     let ybuffer = bin_child(samples, 146).and_then(|b| bin_string(&b.data));
+    let texture = terrain_texture_from_root(&root);
     let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
     let (tile_x, tile_z) = decode_tile_name(stem)
         .ok_or_else(|| format!("terrain file name {stem} is not a tile key"))?;
@@ -549,6 +618,7 @@ fn read_terrain_tile(path: &Path) -> Result<TerrainTile, String> {
         sample_size,
         sample_count,
         heights,
+        texture,
     })
 }
 
@@ -575,7 +645,7 @@ fn terrain_folder(folder: &Path) -> Option<PathBuf> {
 /// real-world to game-world transform from the `.tdb` anchor. Returns `None`
 /// for routes without a `.tdb` anchor or without terrain tiles.
 pub fn load_terrain_tiles(folder: &Path, track: &TrackPath) -> Option<TerrainTiles> {
-    let (p0, p1) = track.world_anchor?;
+    let (p0, _p1) = track.world_anchor?;
     let tiles_folder = terrain_folder(folder)?;
     let mut tiles = HashMap::new();
     let entries = fs::read_dir(&tiles_folder).ok()?;
@@ -601,29 +671,17 @@ pub fn load_terrain_tiles(folder: &Path, track: &TrackPath) -> Option<TerrainTil
     if tiles.is_empty() {
         return None;
     }
-    let start = track.sample(0.0);
-    let game = Vec2::new(start.heading.sin(), start.heading.cos());
-    let real = Vec2::new(p1[0] - p0[0], p1[1] - p0[1]);
-    let real = if real.length_squared() > 1e-6 {
-        real.normalize()
-    } else {
-        Vec2::new(0.0, 1.0)
-    };
-    let cos = game.x * real.x + game.y * real.y;
-    let sin = game.y * real.x - game.x * real.y;
-    let mut terrain = TerrainTiles {
+    // The baked track is placed on the real .tdb positions shifted by the
+    // route origin, so game coordinates stay small and precise. Real world
+    // coordinates are recovered by adding the anchor.
+    Some(TerrainTiles {
         tiles,
-        origin: [start.position.x, start.position.z],
+        origin: [0.0, 0.0],
         anchor: p0,
-        cos,
-        sin,
+        cos: 1.0,
+        sin: 0.0,
         base_y: 0.0,
-    };
-    // Put the terrain just under the rail top at the route start.
-    if let Some(height) = terrain.height_at_real(p0[0], p0[1]) {
-        terrain.base_y = height + 0.45;
-    }
-    Some(terrain)
+    })
 }
 
 // --- Binary world files -----------------------------------------------------
@@ -798,6 +856,13 @@ pub fn align_scenery(track: &TrackPath, items: &mut [SceneryItem]) {
     if items.is_empty() {
         return;
     }
+    // Items are in real world X/Z; the track and world_path use local X/Z.
+    if track.world_origin != [0.0, 0.0] {
+        for item in items.iter_mut() {
+            item.position[0] -= track.world_origin[0];
+            item.position[2] -= track.world_origin[1];
+        }
+    }
     if track.world_path.len() >= 2 {
         // Local alignment: every scenery object is placed beside the baked
         // track at the same distance along the line as its real position.
@@ -962,7 +1027,19 @@ pub fn align_scenery(track: &TrackPath, items: &mut [SceneryItem]) {
         }
         let sample = track.sample(best_s);
         let right = sample.right();
-        let lateral = (px - sample.position.x) * right.x + (pz - sample.position.z) * right.z;
+        let mut lateral = (px - sample.position.x) * right.x + (pz - sample.position.z) * right.z;
+        // Keep trees, bushes and boxes clear of the rails, as OpenRails does.
+        if lateral.abs() < 3.0
+            && matches!(
+                item.kind,
+                SceneryKind::Tree | SceneryKind::Bush | SceneryKind::Box
+            )
+        {
+            let side = if lateral >= 0.0 { 1.0 } else { -1.0 };
+            lateral = side * 4.5;
+            item.position[0] = sample.position.x + right.x * lateral;
+            item.position[2] = sample.position.z + right.z * lateral;
+        }
         item.s = best_s;
         item.lateral = lateral;
     }

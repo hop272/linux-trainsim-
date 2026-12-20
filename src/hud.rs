@@ -46,13 +46,13 @@ pub fn setup_hud(mut commands: Commands, track: Res<TrackPath>) {
         .spawn((
             Node {
                 position_type: PositionType::Absolute,
-                top: px(16),
-                left: px(260),
-                right: px(260),
+                top: px(14),
+                left: px(190),
+                right: px(190),
                 flex_direction: FlexDirection::Row,
                 justify_content: JustifyContent::SpaceBetween,
                 align_items: AlignItems::Center,
-                padding: UiRect::axes(px(22), px(10)),
+                padding: UiRect::axes(px(22), px(8)),
                 border_radius: BorderRadius::all(px(14)),
                 ..default()
             },
@@ -81,7 +81,7 @@ pub fn setup_hud(mut commands: Commands, track: Res<TrackPath>) {
                         ));
                         cell.spawn((
                             Text::new(value),
-                            TextFont::from_font_size(26.0),
+                            TextFont::from_font_size(24.0),
                             TextColor(colour),
                             field,
                         ));
@@ -94,17 +94,18 @@ pub fn setup_hud(mut commands: Commands, track: Res<TrackPath>) {
         .spawn((
             Node {
                 position_type: PositionType::Absolute,
-                left: px(22),
-                bottom: px(22),
+                left: px(18),
+                bottom: px(18),
                 width: px(420),
                 padding: UiRect {
-                    left: px(20),
-                    right: px(20),
-                    top: px(14),
-                    bottom: px(16),
+                    left: px(18),
+                    right: px(18),
+                    top: px(12),
+                    bottom: px(14),
                 },
                 flex_direction: FlexDirection::Column,
-                row_gap: px(4),
+                row_gap: px(3),
+                overflow: Overflow::clip(),
                 border_radius: BorderRadius::all(px(14)),
                 ..default()
             },
@@ -113,7 +114,7 @@ pub fn setup_hud(mut commands: Commands, track: Res<TrackPath>) {
         .with_children(|panel| {
             panel.spawn((
                 Text::new(title),
-                TextFont::from_font_size(15.0),
+                TextFont::from_font_size(14.0),
                 TextColor(ACCENT),
                 HudField::Title,
             ));
@@ -129,20 +130,20 @@ pub fn setup_hud(mut commands: Commands, track: Res<TrackPath>) {
                 .with_children(|row| {
                     row.spawn((
                         Text::new("0"),
-                        TextFont::from_font_size(58.0),
+                        TextFont::from_font_size(54.0),
                         TextColor(TEXT_MAIN),
                         HudField::SpeedKmh,
                     ));
                     row.spawn((
                         Text::new("km/h"),
-                        TextFont::from_font_size(22.0),
+                        TextFont::from_font_size(20.0),
                         TextColor(TEXT_DIM),
                     ));
                 });
 
             panel.spawn((
                 Text::new("0 mph"),
-                TextFont::from_font_size(25.0),
+                TextFont::from_font_size(22.0),
                 TextColor(TEXT_MAIN),
                 Node {
                     margin: UiRect {
@@ -157,13 +158,13 @@ pub fn setup_hud(mut commands: Commands, track: Res<TrackPath>) {
             // Current limit and the next change ahead.
             panel.spawn((
                 Text::new("LIMIT  100 km/h   |   NEXT  --"),
-                TextFont::from_font_size(21.0),
+                TextFont::from_font_size(18.0),
                 TextColor(ACCENT),
                 HudField::Limit,
             ));
             panel.spawn((
                 Text::new(""),
-                TextFont::from_font_size(22.0),
+                TextFont::from_font_size(20.0),
                 TextColor(AMBER),
                 Node {
                     margin: UiRect {
@@ -176,38 +177,38 @@ pub fn setup_hud(mut commands: Commands, track: Res<TrackPath>) {
             ));
             panel.spawn((
                 Text::new("SIGNAL  --"),
-                TextFont::from_font_size(20.0),
+                TextFont::from_font_size(17.0),
                 TextColor(TEXT_DIM),
                 HudField::Signal,
             ));
             panel.spawn((
                 Text::new("SWITCH  none"),
-                TextFont::from_font_size(17.0),
+                TextFont::from_font_size(15.0),
                 TextColor(TEXT_DIM),
                 HudField::Switch,
             ));
             panel.spawn((
                 Text::new(""),
-                TextFont::from_font_size(18.0),
+                TextFont::from_font_size(15.0),
                 TextColor(Color::srgb(1.0, 0.85, 0.10)),
                 HudField::Aws,
             ));
 
             panel.spawn((
                 Text::new("THROTTLE  [........]  0/8"),
-                TextFont::from_font_size(19.0),
+                TextFont::from_font_size(18.0),
                 TextColor(ACCENT),
                 HudField::Throttle,
             ));
             panel.spawn((
                 Text::new("BRAKE     [.....]     0/5"),
-                TextFont::from_font_size(19.0),
+                TextFont::from_font_size(18.0),
                 TextColor(Color::srgb(0.96, 0.56, 0.52)),
                 HudField::Brake,
             ));
             panel.spawn((
                 Text::new("FWD  |  Grade +0.0%  |  Chase cam"),
-                TextFont::from_font_size(15.0),
+                TextFont::from_font_size(14.0),
                 TextColor(TEXT_DIM),
                 Node {
                     margin: UiRect {
@@ -220,21 +221,23 @@ pub fn setup_hud(mut commands: Commands, track: Res<TrackPath>) {
             ));
         });
 
-    // Controls hint, top right.
+    // Compact controls hint, top right. It starts below the top strip so
+    // the two panels never touch at 1280x720.
     commands
         .spawn((
             Node {
                 position_type: PositionType::Absolute,
-                right: px(22),
-                top: px(22),
+                right: px(18),
+                top: px(98),
+                width: px(286),
                 padding: UiRect {
-                    left: px(16),
-                    right: px(18),
-                    top: px(12),
-                    bottom: px(14),
+                    left: px(12),
+                    right: px(12),
+                    top: px(9),
+                    bottom: px(10),
                 },
                 flex_direction: FlexDirection::Column,
-                row_gap: px(6),
+                row_gap: px(4),
                 border_radius: BorderRadius::all(px(12)),
                 ..default()
             },
@@ -243,32 +246,20 @@ pub fn setup_hud(mut commands: Commands, track: Res<TrackPath>) {
         .with_children(|panel| {
             panel.spawn((
                 Text::new("CONTROLS"),
-                TextFont::from_font_size(14.0),
+                TextFont::from_font_size(13.0),
                 TextColor(ACCENT),
             ));
             panel.spawn((
                 Text::new(
-                    "W / Up      throttle up\n\
-                     S / Down    throttle down\n\
-                     A / Left    brake release\n\
-                     D / Right   brake apply\n\
-                     R           reverser\n\
-                     C           cab / chase\n\
-                     1-6         views: cab, chase, side,\n\
-                                 overhead, trackside, free\n\
-                     right mouse look / orbit, wheel zoom\n\
-                     B           snap chase behind train\n\
-                     T           next trackside spot\n\
-                     Free cam: I/K fly along line, J/L\n\
-                     strafe, Q/E down/up, Shift fast,\n\
-                     N next station, M next speed sign\n\
-                     G           set next switch on / off\n\
-                     F7 / F8     time of day - / +\n\
-                     Y           weather: clear, rain, fog\n\
-                     X           cancel AWS warning\n\
-                     Esc         pause (save / resume)",
+                    "W/S: throttle · A/D: brake\n\
+                     R: reverser · Space: horn\n\
+                     1-6: views · C: cab/chase\n\
+                     B: snap · T: trackside · G: switch\n\
+                     Right mouse: look · Wheel: zoom\n\
+                     F7/F8: time · Y: weather\n\
+                     X: cancel AWS · Esc: pause",
                 ),
-                TextFont::from_font_size(15.0),
+                TextFont::from_font_size(12.5),
                 TextColor(TEXT_DIM),
             ));
         });
@@ -351,17 +342,17 @@ pub fn update_hud(
     };
     let limit_text = match next {
         Some((distance, limit, _)) => format!(
-            "LIMIT  {current_limit:.0} km/h   |   NEXT {limit:.0} in {:.0} m",
+            "LIMIT {current_limit:.0} km/h  |  NEXT {limit:.0} in {:.0} m",
             distance.max(0.0)
         ),
-        None => format!("LIMIT  {current_limit:.0} km/h   |   NEXT none on this line"),
+        None => format!("LIMIT {current_limit:.0} km/h  |  NEXT none"),
     };
     let speed_kmh = state.speed_kmh();
     let excess = speed_kmh - current_limit;
     let warning_text = if excess > 0.5 {
         if excess > 5.0 {
             format!(
-                "OVERSPEED  +{excess:.0} km/h  ({})",
+                "OVERSPEED +{excess:.0} km/h ({})",
                 if settings.enforce_speed_limit {
                     "light brake assist"
                 } else {
@@ -378,13 +369,13 @@ pub fn update_hud(
     // Signal ahead, the next switch and the AWS / switch notice lines.
     let signal_text = match (signals.next_index, signals.next_aspect) {
         (Some(index), Some(aspect)) => format!(
-            "SIGNAL  {}  in {:.0} m  ({} of {})",
+            "SIGNAL {} in {:.0} m ({} of {})",
             aspect.label().to_uppercase(),
             signals.next_distance_m.max(0.0),
             index + 1,
             track.signals.len()
         ),
-        _ => "SIGNAL  none ahead on this line".to_string(),
+        _ => "SIGNAL none ahead".to_string(),
     };
     let signal_colour = signals.next_aspect.map(Aspect::colour).unwrap_or(TEXT_DIM);
     let strip_signal = match (signals.next_index, signals.next_aspect) {
@@ -423,18 +414,18 @@ pub fn update_hud(
     };
     let switch_text = match &signals.next_switch {
         Some((name, distance, branch)) => format!(
-            "SWITCH  {name} in {:.0} m  [{}]  (G to change)",
+            "SWITCH {name} {:.0} m [{}] (G)",
             distance.max(0.0),
             if *branch { "BRANCH" } else { "NORMAL" }
         ),
-        None => "SWITCH  none on this line".to_string(),
+        None => "SWITCH none".to_string(),
     };
     let aws_text = if aws.active {
-        "AWS  SUNFLOWER  - press X to cancel".to_string()
+        "AWS SUNFLOWER - press X".to_string()
     } else if !signals.notice.is_empty() {
         signals.notice.clone()
     } else if settings.aws_enabled {
-        "AWS  on  (no warning now)".to_string()
+        "AWS on (no warning)".to_string()
     } else {
         String::new()
     };
@@ -467,10 +458,10 @@ pub fn update_hud(
                 color.0 = if excess > 5.0 { RED } else { AMBER };
             }
             HudField::Throttle => {
-                text.0 = format!("THROTTLE  {throttle_bar}  {throttle_on}/{MAX_THROTTLE}");
+                text.0 = format!("THROTTLE {throttle_bar} {throttle_on}/{MAX_THROTTLE}");
             }
             HudField::Brake => {
-                text.0 = format!("BRAKE     {brake_bar}     {brake_on}/{MAX_BRAKE}");
+                text.0 = format!("BRAKE    {brake_bar} {brake_on}/{MAX_BRAKE}");
             }
             HudField::Signal => {
                 text.0 = signal_text.clone();

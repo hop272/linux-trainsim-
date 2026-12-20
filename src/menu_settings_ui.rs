@@ -84,16 +84,16 @@ pub(super) fn setting_row(
 }
 
 pub(super) fn build_settings(root: &mut ChildSpawnerCommands) {
-    heading(root, "SETTINGS", 34.0, ACCENT);
+    heading(root, "SETTINGS", 30.0, ACCENT);
 
     root.spawn((
         Node {
-            width: px(1240),
-            max_width: percent(99),
+            width: px(1160),
+            max_width: percent(98),
             flex_direction: FlexDirection::Row,
             align_items: AlignItems::FlexStart,
-            column_gap: px(14),
-            padding: UiRect::all(px(13)),
+            column_gap: px(16),
+            padding: UiRect::all(px(12)),
             border_radius: BorderRadius::all(px(14)),
             ..default()
         },
@@ -103,10 +103,10 @@ pub(super) fn build_settings(root: &mut ChildSpawnerCommands) {
         // Left: options.
         panel
             .spawn(Node {
-                width: px(520),
+                width: px(500),
                 flex_shrink: 0.0,
                 flex_direction: FlexDirection::Column,
-                row_gap: px(5),
+                row_gap: px(4),
                 ..default()
             })
             .with_children(|left| {
@@ -201,14 +201,14 @@ pub(super) fn build_settings(root: &mut ChildSpawnerCommands) {
                     boxrow
                         .spawn(Node {
                             width: percent(100),
-                            height: px(30),
+                            height: px(25),
                             overflow: Overflow::clip(),
                             ..default()
                         })
                         .with_children(|wrap| {
                             wrap.spawn((
                                 Text::new(""),
-                                TextFont::from_font_size(12.0),
+                                TextFont::from_font_size(11.5),
                                 TextColor(TEXT_DIM),
                                 MenuLabel::FolderInput,
                                 Node {
@@ -220,14 +220,14 @@ pub(super) fn build_settings(root: &mut ChildSpawnerCommands) {
                     boxrow
                         .spawn(Node {
                             width: percent(100),
-                            height: px(46),
+                            height: px(42),
                             overflow: Overflow::clip(),
                             ..default()
                         })
                         .with_children(|wrap| {
                             wrap.spawn((
                                 Text::new(""),
-                                TextFont::from_font_size(12.0),
+                                TextFont::from_font_size(11.5),
                                 TextColor(ACCENT),
                                 MenuLabel::OpenRails,
                                 Node {
@@ -238,16 +238,7 @@ pub(super) fn build_settings(root: &mut ChildSpawnerCommands) {
                         });
                 });
                 left.spawn((
-                    Text::new("Click Browse... to pick the folder that holds Routes and Trains (or one route folder with a .trk). The folder is remembered. Reload (or F5) scans it again."),
-                    TextFont::from_font_size(12.0),
-                    TextColor(TEXT_DIM),
-                    Node {
-                        width: percent(100),
-                        ..default()
-                    },
-                ));
-                left.spawn((
-                    Text::new("Low quality: fewer trees, no shadows, smaller textures. Speed limit assist On: after 3 s over the limit a light brake slows the train back to the limit; it never stops the train. AWS warning On: horn and sunflower lamp at Caution or Danger signals; X cancels it."),
+                    Text::new("Browse picks the folder with Routes and Trains (or one route folder). Speed assist only slows the train; it never stops it. AWS gives a horn and sunflower lamp at Caution or Danger; X cancels it."),
                     TextFont::from_font_size(11.5),
                     TextColor(TEXT_DIM),
                     Node {
@@ -268,7 +259,7 @@ pub(super) fn build_settings(root: &mut ChildSpawnerCommands) {
                 .with_children(|row| {
                     plain_button(row, "Back", MenuAction::Screen(MenuScreen::Main), true);
                     row.spawn((
-                        Text::new("Keys: B browse, G quality, -/= volume, ,/. sensitivity, L limit assist, K AWS warning, F7/F8 time, Y weather, F5 reload folder."),
+                        Text::new("Keys: B browse · G quality · -/= volume · ,/. sensitivity · L assist · K AWS · F7/F8 time · Y weather · F5 reload."),
                         TextFont::from_font_size(11.5),
                         TextColor(TEXT_DIM),
                         Node {
@@ -290,12 +281,12 @@ pub(super) fn build_settings(root: &mut ChildSpawnerCommands) {
             .with_children(|right| {
                 right.spawn((
                     Text::new("CONTROLS"),
-                    TextFont::from_font_size(18.0),
+                    TextFont::from_font_size(17.0),
                     TextColor(ACCENT),
                 ));
                 right.spawn((
                     Text::new(CONTROLS_TEXT),
-                    TextFont::from_font_size(11.5),
+                    TextFont::from_font_size(12.0),
                     TextColor(TEXT_MAIN),
                     Node {
                         width: percent(100),
@@ -307,12 +298,12 @@ pub(super) fn build_settings(root: &mut ChildSpawnerCommands) {
 }
 
 pub(super) fn build_browser(root: &mut ChildSpawnerCommands, browser: &FolderBrowser) {
-    heading(root, "OPENRAILS FOLDER", 34.0, ACCENT);
+    heading(root, "OPENRAILS FOLDER", 30.0, ACCENT);
 
     root.spawn((
         Node {
-            width: px(1100),
-            max_width: percent(99),
+            width: px(1000),
+            max_width: percent(98),
             flex_direction: FlexDirection::Column,
             row_gap: px(7),
             padding: UiRect::all(px(13)),
@@ -410,8 +401,8 @@ pub(super) fn build_browser(root: &mut ChildSpawnerCommands, browser: &FolderBro
 
         heading(
             panel,
-            "Click a folder to open it.  Keys: Up/Down pick, Enter open, Space use this folder, Backspace up, Esc cancel.  Mouse wheel scrolls.",
-            12.0,
+            "Click a folder to open it.  Up/Down: pick · Enter: open · Space: use this folder · Backspace: up · Esc: cancel.",
+            11.5,
             TEXT_DIM,
         );
 

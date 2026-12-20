@@ -15,6 +15,9 @@ pub struct SessionEntity;
 pub enum AppState {
     #[default]
     Menu,
+    /// Route, terrain and scenery load in the background while the window
+    /// stays alive and shows progress.
+    Loading,
     Playing,
     /// One-frame state used to rebuild the running session (restart).
     Restarting,
