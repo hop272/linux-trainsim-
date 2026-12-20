@@ -57,6 +57,22 @@ impl Reverser {
     }
 }
 
+/// Driving state kept across a live route rebuild (a switch change while
+/// driving).
+#[derive(Debug, Clone, Copy)]
+pub struct KeepState {
+    pub s_front: f32,
+    pub speed_mps: f32,
+    pub throttle: i32,
+    pub brake: i32,
+    pub reverser: Reverser,
+}
+
+/// Set just before a live route rebuild; read and cleared by the session
+/// start so the train stays where it was.
+#[derive(Resource, Default, Debug)]
+pub struct ReloadKeep(pub Option<KeepState>);
+
 /// All state the player controls, plus the train's place on the route.
 ///
 /// `s_front` is the distance from the route start to the front of the
@@ -315,6 +331,18 @@ fn livery_colors(livery: Livery) -> (Color, Color, Color) {
             Color::srgb(0.92, 0.93, 0.95),
             Color::srgb(0.10, 0.62, 0.62),
         ),
+        // Pendolino: silver body, red doors and stripe, dark accents.
+        Livery::Pendolino => (
+            Color::srgb(0.74, 0.76, 0.79),
+            Color::srgb(0.72, 0.09, 0.11),
+            Color::srgb(0.10, 0.11, 0.13),
+        ),
+        // BR green with a yellow warning panel.
+        Livery::BrGreen => (
+            Color::srgb(0.06, 0.22, 0.12),
+            Color::srgb(0.88, 0.66, 0.08),
+            Color::srgb(0.05, 0.06, 0.05),
+        ),
         // Coal hopper: faded rust red.
         Livery::Coal => (
             Color::srgb(0.38, 0.17, 0.10),
@@ -510,6 +538,35 @@ pub fn spawn_train(
         let dir = if cab_at_front { 1.0_f32 } else { -1.0 };
 
         commands.entity(root).with_children(|p| {
+            // Electric units get a roof pantograph so the overhead line hint
+            // is visible on the train itself.
+            if vehicle.livery == Livery::Pendolino
+                && matches!(vehicle.kind, VehicleKind::Loco | VehicleKind::DmuCar)
+            {
+                let base_y = l - 3.2;
+                cub(
+                    p,
+                    meshes.as_mut(),
+                    &dark,
+                    [1.1, 0.08, 1.3],
+                    [0.0, 4.10, base_y],
+                );
+                cub_rot(
+                    p,
+                    meshes.as_mut(),
+                    &steel,
+                    [0.06, 0.06, 1.5],
+                    [0.0, 4.45, base_y],
+                    Quat::from_rotation_x(0.75),
+                );
+                cub(
+                    p,
+                    meshes.as_mut(),
+                    &steel,
+                    [1.5, 0.05, 0.12],
+                    [0.0, 4.95, base_y + 0.5],
+                );
+            }
             match vehicle.kind {
                 VehicleKind::Loco => {
                     // Heavy diesel: Co-Co bogies, full-width frame, long hood, cab at the front.
