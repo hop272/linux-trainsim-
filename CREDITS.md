@@ -46,6 +46,20 @@ The following were made by this project and are released under
   drawn for `.w` scenery objects are built in code from Bevy primitives.
 - **Save format and drive modes** (`src/save.rs`, `src/drive.rs`): original
   code. No new third-party crates were added in stage 3.
+- **Stage 4 code** (`src/topology.rs`, `src/signals.rs`, `src/shapes.rs`,
+  `src/cab.rs` and changes in `src/world.rs`, `src/hud.rs`, `src/route.rs`,
+  `src/openrails.rs`, `src/settings.rs`, `src/main.rs`, `src/menu.rs`):
+  track node graph, signal aspect logic, AWS warning, `.s` shape reader,
+  cab interior, signal posts and heads. Original code; no new crates.
+- **North Pennine Main Line** (`assets/routes/northline.ron`): a self-made
+  CC0 sample route (20.0 km, two stations plus Fell End, a passing loop, a
+  siding junction, 11 signals). Names, distances and speeds are invented for
+  the game; it is not real railway data.
+- **Sample shapes and textures** (`assets/openrails/SampleLine/sample.s`,
+  `sample_tree.s`, `textures/CC0.txt`, `textures/brick.ppm`,
+  `textures/foliage.ppm`): real `.s` geometry written for this project, and
+  32x32 / 16x16 PPM textures generated in code, all CC0. The texture folder
+  carries a `CC0.txt` marker that the loader checks.
 - **World scenery** (`src/world.rs`): terrain, station, water tower,
   barn, telegraph poles, trees and bushes, all built in code.
 - **OpenRails loader and sample** (`src/openrails.rs`,
