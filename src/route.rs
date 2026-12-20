@@ -376,6 +376,9 @@ pub struct TrackPath {
     /// Real world X/Z of the first two section starts when the route came
     /// from an OpenRails .tdb, so world file scenery can be lined up.
     pub world_anchor: Option<([f32; 2], [f32; 2])>,
+    /// Real world X/Z and distance along the track of each planned section
+    /// start, for local scenery alignment along a real route.
+    pub world_path: Vec<([f32; 2], f32)>,
     steps: Vec<TrackSample>,
     segment_ends: Vec<f32>,
     segment_names: Vec<String>,
@@ -750,6 +753,7 @@ impl TrackPath {
             trains_ahead: Vec::new(),
             steps,
             world_anchor: None,
+            world_path: Vec::new(),
             segment_ends,
             segment_names,
         })
