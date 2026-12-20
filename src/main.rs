@@ -91,12 +91,15 @@ fn main() {
         .init_resource::<drive::OverspeedState>()
         .init_resource::<openrails::SceneryItems>()
         .init_resource::<world::RouteFolder>()
+        .init_resource::<world::WorldWindow>()
         .init_resource::<signals::SignalState>()
         .init_resource::<train::ReloadKeep>()
         .init_resource::<signals::AwsState>()
         .init_resource::<save::SessionClock>()
         .init_resource::<save::PendingLoad>()
         .init_resource::<save::SaveSlotState>()
+        .init_resource::<world::ShapeCache>()
+        .init_resource::<world::SceneryWindow>()
         .init_resource::<save::SaveNotice>()
         .insert_resource(track)
         .insert_resource(state)
@@ -146,6 +149,8 @@ fn main() {
                 handle_driving_input,
                 drive::speed_limit_assist,
                 drive_train,
+                world::stream_world_window,
+                world::stream_world_scenery,
                 signals::update_signals,
                 signals::update_signal_lamps,
                 cab::update_cab,
@@ -223,6 +228,7 @@ fn prepare_session(
     if let Some(route) = routes.routes.get(route_index) {
         if let RouteSource::OpenRails(route_folder) = &route.source {
             scenery_items = openrails::world_scenery(route_folder);
+            openrails::align_scenery(&track, &mut scenery_items);
             folder.0 = Some(route_folder.clone());
             info!(
                 "OpenRails world: {} scenery object(s) found in {}",
