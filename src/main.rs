@@ -91,6 +91,7 @@ fn main() {
         .init_resource::<drive::OverspeedState>()
         .init_resource::<openrails::SceneryItems>()
         .init_resource::<world::RouteFolder>()
+        .init_resource::<world::RouteTerrain>()
         .init_resource::<world::WorldWindow>()
         .init_resource::<signals::SignalState>()
         .init_resource::<train::ReloadKeep>()
@@ -184,6 +185,7 @@ fn prepare_session(
     mut notice: ResMut<save::SaveNotice>,
     mut scenery: ResMut<openrails::SceneryItems>,
     mut folder: ResMut<world::RouteFolder>,
+    mut terrain_tiles: ResMut<world::RouteTerrain>,
     mut reload: ResMut<train::ReloadKeep>,
 ) {
     notice.0.clear();
@@ -238,6 +240,17 @@ fn prepare_session(
         }
     }
     *scenery = openrails::SceneryItems(scenery_items);
+    terrain_tiles.0 = folder
+        .0
+        .as_ref()
+        .and_then(|route_folder| openrails::load_terrain_tiles(route_folder, &track));
+    if let Some(tiles) = terrain_tiles.0.as_ref() {
+        info!(
+            "OpenRails terrain: loaded {} real .t tile(s), base height {:.1} m",
+            tiles.tiles.len(),
+            tiles.base_y
+        );
+    }
     if let Some(data) = resuming {
         let train_index = trains
             .trains

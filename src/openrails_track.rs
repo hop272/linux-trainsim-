@@ -246,6 +246,7 @@ pub fn load_route_track_with(folder: &Path, branches: &[String]) -> Result<Track
     let mut planned_order = false;
     let mut junction_count = 0usize;
     let mut world_anchor: Option<([f32; 2], [f32; 2])> = None;
+    let mut world_rows: Vec<[f32; 2]> = Vec::new();
     if let Some(tdb_path) = tdb.as_deref() {
         match crate::topology::tdb_plan(tdb_path, branches) {
             Ok(plan) => {
@@ -253,6 +254,7 @@ pub fn load_route_track_with(folder: &Path, branches: &[String]) -> Result<Track
                 planned_order = plan.linked && !order.is_empty();
                 junction_count = plan.junctions;
                 world_anchor = plan.anchor;
+                world_rows = plan.path;
             }
             Err(error) => {
                 bevy::log::warn!(
@@ -322,6 +324,15 @@ pub fn load_route_track_with(folder: &Path, branches: &[String]) -> Result<Track
     let (world_track, roads, scenery) = world_summary(folder);
     let mut track = TrackPath::from_ron(&ron).map_err(|e| format!("OpenRails track: {e}"))?;
     track.world_anchor = world_anchor;
+    // Real world start of every planned section, paired with its distance
+    // along the baked track, so scenery can follow the line along the route.
+    if planned_order && world_rows.len() == ordered.len() {
+        let mut s = 0.0_f32;
+        for (row, section) in world_rows.iter().zip(ordered.iter()) {
+            track.world_path.push((*row, s));
+            s += section.1;
+        }
+    }
     bevy::log::info!(
         "OpenRails route {}: {} sections, {:.0} m, {junction_count} junction(s); world: {world_track} track, {roads} road, {scenery} scenery objects; {} shapes",
         info.name,

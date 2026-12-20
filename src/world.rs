@@ -27,6 +27,14 @@ use crate::{
 #[derive(Resource, Default, Debug, Clone)]
 pub struct RouteFolder(pub Option<std::path::PathBuf>);
 
+/// Real OpenRails `.t` terrain tiles of the running route, when it has them.
+#[derive(Resource, Default)]
+pub struct RouteTerrain(pub Option<openrails::TerrainTiles>);
+
+/// Marks the real terrain tile meshes of the current window.
+#[derive(Component)]
+pub struct RouteTerrainRoot;
+
 /// Haze colour shared by the clear colour, the fog and the horizon.
 pub fn sky_color() -> Color {
     Color::srgb(0.72, 0.80, 0.86)
@@ -116,6 +124,7 @@ pub fn setup_world(
     settings: Res<Settings>,
     scenery: Res<openrails::SceneryItems>,
     folder: Res<RouteFolder>,
+    terrain: Res<RouteTerrain>,
     mut shape_cache: ResMut<ShapeCache>,
     mut scenery_window: ResMut<SceneryWindow>,
 ) {
@@ -131,9 +140,9 @@ pub fn setup_world(
 
     // Sun. Shadows cover the area around the player, not the whole route.
     let (cascades, maximum_distance) = match quality {
-        Quality::Low => (1, 80.0),
-        Quality::Medium => (2, 140.0),
-        Quality::High => (4, 200.0),
+        Quality::Low => (1, 120.0),
+        Quality::Medium => (3, 260.0),
+        Quality::High => (4, 360.0),
     };
     commands.spawn((
         SunLight,
@@ -147,7 +156,7 @@ pub fn setup_world(
             .looking_to(Vec3::new(-0.38, -0.62, 0.55).normalize(), Vec3::Y),
         CascadeShadowConfigBuilder {
             num_cascades: cascades,
-            first_cascade_far_bound: 18.0,
+            first_cascade_far_bound: 35.0,
             maximum_distance,
             ..default()
         }
@@ -166,6 +175,7 @@ pub fn setup_world(
         &textures,
         quality,
         window_center,
+        terrain.0.is_some(),
     );
     commands.insert_resource(WorldWindow {
         center: window_center,
@@ -183,6 +193,17 @@ pub fn setup_world(
         folder.0.as_deref(),
         window_center,
         &mut shape_cache.0,
+        terrain.0.as_ref(),
+    );
+    spawn_route_terrain(
+        &mut commands,
+        &mut meshes,
+        &mut materials,
+        &track,
+        terrain.0.as_ref(),
+        &textures,
+        window_center,
+        quality,
     );
     scenery_window.center = window_center;
     scenery_window.built = true;
@@ -204,9 +225,9 @@ pub fn setup_world(
     ));
 
     let fog = match quality {
-        Quality::Low => (100.0, 600.0),
-        Quality::Medium => (150.0, 950.0),
-        Quality::High => (180.0, 1400.0),
+        Quality::Low => (120.0, 1000.0),
+        Quality::Medium => (240.0, 2000.0),
+        Quality::High => (350.0, 3200.0),
     };
     commands.spawn((
         MainCamera,
@@ -240,6 +261,7 @@ pub fn stream_world_window(
     state: Res<crate::train::TrainState>,
     settings: Res<Settings>,
     textures: Res<WorldTextures>,
+    terrain: Res<RouteTerrain>,
     mut window: ResMut<WorldWindow>,
     old: Query<Entity, With<RouteWindow>>,
 ) {
@@ -261,6 +283,7 @@ pub fn stream_world_window(
         &textures.0,
         settings.quality,
         center,
+        terrain.0.is_some(),
     );
     window.center = center;
 }
@@ -278,17 +301,23 @@ pub fn stream_world_scenery(
     settings: Res<Settings>,
     scenery: Res<openrails::SceneryItems>,
     folder: Res<RouteFolder>,
+    terrain: Res<RouteTerrain>,
+    textures: Res<WorldTextures>,
     mut shape_cache: ResMut<ShapeCache>,
     mut window: ResMut<SceneryWindow>,
     old: Query<Entity, With<SceneryRoot>>,
+    old_terrain: Query<Entity, With<RouteTerrainRoot>>,
 ) {
-    if !window.built || track.world_anchor.is_none() || scenery.0.is_empty() {
+    if !window.built || track.world_anchor.is_none() {
         return;
     }
     if (state.s_front - window.center).abs() < WINDOW_SHIFT_M {
         return;
     }
     for entity in &old {
+        commands.entity(entity).try_despawn();
+    }
+    for entity in &old_terrain {
         commands.entity(entity).try_despawn();
     }
     let center = state.s_front;
@@ -303,6 +332,17 @@ pub fn stream_world_scenery(
         folder.0.as_deref(),
         center,
         &mut shape_cache.0,
+        terrain.0.as_ref(),
+    );
+    spawn_route_terrain(
+        &mut commands,
+        &mut meshes,
+        &mut materials,
+        &track,
+        terrain.0.as_ref(),
+        &textures.0,
+        center,
+        settings.quality,
     );
     window.center = center;
 }

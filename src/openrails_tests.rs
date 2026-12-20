@@ -331,3 +331,60 @@ fn utf16_text_without_bom_and_missing_folder_are_handled() {
     );
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn terrain_tile_name_decodes_to_world_tile_coordinates() {
+    assert_eq!(decode_terrain_tile_name("-01b5e210"), Some((-12886, 14743)));
+    assert_eq!(decode_terrain_tile_name("-01b5ac0c"), Some((-12832, 14734)));
+    assert_eq!(decode_terrain_tile_name("bad"), None);
+    assert_eq!(decode_terrain_tile_name("-1234"), None);
+}
+
+#[test]
+fn consist_file_builds_full_train_rake() {
+    let dir = std::env::temp_dir().join(format!("lts_consist_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(dir.join("TRAINS/TRAINSET/SetOne")).unwrap();
+    fs::create_dir_all(dir.join("TRAINS/consists")).unwrap();
+    fs::write(
+        dir.join("TRAINS/TRAINSET/SetOne/Loco.eng"),
+        "Engine ( \"Loco One\" Type ( Diesel ) )\nEngineID ( \"Loco One\" 5817 )\nMass ( 120t )\nMaxPower ( 3300kW )\nMaxTractiveEffort ( 600kN )\nMaxVelocity ( 70mph )\nMaxBrakingForce ( 250kN )\nWagon ( \"Loco One\" WagonShape ( \"loco.s\" ) Size ( 3.0 4.2 22.0 ) )\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("TRAINS/TRAINSET/SetOne/Loco2.eng"),
+        "Engine ( \"Loco Two\" Type ( Diesel ) )\nEngineID ( \"Loco Two\" 5818 )\nMass ( 120t )\nMaxPower ( 3300kW )\nMaxTractiveEffort ( 600kN )\nMaxVelocity ( 70mph )\nMaxBrakingForce ( 250kN )\nWagon ( \"Loco Two\" WagonShape ( \"loco2.s\" ) Size ( 3.0 4.2 22.0 ) )\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("TRAINS/TRAINSET/SetOne/Box.wag"),
+        "Wagon ( \"Box Car\" Mass ( 30t ) MaxBrakingForce ( 80kN ) Shape ( \"box.s\" ) Size ( 3.0 3.8 18.0 ) )\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("TRAINS/consists/Test Train.con"),
+        "SIMISA@@@@@@@@@@JINX0D0t______\nTrain (\n TrainCfg ( \"Test Train\" MaxVelocity ( 31.2 0.27 ) Serial ( 1 )\n Engine ( UiD ( 68 ) EngineData ( Loco SetOne ) )\n Engine ( UiD ( 69 ) EngineData ( Loco2 SetOne ) )\n Wagon ( UiD ( 14 ) WagonData ( Box SetOne ) )\n)\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("TRAINS/consists/Test Train AI.con"),
+        "Train ( TrainCfg ( \"AI Copy\" ) Engine ( EngineData ( Loco SetOne ) ) )\n",
+    )
+    .unwrap();
+    let trains = load_trains(&dir);
+    let consist = trains
+        .iter()
+        .find(|t| t.name == "Test Train (OpenRails)")
+        .expect("consist should load");
+    assert_eq!(consist.spec.vehicles.len(), 3);
+    assert_eq!(consist.spec.vehicles[0].kind, VehicleKind::Loco);
+    assert_eq!(consist.spec.vehicles[1].kind, VehicleKind::Loco);
+    assert_eq!(consist.spec.vehicles[2].kind, VehicleKind::Wagon);
+    assert_eq!(consist.spec.vehicles[2].shape.as_deref(), Some("box.s"));
+    assert_eq!(consist.spec.number, "5817");
+    assert!((consist.spec.mass_kg - 270_000.0).abs() < 1.0);
+    assert!((consist.spec.power_kw - 6600.0).abs() < 1.0);
+    assert!((consist.spec.max_speed_kmh - 70.0 * 1.609_344).abs() < 0.5);
+    assert!(trains.iter().all(|t| !t.name.contains("AI Copy")));
+    let _ = fs::remove_dir_all(&dir);
+}

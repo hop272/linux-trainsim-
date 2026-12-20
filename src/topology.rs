@@ -476,6 +476,8 @@ pub struct TdbPlan {
     /// Real world X/Z of the first two section starts along the plan. Used to
     /// line up OpenRails scenery with the baked track.
     pub anchor: Option<([f32; 2], [f32; 2])>,
+    /// Real world X/Z start of every planned section, in order.
+    pub path: Vec<[f32; 2]>,
 }
 
 /// Plan the section order for a `.tdb` file and the switches it contains.
@@ -485,11 +487,16 @@ pub fn tdb_plan(path: &Path, branches: &[String]) -> Result<TdbPlan, String> {
     let edge_ids = graph.plan(branches);
     let mut planned: Vec<usize> = Vec::new();
     let mut points: Vec<[f32; 2]> = Vec::new();
+    let mut path: Vec<[f32; 2]> = Vec::new();
     for edge_id in &edge_ids {
         if let Some(edge) = graph.edges.iter().find(|e| e.id == *edge_id) {
-            for section in &edge.sections {
+            let rows_match = edge.rows.len() == edge.sections.len();
+            for (index, section) in edge.sections.iter().enumerate() {
                 if planned.last() != Some(section) {
                     planned.push(*section);
+                    if rows_match {
+                        path.push(edge.rows[index]);
+                    }
                 }
             }
             for row in &edge.rows {
@@ -520,6 +527,7 @@ pub fn tdb_plan(path: &Path, branches: &[String]) -> Result<TdbPlan, String> {
         junctions: graph.switches.len(),
         linked,
         anchor,
+        path,
     })
 }
 

@@ -4,7 +4,11 @@ use super::*;
 /// Length of the stretch of track (either side of the train) that gets
 /// OpenRails scenery objects. The scenery is rebuilt when the world window
 /// moves by `WINDOW_SHIFT_M`.
-pub(super) const SCENERY_WINDOW_M: f32 = 500.0;
+pub(super) const SCENERY_WINDOW_M: f32 = 1400.0;
+/// Sideways distance from the track that still gets scenery objects.
+pub(super) const SCENERY_LATERAL_M: f32 = 700.0;
+/// Real terrain is drawn inside this radius around the train, in metres.
+pub(super) const TERRAIN_RADIUS_M: f32 = 1450.0;
 
 /// Draw the scenery objects read from OpenRails `.w` files as simple
 /// procedural shapes: conifers, bushes, small buildings and crates. The cloud
@@ -22,6 +26,7 @@ pub(super) fn spawn_openrails_scenery(
     folder: Option<&Path>,
     center: f32,
     shape_cache: &mut HashMap<String, Option<Vec<(Handle<Mesh>, Handle<StandardMaterial>)>>>,
+    terrain_tiles: Option<&openrails::TerrainTiles>,
 ) {
     use openrails::SceneryKind;
     if items.is_empty() {
@@ -29,10 +34,11 @@ pub(super) fn spawn_openrails_scenery(
     }
     let anchored = track.world_anchor.is_some();
     let limit = match quality {
-        Quality::Low => 50,
-        Quality::Medium => 110,
-        Quality::High => 200,
+        Quality::Low => 220,
+        Quality::Medium => 900,
+        Quality::High => 1800,
     };
+    let center_pos = track.sample(center.clamp(0.0, track.length)).position;
     // Pick the objects to draw: on a real route only the window of track
     // around the train, nearest first. Sample routes keep the old cloud.
     let mut chosen: Vec<&openrails::SceneryItem> = Vec::new();
@@ -40,10 +46,17 @@ pub(super) fn spawn_openrails_scenery(
         let mut near: Vec<&openrails::SceneryItem> = items
             .iter()
             .filter(|item| {
-                (item.s - center).abs() <= SCENERY_WINDOW_M && item.lateral.abs() <= 150.0
+                (item.s - center).abs() <= SCENERY_WINDOW_M
+                    && item.lateral.abs() <= SCENERY_LATERAL_M
             })
             .collect();
-        near.sort_by(|a, b| (a.s - center).abs().total_cmp(&(b.s - center).abs()));
+        near.sort_by(|a, b| {
+            let da =
+                (a.position[0] - center_pos.x).powi(2) + (a.position[2] - center_pos.z).powi(2);
+            let db =
+                (b.position[0] - center_pos.x).powi(2) + (b.position[2] - center_pos.z).powi(2);
+            da.total_cmp(&db)
+        });
         chosen.extend(near.into_iter().take(limit));
     } else {
         for item in items.iter().take(2000) {
@@ -104,14 +117,21 @@ pub(super) fn spawn_openrails_scenery(
                 )
             })
             .unwrap_or(0.0);
-        // Real world Y is an absolute height from another grid; the baked
-        // track has its own heights, so objects sit on the local ground.
-        let y_extra = if anchored {
-            0.0
+        // Real terrain tiles give the true ground height at the object's
+        // real position, relative to the real rail height at the same place.
+        let ground_y = if let Some(tiles) = terrain_tiles {
+            tiles
+                .height_at_real(item.world[0], item.world[1])
+                .map(|h| h - openrails::rail_height_at_s(tiles, track, s) - 0.45)
+                .unwrap_or(sample.position.y - 0.45)
         } else {
-            item.position[1].clamp(-1.0, 6.0)
+            let y_extra = if anchored {
+                0.0
+            } else {
+                item.position[1].clamp(-1.0, 6.0)
+            };
+            sample.position.y + terrain_offset(s, lateral) + y_extra + terrain_h
         };
-        let ground_y = sample.position.y + terrain_offset(s, lateral) + y_extra + terrain_h;
         let pos = Vec3::new(item.position[0], 0.0, item.position[2]);
         let root = commands
             .spawn((
@@ -231,9 +251,9 @@ pub(super) fn spawn_openrails_scenery(
             }
         }
     }
-    // Heightfield ground from terrain.ron when the route has one. Real
-    // routes use the procedural ground of the terrain window instead.
-    if folder.is_some() {
+    // Heightfield ground from terrain.ron when the route has one. Routes
+    // with real `.t` terrain use `spawn_route_terrain` instead.
+    if folder.is_some() && terrain_tiles.is_none() {
         if let Some(grid) = terrain.as_ref() {
             if grid.width_m >= 200.0 && grid.depth_m >= 200.0 {
                 let mid = track.sample(track.length * 0.5).position;
@@ -264,27 +284,227 @@ pub(super) fn spawn_openrails_scenery(
                     ),
                 );
             }
-        } else {
-            info!(
-                "OpenRails terrain: procedural ground (no terrain.ron heights; Open Rails .t terrain is not read)"
-            );
+        } else if terrain_tiles.is_none() {
+            info!("OpenRails terrain: procedural ground (no terrain.ron or .t heights found)");
             crate::content::info(
                 "Terrain",
-                "procedural ground from the terrain window (no terrain.ron heights; Open Rails .t terrain is not read)",
+                "procedural ground from the terrain window (no terrain.ron or .t heights found)",
             );
         }
     }
     info!(
-        "OpenRails scenery: drew {planted} of {} objects around {:.0} m ({shapes_drawn} from .s shapes, {stand_ins} stand-ins: {trees} trees, {bushes} bushes, {buildings} buildings, {boxes} boxes); roads stay counted only",
+        "OpenRails scenery: drew {planted} of {} objects around {:.0} m ({shapes_drawn} from .s shapes, {stand_ins} stand-ins: {trees} trees, {bushes} bushes, {buildings} buildings, {boxes} boxes)",
         items.len(),
         center
     );
     crate::content::info(
         "Scenery",
         format!(
-            "drew {planted} of {} objects from .w world files near the train ({shapes_drawn} from .s shapes, {stand_ins} stand-ins: {trees} tree, {bushes} bush, {buildings} building, {boxes} box); a {:.0} m window around the train, up to 150 m sideways and the quality cap are used",
+            "drew {planted} of {} objects from .w world files near the train ({shapes_drawn} from .s shapes, {stand_ins} stand-ins: {trees} tree, {bushes} bush, {buildings} building, {boxes} box); a {:.0} m window around the train, up to {:.0} m sideways and the quality cap are used",
             items.len(),
-            SCENERY_WINDOW_M
+            SCENERY_WINDOW_M,
+            SCENERY_LATERAL_M
+        ),
+    );
+}
+
+/// Draw the real OpenRails `.t` / `_y.raw` terrain tiles around the train as
+/// smooth heightfield meshes. Steep faces get a grey rock material, the rest
+/// a grass material. The mesh is rebuilt when the scenery window moves.
+pub(super) fn spawn_route_terrain(
+    commands: &mut Commands,
+    meshes: &mut Assets<Mesh>,
+    materials: &mut Assets<StandardMaterial>,
+    track: &TrackPath,
+    tiles: Option<&openrails::TerrainTiles>,
+    textures: &Textures,
+    center: f32,
+    quality: Quality,
+) {
+    let Some(tiles) = tiles else {
+        return;
+    };
+    if tiles.is_empty() {
+        return;
+    }
+    let center = center.clamp(0.0, track.length);
+    let real_center = openrails::real_point_at_s(track, center).unwrap_or_else(|| {
+        let game_center = track.sample(center).position;
+        tiles.real_from_game(game_center.x, game_center.z)
+    });
+    // The baked track has zero grade, so terrain heights are given relative
+    // to the real terrain height at the track beside the train.
+    let ref_height = openrails::rail_height_at_s(tiles, track, center);
+    // One smooth rigid frame at the train: real route tangent maps to the
+    // baked track tangent there. This keeps hills and valleys natural and
+    // avoids seams where the nearest real section changes.
+    let path = &track.world_path;
+    let use_path = path.len() >= 2;
+    let sample = track.sample(center);
+    let tg = Vec2::new(sample.heading.sin(), sample.heading.cos());
+    let gr = sample.right();
+    let (p_frame, tr) = if use_path {
+        let index = path.partition_point(|(_, s0)| *s0 <= center);
+        let i = index.saturating_sub(1).min(path.len() - 1);
+        let prev = path[i.saturating_sub(1)].0;
+        let next = path[(i + 1).min(path.len() - 1)].0;
+        let mut t = Vec2::new(next[0] - prev[0], next[1] - prev[1]);
+        t = if t.length_squared() > 1e-6 {
+            t.normalize()
+        } else {
+            Vec2::new(0.0, 1.0)
+        };
+        (real_center, t)
+    } else {
+        ([0.0, 0.0], Vec2::new(0.0, 1.0))
+    };
+    let rr = Vec2::new(-tr.y, tr.x);
+    let map_to_game = |rx: f32, rz: f32| -> [f32; 2] {
+        if !use_path {
+            return tiles.game_from_real(rx, rz);
+        }
+        let vx = rx - p_frame[0];
+        let vz = rz - p_frame[1];
+        let along = vx * tr.x + vz * tr.y;
+        let lateral = vx * rr.x + vz * rr.y;
+        [
+            sample.position.x + tg.x * along + gr.x * lateral,
+            sample.position.z + tg.y * along + gr.z * lateral,
+        ]
+    };
+    let min_tx = ((real_center[0] - TERRAIN_RADIUS_M + 1024.0) / 2048.0).floor() as i32;
+    let max_tx = ((real_center[0] + TERRAIN_RADIUS_M + 1024.0) / 2048.0).floor() as i32;
+    let min_tz = ((real_center[1] - TERRAIN_RADIUS_M + 1024.0) / 2048.0).floor() as i32;
+    let max_tz = ((real_center[1] + TERRAIN_RADIUS_M + 1024.0) / 2048.0).floor() as i32;
+    let grass = graphics::material(
+        materials,
+        &textures.grass,
+        Color::srgb(0.60, 0.73, 0.50),
+        0.0,
+        0.97,
+        1.0,
+    );
+    let rock = graphics::material(
+        materials,
+        &textures.gravel,
+        Color::srgb(0.62, 0.62, 0.60),
+        0.0,
+        0.95,
+        1.0,
+    );
+    let mut drawn_tiles = 0usize;
+    let mut drawn_triangles = 0usize;
+    for tz in min_tz..=max_tz {
+        for tx in min_tx..=max_tx {
+            let Some(tile) = tiles.tiles.get(&(tx, tz)) else {
+                continue;
+            };
+            let n_raw = tile.sample_count;
+            if n_raw < 3 || tile.heights.len() != n_raw * n_raw {
+                continue;
+            }
+            let step = if matches!(quality, Quality::High) {
+                1usize
+            } else {
+                2usize
+            };
+            let n = (n_raw - 1) / step + 1;
+            let mut positions: Vec<[f32; 3]> = Vec::with_capacity(n * n);
+            let mut normals: Vec<[f32; 3]> = Vec::with_capacity(n * n);
+            let mut uvs: Vec<[f32; 2]> = Vec::with_capacity(n * n);
+            let mut grid_h: Vec<f32> = Vec::with_capacity(n * n);
+            let spacing = tile.sample_size * step as f32;
+            for iz in 0..n {
+                for ix in 0..n {
+                    let raw_x = (ix * step).min(n_raw - 1);
+                    let raw_z = (iz * step).min(n_raw - 1);
+                    let real_x = tx as f32 * 2048.0 - 1024.0 + raw_x as f32 * tile.sample_size;
+                    let real_z = tz as f32 * 2048.0 + 1024.0 - raw_z as f32 * tile.sample_size;
+                    let h = tile.heights[raw_z * n_raw + raw_x];
+                    grid_h.push(h);
+                    let game = map_to_game(real_x, real_z);
+                    positions.push([game[0], h - ref_height - 0.45, game[1]]);
+                    // Keep UVs small and tile-local so the repeating texture
+                    // stays sharp far from the world origin.
+                    uvs.push([
+                        raw_x as f32 * tile.sample_size / 9.0,
+                        raw_z as f32 * tile.sample_size / 9.0,
+                    ]);
+                }
+            }
+            // Smooth normals from the placed game-space terrain grid.
+            for iz in 0..n {
+                for ix in 0..n {
+                    let at = |x: isize, z: isize| {
+                        let x = x.clamp(0, n as isize - 1) as usize;
+                        let z = z.clamp(0, n as isize - 1) as usize;
+                        Vec3::from(positions[z * n + x])
+                    };
+                    let txv = at(ix as isize + 1, iz as isize) - at(ix as isize - 1, iz as isize);
+                    let tzv = at(ix as isize, iz as isize + 1) - at(ix as isize, iz as isize - 1);
+                    let mut nrm = txv.cross(tzv);
+                    if nrm.y < 0.0 {
+                        nrm = -nrm;
+                    }
+                    let nrm = nrm.normalize_or_zero();
+                    let nrm = if nrm == Vec3::ZERO { Vec3::Y } else { nrm };
+                    normals.push([nrm.x, nrm.y, nrm.z]);
+                }
+            }
+            let mut grass_idx: Vec<u32> = Vec::new();
+            let mut rock_idx: Vec<u32> = Vec::new();
+            for iz in 0..n - 1 {
+                for ix in 0..n - 1 {
+                    let a = (iz * n + ix) as u32;
+                    let b = a + 1;
+                    let d = a + n as u32;
+                    let e = d + 1;
+                    let ha = grid_h[iz * n + ix];
+                    let hb = grid_h[iz * n + ix + 1];
+                    let hd = grid_h[(iz + 1) * n + ix];
+                    let slope = ((hb - ha).abs().max((hd - ha).abs())) / spacing;
+                    let target = if slope > 0.55 {
+                        &mut rock_idx
+                    } else {
+                        &mut grass_idx
+                    };
+                    target.extend_from_slice(&[a, b, d, b, e, d]);
+                }
+            }
+            let mut spawn_mesh = |indices: Vec<u32>, material: Handle<StandardMaterial>| {
+                if indices.is_empty() {
+                    return;
+                }
+                let mut mesh = Mesh::new(
+                    PrimitiveTopology::TriangleList,
+                    RenderAssetUsages::default(),
+                );
+                mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, positions.clone());
+                mesh.insert_attribute(Mesh::ATTRIBUTE_NORMAL, normals.clone());
+                mesh.insert_attribute(Mesh::ATTRIBUTE_UV_0, uvs.clone());
+                mesh.insert_indices(Indices::U32(indices));
+                commands.spawn((
+                    Mesh3d(meshes.add(mesh)),
+                    MeshMaterial3d(material),
+                    Transform::default(),
+                    crate::settings::SessionEntity,
+                    RouteTerrainRoot,
+                ));
+            };
+            drawn_triangles += grass_idx.len() / 3 + rock_idx.len() / 3;
+            spawn_mesh(grass_idx, grass.clone());
+            spawn_mesh(rock_idx, rock.clone());
+            drawn_tiles += 1;
+        }
+    }
+    info!(
+        "OpenRails terrain: drew {drawn_tiles} real .t tile(s), {drawn_triangles} triangles around {:.0} m",
+        center
+    );
+    crate::content::info(
+        "Terrain",
+        format!(
+            "real OpenRails .t / _y.raw heightfield: {drawn_tiles} tile(s) around the train, {drawn_triangles} triangles (grass and steep rock faces)"
         ),
     );
 }
@@ -426,10 +646,23 @@ pub(super) fn shape_materials(
                         "Textures",
                         format!("{shape_name}: {texture} loaded ({width}x{height})"),
                     );
+                    // Tree and plant textures are dark in OpenRails content.
+                    // Lift them a little so they keep detail in daylight.
+                    let lower = texture.to_ascii_lowercase();
+                    let is_plant = [
+                        "tree", "fir", "pine", "bush", "grass", "decid", "leaf", "leav", "weed",
+                        "conifer", "spruce",
+                    ]
+                    .iter()
+                    .any(|key| lower.contains(key));
                     materials.add(StandardMaterial {
-                        base_color: Color::WHITE,
+                        base_color: if is_plant {
+                            Color::srgb(1.30, 1.38, 1.18)
+                        } else {
+                            Color::WHITE
+                        },
                         base_color_texture: Some(handle),
-                        perceptual_roughness: 0.85,
+                        perceptual_roughness: 0.9,
                         cull_mode: None,
                         alpha_mode: if pixels.chunks_exact(4).any(|p| p[3] < 128) {
                             AlphaMode::Mask(0.5)
