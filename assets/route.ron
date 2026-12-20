@@ -1,4 +1,4 @@
-// Cedar Valley Line - the hand-made route for linux-trainsim.
+// Cedar Valley Line - the hand-made route for stage 1 of linux-trainsim.
 //
 // Each segment is driven in order. "length_m" is the distance along the track.
 // "curve" is Straight, Left(radius_m: R) or Right(radius_m: R), where R is in metres.

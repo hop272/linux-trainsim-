@@ -56,9 +56,7 @@ pub fn speed_limit_assist(
         return;
     }
     over.over_s += dt;
-    if over.over_s > ASSIST_GRACE_S
-        && state.speed_mps.abs() > 0.5
-        && state.brake < ASSIST_MAX_BRAKE
+    if over.over_s > ASSIST_GRACE_S && state.speed_mps.abs() > 0.5 && state.brake < ASSIST_MAX_BRAKE
     {
         state.brake += 1;
         over.auto_brake = true;
@@ -133,12 +131,7 @@ pub const START_STEPS: i32 = 8;
 /// Distance along the route for the front of the locomotive at the chosen
 /// start fraction (0.0 to 1.0) and direction. Zero is always the point where
 /// the whole train is on the route and can run the full length.
-pub fn explore_start_s(
-    track: &TrackPath,
-    state: &TrainState,
-    fraction: f32,
-    reverse: bool,
-) -> f32 {
+pub fn explore_start_s(track: &TrackPath, state: &TrainState, fraction: f32, reverse: bool) -> f32 {
     let low = state.lower_bound().min(track.length);
     let span = (track.length - low).max(0.0);
     let fraction = if fraction.is_finite() {

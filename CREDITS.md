@@ -35,6 +35,9 @@ The following were made by this project and are released under
   squeal, two-tone horn and rail-joint clack. All six sounds are
   synthesized in code as 16-bit WAV data at session start. No recorded
   files are shipped.
+- **Textures and sky** (`src/graphics.rs`): ballast, rail, sleeper,
+  grass, gravel (base colour and normal maps) and the sky gradient with
+  clouds and sun glow. All are generated in code with value noise.
 - **Routes** (`assets/route.ron`, `assets/routes/pennine.ron`): Cedar
   Valley Line and Pennine Moors Line, written for this project. Their
   speed limits, limit zones and station lists are made up for the game.
@@ -57,7 +60,7 @@ The following were made by this project and are released under
 
 - No MSTS or OpenRails routes, trains, sounds, shapes, textures or other
   assets are included or downloaded. The loader only reads files the user
-already has on their own computer.
+  already has on their own computer.
 - Microsoft Train Simulator, Open Rails and railway company names and
   logos are the property of their owners. They are used here only as
   factual references (class names, numbers and specifications).

@@ -260,15 +260,13 @@ pub fn update_hud(
                 )
             })
     } else {
-        track
-            .next_speed_limit(state.s_front)
-            .map(|limit| {
-                (
-                    limit.at_m - state.s_front,
-                    limit.limit_kmh,
-                    limit.label.clone(),
-                )
-            })
+        track.next_speed_limit(state.s_front).map(|limit| {
+            (
+                limit.at_m - state.s_front,
+                limit.limit_kmh,
+                limit.label.clone(),
+            )
+        })
     };
     let limit_text = match next {
         Some((distance, limit, _)) => format!(

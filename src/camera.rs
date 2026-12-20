@@ -5,8 +5,6 @@
 //! `C` toggles between cab and chase. `B` snaps the chase camera back behind
 //! the train. Hold the right mouse button to look around in the cab or to
 //! orbit the train in chase and free views. The mouse wheel zooms.
-//! In free view I/K fly along the line, J/L strafe, Q/E move down/up, Shift
-//! boosts, N jumps to the next station and M to the next speed sign.
 
 use bevy::{
     input::mouse::{MouseMotion, MouseWheel},
@@ -393,8 +391,7 @@ pub fn camera_input(
                     .dot(sample_now.right())
                     .clamp(-60.0, 60.0);
                 let sign = if flying_forward { 1.0 } else { -1.0 };
-                let s_next =
-                    (s_now + sign * FLY_SPEED_MPS * boost * dt).clamp(0.0, track.length);
+                let s_next = (s_now + sign * FLY_SPEED_MPS * boost * dt).clamp(0.0, track.length);
                 let next = track.sample(s_next);
                 eye = next.position + next.right() * lateral + Vec3::Y * height;
                 rig.free_yaw = if sign > 0.0 {
