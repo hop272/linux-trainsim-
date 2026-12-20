@@ -32,9 +32,9 @@ The following were made by this project and are released under
   and Railway Performance Society data). Facts are not copyrightable and
   no text was copied from those sources.
 - **Audio** (`src/audio.rs`): diesel idle, diesel under load, wind, brake
-  squeal, two-tone horn and rail-joint clack. All six sounds are
-  synthesized in code as 16-bit WAV data at session start. No recorded
-  files are shipped.
+  squeal, two-tone horn, rail-joint clack and electric hum. All seven
+  sounds are synthesized in code as 16-bit WAV data at session start. No
+  recorded files are shipped.
 - **Textures and sky** (`src/graphics.rs`): ballast, rail, sleeper,
   grass, gravel (base colour and normal maps) and the sky gradient with
   clouds and sun glow. All are generated in code with value noise.
@@ -55,6 +55,17 @@ The following were made by this project and are released under
   CC0 sample route (20.0 km, two stations plus Fell End, a passing loop, a
   siding junction, 11 signals). Names, distances and speeds are invented for
   the game; it is not real railway data.
+- **Stage 5 code** (`src/environment.rs`, `src/shapes.rs`, `src/openrails.rs`,
+  `src/world.rs`, `src/cab.rs`, `src/hud.rs`, `src/settings.rs`, `src/menu.rs`,
+  `src/signals.rs`, `src/train.rs`, `src/audio.rs`, `src/graphics.rs`,
+  `src/main.rs`): time of day and weather, night lamps, live switch changes,
+  terrain heightfield, DDS/ACE texture readers, multi-material shapes,
+  electric hum, clearer cab and HUD strip. Original code; no new crates.
+- **Class 390 and Class 08** (`assets/trains.ron`, `src/train.rs`): meshes
+  built in code and performance figures from public class references. The
+  liveries are approximate; no trade marks or logos are included.
+- **Sample terrain** (`assets/openrails/SampleLine/terrain.ron`): a self-made
+  CC0 height grid of 17 x 17 samples for the sample route.
 - **Sample shapes and textures** (`assets/openrails/SampleLine/sample.s`,
   `sample_tree.s`, `textures/CC0.txt`, `textures/brick.ppm`,
   `textures/foliage.ppm`): real `.s` geometry written for this project, and
