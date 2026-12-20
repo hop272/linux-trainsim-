@@ -4,14 +4,44 @@ A small, open-ended train simulator for Linux, written in Rust with Bevy
 0.20.1 and Vulkan. Pick a route, a train and a drive mode, and drive freely.
 There is no timetable to obey, no account, no network and no server.
 
-This is **stage 4**. On top of stage 3 (drive modes, speed limits, save and
-resume, free camera, simple `.w` scenery) it adds real `.tdb` track topology
-with switches, block signals with an optional AWS warning, parsed `.s`
-shapes with CC0 PPM textures, a cab interior, and the North Pennine Main
-Line route.
+This is **stage 5**. On top of stage 4 (switch topology, signals, AWS, `.s`
+shapes, cab interior, North Pennine Main Line) it adds time of day and
+weather with night lighting, live switch changes while driving, terrain
+heights, DDS/ACE textures and multi-material shapes, two more trains and a
+clearer cab and HUD.
 
 ## Features
 
+- **Stage 5: time of day and weather.** Time of day (Settings, pause menu,
+or `F7` / `F8` in game for 30 minutes) moves the sun from dawn through noon
+and dusk to night: sun angle, colour, strength, shadows, ambient light, sky
+tint and fog distance all follow. Weather (Settings, pause menu, or `Y`) is
+Clear, Overcast with rain, or Fog: each has its own sky, light, fog
+distance and rain streaks or a low mist sheet. At night the light becomes a
+weak blue moon, lineside and station lamps light up, and headlights, signal
+lamps and cab instruments glow. Low / Medium / High all work.
+- **Live switch changes.** `G` now applies while driving. If the switch is
+still ahead of the train, the path ahead is rebuilt at once and the train
+keeps its place, speed and controls. If the train is on or past the switch,
+the current path is kept and the HUD says it takes effect at the next
+switch.
+- **Terrain heights.** A `terrain.ron` in an OpenRails route folder (a grid
+of heights in metres) builds a heightfield ground and puts the scenery on
+it. Without one, the flat plane is used and the log says which was used.
+Open Rails binary `.t` terrain files are not read.
+- **DDS and ACE textures, many materials.** `.s` shapes now draw one mesh
+and material per shape material, with the `textures` / `iImage` list taken
+into account. Textures are found as `.dds` (DXT1, DXT3, DXT5 or 32-bit
+uncompressed), `.ace` (uncompressed header, RawData, DXT1/DXT3/DXT5) or CC0
+`.ppm`. Other formats fall back to a plain colour and log the reason.
+- **Two more trains.** Avanti Class 390 Pendolino (nine-car electric unit,
+5,600 kW, 201 km/h), with a roof pantograph, electric hum and no diesel
+sound or exhaust smoke; and a BR green Class 08 shunter (261 kW, 156 kN,
+32 km/h).
+- **Clearer cab and HUD.** The cab speedometer is larger with tick marks
+and a bigger lit needle, and lit throttle and brake bars sit beside it. A
+top-centre HUD strip shows signal, limit, next station and AWS in large
+text.
 - **Stage 4: track topology and switches.** OpenRails `.tdb` files are read
   as a graph of track nodes and pins (`TrackNode`, `TrPins`, `Pin`,
   `TrVectorNode`, `TrJunctionNode`, `TrEndNode`) and the running path is
@@ -168,8 +198,9 @@ Install Rust with `rustup` if needed, then clone `-b stage-4` and run
 cargo test
 ```
 
-The 43 tests cover route parsing, geometry and speed limits, switch planning,
-track node graphs, signal aspects, shape parsing, PPM textures, train physics,
+The 48 tests cover route parsing, geometry and speed limits, switch planning,
+track node graphs, signal aspects, shape parsing, multi-material shapes, PPM,
+DDS and ACE textures, terrain grids, time of day and weather, train physics,
 reverser, camera angles and free camera jumps, menu cycling, settings,
 drive modes and Explore starts, save round trip and refusal of old, damaged
 and out-of-range saves, generated audio, procedural noise, train specs, and
@@ -187,8 +218,10 @@ order, tile-named `.w` with positioned scenery) and section parsers.
 | `D` / `Right` | Apply brake |
 | `R` | Reverser: Forward, Neutral, Reverse |
 | `Space` | Horn |
-| `G` | Set the next switch to Normal or Branch (applies on restart) |
+| `G` | Set the next switch to Normal or Branch (applies at once if it is ahead) |
 | `X` | Cancel the AWS sunflower warning |
+| `F7` / `F8` | Time of day back / forward by 30 minutes |
+| `Y` | Weather: clear, overcast with rain, fog |
 | `Esc` | Pause / resume in game; back / quit in menu |
 | `1`..`6` | Camera: cab, chase, side, overhead, trackside, free |
 | `C` | Toggle cab / chase |
@@ -212,6 +245,7 @@ order, tile-named `.w` with positioned scenery) and section parsers.
 | Settings: `G`, `-`/`=`, `,`/`.` | Quality, volume, mouse sensitivity |
 | Settings: `L` | Speed limit assist on / off |
 | Settings: `K` | AWS signal warning on / off (off by default) |
+| Settings: `F7` / `F8`, `Y` | Time of day, weather |
 | Settings: `F5` | Rescan the OpenRails folder |
 | Pause: `Esc` / `Enter` | Resume |
 | Pause: `F6` | Save session |
@@ -254,11 +288,20 @@ the sample train.
   file.
 - Scenery is kept only near the loaded track line (about 150 m to the side,
   420 m along) and capped at 50 / 110 / 200 objects for Low / Medium / High.
-- A switch set with `G` applies when the route is rebuilt (restart from
-  pause, or a new session), not while the train is moving over it.
+- A switch change with `G` applies at once only when the switch is more
+  than 25 m ahead. On or past the switch, the old path stays until the next
+  session.
+- Terrain: Open Rails binary `.t` terrain files are not read. Heightfield
+  terrain comes from `terrain.ron`; without it the ground is a flat plane.
+- Textures: compressed SIMISA ACE wrappers, ACE structured channel data,
+  ACE surface formats other than DXT1/3/5, and DDS formats other than
+  DXT1/3/5 or simple 32-bit BGRA are not read. They log the reason and use a
+  plain colour. PPM still needs the CC0 marker.
+- The electric hum and rain are visual and audio only; there is no overhead
+  wire model, and rain does not make the rail slippery.
 - Signal logic is simple block logic. There is no interlocking, no route
-  setting and no signal for reverse running beyond the next signal behind
-  the train. Signals never stop the train.
+  setting and no signal for the next signal behind the train. Signals never
+  stop the train.
 - The cab interior is static apart from the two handles, the speedometer
   needle and the lamp colours. It is only visible in Cab view.
 - The OpenRails folder field is manual typing (no folder browser).
@@ -273,5 +316,5 @@ the sample train.
 
 ## Credits
 
-See [CREDITS.md](CREDITS.md). All game content is self-made or generated
+See [CREDITS.md](CREDITS.md). All content is self-made or generated
 in code and is CC0; no copyrighted MSTS/OpenRails content is included.
