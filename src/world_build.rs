@@ -1,21 +1,31 @@
 use super::util::*;
 use super::*;
 
+/// Material shared by every lamp head, so `environment` can turn the lamps
+/// on at night. Created once per session.
+pub(super) fn spawn_lamp_material(
+    materials: &mut Assets<StandardMaterial>,
+) -> Handle<StandardMaterial> {
+    materials.add(StandardMaterial {
+        base_color: Color::srgb(0.55, 0.52, 0.42),
+        perceptual_roughness: 0.5,
+        ..default()
+    })
+}
+
 pub(super) fn spawn_lamps(
     commands: &mut Commands,
     meshes: &mut Assets<Mesh>,
     materials: &mut Assets<StandardMaterial>,
     track: &TrackPath,
-) -> Handle<StandardMaterial> {
+    head: Handle<StandardMaterial>,
+    from: f32,
+    to: f32,
+) {
     let post = materials.add(StandardMaterial {
         base_color: Color::srgb(0.24, 0.26, 0.28),
         metallic: 0.4,
         perceptual_roughness: 0.6,
-        ..default()
-    });
-    let head = materials.add(StandardMaterial {
-        base_color: Color::srgb(0.55, 0.52, 0.42),
-        perceptual_roughness: 0.5,
         ..default()
     });
     let post_mesh = meshes.add(Cylinder::new(0.075, 4.6));
@@ -30,6 +40,9 @@ pub(super) fn spawn_lamps(
         s += 230.0;
     }
     for (s, lateral) in spots {
+        if s < from || s > to {
+            continue;
+        }
         let root = anchor(commands, track, s, lateral, 0.0);
         let inward = if lateral > 0.0 { -1.0_f32 } else { 1.0 };
         commands.entity(root).with_children(|p| {
@@ -47,7 +60,6 @@ pub(super) fn spawn_lamps(
             ));
         });
     }
-    head
 }
 
 pub(super) fn spawn_terrain(
@@ -56,8 +68,10 @@ pub(super) fn spawn_terrain(
     materials: &mut Assets<StandardMaterial>,
     track: &TrackPath,
     textures: &Textures,
+    from: f32,
+    to: f32,
 ) {
-    let rows = (track.length / TERRAIN_STEP_M).round() as usize + 1;
+    let rows = (((to - from).max(TERRAIN_STEP_M)) / TERRAIN_STEP_M).round() as usize + 1;
     let cols = TERRAIN_COLUMNS;
     let mut positions: Vec<[f32; 3]> = Vec::with_capacity(rows * cols);
     let mut normals: Vec<[f32; 3]> = Vec::with_capacity(rows * cols);
@@ -66,7 +80,7 @@ pub(super) fn spawn_terrain(
     let lateral_spacing = -1.0 + 2.0 * (TERRAIN_COLUMNS as f32 - 1.0);
 
     for (r, row) in (0..rows).enumerate() {
-        let s = row as f32 * TERRAIN_STEP_M;
+        let s = (from + row as f32 * TERRAIN_STEP_M).min(track.length);
         for c in 0..cols {
             // Denser columns near the track, wider spacing toward the valley sides.
             let t = -1.0 + 2.0 * c as f32 / lateral_spacing.max(1.0);
@@ -96,7 +110,7 @@ pub(super) fn spawn_terrain(
             let b = a + 1;
             let d = ((r + 1) * cols + c) as u32;
             let e = d + 1;
-            indices.extend_from_slice(&[a, d, b, b, d, e]);
+            indices.extend_from_slice(&[a, b, d, b, e, d]);
         }
     }
 
@@ -114,6 +128,7 @@ pub(super) fn spawn_terrain(
         Mesh3d(meshes.add(mesh)),
         MeshMaterial3d(ground),
         NotShadowCaster,
+        RouteWindow,
     ));
 }
 
@@ -126,6 +141,8 @@ pub(super) fn spawn_track(
     track: &TrackPath,
     textures: &Textures,
     quality: Quality,
+    from: f32,
+    to: f32,
 ) {
     let piece_len = track.step_len + 0.10;
     let ballast_mesh = meshes.add(Cuboid::new(4.3, 0.30, piece_len));
@@ -146,7 +163,9 @@ pub(super) fn spawn_track(
     let sleeper = graphics::material(materials, &textures.sleeper, Color::WHITE, 0.0, 0.9, 1.0);
 
     let segment_count = (track.length / track.step_len).round() as usize;
-    for index in 0..segment_count {
+    let first = ((from / track.step_len).floor() as usize).min(segment_count);
+    let last = ((to / track.step_len).ceil() as usize).min(segment_count);
+    for index in first..last {
         let start = track.sample(index as f32 * track.step_len);
         let end = track.sample((index + 1) as f32 * track.step_len);
         let middle = (start.position + end.position) * 0.5;
@@ -166,6 +185,7 @@ pub(super) fn spawn_track(
                 ..default()
             },
             NotShadowCaster,
+            RouteWindow,
         ));
 
         // Two rails (web and bright running head), at standard gauge.
@@ -179,6 +199,7 @@ pub(super) fn spawn_track(
                     ..default()
                 },
                 NotShadowCaster,
+                RouteWindow,
             ));
             commands.spawn((
                 Mesh3d(rail_head_mesh.clone()),
@@ -189,6 +210,7 @@ pub(super) fn spawn_track(
                     ..default()
                 },
                 NotShadowCaster,
+                RouteWindow,
             ));
         }
 
@@ -204,12 +226,16 @@ pub(super) fn spawn_track(
                         ..default()
                     },
                     NotShadowCaster,
+                    RouteWindow,
                 ));
             }
         }
     }
 
     // Buffer stop at the terminus.
+    if track.length < from || track.length > to {
+        return;
+    }
     let end = track.sample((track.length - 0.10).max(0.0));
     let red = plain(materials, Color::srgb(0.70, 0.07, 0.05), 0.1, 0.6);
     let white = plain(materials, Color::srgb(0.88, 0.86, 0.80), 0.0, 0.7);
@@ -220,6 +246,7 @@ pub(super) fn spawn_track(
         .spawn((
             Transform::from_translation(end.position).with_rotation(rotation),
             Visibility::default(),
+            RouteWindow,
         ))
         .with_children(|p| {
             part(p, crossbar, red, [0.0, 0.56, 0.0]);
@@ -374,15 +401,23 @@ pub(super) fn spawn_poles(
     meshes: &mut Assets<Mesh>,
     materials: &mut Assets<StandardMaterial>,
     track: &TrackPath,
+    from: f32,
+    to: f32,
 ) {
     let wood = plain(materials, Color::srgb(0.24, 0.17, 0.11), 0.0, 0.9);
     let wire = plain(materials, Color::srgb(0.05, 0.05, 0.06), 0.4, 0.5);
     let pole_mesh = meshes.add(Cylinder::new(0.11, 7.4));
     let arm_mesh = meshes.add(Cuboid::new(1.7, 0.1, 0.1));
     let wire_mesh = meshes.add(Cuboid::new(0.025, 0.025, 52.0));
-    let mut s = 20.0;
+    // Start one pole before the window so the first span has its wire.
+    let start_index = if from > 20.0 {
+        (((from - 20.0) / 52.0).floor() as i64 - 1).max(0)
+    } else {
+        0
+    };
+    let mut s = 20.0 + start_index as f32 * 52.0;
     let mut last: Option<Vec3> = None;
-    while s < track.length - 10.0 {
+    while s < track.length - 10.0 && s <= to + 52.0 {
         let sample = track.sample(s);
         let right = sample.right();
         let lateral = 13.5;
@@ -393,12 +428,14 @@ pub(super) fn spawn_poles(
             Mesh3d(pole_mesh.clone()),
             MeshMaterial3d(wood.clone()),
             Transform::from_translation(top + Vec3::Y * 3.7),
+            RouteWindow,
         ));
         commands.spawn((
             Mesh3d(arm_mesh.clone()),
             MeshMaterial3d(wood.clone()),
             Transform::from_translation(top + Vec3::Y * 6.9)
                 .with_rotation(Quat::from_rotation_y(sample.heading)),
+            RouteWindow,
         ));
         if let Some(previous) = last {
             let mid = (previous + top) * 0.5 + Vec3::Y * 6.75;
@@ -415,6 +452,7 @@ pub(super) fn spawn_poles(
                         Transform::from_translation(mid + r)
                             .with_rotation(rot)
                             .with_scale(Vec3::new(1.0, 1.0, delta.length() / 52.0)),
+                        RouteWindow,
                     ));
                 }
             }
@@ -431,6 +469,8 @@ pub(super) fn spawn_plants(
     track: &TrackPath,
     textures: &Textures,
     quality: Quality,
+    from: f32,
+    to: f32,
 ) {
     let bark = graphics::material(
         materials,
@@ -461,9 +501,10 @@ pub(super) fn spawn_plants(
     let mut rng = Lcg::new(0x5EED_C0DE_1234_5678);
     let mut planted = 0;
     let mut attempts = 0;
+    let span = (to - from).max(2.0);
     while planted < trees && attempts < trees * 12 {
         attempts += 1;
-        let s = 12.0 + rng.next_f32() * (track.length - 24.0);
+        let s = from + 12.0_f32.min(span * 0.25) + rng.next_f32() * (span - 24.0).max(1.0);
         let side = if rng.next_f32() < 0.5 { 1.0_f32 } else { -1.0 };
         // Mostly near the line (field edges and embankments), some farther out.
         let lateral_abs = 9.5 + rng.next_f32().powf(1.7) * 62.0;
@@ -488,6 +529,7 @@ pub(super) fn spawn_plants(
                     .with_rotation(rotation)
                     .with_scale(Vec3::splat(scale)),
                 Visibility::default(),
+                RouteWindow,
             ))
             .with_children(|p| {
                 p.spawn((
@@ -543,7 +585,7 @@ pub(super) fn spawn_plants(
     let mut tries = 0;
     while placed < bushes && tries < bushes * 10 {
         tries += 1;
-        let s = 8.0 + rng.next_f32() * (track.length - 16.0);
+        let s = from + 8.0_f32.min(span * 0.25) + rng.next_f32() * (span - 16.0).max(1.0);
         let side = if rng.next_f32() < 0.5 { 1.0_f32 } else { -1.0 };
         let lateral = side * (5.4 + rng.next_f32() * 9.0);
         if side < 0.0 && (s - 210.0).abs() < 8.0 && lateral.abs() < 16.0 {
@@ -562,6 +604,7 @@ pub(super) fn spawn_plants(
                     .with_rotation(Quat::from_rotation_y(rng.next_f32() * 6.28))
                     .with_scale(Vec3::new(scale * 1.4, scale * 0.85, scale * 1.4)),
                 Visibility::default(),
+                RouteWindow,
             ))
             .with_children(|p| {
                 for (x, y, z, sc) in [
@@ -588,6 +631,8 @@ pub(super) fn spawn_speed_signs(
     meshes: &mut Assets<Mesh>,
     materials: &mut Assets<StandardMaterial>,
     track: &TrackPath,
+    from: f32,
+    to: f32,
 ) {
     let red = plain(materials, Color::srgb(0.78, 0.08, 0.06), 0.1, 0.5);
     let white = plain(materials, Color::srgb(0.95, 0.94, 0.90), 0.0, 0.6);
@@ -598,6 +643,9 @@ pub(super) fn spawn_speed_signs(
     let flat = Quat::from_rotation_x(std::f32::consts::FRAC_PI_2);
     for limit in &track.speed_limits {
         if limit.at_m < 1.0 || limit.at_m > track.length - 1.0 {
+            continue;
+        }
+        if limit.at_m < from || limit.at_m > to {
             continue;
         }
         let root = anchor(commands, track, limit.at_m, 4.6, 0.0);
@@ -615,4 +663,40 @@ pub(super) fn spawn_speed_signs(
             ));
         });
     }
+}
+
+/// Spawn the procedural track, terrain and lineside items of the window that
+/// lies around `center` metres along the track.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn spawn_route_window(
+    commands: &mut Commands,
+    meshes: &mut Assets<Mesh>,
+    materials: &mut Assets<StandardMaterial>,
+    track: &TrackPath,
+    textures: &Textures,
+    quality: Quality,
+    center: f32,
+) -> Handle<StandardMaterial> {
+    let (from, to) = window_range(track.length, center);
+    let head = spawn_lamp_material(materials);
+    spawn_terrain(commands, meshes, materials, track, textures, from, to);
+    spawn_track(
+        commands, meshes, materials, track, textures, quality, from, to,
+    );
+    if (from..=to).contains(&95.0) {
+        spawn_station(commands, meshes, materials, track, textures);
+    }
+    if (from..=to).contains(&210.0) {
+        spawn_water_tower(commands, meshes, materials, track);
+    }
+    if (from..=to).contains(&1750.0) {
+        spawn_barn(commands, meshes, materials, track, textures);
+    }
+    spawn_poles(commands, meshes, materials, track, from, to);
+    spawn_speed_signs(commands, meshes, materials, track, from, to);
+    spawn_lamps(commands, meshes, materials, track, head.clone(), from, to);
+    spawn_plants(
+        commands, meshes, materials, track, textures, quality, from, to,
+    );
+    head
 }
