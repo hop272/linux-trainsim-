@@ -1,29 +1,32 @@
-//! linux-trainsim, stage 2: a small, open-ended train simulator for Linux.
+//! linux-trainsim, stage 3: a small, open-ended train simulator for Linux.
 //!
-//! The player picks a route and a train in the menu and just drives. There is
-//! no timetable and no speed limit.
+//! The player picks a route, a train and a drive mode in the menu, then just
+//! drives. Speed limits warn and never stop the train. Nothing forces a
+//! timetable.
 
 #![allow(dead_code)]
 
 mod audio;
 mod camera;
+mod drive;
 mod graphics;
 mod hud;
 mod menu;
 mod openrails;
 mod route;
+mod save;
 mod settings;
 mod train;
 mod trains;
 mod world;
 
 use bevy::{ecs::resource::IsResource, prelude::*, window::WindowResolution};
-use std::path::Path;
 
 use camera::{CameraRig, camera_input};
 use menu::MenuRoot;
-use route::{RouteCatalog, TrackPath};
+use route::{RouteCatalog, RouteSource, TrackPath};
 use settings::{AppState, Paused, SessionEntity, Settings, gameplay_active};
+use std::path::Path;
 use train::{TrainState, step_physics, update_vehicle_transforms};
 use trains::TrainCatalog;
 
@@ -71,6 +74,14 @@ fn main() {
         .init_resource::<menu::MenuScreen>()
         .init_resource::<menu::MenuDirty>()
         .init_resource::<menu::OpenRailsScan>()
+        .init_resource::<menu::FolderEdit>()
+        .init_resource::<drive::Timetable>()
+        .init_resource::<drive::OverspeedState>()
+        .init_resource::<openrails::SceneryItems>()
+        .init_resource::<save::SessionClock>()
+        .init_resource::<save::PendingLoad>()
+        .init_resource::<save::SaveSlotState>()
+        .init_resource::<save::SaveNotice>()
         .insert_resource(track)
         .insert_resource(state)
         .insert_resource(settings)
@@ -89,7 +100,7 @@ fn main() {
                 menu::sync_pause_ui.run_if(in_state(AppState::Playing)),
                 menu::menu_keyboard.run_if(in_state(AppState::Menu)),
                 menu::refresh_menu.run_if(in_state(AppState::Menu)),
-                menu::update_menu_labels.run_if(in_state(AppState::Menu)),
+                menu::update_menu_labels.run_if(menu::labels_visible),
             )
                 .chain(),
         )
@@ -111,12 +122,14 @@ fn main() {
             (
                 camera_input,
                 handle_driving_input,
+                drive::speed_limit_assist,
                 drive_train,
                 audio::update_audio,
                 update_vehicle_transforms,
                 graphics::update_effects,
                 world::follow_sky,
                 camera::update_camera,
+                save::advance_clock,
                 hud::update_hud,
             )
                 .chain()
@@ -133,8 +146,24 @@ fn prepare_session(
     mut track: ResMut<TrackPath>,
     mut state: ResMut<TrainState>,
     mut rig: ResMut<CameraRig>,
+    mut pending: ResMut<save::PendingLoad>,
+    mut clock: ResMut<save::SessionClock>,
+    mut notice: ResMut<save::SaveNotice>,
+    mut scenery: ResMut<openrails::SceneryItems>,
 ) {
-    match routes.load_track(settings.selected_route) {
+    notice.0.clear();
+    let resuming = pending.0.take();
+    let route_index = resuming
+        .as_ref()
+        .and_then(|data| {
+            routes
+                .routes
+                .iter()
+                .position(|route| route.name == data.route_name)
+                .or(Some(data.route_index))
+        })
+        .unwrap_or(settings.selected_route);
+    match routes.load_track(route_index) {
         Ok(loaded) => {
             info!(
                 "Starting on route: {} ({})",
@@ -149,6 +178,40 @@ fn prepare_session(
             }
         }
     }
+    // Scenery objects to draw for this route (OpenRails world files only).
+    let mut scenery_items = Vec::new();
+    if let Some(route) = routes.routes.get(route_index) {
+        if let RouteSource::OpenRails(folder) = &route.source {
+            scenery_items = openrails::world_scenery(folder);
+            info!(
+                "OpenRails world: {} scenery object(s) found in {}",
+                scenery_items.len(),
+                folder.display()
+            );
+        }
+    }
+    *scenery = openrails::SceneryItems(scenery_items);
+    if let Some(data) = resuming {
+        let train_index = trains
+            .trains
+            .iter()
+            .position(|train| train.name == data.train_name)
+            .unwrap_or(data.train_index)
+            .min(trains.trains.len().saturating_sub(1));
+        *state = TrainState::new(track.length, trains.trains[train_index].spec.clone());
+        *rig = CameraRig::default();
+        match data.apply(&mut state, &mut rig) {
+            Ok(()) => {
+                clock.elapsed_s = data.in_game_time_s;
+                info!("Resumed session: {}", data.summary());
+                return;
+            }
+            Err(error) => {
+                warn!("Saved session could not be applied ({error}); starting a new session");
+                notice.0 = format!("Saved session refused: {error}");
+            }
+        }
+    }
     let train = &trains
         .trains
         .get(settings.selected_train)
@@ -157,6 +220,29 @@ fn prepare_session(
     info!("Selected train: {} ({})", train.name, train.number);
     *state = TrainState::new(track.length, train.clone());
     *rig = CameraRig::default();
+    match settings.drive_mode {
+        drive::DriveMode::Explore => {
+            drive::apply_explore_start(
+                &mut state,
+                &track,
+                settings.explore_start,
+                settings.explore_reverse,
+            );
+            info!(
+                "Drive mode: Explore Route, {} ({})",
+                drive::start_label(settings.explore_start),
+                if settings.explore_reverse {
+                    "reverse"
+                } else {
+                    "forward"
+                }
+            );
+        }
+        drive::DriveMode::Timetable => {
+            // Stub: no timetable is loaded and nothing forces a schedule.
+            info!("Drive mode: Timetable (stub), 0 entries: free driving, no schedule enforced");
+        }
+    }
 }
 
 /// Mark every entity created for the session, so restart and leaving the
@@ -184,11 +270,13 @@ fn cleanup_session(
     mut commands: Commands,
     entities: Query<Entity, Or<(With<SessionEntity>, With<menu::PauseRoot>)>>,
     mut paused: ResMut<Paused>,
+    mut clock: ResMut<save::SessionClock>,
 ) {
     for entity in &entities {
         commands.entity(entity).try_despawn();
     }
     paused.0 = false;
+    clock.elapsed_s = 0.0;
 }
 
 fn return_to_playing(mut next: ResMut<NextState<AppState>>) {
