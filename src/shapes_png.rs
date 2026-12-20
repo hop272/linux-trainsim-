@@ -81,7 +81,7 @@ pub fn parse_png(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
         return Err("PNG has no IHDR chunk".to_string());
     }
     if width == 0 || height == 0 || width > 4096 || height > 4096 {
-        return Err("PNG size {width}x{height} is out of range".to_string());
+        return Err(format!("PNG size {width}x{height} is out of range"));
     }
     if interlace != 0 {
         return Err("interlaced PNG is not supported".to_string());
