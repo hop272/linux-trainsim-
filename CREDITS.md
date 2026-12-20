@@ -39,13 +39,20 @@ The following were made by this project and are released under
   grass, gravel (base colour and normal maps) and the sky gradient with
   clouds and sun glow. All are generated in code with value noise.
 - **Routes** (`assets/route.ron`, `assets/routes/pennine.ron`): Cedar
-  Valley Line and Pennine Moors Line, written for this project.
+  Valley Line and Pennine Moors Line, written for this project. Their
+  speed limits, limit zones and station lists are made up for the game.
+- **Speed limit signs and OpenRails scenery stand-ins** (`src/world.rs`):
+  round speed signs and the simple conifers, bushes, buildings and crates
+  drawn for `.w` scenery objects are built in code from Bevy primitives.
+- **Save format and drive modes** (`src/save.rs`, `src/drive.rs`): original
+  code. No new third-party crates were added in stage 3.
 - **World scenery** (`src/world.rs`): terrain, station, water tower,
   barn, telegraph poles, trees and bushes, all built in code.
 - **OpenRails loader and sample** (`src/openrails.rs`,
   `assets/openrails/`): the loader is original code. The sample route
-  `SampleLine` (2.2 km) and the sample train (`SampleDiesel.eng`,
-  `SampleHopper.wag`) were written for this project and are CC0. They
+  `SampleLine` (2.2 km, with a placed building and a tree in `sample.w`)
+  and the sample train (`SampleDiesel.eng`, `SampleHopper.wag`) were
+  written for this project and are CC0. They
   follow the *format* of MSTS/OpenRails text files; no MSTS or OpenRails
   files, shapes, routes or trains are redistributed.
 

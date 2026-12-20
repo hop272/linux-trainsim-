@@ -13,6 +13,7 @@ use bevy::{
 
 use crate::{
     graphics::{self, Textures},
+    openrails,
     route::TrackPath,
     settings::{Quality, Settings},
 };
@@ -59,7 +60,7 @@ fn ground_at(track: &TrackPath, s: f32, lateral: f32) -> Vec3 {
         sample.position.x + right.x * lateral,
         ground_y,
         sample.position.z + right.z * lateral,
-    )
+    ) + Vec3::ZERO
 }
 
 fn spawn_terrain(
@@ -75,12 +76,13 @@ fn spawn_terrain(
     let mut normals: Vec<[f32; 3]> = Vec::with_capacity(rows * cols);
     let mut uvs: Vec<[f32; 2]> = Vec::with_capacity(rows * cols);
     let mut heights = vec![0.0_f32; rows * cols];
+    let lateral_spacing = -1.0 + 2.0 * (TERRAIN_COLUMNS as f32 - 1.0);
 
     for (r, row) in (0..rows).enumerate() {
         let s = row as f32 * TERRAIN_STEP_M;
         for c in 0..cols {
             // Denser columns near the track, wider spacing toward the valley sides.
-            let t = -1.0 + 2.0 * c as f32 / (cols as f32 - 1.0);
+            let t = -1.0 + 2.0 * c as f32 / lateral_spacing.max(1.0);
             let lateral = t.signum() * t.abs().powf(1.7) * TERRAIN_HALF_WIDTH_M;
             let sample = track.sample(s.min(track.length));
             let right = sample.right();
@@ -111,7 +113,10 @@ fn spawn_terrain(
         }
     }
 
-    let mut mesh = Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::default());
+    let mut mesh = Mesh::new(
+        PrimitiveTopology::TriangleList,
+        RenderAssetUsages::default(),
+    );
     mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, positions);
     mesh.insert_attribute(Mesh::ATTRIBUTE_NORMAL, normals);
     mesh.insert_attribute(Mesh::ATTRIBUTE_UV_0, uvs);
@@ -281,7 +286,13 @@ fn box_part(
 }
 
 /// Spawn a group at a point on the route, offset to the right (+lateral) or left.
-fn anchor(commands: &mut Commands, track: &TrackPath, s: f32, lateral: f32, yaw_extra: f32) -> Entity {
+fn anchor(
+    commands: &mut Commands,
+    track: &TrackPath,
+    s: f32,
+    lateral: f32,
+    yaw_extra: f32,
+) -> Entity {
     let sample = track.sample(s.clamp(0.0, track.length));
     let right = sample.right();
     let p = sample.position + right * lateral;
@@ -302,10 +313,24 @@ fn spawn_station(
     track: &TrackPath,
     textures: &Textures,
 ) {
-    let brick = graphics::material(materials, &textures.gravel, Color::srgb(0.62, 0.34, 0.24), 0.0, 0.88, 2.0);
+    let brick = graphics::material(
+        materials,
+        &textures.gravel,
+        Color::srgb(0.62, 0.34, 0.24),
+        0.0,
+        0.88,
+        2.0,
+    );
     let roof = plain(materials, Color::srgb(0.16, 0.17, 0.19), 0.1, 0.7);
     let wood = plain(materials, Color::srgb(0.30, 0.21, 0.12), 0.0, 0.8);
-    let stone = graphics::material(materials, &textures.gravel, Color::srgb(0.72, 0.70, 0.66), 0.0, 0.9, 2.0);
+    let stone = graphics::material(
+        materials,
+        &textures.gravel,
+        Color::srgb(0.72, 0.70, 0.66),
+        0.0,
+        0.9,
+        2.0,
+    );
     let glass = plain(materials, Color::srgb(0.06, 0.11, 0.15), 0.5, 0.15);
     let steel = plain(materials, Color::srgb(0.32, 0.34, 0.36), 0.7, 0.4);
     let red = plain(materials, Color::srgb(0.60, 0.07, 0.05), 0.1, 0.6);
@@ -315,11 +340,11 @@ fn spawn_station(
     let root = anchor(commands, track, 95.0, 5.6, 0.0);
     commands.entity(root).with_children(|p| {
         box_part(p, meshes, &stone, [4.4, 0.42, 74.0], [0.0, 0.21, 0.0]);
-        box_part(p, meshes, &white, [4.5, 0.04, 74.0], [-1.75, 0.44, 0.0]);
+        box_part(p, meshes, &white, [4.5, 0.04, 74.0], [-1.75, 0.44, 0.0]); // platform edge line
         // Station building.
         box_part(p, meshes, &brick, [5.0, 3.4, 10.0], [3.2, 2.1, 2.0]);
         box_part(p, meshes, &roof, [5.6, 0.3, 10.8], [3.2, 3.95, 2.0]);
-        box_part(p, meshes, &brick, [0.6, 1.2, 2.4], [2.6, 4.5, 0.0]);
+        box_part(p, meshes, &brick, [0.6, 1.2, 2.4], [2.6, 4.5, 0.0]); // chimney
         for z in [0.0, 4.0] {
             box_part(p, meshes, &wood, [0.12, 2.1, 1.1], [0.64, 1.5, z + 2.0]);
             box_part(p, meshes, &glass, [0.08, 0.7, 1.6], [0.63, 2.4, z + 0.2]);
@@ -394,7 +419,14 @@ fn spawn_barn(
     track: &TrackPath,
     textures: &Textures,
 ) {
-    let brick = graphics::material(materials, &textures.gravel, Color::srgb(0.55, 0.28, 0.20), 0.0, 0.9, 2.0);
+    let brick = graphics::material(
+        materials,
+        &textures.gravel,
+        Color::srgb(0.55, 0.28, 0.20),
+        0.0,
+        0.9,
+        2.0,
+    );
     let roof = plain(materials, Color::srgb(0.20, 0.22, 0.24), 0.25, 0.65);
     let wood = plain(materials, Color::srgb(0.22, 0.15, 0.09), 0.0, 0.85);
     let root = anchor(commands, track, 1750.0, 30.0, 0.35);
@@ -477,7 +509,14 @@ fn spawn_plants(
     textures: &Textures,
     quality: Quality,
 ) {
-    let bark = graphics::material(materials, &textures.sleeper, Color::srgb(0.62, 0.52, 0.44), 0.0, 0.95, 1.5);
+    let bark = graphics::material(
+        materials,
+        &textures.sleeper,
+        Color::srgb(0.62, 0.52, 0.44),
+        0.0,
+        0.95,
+        1.5,
+    );
     let pine = plain(materials, Color::srgb(0.055, 0.20, 0.08), 0.0, 0.92);
     let pine_light = plain(materials, Color::srgb(0.09, 0.27, 0.10), 0.0, 0.9);
     let leaf = plain(materials, Color::srgb(0.13, 0.30, 0.085), 0.0, 0.9);
@@ -564,8 +603,11 @@ fn spawn_plants(
                         p.spawn((
                             Mesh3d(leaf_mesh.clone()),
                             MeshMaterial3d(mat.clone()),
-                            Transform::from_xyz(x, y, z)
-                                .with_scale(Vec3::new(sc * 1.15, sc, sc * 1.15)),
+                            Transform::from_xyz(x, y, z).with_scale(Vec3::new(
+                                sc * 1.15,
+                                sc,
+                                sc * 1.15,
+                            )),
                         ));
                     }
                 }
@@ -586,7 +628,11 @@ fn spawn_plants(
         }
         let position = ground_at(track, s, lateral);
         let scale = 0.7 + rng.next_f32() * 1.1;
-        let mat = if rng.next_f32() < 0.5 { &bush } else { &bush_light };
+        let mat = if rng.next_f32() < 0.5 {
+            &bush
+        } else {
+            &bush_light
+        };
         commands
             .spawn((
                 Transform::from_translation(position + Vec3::Y * 0.15)
@@ -612,8 +658,156 @@ fn spawn_plants(
     }
 }
 
+/// Lineside speed limit signs: a post with a round white disc and red rim,
+/// on the right of the track at the start of every speed limit zone.
+fn spawn_speed_signs(
+    commands: &mut Commands,
+    meshes: &mut Assets<Mesh>,
+    materials: &mut Assets<StandardMaterial>,
+    track: &TrackPath,
+) {
+    let red = plain(materials, Color::srgb(0.78, 0.08, 0.06), 0.1, 0.5);
+    let white = plain(materials, Color::srgb(0.95, 0.94, 0.90), 0.0, 0.6);
+    let post_mat = plain(materials, Color::srgb(0.33, 0.35, 0.37), 0.6, 0.5);
+    let post = meshes.add(Cylinder::new(0.055, 2.6));
+    let rim = meshes.add(Cylinder::new(0.46, 0.06));
+    let face = meshes.add(Cylinder::new(0.34, 0.06));
+    let flat = Quat::from_rotation_x(std::f32::consts::FRAC_PI_2);
+    for limit in &track.speed_limits {
+        if limit.at_m < 1.0 || limit.at_m > track.length - 1.0 {
+            continue;
+        }
+        let root = anchor(commands, track, limit.at_m, 4.6, 0.0);
+        commands.entity(root).with_children(|p| {
+            part(p, post.clone(), post_mat.clone(), [0.0, 1.3, 0.0]);
+            p.spawn((
+                Mesh3d(rim.clone()),
+                MeshMaterial3d(red.clone()),
+                Transform::from_xyz(0.0, 2.75, -0.04).with_rotation(flat),
+            ));
+            p.spawn((
+                Mesh3d(face.clone()),
+                MeshMaterial3d(white.clone()),
+                Transform::from_xyz(0.0, 2.75, -0.08).with_rotation(flat),
+            ));
+        });
+    }
+}
+
+/// Draw the scenery objects read from OpenRails `.w` files as simple
+/// procedural shapes: conifers, bushes, small buildings and crates. The cloud
+/// of objects is moved so its centre sits at the middle of the loaded track,
+/// because real route tiles use large world coordinates. Objects far from the
+/// line are skipped. Roads and track shapes stay logged only.
+fn spawn_openrails_scenery(
+    commands: &mut Commands,
+    meshes: &mut Assets<Mesh>,
+    materials: &mut Assets<StandardMaterial>,
+    track: &TrackPath,
+    items: &[openrails::SceneryItem],
+    quality: Quality,
+) {
+    use openrails::SceneryKind;
+    if items.is_empty() {
+        return;
+    }
+    let mut sum = Vec2::ZERO;
+    for item in items {
+        sum += Vec2::new(item.position[0], item.position[2]);
+    }
+    let centre = sum / items.len() as f32;
+    let mid = track.sample(track.length * 0.5).position;
+    let shift = Vec2::new(mid.x - centre.x, mid.z - centre.y);
+
+    let limit = match quality {
+        Quality::Low => 50,
+        Quality::Medium => 110,
+        Quality::High => 200,
+    };
+    let bark = plain(materials, Color::srgb(0.30, 0.20, 0.11), 0.0, 0.9);
+    let pine = plain(materials, Color::srgb(0.07, 0.22, 0.09), 0.0, 0.92);
+    let leaf = plain(materials, Color::srgb(0.15, 0.32, 0.10), 0.0, 0.9);
+    let bush_mat = plain(materials, Color::srgb(0.12, 0.25, 0.08), 0.0, 0.93);
+    let brick = plain(materials, Color::srgb(0.58, 0.33, 0.24), 0.0, 0.88);
+    let roof = plain(materials, Color::srgb(0.17, 0.18, 0.20), 0.1, 0.7);
+    let glass = plain(materials, Color::srgb(0.06, 0.11, 0.15), 0.5, 0.15);
+    let crate_mat = plain(materials, Color::srgb(0.42, 0.36, 0.26), 0.0, 0.85);
+
+    let trunk_mesh = meshes.add(Cylinder::new(0.24, 3.0));
+    let cone_wide = meshes.add(Cone::new(2.0, 3.6));
+    let cone_top = meshes.add(Cone::new(1.3, 3.0));
+    let leaf_mesh = meshes.add(Sphere::new(1.9).mesh().uv(10, 8));
+    let bush_mesh = meshes.add(Sphere::new(0.9).mesh().uv(8, 6));
+    let crate_mesh = meshes.add(Cuboid::new(2.0, 2.0, 2.0));
+
+    let (mut planted, mut trees, mut bushes, mut buildings, mut boxes) = (0, 0, 0, 0, 0);
+    for item in items.iter().take(2000) {
+        if planted >= limit {
+            break;
+        }
+        let pos = Vec3::new(item.position[0] + shift.x, 0.0, item.position[2] + shift.y);
+        let s = track.nearest_s(pos);
+        let sample = track.sample(s);
+        let offset = pos - sample.position;
+        let lateral = offset.dot(sample.right());
+        // Keep the scenery near the line, where this game draws terrain.
+        if lateral.abs() > 150.0 || offset.length() > 420.0 {
+            continue;
+        }
+        let ground_y =
+            sample.position.y + terrain_offset(s, lateral) + item.position[1].clamp(-1.0, 6.0);
+        let root = commands
+            .spawn((
+                Transform::from_translation(Vec3::new(pos.x, ground_y, pos.z))
+                    .with_rotation(Quat::from_rotation_y(item.yaw))
+                    .with_scale(Vec3::splat(item.scale)),
+                Visibility::default(),
+            ))
+            .id();
+        planted += 1;
+        match item.kind {
+            SceneryKind::Tree => {
+                trees += 1;
+                commands.entity(root).with_children(|p| {
+                    part(p, trunk_mesh.clone(), bark.clone(), [0.0, 1.5, 0.0]);
+                    part(p, cone_wide.clone(), pine.clone(), [0.0, 4.2, 0.0]);
+                    part(p, cone_top.clone(), pine.clone(), [0.0, 6.6, 0.0]);
+                    part(p, leaf_mesh.clone(), leaf.clone(), [0.0, 5.0, 0.0]);
+                });
+            }
+            SceneryKind::Bush => {
+                bushes += 1;
+                commands.entity(root).with_children(|p| {
+                    part(p, bush_mesh.clone(), bush_mat.clone(), [0.0, 0.6, 0.0]);
+                });
+            }
+            SceneryKind::Building => {
+                buildings += 1;
+                commands.entity(root).with_children(|p| {
+                    box_part(p, meshes, &brick, [8.0, 4.6, 6.0], [0.0, 2.3, 0.0]);
+                    box_part(p, meshes, &roof, [8.8, 0.5, 6.8], [0.0, 4.85, 0.0]);
+                    box_part(p, meshes, &glass, [1.2, 2.2, 0.14], [-2.0, 1.2, 3.02]);
+                    box_part(p, meshes, &glass, [1.5, 1.1, 0.14], [1.8, 2.6, 3.02]);
+                    box_part(p, meshes, &glass, [1.5, 1.1, 0.14], [-2.5, 2.7, -3.02]);
+                });
+            }
+            SceneryKind::Box => {
+                boxes += 1;
+                commands.entity(root).with_children(|p| {
+                    part(p, crate_mesh.clone(), crate_mat.clone(), [0.0, 1.0, 0.0]);
+                });
+            }
+        }
+    }
+    info!(
+        "OpenRails scenery: drew {planted} of {} objects ({trees} trees, {bushes} bushes, {buildings} buildings, {boxes} boxes); roads stay counted only",
+        items.len()
+    );
+}
+
 // --- Start-up ---------------------------------------------------------------
 
+#[allow(clippy::too_many_arguments)]
 pub fn setup_world(
     mut commands: Commands,
     mut meshes: ResMut<Assets<Mesh>>,
@@ -621,6 +815,7 @@ pub fn setup_world(
     mut images: ResMut<Assets<Image>>,
     track: Res<TrackPath>,
     settings: Res<Settings>,
+    scenery: Res<openrails::SceneryItems>,
 ) {
     let quality = settings.quality;
     info!(
@@ -656,7 +851,13 @@ pub fn setup_world(
         .build(),
     ));
 
-    spawn_terrain(&mut commands, &mut meshes, &mut materials, &track, &textures);
+    spawn_terrain(
+        &mut commands,
+        &mut meshes,
+        &mut materials,
+        &track,
+        &textures,
+    );
     spawn_track(
         &mut commands,
         &mut meshes,
@@ -665,16 +866,37 @@ pub fn setup_world(
         &textures,
         quality,
     );
-    spawn_station(&mut commands, &mut meshes, &mut materials, &track, &textures);
+    spawn_station(
+        &mut commands,
+        &mut meshes,
+        &mut materials,
+        &track,
+        &textures,
+    );
     spawn_water_tower(&mut commands, &mut meshes, &mut materials, &track);
-    spawn_barn(&mut commands, &mut meshes, &mut materials, &track, &textures);
+    spawn_barn(
+        &mut commands,
+        &mut meshes,
+        &mut materials,
+        &track,
+        &textures,
+    );
     spawn_poles(&mut commands, &mut meshes, &mut materials, &track);
+    spawn_speed_signs(&mut commands, &mut meshes, &mut materials, &track);
     spawn_plants(
         &mut commands,
         &mut meshes,
         &mut materials,
         &track,
         &textures,
+        quality,
+    );
+    spawn_openrails_scenery(
+        &mut commands,
+        &mut meshes,
+        &mut materials,
+        &track,
+        &scenery.0,
         quality,
     );
 

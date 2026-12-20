@@ -6,7 +6,10 @@
 //! are positional (3D) sounds played at the locomotive.
 
 use bevy::{
-    audio::{AudioPlayer, AudioSink, AudioSinkPlayback, AudioSource, PlaybackSettings, SpatialListener, Volume},
+    audio::{
+        AudioPlayer, AudioSink, AudioSinkPlayback, AudioSource, PlaybackSettings, SpatialListener,
+        Volume,
+    },
     prelude::*,
 };
 use std::f32::consts::TAU;
@@ -16,7 +19,7 @@ use crate::{
     camera::MainCamera,
     route::TrackPath,
     settings::{Paused, SessionEntity, Settings},
-    train::{LOCO_CENTER_OFFSET, TrainState},
+    train::TrainState,
 };
 
 const SAMPLE_RATE: u32 = 22_050;
@@ -127,8 +130,12 @@ pub fn generate_sounds() -> [AudioSource; 6] {
     });
     let horn = generate(1.2, |t, _| {
         // Two-tone British diesel horn.
-        let envelope = ((t / 1.2).clamp(0.0, 1.0) * std::f32::consts::PI).sin().powf(0.35);
-        let tone = |f: f32| (TAU * f * t).sin() + 0.4 * (TAU * 2.0 * f * t).sin() + 0.2 * (TAU * 3.0 * f * t).sin();
+        let envelope = ((t / 1.2).clamp(0.0, 1.0) * std::f32::consts::PI)
+            .sin()
+            .powf(0.35);
+        let tone = |f: f32| {
+            (TAU * f * t).sin() + 0.4 * (TAU * 2.0 * f * t).sin() + 0.2 * (TAU * 3.0 * f * t).sin()
+        };
         envelope * (0.33 * tone(311.0) + 0.30 * tone(370.0))
     });
     let clack = generate(0.26, |t, rng| {
@@ -137,7 +144,8 @@ pub fn generate_sounds() -> [AudioSource; 6] {
         for start in [0.0_f32, 0.095] {
             let u = t - start;
             if u >= 0.0 && u < 0.13 {
-                value += (-u * 34.0).exp() * (0.55 * (TAU * 68.0 * u).sin() + 0.30 * (TAU * 130.0 * u).sin())
+                value += (-u * 34.0).exp()
+                    * (0.55 * (TAU * 68.0 * u).sin() + 0.30 * (TAU * 130.0 * u).sin())
                     + (-u * 60.0).exp() * 0.18 * lcg(rng);
             }
         }
@@ -163,8 +171,12 @@ pub fn setup_audio(
         clack: sources.add(clack),
     };
 
-    // One positional listener at the camera and one-moving source at the loco.
-    commands.spawn((SessionEntity, SpatialListener::new(6.0), Transform::default()));
+    // One positional listener at the camera and one moving source at the loco.
+    commands.spawn((
+        SessionEntity,
+        SpatialListener::new(6.0),
+        Transform::default(),
+    ));
 
     let loops = [
         (LoopKind::EngineIdle, bank.idle.clone()),
@@ -185,7 +197,10 @@ pub fn setup_audio(
         ));
     }
 
-    info!("Audio ready: 6 generated sounds, master volume {:.0}%", settings.master_volume * 100.0);
+    info!(
+        "Audio ready: 6 generated sounds, master volume {:.0}%",
+        settings.master_volume * 100.0
+    );
     commands.insert_resource(bank);
     commands.insert_resource(ClackTracker::default());
 }
@@ -203,16 +218,27 @@ pub fn update_audio(
     bank: Option<Res<AudioBank>>,
     mut tracker: ResMut<ClackTracker>,
     mut loops: Query<(&LoopKind, &mut AudioSink)>,
-    cameras: Query<&GlobalTransform, (With<MainCamera>, Without<LoopKind>)>,
-    mut listeners: Query<&mut Transform, (With<SpatialListener>, Without<MainCamera>, Without<LoopKind>)>,
+    mut cameras: Query<&GlobalTransform, (With<MainCamera>, Without<LoopKind>)>,
+    mut listeners: Query<
+        &mut Transform,
+        (
+            With<SpatialListener>,
+            Without<MainCamera>,
+            Without<LoopKind>,
+        ),
+    >,
 ) {
     let Some(bank) = bank else {
         return;
     };
-    let master = if paused.0 { 0.0 } else { settings.master_volume.clamp(0.0, 1.0) };
+    let master = if paused.0 {
+        0.0
+    } else {
+        settings.master_volume.clamp(0.0, 1.0)
+    };
 
     // Put the listener at the camera.
-    if let Ok(camera) = cameras.single() {
+    if let Ok(camera) = cameras.single_mut() {
         if let Ok(mut listener) = listeners.single_mut() {
             *listener = camera.compute_transform();
         }
@@ -222,11 +248,14 @@ pub fn update_audio(
     let throttle = state.throttle_fraction();
     let brake = state.brake_fraction();
     // Engine note rises with throttle and with road speed.
-    let engine_speed = 0.85 + 0.55 * throttle + 0.35 * (kmh / 145.0).min(1.0) + 0.15 * state.reverser.sign().abs();
+    let engine_speed =
+        0.85 + 0.55 * throttle + 0.35 * (kmh / 145.0).min(1.0) + 0.15 * state.reverser.sign().abs();
     let idle_volume = 0.42 * (1.0 - 0.55 * throttle) + 0.12 * (1.0 - (kmh / 40.0).min(1.0));
     let load_volume = 0.20 + 0.55 * throttle + 0.18 * (kmh / 120.0).min(1.0);
     let wind_volume = 0.30 * (kmh / 140.0).min(1.0).powf(1.4);
-    let squeal_amount = (brake - 0.15).max(0.0) * (1.0 - (kmh / 42.0).clamp(0.0, 1.0)) * (kmh / 4.0).clamp(0.0, 1.0);
+    let squeal_amount = (brake - 0.15).max(0.0)
+        * (1.0 - (kmh / 42.0).clamp(0.0, 1.0))
+        * (kmh / 4.0).clamp(0.0, 1.0);
     let squeal_volume = 0.55 * squeal_amount;
 
     for (kind, mut sink) in &mut loops {
@@ -241,7 +270,7 @@ pub fn update_audio(
     }
 
     let loco_pos = track
-        .sample((state.s_front - LOCO_CENTER_OFFSET).max(0.0))
+        .sample((state.s_front - state.loco_center_offset).max(0.0))
         .position
         + Vec3::Y * 1.5;
 
@@ -267,7 +296,9 @@ pub fn update_audio(
         tracker.initialized = true;
     }
     let joint = 18.0_f32;
-    if (s - tracker.last_s).abs() < 5.0 && ((s / joint).floor() - (tracker.last_s / joint).floor()).abs() >= 1.0 {
+    if (s - tracker.last_s).abs() < 5.0
+        && ((s / joint).floor() - (tracker.last_s / joint).floor()).abs() >= 1.0
+    {
         let level = (0.25 + 0.65 * (kmh / 100.0).min(1.0)) * master;
         if level > 0.02 && kmh > 1.0 {
             commands.spawn((
@@ -301,7 +332,8 @@ mod tests {
             assert_eq!(&bytes[0..4], b"RIFF");
             assert_eq!(&bytes[8..12], b"WAVE");
             assert_eq!(&bytes[36..40], b"data");
-            let data_len = u32::from_le_bytes([bytes[40], bytes[41], bytes[42], bytes[43]]) as usize;
+            let data_len =
+                u32::from_le_bytes([bytes[40], bytes[41], bytes[42], bytes[43]]) as usize;
             assert_eq!(data_len, bytes.len() - 44);
             // At least some samples must be clearly non-zero.
             let peak = bytes[44..]
