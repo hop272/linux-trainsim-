@@ -1,0 +1,15 @@
+SIMISA@@@@@@@@@@JINX0D0t______
+TrackSections (
+	File ( "sample.tsection.dat" )
+	// TrackSection ( index  length_m  curvature_rad_per_m  grade_percent )
+	TrackSection ( 0 160.0 0.0 0.0 )
+	TrackSection ( 1 220.0 0.002 0.6 )
+	TrackSection ( 2 260.0 0.0 1.2 )
+	TrackSection ( 3 300.0 -0.00167 0.8 )
+	TrackSection ( 4 180.0 0.0 0.0 )
+	TrackSection ( 5 240.0 0.0025 -0.5 )
+	TrackSection ( 6 280.0 -0.002 -1.0 )
+	TrackSection ( 7 200.0 0.0 0.0 )
+	TrackSection ( 8 240.0 0.00167 0.4 )
+	TrackSection ( 9 120.0 0.0 0.0 )
+)

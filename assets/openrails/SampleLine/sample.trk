@@ -1,0 +1,9 @@
+SIMISA@@@@@@@@@@JINX0T1t______
+include ( "sample.tdb" )
+Route (
+	RouteID ( "Sample OpenRails Line" )
+	Name ( "Sample OpenRails Line" )
+	Description ( "Self-made CC0 sample route for the OpenRails loader: 2.2 km with gentle curves and a short climb." )
+	TrackDB ( "sample.tdb" )
+	MaxLineSpeed ( 100 )
+)

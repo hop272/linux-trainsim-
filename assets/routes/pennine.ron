@@ -1,0 +1,30 @@
+// Pennine Moors Line - a second built-in route for stage 2.
+// A longer run across high moorland: a steady climb, a summit and a long descent.
+(
+    name: "Pennine Moors Line",
+    description: "A 6.4 km moorland branch: a long climb to the high moor, a sweeping summit curve and a fast descent to the valley terminus.",
+    speed_limit_kmh: 100.0,
+    speed_limits: [
+        (at_m: 0.0, limit_kmh: 50.0, label: "Moorland Junction"),
+        (at_m: 350.0, limit_kmh: 100.0, label: "Line limit"),
+        (at_m: 2750.0, limit_kmh: 65.0, label: "Windy Corner"),
+        (at_m: 3450.0, limit_kmh: 100.0, label: "Summit"),
+        (at_m: 5500.0, limit_kmh: 50.0, label: "Moorside Terminus"),
+    ],
+    stations: [
+        (name: "Moorland Junction", at_m: 120.0),
+        (name: "High Moor Halt", at_m: 1950.0),
+        (name: "Grainby", at_m: 4900.0),
+        (name: "Moorside Terminus", at_m: 6100.0),
+    ],
+    segments: [
+        (name: "Moorland Junction", length_m: 500.0, curve: Straight, grade_percent: 0.0),
+        (name: "Rise to the Moors", length_m: 900.0, curve: Left(radius_m: 700.0), grade_percent: 1.2),
+        (name: "High Moor Straight", length_m: 800.0, curve: Straight, grade_percent: 1.8),
+        (name: "Windy Corner", length_m: 700.0, curve: Right(radius_m: 480.0), grade_percent: 0.6),
+        (name: "Summit Curve", length_m: 650.0, curve: Left(radius_m: 900.0), grade_percent: -0.4),
+        (name: "Grainby Descent", length_m: 1100.0, curve: Right(radius_m: 750.0), grade_percent: -1.5),
+        (name: "Valley Floor", length_m: 800.0, curve: Straight, grade_percent: -0.7),
+        (name: "Moorside Terminus", length_m: 450.0, curve: Left(radius_m: 800.0), grade_percent: 0.0),
+    ],
+)
