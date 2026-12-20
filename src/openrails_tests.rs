@@ -152,6 +152,19 @@ fn section_layouts_and_shape_kinds() {
     assert_eq!(section_from_node(&flat[0]), Some((3, 120.0, 0.002, 1.5)));
     let straight = parse_text("TrackSection ( 4 SectionSize ( 1.435 25.0 ) )");
     assert_eq!(section_from_node(&straight[0]), Some((4, 25.0, 0.0, 0.0)));
+    // Route-specific tsection.dat layout used by real routes.
+    let route_straight = parse_text("TrackSection ( SectionCurve ( 0 ) 40125 53.13 0 )");
+    assert_eq!(
+        section_from_node(&route_straight[0]),
+        Some((40125, 53.13, 0.0, 0.0))
+    );
+    let route_curve = parse_text("TrackSection ( SectionCurve ( 1 ) 40126 -0.5 370 )");
+    let (route_index, route_length, route_curvature, route_grade) =
+        section_from_node(&route_curve[0]).unwrap();
+    assert_eq!(route_index, 40126);
+    assert!((route_length - 185.0).abs() < 0.01);
+    assert!((route_curvature + 1.0 / 370.0).abs() < 1e-6);
+    assert_eq!(route_grade, 0.0);
     let curve = parse_text("TrackSection ( 5 SectionCurve ( 200.0 10.0 ) )");
     let (index, length, curvature, grade) = section_from_node(&curve[0]).unwrap();
     assert_eq!(index, 5);
