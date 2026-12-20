@@ -58,7 +58,7 @@ The following were made by this project and are released under
 - **Sample shapes and textures** (`assets/openrails/SampleLine/sample.s`,
   `sample_tree.s`, `textures/CC0.txt`, `textures/brick.ppm`,
   `textures/foliage.ppm`): real `.s` geometry written for this project, and
-  32x32 / 16x16 PPM textures generated in code, all CC0. The texture folder
+  8x8 / 16x16 PPM textures generated in code, all CC0. The texture folder
   carries a `CC0.txt` marker that the loader checks.
 - **World scenery** (`src/world.rs`): terrain, station, water tower,
   barn, telegraph poles, trees and bushes, all built in code.
