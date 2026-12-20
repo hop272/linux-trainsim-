@@ -4,6 +4,8 @@ use bevy::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
+use crate::drive::DriveMode;
+
 /// Marks an entity that belongs to the running driving session. All of these
 /// are removed when the player returns to the menu or restarts.
 #[derive(Component)]
@@ -61,6 +63,15 @@ pub struct Settings {
     pub selected_train: usize,
     /// Folder that holds OpenRails / MSTS content to load.
     pub openrails_folder: String,
+    /// Explore Route or the Timetable stub.
+    pub drive_mode: DriveMode,
+    /// Explore Route start point as a fraction (0.0 to 1.0) of the line.
+    pub explore_start: f32,
+    /// Explore Route direction: false is forward, true is reverse.
+    pub explore_reverse: bool,
+    /// When true, a long overspeed applies light automatic braking down to
+    /// the limit. When false, overspeed only shows a warning.
+    pub enforce_speed_limit: bool,
 }
 
 impl Default for Settings {
@@ -72,14 +83,19 @@ impl Default for Settings {
             selected_route: 0,
             selected_train: 0,
             openrails_folder: String::new(),
+            drive_mode: DriveMode::Explore,
+            explore_start: 0.0,
+            explore_reverse: false,
+            enforce_speed_limit: true,
         }
     }
 }
 
 impl Settings {
-    pub fn config_path() -> PathBuf {
+    /// Folder that holds the settings file and the saved session.
+    pub fn config_dir() -> PathBuf {
         if let Ok(dir) = std::env::var("LINUX_TRAINSIM_CONFIG_DIR") {
-            return PathBuf::from(dir).join("settings.ron");
+            return PathBuf::from(dir);
         }
         let base = std::env::var("XDG_CONFIG_HOME")
             .map(PathBuf::from)
@@ -87,7 +103,11 @@ impl Settings {
                 let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
                 PathBuf::from(home).join(".config")
             });
-        base.join("linux-trainsim").join("settings.ron")
+        base.join("linux-trainsim")
+    }
+
+    pub fn config_path() -> PathBuf {
+        Self::config_dir().join("settings.ron")
     }
 
     pub fn load() -> Self {
@@ -111,7 +131,10 @@ impl Settings {
         let path = Self::config_path();
         if let Some(parent) = path.parent() {
             if let Err(error) = std::fs::create_dir_all(parent) {
-                warn!("Could not create settings folder {}: {error}", parent.display());
+                warn!(
+                    "Could not create settings folder {}: {error}",
+                    parent.display()
+                );
                 return;
             }
         }
@@ -135,6 +158,11 @@ impl Settings {
             self.mouse_sensitivity.clamp(0.2, 4.0)
         } else {
             1.0
+        };
+        self.explore_start = if self.explore_start.is_finite() {
+            self.explore_start.clamp(0.0, 1.0)
+        } else {
+            0.0
         };
     }
 }
@@ -165,7 +193,8 @@ mod tests {
         settings.quality = Quality::High;
         settings.mouse_sensitivity = 1.7;
         settings.selected_route = 1;
-        let text = ron::ser::to_string_pretty(&settings, ron::ser::PrettyConfig::default()).unwrap();
+        let text =
+            ron::ser::to_string_pretty(&settings, ron::ser::PrettyConfig::default()).unwrap();
         let back: Settings = ron::from_str(&text).unwrap();
         assert_eq!(back.quality, Quality::High);
         assert!((back.mouse_sensitivity - 1.7).abs() < 1e-5);
