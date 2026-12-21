@@ -659,9 +659,12 @@ pub use track::{load_route_track, load_route_track_with};
 pub use trains::load_trains;
 #[allow(unused_imports)]
 pub use world::{
-    SceneryItem, SceneryItems, SceneryKind, TerrainGrid, TerrainTile, TerrainTiles, align_scenery,
-    classify_shape, decode_terrain_tile_name, load_terrain_tiles, rail_height_at_s,
+    RoadItem, SceneryItem, SceneryItems, SceneryKind, SigConfig, SigHeadCfg, SigShapeCfg,
+    SigTypeCfg, SignalItem, TerrainGrid, TerrainPatch, TerrainShader, TerrainTile, TerrainTiles,
+    WorldTileData, align_real_point, align_scenery, classify_shape, decode_terrain_tile_name,
+    load_road_shapes, load_sigcfg, load_terrain_tiles, load_world_tile, rail_height_at_s,
     real_point_at_s, shape_definitions, world_scenery, world_summary, world_terrain,
+    world_tile_files,
 };
 
 #[cfg(test)]

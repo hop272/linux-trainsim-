@@ -331,6 +331,39 @@ pub fn world_terrain(folder: &Path) -> Result<Option<TerrainGrid>, String> {
 
 // --- Real OpenRails terrain tiles (.t + _y.raw) -----------------------------
 
+/// One terrain shader of a `.t` tile: base and overlay texture and UV rules.
+#[derive(Debug, Clone, Default)]
+pub struct TerrainShader {
+    pub name: String,
+    pub textures: Vec<String>,
+    /// Overlay UV multiplier from the second UV calculation (OpenRails default 32).
+    pub overlay_scale: f32,
+}
+
+/// One terrain patch (16 x 16 quads) with its shader and UV matrix.
+#[derive(Debug, Clone)]
+pub struct TerrainPatch {
+    pub x: usize,
+    pub z: usize,
+    pub flags: u32,
+    pub center_x: f32,
+    pub center_z: f32,
+    pub radius_m: f32,
+    pub shader: usize,
+    pub uv_x: f32,
+    pub uv_y: f32,
+    pub uv_w: f32,
+    pub uv_b: f32,
+    pub uv_c: f32,
+    pub uv_h: f32,
+}
+
+impl TerrainPatch {
+    pub fn drawable(&self) -> bool {
+        self.flags & 1 == 0
+    }
+}
+
 /// One 2048 m terrain tile from OpenRails `.t` + `_y.raw` files. Heights are
 /// metres above sea level.
 #[derive(Debug, Clone)]
@@ -340,13 +373,25 @@ pub struct TerrainTile {
     pub sample_size: f32,
     pub sample_count: usize,
     pub heights: Vec<f32>,
+    pub shaders: Vec<TerrainShader>,
+    pub patches: Vec<TerrainPatch>,
+    pub patch_count: usize,
+    /// First terrain texture file name from the `.t` shader list, such as
+    /// `terrain.ace` (resolved in the route TERRTEX folder).
+    pub texture: Option<String>,
+    /// Water level offsets at the tile corners: SW, SE, NE, NW (metres), from
+    /// the `terrain_water_height_offset` block (token 251).
+    pub water: Option<[f32; 4]>,
 }
 
 /// All real route terrain tiles plus the mapping between real world X/Z and
-/// the baked game track coordinates.
+/// the baked game track coordinates. Tiles are read on demand and freed
+/// again when the train has moved away from them.
 #[derive(Debug, Clone, Default)]
 pub struct TerrainTiles {
     pub tiles: HashMap<(i32, i32), TerrainTile>,
+    /// Every `.t` tile file known for the route, indexed by tile X/Z.
+    pub tile_files: HashMap<(i32, i32), PathBuf>,
     /// Game X/Z of real anchor `anchor`.
     origin: [f32; 2],
     anchor: [f32; 2],
@@ -376,7 +421,8 @@ impl TerrainTiles {
         ]
     }
 
-    /// Real terrain height at a real world X/Z point, bilinear.
+    /// Real terrain height at a real world X/Z point, bilinear, from a
+    /// loaded tile.
     pub fn height_at_real(&self, x: f32, z: f32) -> Option<f32> {
         let tile_x = ((x + 1024.0) / 2048.0).floor() as i32;
         let tile_z = ((z + 1024.0) / 2048.0).floor() as i32;
@@ -407,7 +453,41 @@ impl TerrainTiles {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.tiles.is_empty()
+        self.tiles.is_empty() && self.tile_files.is_empty()
+    }
+
+    pub fn has_tile_file(&self, key: (i32, i32)) -> bool {
+        self.tile_files.contains_key(&key)
+    }
+
+    /// Read one tile from disk if it is not loaded yet. Returns true when the
+    /// tile is available in memory.
+    pub fn load_tile(&mut self, key: (i32, i32)) -> bool {
+        if self.tiles.contains_key(&key) {
+            return true;
+        }
+        let Some(path) = self.tile_files.get(&key).cloned() else {
+            return false;
+        };
+        match read_terrain_tile(&path) {
+            Ok(tile) => {
+                self.tiles.insert(key, tile);
+                true
+            }
+            Err(reason) => {
+                bevy::log::warn!("OpenRails terrain tile {}: {reason}", path.display());
+                false
+            }
+        }
+    }
+
+    /// Free the height data and patch list of a tile behind the train.
+    pub fn unload_tile(&mut self, key: (i32, i32)) {
+        self.tiles.remove(&key);
+    }
+
+    pub fn loaded_tiles(&self) -> usize {
+        self.tiles.len()
     }
 }
 
@@ -455,7 +535,10 @@ pub fn real_point_at_s(track: &TrackPath, s: f32) -> Option<[f32; 2]> {
     let (p1, s1) = path[i + 1];
     let span = (s1 - s0).max(1e-3);
     let t = ((s - s0) / span).clamp(0.0, 1.0);
-    Some([p0[0] + (p1[0] - p0[0]) * t, p0[1] + (p1[1] - p0[1]) * t])
+    Some([
+        p0[0] + (p1[0] - p0[0]) * t + track.world_origin[0],
+        p0[1] + (p1[1] - p0[1]) * t + track.world_origin[1],
+    ])
 }
 
 /// Real terrain height at the real track point for distance `s` along the
@@ -486,6 +569,210 @@ fn bin_string(data: &[u8]) -> Option<String> {
     Some(String::from_utf16_lossy(&units))
 }
 
+/// Bounds of one block inside a byte slice: `(token, data_start, end)`.
+fn bin_block_bounds(data: &[u8], pos: usize) -> Option<(u32, usize, usize)> {
+    if pos + 9 > data.len() {
+        return None;
+    }
+    let token = bin_u16(data, pos)? as u32;
+    let flags = bin_u16(data, pos + 2)?;
+    let length = bin_u32(data.get(pos + 4..)?)? as usize;
+    if flags > 0x20 || token > 2200 || length < 1 || pos + 8 + length > data.len() {
+        return None;
+    }
+    let label_len = *data.get(pos + 8)? as usize;
+    let start = pos + 9 + label_len * 2;
+    let end = pos + 8 + length;
+    if start > end {
+        return None;
+    }
+    Some((token, start, end))
+}
+
+/// Read the terrain shader list (block 151) of a `.t` file.
+fn terrain_shaders_from_root(root: &BinBlock) -> Vec<TerrainShader> {
+    let Some(shaders) = bin_child(root, 151) else {
+        return Vec::new();
+    };
+    let data = &shaders.data;
+    let Some(count) = bin_i32(data) else {
+        return Vec::new();
+    };
+    let count = count.clamp(0, 256) as usize;
+    let mut out = Vec::with_capacity(count);
+    let mut pos = 4usize;
+    for _ in 0..count {
+        let Some((token, start, end)) = bin_block_bounds(data, pos) else {
+            break;
+        };
+        pos = end;
+        if token != 152 {
+            continue;
+        }
+        let body = &data[start..end];
+        let Some(name_len) = bin_u16(body, 0).map(|n| n as usize) else {
+            continue;
+        };
+        let name = bin_string(body).unwrap_or_default();
+        let mut after_name = 2 + name_len * 2;
+        let mut textures: Vec<String> = Vec::new();
+        let mut overlay_scale = 32.0_f32;
+        while let Some((tok, s, e)) = bin_block_bounds(body, after_name) {
+            after_name = e;
+            let list = &body[s..e];
+            if tok == 153 {
+                let n = bin_i32(list).unwrap_or(0).clamp(0, 16) as usize;
+                let mut q = 4usize;
+                for _ in 0..n {
+                    let Some((t3, s3, e3)) = bin_block_bounds(list, q) else {
+                        break;
+                    };
+                    q = e3;
+                    if t3 == 154 {
+                        if let Some(tex) = bin_string(&list[s3..e3]) {
+                            if !tex.trim().is_empty() {
+                                textures.push(tex);
+                            }
+                        }
+                    }
+                }
+            } else if tok == 155 {
+                let n = bin_i32(list).unwrap_or(0).clamp(0, 16) as usize;
+                let mut q = 4usize;
+                for i in 0..n {
+                    let Some((t3, s3, e3)) = bin_block_bounds(list, q) else {
+                        break;
+                    };
+                    q = e3;
+                    if t3 == 156 && i == 1 {
+                        // terrain_uvcalc: A, B, C (ints) and D (float).
+                        if let Some(d) = bin_floats(&list[s3 + 12..e3], 1) {
+                            if d[0].is_finite() && d[0] > 0.0 {
+                                overlay_scale = d[0];
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        out.push(TerrainShader {
+            name,
+            textures,
+            overlay_scale,
+        });
+    }
+    out
+}
+
+fn parse_patch_payload(payload: &[u8], x: usize, z: usize) -> Option<TerrainPatch> {
+    if payload.len() < 60 {
+        return None;
+    }
+    let u32_at = |off: usize| {
+        u32::from_le_bytes([
+            payload[off],
+            payload[off + 1],
+            payload[off + 2],
+            payload[off + 3],
+        ])
+    };
+    let f32_at = |off: usize| {
+        f32::from_le_bytes([
+            payload[off],
+            payload[off + 1],
+            payload[off + 2],
+            payload[off + 3],
+        ])
+    };
+    let mut shader = u32_at(28) as i32;
+    if shader < 0 {
+        shader = 0;
+    }
+    Some(TerrainPatch {
+        x,
+        z,
+        flags: u32_at(0),
+        center_x: f32_at(4),
+        center_z: f32_at(12),
+        radius_m: f32_at(24),
+        shader: shader as usize,
+        uv_x: f32_at(32),
+        uv_y: f32_at(36),
+        uv_w: f32_at(40),
+        uv_b: f32_at(44),
+        uv_c: f32_at(48),
+        uv_h: f32_at(52),
+    })
+}
+
+/// Read the terrain patch list (blocks 157 -> 158 -> 159 -> 163 -> 164).
+fn terrain_patches_from_root(root: &BinBlock) -> (usize, Vec<TerrainPatch>) {
+    let Some(patches_wrap) = bin_child(root, 157) else {
+        return (0, Vec::new());
+    };
+    let Some(patchsets) = patches_wrap
+        .children
+        .iter()
+        .find(|c| c.token == 158)
+        .or_else(|| bin_child(patches_wrap, 158))
+    else {
+        return (0, Vec::new());
+    };
+    let data = &patchsets.data;
+    let count = bin_i32(data).unwrap_or(0).clamp(0, 16) as usize;
+    let mut pos = 4usize;
+    let mut patch_count = 0usize;
+    let mut out: Vec<TerrainPatch> = Vec::new();
+    // OpenRails draws the first (highest detail) patch set.
+    for index in 0..count {
+        let Some((tok, s, e)) = bin_block_bounds(data, pos) else {
+            break;
+        };
+        pos = e;
+        if tok != 159 {
+            continue;
+        }
+        let body = &data[s..e];
+        let mut npatches = 0usize;
+        let mut q = 0usize;
+        while let Some((t2, s2, e2)) = bin_block_bounds(body, q) {
+            q = e2;
+            match t2 {
+                161 => {
+                    npatches = bin_i32(&body[s2..e2]).unwrap_or(0).clamp(0, 64) as usize;
+                }
+                163 => {
+                    let mut zpos = s2;
+                    while let Some((t3, s3, e3)) = bin_block_bounds(body, zpos) {
+                        if t3 != 164 {
+                            break;
+                        }
+                        zpos = e3;
+                        let idx = out.len();
+                        let gx = if npatches > 0 { idx % npatches } else { 0 };
+                        let gz = if npatches > 0 { idx / npatches } else { 0 };
+                        if let Some(patch) = parse_patch_payload(&body[s3..e3], gx, gz) {
+                            out.push(patch);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        if npatches > 0 {
+            patch_count = npatches;
+        }
+        if index == 0 || patch_count == 0 {
+            // Only the first patch set is drawn; keep parsing it fully and
+            // stop before the lower-detail copies.
+            if index == 0 && npatches > 0 {
+                break;
+            }
+        }
+    }
+    (patch_count, out)
+}
+
 /// Read one `.t` terrain file and its `_y.raw` height samples.
 fn read_terrain_tile(path: &Path) -> Result<TerrainTile, String> {
     let raw = std::fs::read(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
@@ -493,7 +780,6 @@ fn read_terrain_tile(path: &Path) -> Result<TerrainTile, String> {
     if payload.len() < 24 {
         return Err("terrain file is too short".to_string());
     }
-    // Binary blocks follow the 16-byte SIMISA sub-header.
     let (root, _) = parse_bin_block(&payload, 16, payload.len(), 0)
         .ok_or_else(|| "terrain file has no root block".to_string())?;
     if root.token != 136 {
@@ -521,6 +807,15 @@ fn read_terrain_tile(path: &Path) -> Result<TerrainTile, String> {
         .filter(|v| v.is_finite() && *v > 0.0)
         .unwrap_or(8.0);
     let ybuffer = bin_child(samples, 146).and_then(|b| bin_string(&b.data));
+    let shaders = terrain_shaders_from_root(&root);
+    let (patch_count, patches) = terrain_patches_from_root(&root);
+    let water = bin_child(&root, 251)
+        .and_then(|b| bin_floats(&b.data, 4))
+        .and_then(|v| {
+            let arr: [f32; 4] = v.try_into().ok()?;
+            arr.iter().all(|x| x.is_finite()).then_some(arr)
+        });
+    let texture = shaders.iter().find_map(|s| s.textures.first().cloned());
     let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
     let (tile_x, tile_z) = decode_tile_name(stem)
         .ok_or_else(|| format!("terrain file name {stem} is not a tile key"))?;
@@ -549,6 +844,11 @@ fn read_terrain_tile(path: &Path) -> Result<TerrainTile, String> {
         sample_size,
         sample_count,
         heights,
+        shaders,
+        patches,
+        patch_count,
+        texture,
+        water,
     })
 }
 
@@ -571,59 +871,45 @@ fn terrain_folder(folder: &Path) -> Option<PathBuf> {
     fallback.is_dir().then_some(fallback)
 }
 
-/// Load every real `.t` + `_y.raw` terrain tile of a route and set up the
-/// real-world to game-world transform from the `.tdb` anchor. Returns `None`
+/// Index every real `.t` terrain tile of a route by scanning the Tiles
+/// folder file names. Tile heights and shaders are read on demand while the
+/// train moves, so loading does not read all terrain up front. Returns `None`
 /// for routes without a `.tdb` anchor or without terrain tiles.
 pub fn load_terrain_tiles(folder: &Path, track: &TrackPath) -> Option<TerrainTiles> {
-    let (p0, p1) = track.world_anchor?;
+    let (p0, _p1) = track.world_anchor?;
     let tiles_folder = terrain_folder(folder)?;
-    let mut tiles = HashMap::new();
     let entries = fs::read_dir(&tiles_folder).ok()?;
-    let mut files: Vec<PathBuf> = entries
-        .flatten()
-        .map(|e| e.path())
-        .filter(|p| {
-            p.is_file()
-                && p.extension()
-                    .and_then(|e| e.to_str())
-                    .is_some_and(|e| e.eq_ignore_ascii_case("t"))
-        })
-        .collect();
-    files.sort();
-    for file in files {
-        if tiles.len() >= 1200 {
-            break;
+    let mut tile_files = HashMap::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file()
+            || !path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("t"))
+        {
+            continue;
         }
-        if let Ok(tile) = read_terrain_tile(&file) {
-            tiles.insert((tile.tile_x, tile.tile_z), tile);
-        }
+        let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        let Some(key) = decode_tile_name(stem) else {
+            continue;
+        };
+        tile_files.insert(key, path);
     }
-    if tiles.is_empty() {
+    if tile_files.is_empty() {
         return None;
     }
-    let start = track.sample(0.0);
-    let game = Vec2::new(start.heading.sin(), start.heading.cos());
-    let real = Vec2::new(p1[0] - p0[0], p1[1] - p0[1]);
-    let real = if real.length_squared() > 1e-6 {
-        real.normalize()
-    } else {
-        Vec2::new(0.0, 1.0)
-    };
-    let cos = game.x * real.x + game.y * real.y;
-    let sin = game.y * real.x - game.x * real.y;
-    let mut terrain = TerrainTiles {
-        tiles,
-        origin: [start.position.x, start.position.z],
+    Some(TerrainTiles {
+        tiles: HashMap::new(),
+        tile_files,
+        origin: [0.0, 0.0],
         anchor: p0,
-        cos,
-        sin,
+        cos: 1.0,
+        sin: 0.0,
         base_y: 0.0,
-    };
-    // Put the terrain just under the rail top at the route start.
-    if let Some(height) = terrain.height_at_real(p0[0], p0[1]) {
-        terrain.base_y = height + 0.45;
-    }
-    Some(terrain)
+    })
 }
 
 // --- Binary world files -----------------------------------------------------
@@ -798,6 +1084,13 @@ pub fn align_scenery(track: &TrackPath, items: &mut [SceneryItem]) {
     if items.is_empty() {
         return;
     }
+    // Items are in real world X/Z; the track and world_path use local X/Z.
+    if track.world_origin != [0.0, 0.0] {
+        for item in items.iter_mut() {
+            item.position[0] -= track.world_origin[0];
+            item.position[2] -= track.world_origin[1];
+        }
+    }
     if track.world_path.len() >= 2 {
         // Local alignment: every scenery object is placed beside the baked
         // track at the same distance along the line as its real position.
@@ -962,8 +1255,628 @@ pub fn align_scenery(track: &TrackPath, items: &mut [SceneryItem]) {
         }
         let sample = track.sample(best_s);
         let right = sample.right();
-        let lateral = (px - sample.position.x) * right.x + (pz - sample.position.z) * right.z;
+        let mut lateral = (px - sample.position.x) * right.x + (pz - sample.position.z) * right.z;
+        // Keep trees, bushes and boxes clear of the rails, as OpenRails does.
+        if lateral.abs() < 3.0
+            && matches!(
+                item.kind,
+                SceneryKind::Tree | SceneryKind::Bush | SceneryKind::Box
+            )
+        {
+            let side = if lateral >= 0.0 { 1.0 } else { -1.0 };
+            lateral = side * 4.5;
+            item.position[0] = sample.position.x + right.x * lateral;
+            item.position[2] = sample.position.z + right.z * lateral;
+        }
         item.s = best_s;
         item.lateral = lateral;
     }
+}
+
+// --- Streaming world tiles, roads, signals ---------------------------------
+
+/// One road piece placed in the world from a road TrackObj or RoadObj.
+#[derive(Debug, Clone)]
+pub struct RoadItem {
+    pub shape: String,
+    pub position: [f32; 3],
+    pub yaw: f32,
+    pub scale: f32,
+    pub s: f32,
+    pub lateral: f32,
+    pub world: [f32; 2],
+}
+
+/// One trackside signal placed in a `.w` world file.
+#[derive(Debug, Clone)]
+pub struct SignalItem {
+    pub shape: String,
+    pub uid: u32,
+    pub position: [f32; 3],
+    pub yaw: f32,
+    /// Bit mask from SignalSubObj: bit i enables SignalSubObjs[i] of the shape.
+    pub subobj_bits: u32,
+    /// Sub-object indices from SignalUnits.
+    pub units: Vec<u32>,
+    pub s: f32,
+    pub lateral: f32,
+    pub world: [f32; 2],
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct WorldTileData {
+    pub scenery: Vec<SceneryItem>,
+    pub roads: Vec<RoadItem>,
+    pub signals: Vec<SignalItem>,
+}
+
+/// List every `.w` world file of a route with its 2048 m tile key. Only file
+/// names are read; the tile contents stay on disk until the train nears them.
+pub fn world_tile_files(folder: &Path) -> Vec<((i32, i32), PathBuf)> {
+    let mut files = Vec::new();
+    files_recursive(folder, "w", &mut files, 0);
+    let mut out = Vec::new();
+    for file in files {
+        let (ox, oz) = tile_offset(&file);
+        let key = ((ox / 2048.0).round() as i32, (oz / 2048.0).round() as i32);
+        out.push((key, file));
+    }
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    out
+}
+
+/// Road track-shape IDs from the route, route overlay and global
+/// `tsection.dat` files, mapped to their shape file names.
+pub fn load_road_shapes(folder: &Path) -> HashMap<u32, String> {
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    for relative in ["OpenRails/tsection.dat", "tsection.dat"] {
+        let path = folder.join(relative);
+        if path.is_file() {
+            candidates.push(path);
+        }
+    }
+    let mut ancestor = folder.parent();
+    for _ in 0..3 {
+        if let Some(dir) = ancestor {
+            for name in ["GLOBAL/tsection.dat", "global/tsection.dat"] {
+                let path = dir.join(name);
+                if path.is_file() && !candidates.contains(&path) {
+                    candidates.push(path);
+                }
+            }
+            ancestor = dir.parent();
+        }
+    }
+    // Global first, route-specific override last so the route wins.
+    candidates.reverse();
+    let mut out = HashMap::new();
+    for path in candidates {
+        let Ok(nodes) = parse_file(&path) else {
+            continue;
+        };
+        for node in &nodes {
+            let mut shapes = Vec::new();
+            node.collect("TrackShape", &mut shapes);
+            for shape in shapes {
+                if shape.child("RoadShape").is_none() {
+                    continue;
+                }
+                let Some(id) = shape.args.iter().find_map(|a| a.parse::<u32>().ok()) else {
+                    continue;
+                };
+                let Some(file) = shape
+                    .child("FileName")
+                    .and_then(|n| n.first_arg())
+                    .map(|s| s.to_string())
+                else {
+                    continue;
+                };
+                out.insert(id, file);
+            }
+        }
+    }
+    out
+}
+
+fn block_u32(block: &BinBlock, token: u32) -> Option<u32> {
+    let data = &bin_child(block, token)?.data;
+    data.get(0..4)
+        .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+}
+
+fn block_string(block: &BinBlock, token: u32) -> Option<String> {
+    bin_string(&bin_child(block, token)?.data)
+}
+
+fn block_position(block: &BinBlock) -> Option<[f32; 3]> {
+    let v = bin_floats(&bin_child(block, 397)?.data, 3)?;
+    Some([v[0], v[1], v[2]])
+}
+
+fn block_yaw(block: &BinBlock) -> f32 {
+    bin_child(block, 945)
+        .and_then(|q| bin_floats(&q.data, 4).map(|q| 2.0 * q[1].atan2(q[3])))
+        .unwrap_or(0.0)
+}
+
+fn parse_signal_units(block: &BinBlock) -> Vec<u32> {
+    let mut out = Vec::new();
+    let Some(units) = bin_child(block, 486) else {
+        return out;
+    };
+    let data = &units.data;
+    // SignalUnits payload: block of SignalUnit sub-blocks directly. Older
+    // files start with a count word before the first block.
+    let mut start = 0usize;
+    if bin_block_bounds(data, 0).is_none() && data.len() >= 4 {
+        start = 4;
+    }
+    let mut pos = start;
+    while let Some((tok, s, e)) = bin_block_bounds(data, pos) {
+        pos = e;
+        if tok != 487 && tok != 486 {
+            continue;
+        }
+        let body = &data[s..e];
+        if body.len() >= 4 {
+            let sub = i32::from_le_bytes([body[0], body[1], body[2], body[3]]);
+            if sub >= 0 {
+                out.push(sub as u32);
+            }
+        }
+    }
+    out
+}
+
+/// Read one `.w` world tile: Static scenery, road pieces and signals.
+pub fn load_world_tile(path: &Path, road_shapes: &HashMap<u32, String>) -> WorldTileData {
+    let (ox, oz) = tile_offset(path);
+    let ox_i = (ox / 2048.0).round() as i32;
+    let oz_i = (oz / 2048.0).round() as i32;
+    let mut out = WorldTileData::default();
+    if let Some(root) = read_binary_world(path) {
+        let mut statics = Vec::new();
+        collect_bin(&root, 303, &mut statics);
+        for item in statics {
+            if let Some(scenery) = scenery_from_bin(item, ox, oz) {
+                out.scenery.push(scenery);
+            }
+        }
+        // RoadObj blocks (token 304) are shape placements like Statics.
+        let mut road_objs = Vec::new();
+        collect_bin(&root, ROAD_OBJ_TOKEN, &mut road_objs);
+        for item in road_objs {
+            if let (Some(shape), Some(pos)) = (block_string(item, 395), block_position(item)) {
+                out.roads.push(RoadItem {
+                    shape,
+                    position: [pos[0] + ox, pos[1], pos[2] + oz],
+                    yaw: block_yaw(item),
+                    scale: 1.0,
+                    s: 0.0,
+                    lateral: 0.0,
+                    world: [pos[0] + ox, pos[2] + oz],
+                });
+            }
+        }
+        // TrackObj blocks whose track shape is a road piece.
+        let mut tracks = Vec::new();
+        collect_bin(&root, 305, &mut tracks);
+        for item in tracks {
+            let Some(shape_id) = block_u32(item, 419) else {
+                continue;
+            };
+            let Some(shape) = road_shapes.get(&shape_id).cloned() else {
+                continue;
+            };
+            let Some(pos) = block_position(item) else {
+                continue;
+            };
+            out.roads.push(RoadItem {
+                shape,
+                position: [pos[0] + ox, pos[1], pos[2] + oz],
+                yaw: block_yaw(item),
+                scale: 1.0,
+                s: 0.0,
+                lateral: 0.0,
+                world: [pos[0] + ox, pos[2] + oz],
+            });
+        }
+        // Trackside signals.
+        let mut signals = Vec::new();
+        collect_bin(&root, 317, &mut signals);
+        for item in signals {
+            let Some(shape) = block_string(item, 395) else {
+                continue;
+            };
+            let Some(pos) = block_position(item) else {
+                continue;
+            };
+            let uid = block_u32(item, 408).unwrap_or(0);
+            let subobj_bits = block_u32(item, 458).unwrap_or(1);
+            out.signals.push(SignalItem {
+                shape,
+                uid,
+                position: [pos[0] + ox, pos[1], pos[2] + oz],
+                yaw: block_yaw(item),
+                subobj_bits,
+                units: parse_signal_units(item),
+                s: 0.0,
+                lateral: 0.0,
+                world: [pos[0] + ox, pos[2] + oz],
+            });
+        }
+        let _ = (ox_i, oz_i);
+        return out;
+    }
+    // Text world files (sample routes and some content).
+    let Ok(nodes) = parse_file(path) else {
+        return out;
+    };
+    for node in &nodes {
+        let mut found = Vec::new();
+        node.collect("Static", &mut found);
+        for item in found {
+            if let Some(scenery) = scenery_from_text(item, ox, oz) {
+                out.scenery.push(scenery);
+            }
+        }
+        let mut roads = Vec::new();
+        node.collect("RoadObj", &mut roads);
+        for item in roads {
+            if let (Some(shape), Some(pos)) = (
+                item.child("FileName")
+                    .and_then(|n| n.first_arg())
+                    .map(String::from),
+                text_position(item),
+            ) {
+                out.roads.push(RoadItem {
+                    shape,
+                    position: [pos[0] + ox, pos[1], pos[2] + oz],
+                    yaw: text_yaw(item),
+                    scale: 1.0,
+                    s: 0.0,
+                    lateral: 0.0,
+                    world: [pos[0] + ox, pos[2] + oz],
+                });
+            }
+        }
+        let mut tracks = Vec::new();
+        node.collect("TrackObj", &mut tracks);
+        for item in tracks {
+            let shape_id = item
+                .child("SectionIdx")
+                .and_then(|n| n.numbers().first().copied())
+                .map(|v| v as u32);
+            let Some(shape) = shape_id.and_then(|id| road_shapes.get(&id).cloned()) else {
+                continue;
+            };
+            let Some(pos) = text_position(item) else {
+                continue;
+            };
+            out.roads.push(RoadItem {
+                shape,
+                position: [pos[0] + ox, pos[1], pos[2] + oz],
+                yaw: text_yaw(item),
+                scale: 1.0,
+                s: 0.0,
+                lateral: 0.0,
+                world: [pos[0] + ox, pos[2] + oz],
+            });
+        }
+        let mut signals = Vec::new();
+        node.collect("Signal", &mut signals);
+        for item in signals {
+            let Some(shape) = item
+                .child("FileName")
+                .and_then(|n| n.first_arg())
+                .map(String::from)
+            else {
+                continue;
+            };
+            let Some(pos) = text_position(item) else {
+                continue;
+            };
+            let bits = item
+                .child("SignalSubObj")
+                .and_then(|n| n.numbers().first().copied())
+                .unwrap_or(1.0) as u32;
+            out.signals.push(SignalItem {
+                shape,
+                uid: item
+                    .child("UiD")
+                    .and_then(|n| n.numbers().first().copied())
+                    .unwrap_or(0.0) as u32,
+                position: [pos[0] + ox, pos[1], pos[2] + oz],
+                yaw: text_yaw(item),
+                subobj_bits: bits,
+                units: Vec::new(),
+                s: 0.0,
+                lateral: 0.0,
+                world: [pos[0] + ox, pos[2] + oz],
+            });
+        }
+    }
+    out
+}
+
+fn scenery_from_text(item: &Node, ox: f32, oz: f32) -> Option<SceneryItem> {
+    let shape = item.child("FileName")?.first_arg()?.to_string();
+    let pos = text_position(item).unwrap_or([0.0, 0.0, 0.0]);
+    let scale = item
+        .child("ScaleRange")
+        .map(|s| {
+            let s = s.numbers();
+            if s.is_empty() {
+                1.0
+            } else {
+                (s.iter().sum::<f32>() / s.len() as f32).clamp(0.5, 3.0)
+            }
+        })
+        .unwrap_or(1.0);
+    Some(SceneryItem {
+        kind: classify_shape(&shape),
+        position: [pos[0] + ox, pos[1], pos[2] + oz],
+        yaw: text_yaw(item),
+        scale,
+        shape,
+        s: 0.0,
+        lateral: 0.0,
+        world: [pos[0] + ox, pos[2] + oz],
+    })
+}
+
+fn text_position(item: &Node) -> Option<[f32; 3]> {
+    let nums = item.child("Position")?.numbers();
+    match nums.as_slice() {
+        [x, y, z, ..] => Some([*x, *y, *z]),
+        [x, z, ..] => Some([*x, 0.0, *z]),
+        _ => None,
+    }
+}
+
+fn text_yaw(item: &Node) -> f32 {
+    item.child("QDirection")
+        .map(|q| {
+            let q = q.numbers();
+            if q.len() >= 4 {
+                2.0 * q[1].atan2(q[3])
+            } else {
+                0.0
+            }
+        })
+        .unwrap_or(0.0)
+}
+
+/// Place one real-world point on the baked track frame and give its distance
+/// along the line and sideways offset.
+pub fn align_real_point(track: &TrackPath, real: [f32; 3]) -> ([f32; 3], f32, f32) {
+    let px = real[0] - track.world_origin[0];
+    let pz = real[2] - track.world_origin[1];
+    let probe = bevy::prelude::Vec3::new(px, real[1], pz);
+    let s = track.nearest_s(probe);
+    let sample = track.sample(s);
+    let right = sample.right();
+    let lateral = (px - sample.position.x) * right.x + (pz - sample.position.z) * right.z;
+    ([px, real[1], pz], s, lateral)
+}
+
+// --- Signal configuration (`sigcfg.dat`) ------------------------------------
+
+/// One lamp definition of a signal type.
+#[derive(Debug, Clone, Default)]
+pub struct SigLightCfg {
+    pub name: String,
+    pub colour: [f32; 3],
+    pub radius: f32,
+}
+
+/// A signal type from `SignalTypes` (for example `H1_PERM`).
+#[derive(Debug, Clone, Default)]
+pub struct SigTypeCfg {
+    pub name: String,
+    pub lights: Vec<SigLightCfg>,
+    pub draw_states: usize,
+    pub aspects: usize,
+}
+
+/// One head/sub-object of a signal shape.
+#[derive(Debug, Clone, Default)]
+pub struct SigHeadCfg {
+    pub index: usize,
+    pub name: String,
+    pub signal_type: String,
+}
+
+/// A signal shape from `SignalShapes` with its heads.
+#[derive(Debug, Clone, Default)]
+pub struct SigShapeCfg {
+    pub name: String,
+    pub description: String,
+    pub heads: Vec<SigHeadCfg>,
+}
+
+/// Parsed `sigcfg.dat`: signal shapes (models and heads) and signal types
+/// (lamps, draw states, aspects).
+#[derive(Debug, Clone, Default)]
+pub struct SigConfig {
+    pub shapes: HashMap<String, SigShapeCfg>,
+    pub types: HashMap<String, SigTypeCfg>,
+}
+
+impl SigConfig {
+    pub fn shape(&self, name: &str) -> Option<&SigShapeCfg> {
+        self.shapes.get(&name.to_ascii_lowercase())
+    }
+
+    pub fn signal_type(&self, name: &str) -> Option<&SigTypeCfg> {
+        self.types.get(&name.to_ascii_lowercase())
+    }
+}
+
+/// Read the colour and radius of a lamp by its 0-based slot in a signal type.
+pub fn lamp_colour(cfg: &SigConfig, type_name: &str, slot: usize) -> Option<([f32; 3], f32)> {
+    let ty = cfg.signal_type(type_name)?;
+    let light = ty.lights.get(slot)?;
+    Some((light.colour, light.radius))
+}
+
+fn rgb01(values: &[f32]) -> Option<[f32; 3]> {
+    if values.len() < 3 {
+        return None;
+    }
+    // LightsTab colour is stored as RGBA (or RGB) bytes, 0..255.
+    Some([values[0] / 255.0, values[1] / 255.0, values[2] / 255.0])
+}
+
+/// Parse `sigcfg.dat` of a route. Returns `None` when the file is missing or
+/// cannot be read. The parser reads the standard MSTS/OpenRails text blocks
+/// (UTF-16 or plain text) with the same `_Skip` handling as the other loaders.
+pub fn load_sigcfg(folder: &Path) -> Option<SigConfig> {
+    let path = folder.join("sigcfg.dat");
+    if !path.exists() {
+        return None;
+    }
+    let nodes = match parse_file(&path) {
+        Ok(nodes) => nodes,
+        Err(error) => {
+            bevy::log::warn!("sigcfg.dat could not be read: {error}");
+            return None;
+        }
+    };
+    let root = Node {
+        name: String::new(),
+        args: Vec::new(),
+        children: nodes,
+    };
+    let mut cfg = SigConfig::default();
+
+    // LightsTab: names to colours.
+    let mut lamp_colours: HashMap<String, [f32; 3]> = HashMap::new();
+    if let Some(tab) = root.child("LightsTab") {
+        for entry in &tab.children {
+            if !entry.name.eq_ignore_ascii_case("LightsTabEntry") {
+                continue;
+            }
+            let Some(name) = entry.first_arg() else {
+                continue;
+            };
+            if let Some(colour) = entry
+                .child("colour")
+                .or_else(|| entry.child("Color"))
+                .and_then(|node| rgb01(&node.numbers()))
+            {
+                lamp_colours.insert(name.to_ascii_lowercase(), colour);
+            }
+        }
+    }
+
+    // SignalTypes: lamps, draw states and aspects.
+    if let Some(types) = root.child("SignalTypes") {
+        for node in &types.children {
+            if !node.name.eq_ignore_ascii_case("SignalType") {
+                continue;
+            }
+            let Some(name) = node.first_arg() else {
+                continue;
+            };
+            let mut ty = SigTypeCfg {
+                name: name.to_string(),
+                ..Default::default()
+            };
+            if let Some(lights) = node.child("SignalLights") {
+                for light in &lights.children {
+                    if !light.name.eq_ignore_ascii_case("SignalLight") {
+                        continue;
+                    }
+                    let light_name = light.args.get(1).cloned().unwrap_or_default();
+                    let radius = light
+                        .child("Radius")
+                        .and_then(|r| r.numbers().first().copied())
+                        .unwrap_or(0.112);
+                    let colour = lamp_colours
+                        .get(&light_name.to_ascii_lowercase())
+                        .copied()
+                        .unwrap_or([1.0, 0.8, 0.2]);
+                    ty.lights.push(SigLightCfg {
+                        name: light_name,
+                        colour,
+                        radius,
+                    });
+                }
+            }
+            ty.draw_states = node
+                .child("SignalDrawStates")
+                .map(|n| {
+                    n.children
+                        .iter()
+                        .filter(|c| c.name.eq_ignore_ascii_case("SignalDrawState"))
+                        .count()
+                })
+                .unwrap_or(0);
+            ty.aspects = node
+                .child("SignalAspects")
+                .map(|n| {
+                    n.children
+                        .iter()
+                        .filter(|c| c.name.eq_ignore_ascii_case("SignalAspect"))
+                        .count()
+                })
+                .unwrap_or(0);
+            cfg.types.insert(name.to_ascii_lowercase(), ty);
+        }
+    }
+
+    // SignalShapes: model file names and their active heads.
+    if let Some(shapes) = root.child("SignalShapes") {
+        for node in &shapes.children {
+            if !node.name.eq_ignore_ascii_case("SignalShape") {
+                continue;
+            }
+            let Some(name) = node.first_arg() else {
+                continue;
+            };
+            let mut shape = SigShapeCfg {
+                name: name.to_string(),
+                description: node.args.get(1).cloned().unwrap_or_default(),
+                heads: Vec::new(),
+            };
+            if let Some(subobjs) = node.child("SignalSubObjs") {
+                for head in &subobjs.children {
+                    if !head.name.eq_ignore_ascii_case("SignalSubObj") {
+                        continue;
+                    }
+                    let index = head
+                        .args
+                        .first()
+                        .and_then(|s| s.parse::<usize>().ok())
+                        .unwrap_or(0);
+                    let sub_type = head
+                        .child("SigSubType")
+                        .and_then(|n| n.first_arg())
+                        .unwrap_or("")
+                        .to_ascii_uppercase();
+                    if sub_type != "SIGNAL_HEAD" {
+                        continue;
+                    }
+                    let signal_type = head
+                        .child("SigSubSType")
+                        .and_then(|n| n.first_arg())
+                        .unwrap_or("")
+                        .to_string();
+                    shape.heads.push(SigHeadCfg {
+                        index,
+                        name: head
+                            .args
+                            .get(1)
+                            .cloned()
+                            .or_else(|| head.first_arg().map(str::to_string))
+                            .unwrap_or_default(),
+                        signal_type,
+                    });
+                }
+            }
+            cfg.shapes.insert(name.to_ascii_lowercase(), shape);
+        }
+    }
+    Some(cfg)
 }

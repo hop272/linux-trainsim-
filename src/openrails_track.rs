@@ -1,4 +1,3 @@
-use super::world::{shape_definitions, world_summary};
 use super::*;
 
 /// One track section: `(index, length_m, curvature_rad_per_m, grade_percent)`.
@@ -25,7 +24,42 @@ pub(super) fn section_from_node(node: &Node) -> Option<(usize, f32, f32, f32)> {
             return Some((index, length, 0.0, 0.0));
         }
     }
+    // Route-specific tsection.dat layout (OpenRails RouteTrackSection), as
+    // used by real BNSF / MSTS routes:
+    //   TrackSection ( SectionCurve ( flag ) index a b )
+    // The flag is 0 for a straight (b == 0, length a) or 1 for a curve
+    // (a is the signed angle in radians, b the radius in metres).
+    // This must be checked before the older two-number form.
     if let Some(curve) = node.child("SectionCurve") {
+        let flag = curve.numbers().first().copied();
+        let values = node.numbers();
+        if let [index, a, b, ..] = values.as_slice() {
+            if index.is_finite() && *index >= 0.0 && a.is_finite() && b.is_finite() {
+                let index = *index as usize;
+                // The real layout has three numbers and a leading flag inside
+                // SectionCurve; the old test layout has only two numbers in
+                // SectionCurve ( radius angle ) with no flag.
+                let real_layout = curve.numbers().len() <= 1 && values.len() >= 3;
+                if real_layout && b.abs() < 1e-6 && *a > 0.0 {
+                    if flag.is_none() || flag == Some(0.0) || flag == Some(1.0) {
+                        return Some((index, *a, 0.0, 0.0));
+                    }
+                }
+                if real_layout && b.abs() > 1e-6 {
+                    let radius = b.abs();
+                    let length = a.abs() * radius;
+                    if length > 0.0 && radius > 0.0 {
+                        let curvature = if *a > 0.0 {
+                            1.0 / radius
+                        } else {
+                            -1.0 / radius
+                        };
+                        return Some((index, length, curvature, 0.0));
+                    }
+                }
+            }
+        }
+        // Older two-number curve: SectionCurve ( radius angle_deg ).
         let nums = curve.numbers();
         let (radius, angle) = match nums.as_slice() {
             [radius, angle, ..] => (*radius, *angle),
@@ -41,34 +75,6 @@ pub(super) fn section_from_node(node: &Node) -> Option<(usize, f32, f32, f32)> {
                     -1.0 / radius.abs()
                 };
                 return Some((index, length, curvature, 0.0));
-            }
-        }
-    }
-    // Route-specific tsection.dat layout (OpenRails RouteTrackSection):
-    //   TrackSection ( SectionCurve ( flag ) index a b )
-    // b == 0 is a straight of length a; otherwise a is the signed angle in
-    // radians and b the radius in metres (negative angle turns right).
-    if node.child("SectionCurve").is_some() {
-        let values = node.numbers();
-        if let [index, a, b, ..] = values.as_slice() {
-            if index.is_finite() && *index >= 0.0 && a.is_finite() && b.is_finite() {
-                let index = *index as usize;
-                if b.abs() < 1e-6 {
-                    if *a > 0.0 {
-                        return Some((index, *a, 0.0, 0.0));
-                    }
-                } else {
-                    let radius = b.abs();
-                    let length = a.abs() * radius;
-                    if length > 0.0 && radius > 0.0 {
-                        let curvature = if *a > 0.0 {
-                            1.0 / radius
-                        } else {
-                            -1.0 / radius
-                        };
-                        return Some((index, length, curvature, 0.0));
-                    }
-                }
             }
         }
     }
@@ -243,14 +249,16 @@ pub fn load_route_track_with(folder: &Path, branches: &[String]) -> Result<Track
     // Plan the running path through the .tdb track node graph (junctions,
     // loops, sidings) instead of taking sections in file order.
     let mut order: Vec<usize> = Vec::new();
+    let mut reversals: Vec<bool> = Vec::new();
     let mut planned_order = false;
     let mut junction_count = 0usize;
     let mut world_anchor: Option<([f32; 2], [f32; 2])> = None;
-    let mut world_rows: Vec<[f32; 2]> = Vec::new();
+    let mut world_rows: Vec<[f32; 4]> = Vec::new();
     if let Some(tdb_path) = tdb.as_deref() {
         match crate::topology::tdb_plan(tdb_path, branches) {
             Ok(plan) => {
                 order = plan.sections;
+                reversals = plan.reversals;
                 planned_order = plan.linked && !order.is_empty();
                 junction_count = plan.junctions;
                 world_anchor = plan.anchor;
@@ -275,9 +283,13 @@ pub fn load_route_track_with(folder: &Path, branches: &[String]) -> Result<Track
         // tsection.dat that the route does not use must not be added, or the
         // line becomes tens of times too long. The same section index can be
         // used many times along the route, so every placement is kept.
-        for index in order {
+        for (position, index) in order.into_iter().enumerate() {
             if let Some(section) = sections.iter().find(|s| s.0 == index) {
-                ordered.push(*section);
+                let mut section = *section;
+                if reversals.get(position).copied().unwrap_or(false) {
+                    section.2 = -section.2;
+                }
+                ordered.push(section);
             }
         }
         if ordered.is_empty() {
@@ -321,24 +333,31 @@ pub fn load_route_track_with(folder: &Path, branches: &[String]) -> Result<Track
     }
     ron.push_str("])");
 
-    let (world_track, roads, scenery) = world_summary(folder);
     let mut track = TrackPath::from_ron(&ron).map_err(|e| format!("OpenRails track: {e}"))?;
     track.world_anchor = world_anchor;
     // Real world start of every planned section, paired with its distance
     // along the baked track, so scenery can follow the line along the route.
     if planned_order && world_rows.len() == ordered.len() {
         let mut s = 0.0_f32;
+        let origin = [world_rows[0][0], world_rows[0][1]];
+        let mut marks: Vec<(f32, [f32; 2], f32, f32)> = Vec::with_capacity(world_rows.len());
         for (row, section) in world_rows.iter().zip(ordered.iter()) {
-            track.world_path.push((*row, s));
+            track
+                .world_path
+                .push(([row[0] - origin[0], row[1] - origin[1]], s));
+            marks.push((s, [row[0], row[1]], row[2], row[3]));
             s += section.1;
         }
+        // Put the baked track on the real world positions, heights and
+        // headings from the .tdb, so terrain, scenery and rails share one
+        // frame and the rail height matches the ground everywhere.
+        track.apply_real_world(&marks);
     }
     bevy::log::info!(
-        "OpenRails route {}: {} sections, {:.0} m, {junction_count} junction(s); world: {world_track} track, {roads} road, {scenery} scenery objects; {} shapes",
+        "OpenRails route {}: {} sections, {:.0} m, {junction_count} junction(s)",
         info.name,
         ordered.len(),
-        total_m,
-        shape_definitions(folder).len()
+        total_m
     );
     Ok(track)
 }

@@ -100,6 +100,7 @@ enum MenuAction {
     ToggleDirection,
     Screen(MenuScreen),
     CycleQuality(i32),
+    ToggleFsr,
     Volume(f32),
     Sensitivity(f32),
     ToggleEnforce,
@@ -145,6 +146,7 @@ pub enum MenuLabel {
     StartPoint,
     Direction,
     Quality,
+    Fsr,
     Volume,
     Sensitivity,
     Enforce,
@@ -181,41 +183,30 @@ const ACCENT: Color = Color::srgb(0.96, 0.72, 0.24);
 
 const CONTROLS_TEXT: &str = "\
 DRIVING
-W/Up throttle up    S/Down throttle down
-A/Left release brake    D/Right apply brake
-R reverser (Fwd/Neutral/Rev)    Space horn
-Esc pause    X cancel AWS warning
+W/S or Up/Down: throttle        A/D or Left/Right: brake
+R: reverser        Space: horn        X: cancel AWS
 
-CAMERAS (1..6: cab, chase, side, overhead, trackside, free)
-C cab/chase    B snap behind train    T next trackside spot
-Right mouse look/orbit    Wheel zoom
-Free view: I/K along line    J/L strafe    Q/E down/up    Shift 4x
-Free view: N next station    M next speed limit sign
+CAMERAS 1-6
+1 cab · 2 chase · 3 side · 4 overhead · 5 trackside · 6 free
+C cab/chase · B snap behind · T next trackside spot
+Right mouse: look/orbit · Wheel: zoom
+Free: I/K along line · J/L strafe · Q/E down/up · Shift fast
+Free: N next station · M next speed sign
 
 MENU
-Left/Right route    Up/Down train    M drive mode
-[ / ] Explore start    V direction    Enter start
-F9 resume last save    F2 settings    Esc back / quit
+Left/Right route · Up/Down train · M mode · Enter start
+[ / ] start point · V direction · F9 resume · F2 settings
 
 SETTINGS
-B browse folder    G quality    -/= volume    ,/. sensitivity
-L speed limit assist    K AWS warning
-F7/F8 time of day    Y weather    F5 reload OpenRails folder
+B browse · G quality · -/= volume · ,/. sensitivity
+L limit assist · K AWS · F7/F8 time · Y weather · F5 reload
 
 PAUSE
-Esc/Enter resume    F6 save session    F10 content report
+Esc/Enter resume · F6 save · F10 content report
 Backspace restart
 
-SPEED, TIME, WEATHER
-Over the limit the speed turns amber, then red. Brake assist
-can be switched off in Settings; it never stops the train.
-F7/F8 time back/forward (30 min)    Y weather: clear, rain, fog
-
-OPENRAILS
-Settings: Browse... opens the folder browser. Pick the folder
-that holds Routes and Trains (or one route folder with a .trk),
-then click \"Use this folder\". Routes and trains appear in the
-lists on the main menu.";
+Speed limits only warn; assist never stops the train.
+Settings > Browse... picks the folder with Routes and Trains.";
 
 // --- Lifecycle --------------------------------------------------------------
 
@@ -536,7 +527,7 @@ impl MenuDirty {
 // --- Submodules -------------------------------------------------------------
 
 #[path = "menu_actions.rs"]
-mod actions;
+pub(crate) mod actions;
 #[path = "menu_pause.rs"]
 mod pause;
 #[path = "menu_settings_ui.rs"]

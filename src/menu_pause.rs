@@ -298,8 +298,8 @@ pub(super) fn build_report_panel(overlay: &mut ChildSpawnerCommands) {
     overlay
         .spawn((
             Node {
-                width: px(1180),
-                max_width: percent(99),
+                width: px(1100),
+                max_width: percent(98),
                 flex_direction: FlexDirection::Column,
                 align_items: AlignItems::Stretch,
                 row_gap: px(6),
@@ -373,7 +373,7 @@ pub(super) fn build_report_panel(overlay: &mut ChildSpawnerCommands) {
                     flex_button(row, "Back", MenuAction::ReportClose);
                 });
             panel.spawn((
-                Text::new("Up/Down: 1 line. PageUp/PageDown: 18 lines. Mouse wheel scrolls. Esc, Enter or F10: back. The same lines are printed in the log."),
+                Text::new("Up/Down: 1 line · PageUp/PageDown: 18 lines · Wheel: scroll · Esc/Enter/F10: back. The log has the same lines."),
                 TextFont::from_font_size(12.0),
                 TextColor(TEXT_DIM),
                 Node {

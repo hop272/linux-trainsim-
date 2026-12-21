@@ -182,28 +182,31 @@ pub fn parse_png(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
     Ok((width, height, pixels))
 }
 
-/// A visible 64x64 pattern used when a shape texture is missing or cannot be
-/// read: magenta and dark grey checks with a tint from the texture name.
+/// A quiet 64x64 fallback texture used when a shape texture is missing or
+/// cannot be read. It is a soft natural mottling, not a bright check pattern,
+/// so a missing texture blends in instead of standing out as a flag.
 pub fn placeholder_texture(name: &str) -> (u32, u32, Vec<u8>) {
     let size = 64usize;
     let mut hash = 2_166_136_261u32;
     for byte in name.bytes() {
         hash = hash.wrapping_mul(16_777_619) ^ byte as u32;
     }
-    let tint = [
-        (hash & 0xFF) as u8 / 3,
-        ((hash >> 8) & 0xFF) as u8 / 3,
-        ((hash >> 16) & 0xFF) as u8 / 3,
+    let base = [
+        86 + ((hash >> 3) & 0x1F) as u8,
+        96 + ((hash >> 9) & 0x1F) as u8,
+        78 + ((hash >> 15) & 0x1F) as u8,
     ];
     let mut pixels = Vec::with_capacity(size * size * 4);
     for y in 0..size {
         for x in 0..size {
-            let check = ((x / 8) + (y / 8)) % 2 == 0;
-            let colour = if check {
-                [255, 0, 255]
-            } else {
-                [36 + tint[0], 36 + tint[1], 36 + tint[2]]
-            };
+            let wave = (((x * 7 + y * 13) % 17) as i32 - 8) as i32;
+            let grain = ((hash >> ((x + y) % 16)) & 7) as i32 - 3;
+            let delta = wave + grain;
+            let colour = [
+                (base[0] as i32 + delta).clamp(0, 255) as u8,
+                (base[1] as i32 + delta).clamp(0, 255) as u8,
+                (base[2] as i32 + delta / 2).clamp(0, 255) as u8,
+            ];
             pixels.extend_from_slice(&[colour[0], colour[1], colour[2], 255]);
         }
     }

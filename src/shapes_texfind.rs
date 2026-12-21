@@ -28,72 +28,141 @@ fn texture_stem(texture_name: &str) -> String {
         })
 }
 
-/// Search for a texture in several roots (for trains: the train folder and
-/// the route folder). Same rules as `load_route_texture`.
+fn texture_extension(texture_name: &str) -> String {
+    Path::new(texture_name)
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default()
+}
+
+/// Files directly in `dir` whose lower-case name equals `wanted` (lower-case).
+fn direct_file_ci(dir: &Path, wanted: &str) -> Option<PathBuf> {
+    let entries = std::fs::read_dir(dir).ok()?;
+    let mut out: Vec<PathBuf> = entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            p.is_file()
+                && p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.to_ascii_lowercase() == wanted)
+        })
+        .collect();
+    out.sort();
+    out.into_iter().next()
+}
+
+/// Load a texture for a shape image name from several roots (the shape's
+/// folder first, then common train and route folders).
+///
+/// Search order follows OpenRails: files in the same folder come first,
+/// then the `Textures` folders and `GLOBAL/Textures`. Recursive searches are
+/// only done inside the first root, so a train never picks up a different
+/// trainset's texture with the same name. If one candidate exists but cannot
+/// be decoded, the next candidate (often a `.dds` beside a broken `.ace`) is
+/// still tried.
 pub fn load_route_texture_in(
     roots: &[PathBuf],
     texture_name: &str,
 ) -> Result<Option<(u32, u32, Vec<u8>)>, String> {
     let stem = texture_stem(texture_name);
+    let original_ext = texture_extension(texture_name);
     let marker = roots
         .iter()
         .any(|root| root.join("textures/CC0.txt").is_file() || root.join("CC0.txt").is_file());
-    for ext in ["ace", "dds", "png", "ppm"] {
+    // Try the extension named by the shape first, then the others.
+    let mut extensions = vec!["ace", "dds", "png", "bmp", "tga", "ppm"];
+    if let Some(pos) = extensions.iter().position(|e| *e == original_ext) {
+        let preferred = extensions.remove(pos);
+        extensions.insert(0, preferred);
+    }
+
+    let mut last_error: Option<String> = None;
+    for ext in extensions {
         let wanted = format!("{stem}.{ext}");
+        // 1. Direct files: the root itself, its textures sub-folders and the
+        // shared GLOBAL/Textures folders above it.
+        let mut direct: Vec<PathBuf> = Vec::new();
         for root in roots {
-            let mut candidates: Vec<PathBuf> = Vec::new();
-            for sub in ["textures", "Textures", "TEXTURES", ""] {
+            for sub in ["", "textures", "Textures", "TEXTURES"] {
                 let dir = if sub.is_empty() {
                     root.clone()
                 } else {
                     root.join(sub)
                 };
-                let direct = dir.join(&wanted);
-                if direct.is_file() {
-                    candidates.push(direct);
+                if let Some(found) = direct_file_ci(&dir, &wanted) {
+                    if !direct.contains(&found) {
+                        direct.push(found);
+                    }
                 }
             }
-            if let Some(found) = find_file_ci(root, &wanted, 0) {
-                if !candidates.contains(&found) {
-                    candidates.push(found);
-                }
-            }
-            // Shared textures in <base>/GLOBAL/Textures.
             let mut ancestor = root.parent();
             for _ in 0..4 {
                 if let Some(dir) = ancestor {
                     for sub in ["GLOBAL/Textures", "Global/Textures", "global/textures"] {
-                        let candidate = dir.join(sub).join(&wanted);
-                        if candidate.is_file() && !candidates.contains(&candidate) {
-                            candidates.push(candidate);
+                        let candidate = dir.join(sub);
+                        if let Some(found) = direct_file_ci(&candidate, &wanted) {
+                            if !direct.contains(&found) {
+                                direct.push(found);
+                            }
                         }
                     }
                     ancestor = dir.parent();
                 }
             }
-            for path in candidates {
-                if ext == "ppm" && !marker {
-                    return Err("PPM texture is only used in a CC0-marked folder".to_string());
+        }
+        // 2. If there is no direct hit, search the shape's own folder, then
+        // its textures sub-folders, with limited depth. Do not scan sibling
+        // trainsets, because they often carry different textures with the
+        // same name.
+        if direct.is_empty() {
+            for root in roots.iter().take(1) {
+                for sub in ["textures", "Textures", "TEXTURES", ""] {
+                    let dir = if sub.is_empty() {
+                        root.clone()
+                    } else {
+                        root.join(sub)
+                    };
+                    if let Some(found) = find_file_ci(&dir, &wanted, 0) {
+                        if !direct.contains(&found) {
+                            direct.push(found);
+                        }
+                    }
                 }
-                let Ok(bytes) = std::fs::read(&path) else {
-                    return Err(format!("cannot read {wanted}"));
-                };
-                let result = match ext {
-                    "ppm" => parse_ppm(&bytes)
-                        .map(Ok)
-                        .unwrap_or_else(|| Err("PPM file is not valid P6".to_string())),
-                    "dds" => parse_dds(&bytes),
-                    "png" => parse_png(&bytes),
-                    _ => parse_ace(&bytes),
-                };
-                match result {
-                    Ok(image) => return Ok(Some(image)),
-                    Err(reason) => return Err(format!("{wanted}: {reason}")),
+            }
+        }
+        for path in direct {
+            if ext == "ppm" && !marker {
+                last_error = Some("PPM texture is only used in a CC0-marked folder".to_string());
+                continue;
+            }
+            let Ok(bytes) = std::fs::read(&path) else {
+                last_error = Some(format!("cannot read {wanted}"));
+                continue;
+            };
+            let result = match ext {
+                "ppm" => parse_ppm(&bytes)
+                    .map(Ok)
+                    .unwrap_or_else(|| Err("PPM file is not valid P6".to_string())),
+                "dds" => parse_dds(&bytes),
+                "png" => parse_png(&bytes),
+                "bmp" => parse_bmp(&bytes),
+                "tga" => parse_tga(&bytes),
+                _ => parse_ace(&bytes),
+            };
+            match result {
+                Ok(image) => return Ok(Some(image)),
+                Err(reason) => {
+                    last_error = Some(format!("{wanted}: {reason}"));
                 }
             }
         }
     }
-    Ok(None)
+    match last_error {
+        Some(reason) => Err(reason),
+        None => Ok(None),
+    }
 }
 
 /// Look for a CC0-marked PPM texture for a shape image name such as
@@ -110,21 +179,10 @@ pub fn load_cc0_texture(folder: &Path, texture_name: &str) -> Option<(u32, u32, 
         .to_ascii_lowercase();
     let wanted = format!("{stem}.ppm");
     for dir in [folder.join("textures"), folder.to_path_buf()] {
-        let Ok(entries) = std::fs::read_dir(&dir) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.is_file()
-                && path
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .is_some_and(|n| n.to_ascii_lowercase() == wanted)
-            {
-                if let Ok(bytes) = std::fs::read(&path) {
-                    if let Some(image) = parse_ppm(&bytes) {
-                        return Some(image);
-                    }
+        if let Some(path) = direct_file_ci(&dir, &wanted) {
+            if let Ok(bytes) = std::fs::read(&path) {
+                if let Some(image) = parse_ppm(&bytes) {
+                    return Some(image);
                 }
             }
         }

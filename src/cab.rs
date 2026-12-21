@@ -9,13 +9,17 @@ use bevy::prelude::*;
 use crate::{
     camera::{CameraMode, CameraRig},
     route::TrackPath,
-    settings::SessionEntity,
+    settings::{SessionEntity, Settings},
     signals::{Aspect, AwsState, SignalState},
     train::{MAX_BRAKE, MAX_THROTTLE, TrainState},
 };
 
 #[derive(Component)]
 pub struct CabRoot;
+
+/// Warm interior lamp that comes on at night so the desk and levers are lit.
+#[derive(Component)]
+pub struct CabLamp;
 
 #[derive(Resource)]
 pub struct CabScene {
@@ -116,6 +120,20 @@ pub fn setup_cab(
         .id();
 
     commands.entity(root).with_children(|cab| {
+        // Night cab light above the desk. Its intensity is driven by the
+        // time of day in `update_cab_light`.
+        cab.spawn((
+            CabLamp,
+            PointLight {
+                color: Color::srgb(1.0, 0.82, 0.60),
+                intensity: 0.0,
+                range: 8.0,
+                radius: 0.12,
+                shadow_maps_enabled: false,
+                ..default()
+            },
+            Transform::from_xyz(0.0, 0.30, 1.05),
+        ));
         // Desk top and instrument binnacle in front of the driver's eye.
         cab.spawn((
             Mesh3d(desk.clone()),
@@ -278,6 +296,26 @@ pub fn setup_cab(
         off,
         aws_on,
     });
+}
+
+/// Light the cab interior at night. A soft warm point light also lets the
+/// desk, throttle and brake handles catch light in Cab view and spill a
+/// little onto the nose of the locomotive.
+pub fn update_cab_light(
+    settings: Res<Settings>,
+    visuals: Option<Res<crate::environment::EnvironmentVisuals>>,
+    mut lamps: Query<&mut PointLight, With<CabLamp>>,
+) {
+    let night = visuals
+        .as_ref()
+        .map(|v| v.night)
+        .unwrap_or_else(|| crate::environment::night_factor(settings.time_of_day));
+    let glow = ((night - 0.12) / 0.55).clamp(0.0, 1.0);
+    let glow = glow * glow * (3.0 - 2.0 * glow);
+    for mut light in &mut lamps {
+        light.intensity = 65.0 * glow;
+        light.range = 7.5;
+    }
 }
 
 /// Move the cab root with the locomotive and show it only in Cab view.

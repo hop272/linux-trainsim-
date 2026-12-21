@@ -150,17 +150,30 @@ pub(super) fn spawn_track(
     let rail_head_mesh = meshes.add(Cuboid::new(0.075, 0.05, piece_len));
     let sleeper_mesh = meshes.add(Cuboid::new(2.70, 0.15, 0.26));
 
-    let ballast = graphics::material(materials, &textures.ballast, Color::WHITE, 0.0, 0.96, 1.0);
-    let rail = graphics::material(materials, &textures.rail, Color::WHITE, 0.75, 0.38, 1.0);
+    let ballast = graphics::material(
+        materials,
+        &textures.ballast,
+        Color::srgb(0.88, 0.86, 0.82),
+        0.0,
+        0.93,
+        1.5,
+    );
+    let rail = graphics::material(materials, &textures.rail, Color::WHITE, 0.82, 0.34, 1.0);
     let rail_head = graphics::material(
         materials,
         &textures.rail,
-        Color::srgb(0.92, 0.92, 0.95),
-        0.95,
-        0.22,
+        Color::srgb(0.86, 0.88, 0.92),
+        0.97,
+        0.16,
         1.0,
     );
-    let sleeper = graphics::material(materials, &textures.sleeper, Color::WHITE, 0.0, 0.9, 1.0);
+    let sleeper = graphics::material(materials, &textures.sleeper, Color::WHITE, 0.0, 0.86, 1.0);
+    commands.insert_resource(crate::world::TrackMaterials {
+        ballast: ballast.clone(),
+        rail: rail.clone(),
+        rail_head: rail_head.clone(),
+        sleeper: sleeper.clone(),
+    });
 
     let segment_count = (track.length / track.step_len).round() as usize;
     let first = ((from / track.step_len).floor() as usize).min(segment_count);
@@ -275,11 +288,11 @@ pub(super) fn spawn_station(
     let wood = plain(materials, Color::srgb(0.30, 0.21, 0.12), 0.0, 0.8);
     let stone = graphics::material(
         materials,
-        &textures.gravel,
-        Color::srgb(0.72, 0.70, 0.66),
+        &textures.concrete,
+        Color::srgb(0.92, 0.90, 0.86),
         0.0,
-        0.9,
-        2.0,
+        0.82,
+        3.0,
     );
     let glass = plain(materials, Color::srgb(0.06, 0.11, 0.15), 0.5, 0.15);
     let steel = plain(materials, Color::srgb(0.32, 0.34, 0.36), 0.7, 0.4);

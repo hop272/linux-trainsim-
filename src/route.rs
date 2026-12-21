@@ -377,8 +377,11 @@ pub struct TrackPath {
     /// from an OpenRails .tdb, so world file scenery can be lined up.
     pub world_anchor: Option<([f32; 2], [f32; 2])>,
     /// Real world X/Z and distance along the track of each planned section
-    /// start, for local scenery alignment along a real route.
+    /// start, in local route coordinates (real minus `world_origin`).
     pub world_path: Vec<([f32; 2], f32)>,
+    /// Real world X/Z of the local origin, so local X/Z plus this value is a
+    /// real world coordinate for terrain tile and height lookups.
+    pub world_origin: [f32; 2],
     steps: Vec<TrackSample>,
     segment_ends: Vec<f32>,
     segment_names: Vec<String>,
@@ -754,9 +757,67 @@ impl TrackPath {
             steps,
             world_anchor: None,
             world_path: Vec::new(),
+            world_origin: [0.0, 0.0],
             segment_ends,
             segment_names,
         })
+    }
+
+    /// Move the baked track onto the real OpenRails world frame. `marks`
+    /// holds `(s, [x, z], y, heading)` at the start of every section. The
+    /// rail top follows the real track height and the heading follows the
+    /// real `.tdb` heading, so terrain and scenery use real world positions.
+    pub fn apply_real_world(&mut self, marks: &[(f32, [f32; 2], f32, f32)]) {
+        if marks.len() < 2 || self.steps.is_empty() || self.step_len <= 0.0 {
+            return;
+        }
+        let origin = marks[0].1;
+        self.world_origin = origin;
+        let wrap = |mut a: f32| {
+            while a > std::f32::consts::PI {
+                a -= std::f32::consts::TAU;
+            }
+            while a < -std::f32::consts::PI {
+                a += std::f32::consts::TAU;
+            }
+            a
+        };
+        for sample_index in 0..self.steps.len() {
+            let s = (sample_index as f32 * self.step_len).min(self.length);
+            let k = marks.partition_point(|m| m.0 <= s + 1e-4).saturating_sub(1);
+            let k = k.min(marks.len() - 1);
+            let (s0, p0, y0, h0) = marks[k];
+            let seg_start = if k == 0 {
+                0.0
+            } else {
+                self.segment_ends[k - 1]
+            };
+            let seg_end = self.segment_ends[k.min(self.segment_ends.len() - 1)];
+            let seg_len = (seg_end - seg_start).max(1e-3);
+            let t = ((s - s0) / seg_len).clamp(0.0, 1.0);
+            let (end_p, end_y, end_h) = if let Some(next) = marks.get(k + 1) {
+                (next.1, next.2, next.3)
+            } else {
+                let h = h0;
+                (
+                    [p0[0] + h.sin() * seg_len, p0[1] + h.cos() * seg_len],
+                    y0,
+                    h0,
+                )
+            };
+            let x = p0[0] + (end_p[0] - p0[0]) * t - origin[0];
+            let z = p0[1] + (end_p[1] - p0[1]) * t - origin[1];
+            let y = y0 + (end_y - y0) * t;
+            let heading = h0 + wrap(end_h - h0) * t;
+            let step = &mut self.steps[sample_index];
+            step.position = Vec3::new(x, y, z);
+            step.heading = heading;
+        }
+        for step in &mut self.steps {
+            if step.curvature.abs() < 1e-7 {
+                step.grade_percent = 0.0;
+            }
+        }
     }
 
     /// Speed limit zone that applies at distance `s` along the route.

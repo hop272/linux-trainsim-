@@ -15,6 +15,9 @@ pub struct SessionEntity;
 pub enum AppState {
     #[default]
     Menu,
+    /// Route, terrain and scenery load in the background while the window
+    /// stays alive and shows progress.
+    Loading,
     Playing,
     /// One-frame state used to rebuild the running session (restart).
     Restarting,
@@ -48,6 +51,26 @@ impl Quality {
         let current = order.iter().position(|q| *q == self).unwrap_or(1) as i32;
         order[(current + step).rem_euclid(3) as usize]
     }
+
+    /// Internal render scale when FSR is on. Low targets weak GPUs
+    /// (Performance, 50%), Medium is Balanced (59%), High is Quality (67%).
+    pub fn fsr_render_scale(self) -> f32 {
+        match self {
+            Quality::Low => 2.0,
+            Quality::Medium => 1.7,
+            Quality::High => 1.5,
+        }
+    }
+
+    /// Ray-traced screen-space effects: 0 = contact shadows only,
+    /// 1 = SSAO + contact shadows + SSR, 2 = high quality SSAO + SSR.
+    pub fn ray_tracing_level(self) -> u8 {
+        match self {
+            Quality::Low => 0,
+            Quality::Medium => 1,
+            Quality::High => 2,
+        }
+    }
 }
 
 /// Player settings. Saved as RON under the user's config directory.
@@ -55,6 +78,8 @@ impl Quality {
 #[serde(default)]
 pub struct Settings {
     pub quality: Quality,
+    /// FSR upscaling on/off. Off renders at native window resolution.
+    pub fsr: bool,
     /// Master volume, 0.0 to 1.0.
     pub master_volume: f32,
     /// Mouse look multiplier, 0.2 to 4.0.
@@ -132,6 +157,7 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             quality: Quality::Medium,
+            fsr: true,
             master_volume: 0.8,
             mouse_sensitivity: 1.0,
             selected_route: 0,
@@ -248,6 +274,20 @@ mod tests {
         assert_eq!(Quality::Medium.next(1), Quality::High);
         assert_eq!(Quality::High.next(1), Quality::Low);
         assert_eq!(Quality::Low.next(-1), Quality::High);
+    }
+
+    #[test]
+    fn fsr_scale_and_ray_tracing_levels_follow_quality() {
+        assert!(Quality::Low.fsr_render_scale() > Quality::Medium.fsr_render_scale());
+        assert!(Quality::Medium.fsr_render_scale() > Quality::High.fsr_render_scale());
+        assert_eq!(Quality::Low.ray_tracing_level(), 0);
+        assert_eq!(Quality::High.ray_tracing_level(), 2);
+        let mut s = Settings::default();
+        assert!(s.fsr);
+        s.fsr = false;
+        let text = ron::ser::to_string_pretty(&s, ron::ser::PrettyConfig::default()).unwrap();
+        let back: Settings = ron::from_str(&text).unwrap();
+        assert!(!back.fsr);
     }
 
     #[test]

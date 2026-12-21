@@ -126,7 +126,8 @@ fn ace_header(
     body[16..20].copy_from_slice(&format.to_le_bytes());
     body[20..24].copy_from_slice(&(channels.len() as u32).to_le_bytes());
     for (size, kind) in channels {
-        let mut entry = [0u8; 9];
+        // OpenRails stores each channel as two 64-bit values: size and type.
+        let mut entry = [0u8; 16];
         entry[0] = *size;
         entry[8] = *kind;
         body.extend_from_slice(&entry);
@@ -515,4 +516,51 @@ shape ( \"Two\"\n\
     let mapped = "shape ( points ( 3 0 0 0 1 0 0 0 1 0 ) image_names ( 2 \"a.ace\" \"b.ace\" ) textures ( 2 texture ( iImage 1 ) texture ( iImage 0 ) ) primitives ( 1 indexed_trilist ( 0 0 vertex_idxs ( 3 0 1 2 ) tex_idxs ( 1 0 ) ) ) )";
     let shape = parse_shape(mapped, "mapped.s").unwrap();
     assert_eq!(shape.tri_material, vec![Some(1)]);
+}
+
+#[test]
+fn texture_search_prefers_local_dds_over_broken_ace_and_sibling_trains() {
+    let base = std::env::temp_dir().join(format!(
+        "lts_texfind_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let train_a = base.join("trainset/TrainA");
+    let train_b = base.join("trainset/TrainB");
+    std::fs::create_dir_all(&train_a).unwrap();
+    std::fs::create_dir_all(&train_b).unwrap();
+    // A valid 4x4 DXT1 DDS in this train's own folder.
+    let mut dds = vec![0u8; 128];
+    dds[0..4].copy_from_slice(b"DDS ");
+    dds[12..16].copy_from_slice(&4u32.to_le_bytes());
+    dds[16..20].copy_from_slice(&4u32.to_le_bytes());
+    dds[84..88].copy_from_slice(b"DXT1");
+    dds.extend_from_slice(&[0xFF, 0xFF, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]);
+    std::fs::write(train_a.join("WheelFace.dds"), &dds).unwrap();
+    // A broken ACE of the same stem in this train's folder and in a sibling.
+    std::fs::write(train_a.join("WheelFace.ace"), b"not an ace").unwrap();
+    std::fs::write(train_b.join("WheelFace.ace"), b"not an ace").unwrap();
+    let roots = vec![train_a.clone(), base.join("trainset"), base.clone()];
+    let (w, h, pixels) = load_route_texture_in(&roots, "WheelFace.ace")
+        .unwrap()
+        .expect("local DDS should be used when the ACE cannot be decoded");
+    assert_eq!((w, h), (4, 4));
+    assert_eq!(&pixels[0..4], &[255, 255, 255, 255]);
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn ace_header_channel_entries_are_two_64_bit_values() {
+    // A 1x1 RGB structured ACE. The channel table has 16 bytes per channel,
+    // exactly as real MSTS/OpenRails ACE files store it.
+    let mut body = ace_header(1, 1, 0, 0, &[(8, 3), (8, 4), (8, 5)]);
+    assert_eq!(body.len(), 152 + 3 * 16);
+    body.extend_from_slice(&[0u8; 4]); // one scanline offset
+    body.extend_from_slice(&[200, 100, 50]); // R, G, B
+    let (w, h, pixels) = parse_ace(&body).unwrap();
+    assert_eq!((w, h), (1, 1));
+    assert_eq!(pixels, vec![200, 100, 50, 255]);
 }
