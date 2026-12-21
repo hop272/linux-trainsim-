@@ -24,6 +24,8 @@ mod settings;
 mod shapes;
 mod signals;
 mod simisa;
+mod sms;
+mod sound_engine;
 mod terrain_overlay;
 mod texture_util;
 mod topology;
@@ -438,6 +440,7 @@ fn main() {
                     cab::update_cab_controls,
                     cab::update_cab_light,
                     audio::update_audio,
+                    sound_engine::update_sms_audio,
                     update_vehicle_transforms,
                     graphics::update_effects,
                     environment::environment_input,
@@ -689,6 +692,7 @@ fn cleanup_session(
     }
     commands.remove_resource::<cab::CabScene>();
     commands.remove_resource::<signals::SignalMaterials>();
+    commands.remove_resource::<sound_engine::SmsAudio>();
     paused.0 = false;
     clock.elapsed_s = 0.0;
 }

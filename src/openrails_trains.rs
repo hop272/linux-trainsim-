@@ -11,6 +11,26 @@ struct WagonSpec {
     length_m: f32,
     shape: Option<String>,
     shape_folder: PathBuf,
+    sound_sms: Vec<String>,
+}
+
+/// Every `Sound ("name.sms")` in a vehicle file, in file order.
+fn vehicle_sounds(root: &Node) -> Vec<String> {
+    let mut nodes = Vec::new();
+    root.collect("Sound", &mut nodes);
+    let mut out = Vec::new();
+    for node in nodes {
+        if let Some(arg) = node.first_arg() {
+            let name = arg.trim().replace('\\', "/");
+            if !name.is_empty()
+                && name.to_ascii_lowercase().ends_with(".sms")
+                && !out.iter().any(|n: &String| n.eq_ignore_ascii_case(&name))
+            {
+                out.push(name);
+            }
+        }
+    }
+    out
 }
 
 /// Numbers in a block, allowing a unit suffix (for example `2.5m`).
@@ -118,6 +138,7 @@ fn parse_engine_spec(path: &Path, wagons: &[WagonSpec]) -> Result<TrainInfo, Str
         label: number.clone(),
         shape: wagon_shape(&root),
         shape_folder: Some(loco_folder),
+        sound_sms: vehicle_sounds(&root),
     }];
     let mut mass_kg = loco_mass_t * 1000.0;
     let mut brake_kn = brake_loco_kn * 1000.0;
@@ -129,6 +150,7 @@ fn parse_engine_spec(path: &Path, wagons: &[WagonSpec]) -> Result<TrainInfo, Str
             label: wagon.name.clone(),
             shape: wagon.shape.clone(),
             shape_folder: Some(wagon.shape_folder.clone()),
+            sound_sms: wagon.sound_sms.clone(),
         });
         mass_kg += wagon.mass_t * 1000.0;
         brake_kn += wagon.brake_kn * 1000.0;
@@ -260,6 +282,7 @@ fn read_vehicle_file(
         label,
         shape: wagon_shape(&root),
         shape_folder: Some(path.parent().unwrap_or(path).to_path_buf()),
+        sound_sms: vehicle_sounds(&root),
     };
     Some((spec, mass_t, brake_kn, power_kw, traction_kn, max_speed_kmh))
 }
@@ -520,6 +543,7 @@ pub fn load_trains(folder: &Path) -> Vec<TrainInfo> {
                     length_m: wagon_length(&root).unwrap_or(12.1),
                     shape: wagon_shape(&root),
                     shape_folder: path.parent().unwrap_or(&parent).to_path_buf(),
+                    sound_sms: vehicle_sounds(&root),
                 })
             })
             .collect();

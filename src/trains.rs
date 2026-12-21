@@ -70,6 +70,10 @@ pub struct VehicleSpec {
     /// files. Used with `shape`.
     #[serde(default)]
     pub shape_folder: Option<PathBuf>,
+    /// Sound definition files named by `Sound (...)` in the `.eng` or `.wag`.
+    /// Relative names are looked up in `<shape_folder>/SOUND/`.
+    #[serde(default)]
+    pub sound_sms: Vec<String>,
 }
 
 /// Real-world performance figures for the whole consist.

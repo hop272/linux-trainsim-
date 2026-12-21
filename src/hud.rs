@@ -222,8 +222,9 @@ pub fn setup_hud(mut commands: Commands, track: Res<TrackPath>) {
                 Text::new(
                     "W/S throttle | A/D brake\n\
                      R reverser | Space horn\n\
-                     1-6 views | C cab/chase\n\
-                     B snap | Esc pause",
+                     H bell | O mute | -/= vol\n\
+                     F4 sounds | 1-6 views\n\
+                     C cab/chase | B snap | Esc pause",
                 ),
                 TextFont::from_font_size(9.5),
                 TextColor(TEXT_DIM),
