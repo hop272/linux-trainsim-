@@ -30,6 +30,14 @@ pub struct ShapeData {
     pub images: Vec<String>,
     /// Image index for each triangle, or None when the shape gave none.
     pub tri_material: Vec<Option<usize>>,
+    /// Name of each matrix block (OpenRails `BOGIE`, `WHEELS11`, ...).
+    pub matrix_names: Vec<Option<String>>,
+    /// Parent index of each matrix block.
+    pub matrix_parents: Vec<i32>,
+    /// World-space translation of each matrix block (for placing parts).
+    pub matrix_translations: Vec<[f32; 3]>,
+    /// Matrix index used by each triangle.
+    pub tri_matrix: Vec<usize>,
 }
 
 impl ShapeData {
@@ -212,6 +220,10 @@ pub fn parse_shape(text: &str, name: &str) -> Result<ShapeData, String> {
         indices,
         images,
         tri_material,
+        matrix_names: Vec::new(),
+        matrix_parents: Vec::new(),
+        matrix_translations: Vec::new(),
+        tri_matrix: Vec::new(),
     })
 }
 

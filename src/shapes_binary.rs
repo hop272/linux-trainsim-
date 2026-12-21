@@ -336,6 +336,7 @@ pub(super) fn parse_binary_shape(
     let mut normals: Vec<[f32; 3]> = Vec::new();
     let mut uv_points: Vec<[f32; 2]> = Vec::new();
     let mut matrices: Vec<Mat4> = Vec::new();
+    let mut matrix_names: Vec<Option<String>> = Vec::new();
     let mut images: Vec<String> = Vec::new();
     let mut textures: Vec<usize> = Vec::new();
     let mut prim_states: Vec<PrimState> = Vec::new();
@@ -370,6 +371,12 @@ pub(super) fn parse_binary_shape(
                         *value = b.f32()?;
                     }
                     matrices.push(Mat4::from_msts(&v));
+                    let name = item.label.trim();
+                    matrix_names.push(if name.is_empty() {
+                        None
+                    } else {
+                        Some(name.to_string())
+                    });
                 }
             }
             TOK_IMAGES => {
@@ -514,6 +521,7 @@ pub(super) fn parse_binary_shape(
     let mut out_uvs: Vec<[f32; 2]> = Vec::new();
     let mut out_indices: Vec<u32> = Vec::new();
     let mut out_materials: Vec<Option<usize>> = Vec::new();
+    let mut out_tri_matrix: Vec<usize> = Vec::new();
 
     let mut so_r = BinReader::new(sub_objects.body, offset);
     so_r.pos = 4;
@@ -687,6 +695,7 @@ pub(super) fn parse_binary_shape(
                     out_positions.len() as u32 - 1,
                 ]);
                 out_materials.push(material);
+                out_tri_matrix.push(matrix_index.min(matrices.len().saturating_sub(1)));
             }
         }
     }
@@ -701,5 +710,12 @@ pub(super) fn parse_binary_shape(
         indices: out_indices,
         images,
         tri_material: out_materials,
+        matrix_names,
+        matrix_parents: hierarchy,
+        matrix_translations: worlds
+            .iter()
+            .map(|w| [w.0[3][0], w.0[3][1], w.0[3][2]])
+            .collect(),
+        tri_matrix: out_tri_matrix,
     })
 }

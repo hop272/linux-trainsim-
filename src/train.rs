@@ -16,6 +16,7 @@ use std::collections::HashMap;
 use std::path::Path;
 
 use crate::content;
+use crate::physics::{TrainRuntime, Weather};
 use crate::route::TrackPath;
 use crate::shapes::{self, ShapeData};
 use crate::trains::{Livery, TrainSpec, VehicleKind};
@@ -102,6 +103,8 @@ pub struct TrainState {
     pub max_traction_n: f32,
     pub max_brake_n: f32,
     pub max_speed_mps: f32,
+    /// Per-car OpenRails-compatible physics runtime.
+    pub runtime: TrainRuntime,
 }
 
 impl TrainState {
@@ -117,6 +120,8 @@ impl TrainState {
         let max_traction_n = train.max_tractive_kn * 1000.0;
         let max_brake_n = train.max_brake_kn * 1000.0;
         let max_speed_mps = train.max_speed_kmh / 3.6;
+        let mut runtime = TrainRuntime::new(train.vehicle_physics_list());
+        runtime.set_positions(start_s - loco_center_offset);
         Self {
             s_front: start_s,
             speed_mps: 0.0,
@@ -131,6 +136,7 @@ impl TrainState {
             max_traction_n,
             max_brake_n,
             max_speed_mps,
+            runtime,
         }
     }
 
@@ -167,70 +173,90 @@ pub fn step_physics(state: &mut TrainState, grade_percent: f32, route_length: f3
     if !dt.is_finite() || dt <= 0.0 || route_length <= 0.0 {
         return;
     }
-
-    let old_speed = state.speed_mps;
-    let speed_magnitude = old_speed.abs();
-    let mass = state.mass_kg;
-
-    // Tractive effort from the powered vehicles.
-    let max_force_at_speed = state
-        .max_traction_n
-        .min(state.power_w / speed_magnitude.max(3.0));
-    let tractive_force = state.reverser.sign() * state.throttle_fraction() * max_force_at_speed;
-
-    // Gravity along the slope. Positive grade pulls the train back.
-    let slope = (grade_percent / 100.0).clamp(-0.5, 0.5);
-    let grade_force = -mass * GRAVITY * slope / (1.0 + slope * slope).sqrt();
-
-    // Resistance always opposes motion. When stopped, it is the holding force.
-    let rolling_force =
-        mass * (ROLL_C0 + ROLL_C1 * speed_magnitude + ROLL_C2 * speed_magnitude * speed_magnitude);
-    let brake_force = state.brake_fraction() * state.max_brake_n;
-    let resistance_force = rolling_force + brake_force;
-
-    let drive_force = tractive_force + grade_force;
-    let new_speed = if speed_magnitude > 1e-3 {
-        let acceleration = if old_speed > 0.0 {
-            (drive_force - resistance_force) / mass
-        } else {
-            (drive_force + resistance_force) / mass
-        };
-        let candidate = old_speed + acceleration * dt;
-        if old_speed > 0.0 {
-            candidate.max(0.0)
-        } else {
-            candidate.min(0.0)
-        }
-    } else if drive_force.abs() <= resistance_force {
-        0.0
-    } else {
-        // Start from rest: static resistance must be overcome first.
-        let acceleration = (drive_force.abs() - resistance_force) / mass;
-        acceleration * drive_force.signum() * dt
-    };
-    let new_speed = new_speed.clamp(-state.max_speed_mps, state.max_speed_mps);
-
-    // Move with the average speed over the step.
-    let midpoint_speed = 0.5 * (old_speed + new_speed);
-    let mut new_s = state.s_front + midpoint_speed * dt;
-    let mut final_speed = new_speed;
-
-    let lower_bound = state.lower_bound().min(route_length);
-    if new_s <= lower_bound {
-        new_s = lower_bound;
-        if final_speed < 0.0 {
-            final_speed = 0.0;
-        }
+    // Compatibility wrapper: the real simulation runs on per-car physics.
+    // Build a straight, constant-grade track of the requested length.
+    let track = TrackPath::from_parts(
+        "legacy-step".to_string(),
+        String::new(),
+        vec![("line".to_string(), route_length.max(1.0), 0.0, grade_percent)],
+    );
+    if let Ok(track) = track {
+        step_physics_on_track(state, &track, dt);
     }
-    if new_s >= route_length {
-        new_s = route_length;
-        if final_speed > 0.0 {
-            final_speed = 0.0;
+}
+
+/// Advance the train using the per-car physics on the real track.
+///
+/// The player controls (throttle, brake, reverser) are applied to the whole
+/// train. The leading vehicle's position and speed are copied back into
+/// `TrainState` so the HUD, audio, camera and save code keep working.
+pub fn step_physics_on_track(state: &mut TrainState, track: &TrackPath, dt: f32) {
+    if !dt.is_finite() || dt <= 0.0 || track.length <= 0.0 {
+        return;
+    }
+    let dt = dt.clamp(0.0, 0.25);
+
+    // Keep the runtime in step with externally changed saved/explore state.
+    if state.runtime.car_count() != state.train.vehicles.len() {
+        state.runtime = TrainRuntime::new(state.train.vehicle_physics_list());
+        state.runtime.set_positions(state.s_front - state.loco_center_offset);
+    }
+    if let Some(lead) = state.runtime.cars.first() {
+        let lead_s = lead.s_m;
+        let lead_v = lead.speed_mps;
+        let expected_front = lead_s + state.loco_center_offset;
+        if (expected_front - state.s_front).abs() > 0.05 {
+            let shift = state.s_front - expected_front;
+            for car in &mut state.runtime.cars {
+                car.s_m += shift;
+            }
+        }
+        if (lead_v - state.speed_mps).abs() > 0.05 {
+            state.runtime.set_speeds(state.speed_mps);
         }
     }
 
-    state.s_front = new_s.clamp(lower_bound, route_length);
-    state.speed_mps = final_speed;
+    let throttle = state.throttle_fraction();
+    let brake = state.brake_fraction();
+    let direction = state.reverser.sign();
+    state
+        .runtime
+        .step(dt, track, throttle, direction, brake);
+
+    // Keep the whole train on the route: clamp the leading position to the
+    // old bounds and stop the train if it touches an end.
+    let lower = state.lower_bound().min(track.length);
+    let new_front = state
+        .runtime
+        .cars
+        .first()
+        .map(|c| c.s_m + state.loco_center_offset)
+        .unwrap_or(state.s_front);
+    let clamped = new_front.clamp(lower, track.length);
+    if (clamped - new_front).abs() > 1e-4 {
+        let shift = clamped - new_front;
+        for car in &mut state.runtime.cars {
+            car.s_m += shift;
+        }
+        if (new_front < lower && state.runtime.mean_speed_mps() < 0.0)
+            || (new_front > track.length && state.runtime.mean_speed_mps() > 0.0)
+        {
+            state.runtime.set_speeds(0.0);
+            if let Some(lead) = state.runtime.cars.first_mut() {
+                lead.speed_mps = 0.0;
+            }
+        }
+    }
+
+    if let Some(lead) = state.runtime.cars.first() {
+        state.s_front = (lead.s_m + state.loco_center_offset).clamp(lower, track.length);
+        state.speed_mps = lead.speed_mps;
+    }
+}
+
+/// Set the weather used by adhesion and the forces HUD.
+pub fn set_weather(state: &mut TrainState, weather: Weather) {
+    state.runtime.weather = weather;
 }
 
 // --- Vehicle roots ----------------------------------------------------------
@@ -240,18 +266,87 @@ pub fn step_physics(state: &mut TrainState, grade_percent: f32, route_length: f3
 #[derive(Component)]
 pub struct Vehicle {
     pub center_offset: f32,
+    /// Index into `TrainState.runtime.cars`.
+    pub car_index: usize,
+}
+
+/// A code-built bogie frame or wheelset. It follows its own bogie or axle
+/// frame on the track instead of the body frame.
+#[derive(Component, Clone)]
+pub struct RollingPart {
+    pub car_index: usize,
+    /// Bogie index (for a bogie part) or the bogie that owns this axle.
+    pub bogie: usize,
+    /// Axle index for a wheelset, `None` for a bogie frame.
+    pub axle: Option<usize>,
+    /// Offset from the anchor point (bogie or axle centre at rail top +
+    /// 0.275 m) in the part's own frame.
+    pub local_offset: Vec3,
+    /// Mesh orientation inside the part frame.
+    pub base_rot: Quat,
 }
 
 /// Place every vehicle on the track every frame.
 pub fn update_vehicle_transforms(
     track: Res<TrackPath>,
     state: Res<TrainState>,
-    mut vehicles: Query<(&Vehicle, &mut Transform)>,
+    mut vehicles: Query<(&Vehicle, &mut Transform), Without<RollingPart>>,
+    mut rolling: Query<(&RollingPart, &mut Transform)>,
 ) {
+    use crate::physics::REFERENCE_HEIGHT_M;
+    let identity_m = Mat4::IDENTITY;
+    let _ = identity_m;
     for (vehicle, mut transform) in &mut vehicles {
-        let sample = track.sample(state.s_front - vehicle.center_offset);
-        transform.translation = sample.position;
-        transform.rotation = Quat::from_rotation_y(sample.heading);
+        let frame = state
+            .runtime
+            .cars
+            .get(vehicle.car_index)
+            .and_then(|c| c.frame.as_ref());
+        if let Some(frame) = frame {
+            // The root sits on the rail top at the fitted vehicle centre.
+            transform.translation = frame.position - frame.up * REFERENCE_HEIGHT_M;
+            transform.rotation = frame.body_rotation();
+        } else {
+            let sample = track.sample(state.s_front - vehicle.center_offset);
+            transform.translation = sample.position;
+            transform.rotation = Quat::from_rotation_y(sample.heading);
+        }
+    }
+    for (part, mut transform) in &mut rolling {
+        let Some(car) = state.runtime.cars.get(part.car_index) else {
+            continue;
+        };
+        let Some(frame) = car.frame.as_ref() else {
+            continue;
+        };
+        let body_rot = frame.body_rotation();
+        let root_origin = frame.position - frame.up * REFERENCE_HEIGHT_M;
+        let (anchor_pos, anchor_rot) = if let Some(axle_index) = part.axle {
+            let Some(axle) = frame.axles.get(axle_index) else {
+                continue;
+            };
+            let rot = Quat::from_rotation_y(axle.heading)
+                * Quat::from_rotation_z(-axle.roll_rad);
+            (axle.position, rot)
+        } else {
+            let Some(bogie) = frame
+                .bogies
+                .get(part.bogie)
+                .or_else(|| frame.bogies.last())
+            else {
+                continue;
+            };
+            let rot = Quat::from_mat4(&Mat4::from_cols(
+                bogie.side.extend(0.0),
+                bogie.up.extend(0.0),
+                bogie.forward.extend(0.0),
+                Vec4::W,
+            ));
+            (bogie.position, rot)
+        };
+        let desired = anchor_pos + anchor_rot * part.local_offset;
+        transform.translation = body_rot.inverse() * (desired - root_origin);
+        transform.rotation = body_rot.inverse() * anchor_rot * part.base_rot;
     }
 }
 
@@ -361,6 +456,41 @@ fn livery_colors(livery: Livery) -> (Color, Color, Color) {
     }
 }
 
+fn rolling_cub(
+    p: &mut ChildSpawnerCommands,
+    meshes: &mut Assets<Mesh>,
+    material: &Handle<StandardMaterial>,
+    size: [f32; 3],
+    pos: [f32; 3],
+    rot: Quat,
+    part: RollingPart,
+) {
+    p.spawn((
+        Mesh3d(meshes.add(Cuboid::new(size[0], size[1], size[2]))),
+        MeshMaterial3d(material.clone()),
+        Transform::from_xyz(pos[0], pos[1], pos[2]).with_rotation(rot),
+        part,
+    ));
+}
+
+fn rolling_cyl(
+    p: &mut ChildSpawnerCommands,
+    meshes: &mut Assets<Mesh>,
+    material: &Handle<StandardMaterial>,
+    radius: f32,
+    height: f32,
+    pos: [f32; 3],
+    rot: Quat,
+    part: RollingPart,
+) {
+    p.spawn((
+        Mesh3d(meshes.add(Cylinder::new(radius, height))),
+        MeshMaterial3d(material.clone()),
+        Transform::from_xyz(pos[0], pos[1], pos[2]).with_rotation(rot),
+        part,
+    ));
+}
+
 fn wheels(
     p: &mut ChildSpawnerCommands,
     meshes: &mut Assets<Mesh>,
@@ -370,17 +500,54 @@ fn wheels(
     length: f32,
     bogie_inset: f32,
     axle_offsets: &[f32],
+    car_index: usize,
 ) {
+    use crate::physics::REFERENCE_HEIGHT_M;
     let bogie_z = length / 2.0 - bogie_inset;
-    for end in [-1.0_f32, 1.0] {
+    for (bogie_index, end) in [-1.0_f32, 1.0].iter().enumerate() {
         let z0 = end * bogie_z;
+        let bogie_part = |x: f32, y: f32, z_off: f32| RollingPart {
+            car_index,
+            bogie: bogie_index,
+            axle: None,
+            local_offset: Vec3::new(x, y - REFERENCE_HEIGHT_M, z_off),
+            base_rot: Quat::IDENTITY,
+        };
         // Bogie frame and side frames.
-        cub(p, meshes, dark, [2.1, 0.32, 3.0], [0.0, 0.95, z0]);
+        rolling_cub(
+            p,
+            meshes,
+            dark,
+            [2.1, 0.32, 3.0],
+            [0.0, 0.95, z0],
+            Quat::IDENTITY,
+            bogie_part(0.0, 0.95, 0.0),
+        );
         for side in [-1.0_f32, 1.0] {
-            cub(p, meshes, dark, [0.26, 0.48, 2.7], [side * 1.0, 0.86, z0]);
-            for axle in axle_offsets {
+            rolling_cub(
+                p,
+                meshes,
+                dark,
+                [0.26, 0.48, 2.7],
+                [side * 1.0, 0.86, z0],
+                Quat::IDENTITY,
+                bogie_part(side * 1.0, 0.86, 0.0),
+            );
+            for (axle_no, axle) in axle_offsets.iter().enumerate() {
                 let z = z0 + axle;
-                cyl(
+                let axle_index = if bogie_index == 0 {
+                    axle_no
+                } else {
+                    axle_offsets.len() + axle_no
+                };
+                let wheel_part = RollingPart {
+                    car_index,
+                    bogie: bogie_index,
+                    axle: Some(axle_index),
+                    local_offset: Vec3::new(side * 0.75, 0.46 - REFERENCE_HEIGHT_M, 0.0),
+                    base_rot: side_rot(),
+                };
+                rolling_cyl(
                     p,
                     meshes,
                     wheel,
@@ -388,8 +555,12 @@ fn wheels(
                     0.14,
                     [side * 0.75, 0.46, z],
                     side_rot(),
+                    RollingPart {
+                        local_offset: Vec3::new(side * 0.75, 0.46 - REFERENCE_HEIGHT_M, 0.0),
+                        ..wheel_part
+                    },
                 );
-                cyl(
+                rolling_cyl(
                     p,
                     meshes,
                     steel,
@@ -397,14 +568,23 @@ fn wheels(
                     0.17,
                     [side * 0.75, 0.46, z],
                     side_rot(),
+                    RollingPart {
+                        local_offset: Vec3::new(side * 0.75, 0.46 - REFERENCE_HEIGHT_M, 0.0),
+                        ..wheel_part
+                    },
                 );
                 // Brake block beside each wheel.
-                cub(
+                rolling_cub(
                     p,
                     meshes,
                     dark,
                     [0.12, 0.42, 0.2],
                     [side * 0.92, 0.46, z + axle.signum() * 0.42],
+                    Quat::IDENTITY,
+                    RollingPart {
+                        local_offset: Vec3::new(side * 0.92, 0.46 - REFERENCE_HEIGHT_M, axle.signum() * 0.42),
+                        ..wheel_part
+                    },
                 );
             }
         }

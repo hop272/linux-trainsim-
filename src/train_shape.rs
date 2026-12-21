@@ -2,6 +2,7 @@ use super::mesh::VehicleColors;
 use super::*;
 use crate::texture_util::mip_image;
 use std::path::PathBuf;
+use crate::shape_parts::{resolve_bindings, ShapePartBinding};
 
 /// Build a simple tangent-space normal map from the luminance of a colour
 /// texture, so rolling stock and containers catch light on ribs and seams.
@@ -79,16 +80,13 @@ pub fn spawn_train(
     let spec = &state.train;
     // Real OpenRails shapes are loaded once per shape and length, then shared
     // by every vehicle that uses the same shape.
-    let mut shape_cache: HashMap<
-        String,
-        Result<Vec<(Handle<Mesh>, Handle<StandardMaterial>)>, String>,
-    > = HashMap::new();
+    let mut shape_cache: HashMap<String, Result<Vec<ShapeMeshPart>, String>> = HashMap::new();
     for (index, vehicle) in spec.vehicles.iter().enumerate() {
         let center_offset = spec.vehicle_center_offset(index);
         let sample = track.sample(state.s_front - center_offset);
         let root = commands
             .spawn((
-                Vehicle { center_offset },
+                Vehicle { center_offset, car_index: index },
                 Transform::from_translation(sample.position)
                     .with_rotation(Quat::from_rotation_y(sample.heading)),
                 Visibility::default(),
@@ -126,13 +124,40 @@ pub fn spawn_train(
                 shape_cache.insert(key.clone(), built);
             }
             if let Some(Ok(parts)) = shape_cache.get(&key) {
+                let physics = spec.vehicle_physics(index);
+                let axles_per_bogie = (physics.axle_offsets_m.len()
+                    / physics.bogie_offsets_m().len().max(1))
+                .max(1);
                 commands.entity(root).with_children(|p| {
-                    for (mesh, material) in parts {
-                        p.spawn((
-                            Mesh3d(mesh.clone()),
-                            MeshMaterial3d(material.clone()),
+                    for part in parts {
+                        let mut entity = p.spawn((
+                            Mesh3d(part.mesh.clone()),
+                            MeshMaterial3d(part.material.clone()),
                             Transform::default(),
                         ));
+                        match part.binding {
+                            ShapePartBinding::Body => {}
+                            ShapePartBinding::Bogie(bogie) => {
+                                entity.insert(RollingPart {
+                                    car_index: index,
+                                    bogie,
+                                    axle: None,
+                                    local_offset: -part.anchor,
+                                    base_rot: Quat::IDENTITY,
+                                });
+                            }
+                            ShapePartBinding::Wheel { bogie, axle } => {
+                                let global_axle = (bogie * axles_per_bogie + axle)
+                                    .min(physics.axle_offsets_m.len().saturating_sub(1));
+                                entity.insert(RollingPart {
+                                    car_index: index,
+                                    bogie,
+                                    axle: Some(global_axle),
+                                    local_offset: -part.anchor,
+                                    base_rot: Quat::IDENTITY,
+                                });
+                            }
+                        }
                     }
                 });
                 continue;
@@ -145,7 +170,7 @@ pub fn spawn_train(
         let colors = VehicleColors::new(&mut materials, vehicle.livery);
 
         commands.entity(root).with_children(|p| {
-            mesh::build_vehicle_body(p, meshes.as_mut(), &colors, vehicle, l, dir);
+            mesh::build_vehicle_body(p, meshes.as_mut(), &colors, vehicle, l, dir, index);
         });
     }
 }
@@ -275,6 +300,21 @@ fn freight_anim_shapes(folder: &Path, label: &str) -> Vec<String> {
     out
 }
 
+/// One rendered mesh of a vehicle shape, with its OpenRails part binding.
+pub(super) struct ShapeMeshPart {
+    pub mesh: Handle<Mesh>,
+    pub material: Handle<StandardMaterial>,
+    pub binding: ShapePartBinding,
+    /// Part origin in the fitted shape frame (relative to the vehicle root).
+    pub anchor: Vec3,
+}
+
+/// Matrix bindings and fitted anchor points for one loaded shape.
+struct PartMap {
+    bindings: Vec<ShapePartBinding>,
+    anchors: Vec<[f32; 3]>,
+}
+
 /// Build the mesh and textured material for the triangles of one shape
 /// material group. Shared by the main vehicle shape and its freight load.
 #[allow(clippy::too_many_arguments)]
@@ -287,14 +327,41 @@ fn push_shape_parts(
     materials: &mut Assets<StandardMaterial>,
     images: &mut Assets<Image>,
     meshes: &mut Assets<Mesh>,
-    parts: &mut Vec<(Handle<Mesh>, Handle<StandardMaterial>)>,
+    parts: &mut Vec<ShapeMeshPart>,
     container_fix: bool,
+    part_map: Option<&PartMap>,
 ) -> Result<(), String> {
-    let groups = shapes::material_groups(shape);
+    let image_count = shape.images.len().max(1);
+    let mut groups: Vec<(usize, ShapePartBinding, Vec<u32>, Vec3)> = Vec::new();
+    for (tri_index, tri) in shape.indices.chunks_exact(3).enumerate() {
+        let material = shape
+            .tri_material
+            .get(tri_index)
+            .and_then(|m| *m)
+            .unwrap_or(0);
+        let material = if material < image_count { material } else { 0 };
+        let matrix = shape.tri_matrix.get(tri_index).copied().unwrap_or(0);
+        let binding = part_map
+            .and_then(|pm| pm.bindings.get(matrix))
+            .copied()
+            .unwrap_or(ShapePartBinding::Body);
+        let anchor = part_map
+            .and_then(|pm| pm.anchors.get(matrix))
+            .map(|a| Vec3::from_array(*a))
+            .unwrap_or(Vec3::ZERO);
+        if let Some((_, _, list, _)) = groups
+            .iter_mut()
+            .find(|(m, b, _, _)| *m == material && *b == binding)
+        {
+            list.extend_from_slice(tri);
+        } else {
+            groups.push((material, binding, tri.to_vec(), anchor));
+        }
+    }
     if groups.is_empty() {
         return Err("shape has no material groups".to_string());
     }
-    for (material_index, indices) in groups {
+    for (material_index, binding, indices, anchor) in groups {
         let mesh = shape_group_mesh(shape, positions, normals, &indices, container_fix);
         let mesh_handle = meshes.add(mesh);
         let material = if let Some(texture) = shape.images.get(material_index) {
@@ -381,7 +448,12 @@ fn push_shape_parts(
                 ..default()
             })
         };
-        parts.push((mesh_handle, material));
+        parts.push(ShapeMeshPart {
+            mesh: mesh_handle,
+            material,
+            binding,
+            anchor,
+        });
     }
     Ok(())
 }
@@ -527,7 +599,7 @@ pub(super) fn build_vehicle_shape(
     materials: &mut Assets<StandardMaterial>,
     images: &mut Assets<Image>,
     meshes: &mut Assets<Mesh>,
-) -> Result<Vec<(Handle<Mesh>, Handle<StandardMaterial>)>, String> {
+) -> Result<Vec<ShapeMeshPart>, String> {
     let shape = match shapes::load_shape(folder, shape_name) {
         Ok(shape) if shape.triangle_count() > 0 => shape,
         Ok(_) => {
@@ -572,9 +644,22 @@ pub(super) fn build_vehicle_shape(
             ancestor = dir.parent();
         }
     }
+    let bindings = resolve_bindings(&shape.matrix_names, &shape.matrix_parents);
+    let anchors: Vec<[f32; 3]> = shape
+        .matrix_translations
+        .iter()
+        .map(|t| {
+            [
+                (t[0] - fit_centre.x) * fit_scale,
+                (t[1] - fit_centre.y) * fit_scale,
+                (t[2] - fit_centre.z) * fit_scale,
+            ]
+        })
+        .collect();
+    let part_map = PartMap { bindings, anchors };
     if let Err(reason) = push_shape_parts(
         &shape, &positions, &normals, shape_name, &roots, materials, images, meshes, &mut parts,
-        false,
+        false, Some(&part_map),
     ) {
         content::problem(
             "Trains",
@@ -644,6 +729,7 @@ pub(super) fn build_vehicle_shape(
                     meshes,
                     &mut parts,
                     container_fix,
+                    None,
                 ) {
                     Ok(()) => content::info(
                         "Trains",

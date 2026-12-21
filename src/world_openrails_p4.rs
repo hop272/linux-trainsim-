@@ -444,6 +444,7 @@ mod tests {
             indices: vec![0, 1, 2],
             images: vec!["test.ace".to_string()],
             tri_material: vec![Some(0)],
+            ..Default::default()
         };
         let mesh = shape_mesh_part(&shape, &[0, 1, 2]);
         let Some(bevy::mesh::VertexAttributeValues::Float32x2(uvs)) =

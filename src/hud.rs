@@ -26,6 +26,7 @@ pub(crate) enum HudField {
     Switch,
     Notice,
     Status,
+    Forces,
     StripSignal,
     StripLimit,
     StripStation,
@@ -175,6 +176,12 @@ pub fn setup_hud(mut commands: Commands, track: Res<TrackPath>) {
                 HudField::Notice,
             ));
             panel.spawn((
+                Text::new("FORCES  trac 0 kN  brk 0 kN  cyl 0 psi"),
+                TextFont::from_font_size(10.5),
+                TextColor(TEXT_DIM),
+                HudField::Forces,
+            ));
+            panel.spawn((
                 Text::new("FWD  |  Grade +0.0%  |  Chase cam"),
                 TextFont::from_font_size(11.0),
                 TextColor(TEXT_DIM),
@@ -315,7 +322,15 @@ pub fn update_hud(
     };
     let speed_kmh = state.speed_kmh();
     let excess = speed_kmh - current_limit;
-    let warning_text = if excess > 0.5 {
+    let lead_car = state.runtime.cars.first();
+    let slip_or_skid = if state.runtime.any_wheel_slip {
+        "WHEEL SLIP"
+    } else if state.runtime.any_brake_skid {
+        "BRAKE SKID"
+    } else {
+        ""
+    };
+    let mut warning_text = if excess > 0.5 {
         if excess > 5.0 {
             format!(
                 "OVERSPEED +{excess:.0} km/h ({})",
@@ -330,6 +345,31 @@ pub fn update_hud(
         }
     } else {
         String::new()
+    };
+    if !slip_or_skid.is_empty() {
+        if warning_text.is_empty() {
+            warning_text = slip_or_skid.to_string();
+        } else {
+            warning_text = format!("{warning_text}  |  {slip_or_skid}");
+        }
+    }
+    let forces_text = if let Some(car) = lead_car {
+        let coupler = car.coupler_force_n / 1000.0;
+        format!(
+            "FORCES  trac {:.0} kN  brk {:.0} kN  grav {:.0} kN  res {:.0} kN  curve {:.0} kN  cpl {:.0} kN  cyl {:.0}/{:.0} psi  pipe {:.0} psi  {}",
+            car.traction_force_n / 1000.0,
+            car.brake_force_n / 1000.0,
+            car.gravity_force_n / 1000.0,
+            car.resistance_force_n / 1000.0,
+            car.curve_force_n / 1000.0,
+            coupler,
+            state.runtime.air.brake_cylinder_psi(0),
+            car.physics.max_cylinder_pressure_psi,
+            state.runtime.air.brake_pipe_psi(0),
+            state.runtime.weather.name(),
+        )
+    } else {
+        "FORCES  no vehicle".to_string()
     };
 
     // Top strip values. Signal, limit, station and AWS appear only here.
@@ -417,6 +457,14 @@ pub fn update_hud(
             }
             HudField::Brake => {
                 text.0 = format!("BRAKE    {brake_bar} {brake_on}/{MAX_BRAKE}");
+            }
+            HudField::Forces => {
+                text.0 = forces_text.clone();
+                color.0 = if state.runtime.any_wheel_slip || state.runtime.any_brake_skid {
+                    AMBER
+                } else {
+                    TEXT_DIM
+                };
             }
             HudField::Switch => {
                 text.0 = switch_text.clone();
