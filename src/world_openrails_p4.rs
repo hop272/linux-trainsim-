@@ -116,8 +116,7 @@ pub(super) fn spawn_scenery_tile(
         let ground_y = if let Some(tiles) = terrain_tiles {
             tiles
                 .height_at_real(item.world[0], item.world[1])
-                .map(|h| h - GROUND_DROP)
-                .unwrap_or(item.position[1] - GROUND_DROP)
+                .unwrap_or(item.position[1])
         } else {
             item.position[1]
         };
