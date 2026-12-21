@@ -97,19 +97,19 @@ pub fn setup_hud(mut commands: Commands, track: Res<TrackPath>) {
         .spawn((
             Node {
                 position_type: PositionType::Absolute,
-                left: px(14),
-                bottom: px(14),
-                width: px(304),
+                left: px(12),
+                bottom: px(12),
+                width: px(272),
                 padding: UiRect {
-                    left: px(12),
-                    right: px(12),
-                    top: px(9),
-                    bottom: px(10),
+                    left: px(10),
+                    right: px(10),
+                    top: px(7),
+                    bottom: px(8),
                 },
                 flex_direction: FlexDirection::Column,
-                row_gap: px(2),
+                row_gap: px(1),
                 overflow: Overflow::clip(),
-                border_radius: BorderRadius::all(px(10)),
+                border_radius: BorderRadius::all(px(9)),
                 ..default()
             },
             BackgroundColor(PANEL_BG),
@@ -117,7 +117,7 @@ pub fn setup_hud(mut commands: Commands, track: Res<TrackPath>) {
         .with_children(|panel| {
             panel.spawn((
                 Text::new(title),
-                TextFont::from_font_size(11.5),
+                TextFont::from_font_size(11.0),
                 TextColor(ACCENT),
                 HudField::Title,
             ));
@@ -133,54 +133,54 @@ pub fn setup_hud(mut commands: Commands, track: Res<TrackPath>) {
                 .with_children(|row| {
                     row.spawn((
                         Text::new("0"),
-                        TextFont::from_font_size(44.0),
+                        TextFont::from_font_size(38.0),
                         TextColor(TEXT_MAIN),
                         HudField::SpeedKmh,
                     ));
                     row.spawn((
                         Text::new("km/h"),
-                        TextFont::from_font_size(16.0),
+                        TextFont::from_font_size(14.0),
                         TextColor(TEXT_DIM),
                     ));
                 });
 
             panel.spawn((
                 Text::new(""),
-                TextFont::from_font_size(14.0),
+                TextFont::from_font_size(13.0),
                 TextColor(AMBER),
                 HudField::Warning,
             ));
             panel.spawn((
                 Text::new("THROTTLE  [........]  0/8"),
-                TextFont::from_font_size(15.0),
+                TextFont::from_font_size(14.0),
                 TextColor(ACCENT),
                 HudField::Throttle,
             ));
             panel.spawn((
                 Text::new("BRAKE     [.....]     0/5"),
-                TextFont::from_font_size(15.0),
+                TextFont::from_font_size(14.0),
                 TextColor(Color::srgb(0.96, 0.56, 0.52)),
                 HudField::Brake,
             ));
             panel.spawn((
                 Text::new("SWITCH  none"),
-                TextFont::from_font_size(12.5),
+                TextFont::from_font_size(11.5),
                 TextColor(TEXT_DIM),
                 HudField::Switch,
             ));
             panel.spawn((
                 Text::new(""),
-                TextFont::from_font_size(12.0),
+                TextFont::from_font_size(11.5),
                 TextColor(AMBER),
                 HudField::Notice,
             ));
             panel.spawn((
                 Text::new("FWD  |  Grade +0.0%  |  Chase cam"),
-                TextFont::from_font_size(11.5),
+                TextFont::from_font_size(11.0),
                 TextColor(TEXT_DIM),
                 Node {
                     margin: UiRect {
-                        top: px(4),
+                        top: px(2),
                         ..default()
                     },
                     ..default()
@@ -189,23 +189,25 @@ pub fn setup_hud(mut commands: Commands, track: Res<TrackPath>) {
             ));
         });
 
-    // Small controls card, top right, below the top strip.
+    // Small controls card, top right, below the top strip. Short plain
+    // lines keep it out of the way of the view. Only ASCII text is used so
+    // the default font never draws missing-glyph boxes.
     commands
         .spawn((
             Node {
                 position_type: PositionType::Absolute,
-                right: px(14),
-                top: px(72),
-                width: px(222),
+                right: px(12),
+                top: px(66),
+                width: px(170),
                 padding: UiRect {
-                    left: px(10),
-                    right: px(10),
-                    top: px(7),
-                    bottom: px(8),
+                    left: px(8),
+                    right: px(8),
+                    top: px(5),
+                    bottom: px(6),
                 },
                 flex_direction: FlexDirection::Column,
-                row_gap: px(3),
-                border_radius: BorderRadius::all(px(9)),
+                row_gap: px(2),
+                border_radius: BorderRadius::all(px(8)),
                 ..default()
             },
             BackgroundColor(PANEL_BG),
@@ -213,20 +215,17 @@ pub fn setup_hud(mut commands: Commands, track: Res<TrackPath>) {
         .with_children(|panel| {
             panel.spawn((
                 Text::new("CONTROLS"),
-                TextFont::from_font_size(10.5),
+                TextFont::from_font_size(9.5),
                 TextColor(ACCENT),
             ));
             panel.spawn((
                 Text::new(
-                    "W/S throttle · A/D brake\n\
-                     R reverser · Space horn\n\
-                     1-6 views · C cab/chase\n\
-                     B snap · T trackside · G switch\n\
-                     Right mouse look · Wheel zoom\n\
-                     F7/F8 time · Y weather\n\
-                     X cancel AWS · Esc pause",
+                    "W/S throttle | A/D brake\n\
+                     R reverser | Space horn\n\
+                     1-6 views | C cab/chase\n\
+                     B snap | Esc pause",
                 ),
-                TextFont::from_font_size(10.5),
+                TextFont::from_font_size(9.5),
                 TextColor(TEXT_DIM),
             ));
         });
@@ -390,12 +389,13 @@ pub fn update_hud(
     for (mut text, mut color, field) in &mut fields {
         match field {
             HudField::Title => {
+                // One short line only. Signal, limit and station live in the
+                // top strip and are not repeated here.
                 text.0 = format!(
-                    "{}  |  {}  |  {:.0}%  |  {}",
+                    "{}  |  {}  |  {:.0}%",
                     track.name.to_uppercase(),
                     state.train.number,
-                    progress,
-                    settings.drive_mode.label()
+                    progress
                 );
             }
             HudField::SpeedKmh => {

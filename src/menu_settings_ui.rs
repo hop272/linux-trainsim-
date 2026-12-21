@@ -119,6 +119,13 @@ pub(super) fn build_settings(root: &mut ChildSpawnerCommands) {
                 );
                 setting_row(
                     left,
+                    "FSR upscaling",
+                    MenuLabel::Fsr,
+                    MenuAction::ToggleFsr,
+                    MenuAction::ToggleFsr,
+                );
+                setting_row(
+                    left,
                     "Sound volume",
                     MenuLabel::Volume,
                     MenuAction::Volume(-0.1),

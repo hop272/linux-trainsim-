@@ -20,6 +20,7 @@ bevy = { version = "=0.20.1", default-features = false, features = [
     "x11",
     "wayland",
     "3d_bevy_render",
+    "2d_bevy_render",
     "ui_bevy_render",
     "bevy_audio",
     "wav",

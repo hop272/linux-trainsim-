@@ -26,6 +26,7 @@ mod simisa;
 mod topology;
 mod train;
 mod trains;
+mod upscale;
 mod world;
 
 use bevy::{ecs::resource::IsResource, prelude::*, window::WindowResolution};
@@ -298,6 +299,7 @@ fn main() {
             }),
             ..default()
         }))
+        .add_plugins(upscale::UpscalePlugin)
         .insert_resource(ClearColor(world::sky_color()))
         .insert_resource(GlobalAmbientLight {
             color: Color::srgb(0.72, 0.80, 0.95),
@@ -368,7 +370,7 @@ fn main() {
             (
                 prepare_session,
                 (
-                    world::setup_world,
+                    (world::setup_world, upscale::setup_upscale).chain(),
                     train::spawn_train,
                     hud::setup_hud,
                     cab::setup_cab,
@@ -394,6 +396,7 @@ fn main() {
                 )
                     .chain(),
                 (
+                    upscale::update_upscale_target,
                     signals::update_signals,
                     signals::update_signal_lamps,
                     cab::update_cab,

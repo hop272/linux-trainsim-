@@ -111,6 +111,13 @@ pub fn update_menu_labels(
                 };
             }
             MenuLabel::Quality => text.0 = settings.quality.label().to_string(),
+            MenuLabel::Fsr => {
+                text.0 = if settings.fsr {
+                    format!("On ({:.1}x)", settings.quality.fsr_render_scale())
+                } else {
+                    "Off".to_string()
+                };
+            }
             MenuLabel::Volume => {
                 text.0 = format!("{:.0}%", settings.master_volume * 100.0);
             }
@@ -419,6 +426,7 @@ pub(super) fn apply_action(action: MenuAction, ctx: &mut ActionCtx) {
             *screen = target;
         }
         MenuAction::CycleQuality(step) => settings.quality = settings.quality.next(step),
+        MenuAction::ToggleFsr => settings.fsr = !settings.fsr,
         MenuAction::Volume(delta) => {
             settings.master_volume = (settings.master_volume + delta).clamp(0.0, 1.0);
         }

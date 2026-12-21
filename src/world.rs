@@ -327,25 +327,71 @@ pub fn setup_world(
         Quality::Medium => (240.0, 2000.0),
         Quality::High => (350.0, 3200.0),
     };
-    commands.spawn((
-        MainCamera,
-        Camera3d::default(),
-        Projection::Perspective(PerspectiveProjection {
-            fov: 52.0_f32.to_radians(),
-            near: 0.1,
-            far: 3_500.0,
-            ..default()
-        }),
-        Transform::from_xyz(0.0, 8.0, -20.0).looking_at(Vec3::new(0.0, 2.0, 0.0), Vec3::Y),
-        DistanceFog {
-            color: sky_color(),
-            falloff: FogFalloff::Linear {
-                start: fog.0,
-                end: fog.1,
+    let camera = commands
+        .spawn((
+            MainCamera,
+            Camera3d::default(),
+            Projection::Perspective(PerspectiveProjection {
+                fov: 52.0_f32.to_radians(),
+                near: 0.1,
+                far: 3_500.0,
+                ..default()
+            }),
+            Transform::from_xyz(0.0, 8.0, -20.0).looking_at(Vec3::new(0.0, 2.0, 0.0), Vec3::Y),
+            DistanceFog {
+                color: sky_color(),
+                falloff: FogFalloff::Linear {
+                    start: fog.0,
+                    end: fog.1,
+                },
+                ..default()
             },
-            ..default()
-        },
-    ));
+        ))
+        .id();
+
+    // Ray-traced screen-space effects, scaled by the quality preset.
+    //  - contact shadows: short ray march under wheels and wagons
+    //  - SSAO: ray-marched ambient occlusion in track, ballast and car gaps
+    //  - SSR: reflection ray march on wet rail heads, steel and water
+    // The sun still uses cascaded shadow maps; these add the detail that
+    // shadow maps miss close to the train.
+    let rt_level = quality.ray_tracing_level();
+    if rt_level == 0 {
+        commands.entity(camera).insert(bevy::pbr::ContactShadows {
+            linear_steps: 8,
+            thickness: 0.2,
+            length: 1.0,
+        });
+    } else {
+        let high = rt_level >= 2;
+        commands.entity(camera).insert((
+            bevy::pbr::ContactShadows {
+                linear_steps: if high { 24 } else { 14 },
+                thickness: if high { 0.35 } else { 0.25 },
+                length: if high { 2.0 } else { 1.4 },
+            },
+            bevy::pbr::ScreenSpaceAmbientOcclusion {
+                quality_level: if high {
+                    bevy::pbr::ScreenSpaceAmbientOcclusionQualityLevel::Medium
+                } else {
+                    bevy::pbr::ScreenSpaceAmbientOcclusionQualityLevel::Low
+                },
+                radius: if high { 1.8 } else { 1.4 },
+                constant_object_thickness: if high { 0.6 } else { 0.5 },
+            },
+            bevy::pbr::ScreenSpaceReflections {
+                linear_steps: if high { 14 } else { 8 },
+                bisection_steps: if high { 4 } else { 3 },
+                thickness: if high { 0.5 } else { 0.35 },
+                ..default()
+            },
+        ));
+    }
+    info!(
+        "Ray tracing effects: level {rt_level} (sun cascade shadows, contact shadows{}{})",
+        if rt_level > 0 { ", SSAO" } else { "" },
+        if rt_level > 0 { ", SSR" } else { "" }
+    );
 }
 
 /// Rebuild the procedural world window when the train has driven far enough

@@ -891,8 +891,9 @@ fn composite_terrain_texture(
     overlay: Option<&(u32, u32, Vec<u8>)>,
     size: u32,
     scale: f32,
-) -> Vec<u8> {
+) -> (Vec<u8>, Vec<u8>) {
     let mut out = vec![255u8; (size * size * 4) as usize];
+    let mut lum = vec![0f32; (size * size) as usize];
     for y in 0..size {
         for x in 0..size {
             let u = (x as f32 + 0.5) / size as f32;
@@ -912,9 +913,33 @@ fn composite_terrain_texture(
             out[i + 1] = (c[1] * 255.0).round() as u8;
             out[i + 2] = (c[2] * 255.0).round() as u8;
             out[i + 3] = 255;
+            lum[(y * size + x) as usize] = c[0] * 0.3 + c[1] * 0.59 + c[2] * 0.11;
         }
     }
-    out
+    // Bump/normal map from the composited ground texture. OpenRails ground is
+    // lit with strong sun and ambient; a real normal map gives the grass,
+    // rock and ballast grain visible light and shade instead of flat paint.
+    let mut normal = vec![255u8; (size * size * 4) as usize];
+    let nx = |v: f32| -> f32 { v.clamp(-1.0, 1.0) };
+    let sample = |px: i64, py: i64| -> f32 {
+        let sx = px.rem_euclid(size as i64) as usize;
+        let sy = py.rem_euclid(size as i64) as usize;
+        lum[sy * size as usize + sx]
+    };
+    let strength = 2.6_f32;
+    for y in 0..size {
+        for x in 0..size {
+            let dx = (sample(x as i64 + 1, y as i64) - sample(x as i64 - 1, y as i64)) * strength;
+            let dy = (sample(x as i64, y as i64 + 1) - sample(x as i64, y as i64 - 1)) * strength;
+            let n = Vec3::new(-dx, -dy, 1.0).normalize_or_zero();
+            let i = ((y * size + x) * 4) as usize;
+            normal[i] = ((nx(n.x * 0.5 + 0.5)) * 255.0).round() as u8;
+            normal[i + 1] = ((nx(n.y * 0.5 + 0.5)) * 255.0).round() as u8;
+            normal[i + 2] = ((nx(n.z * 0.5 + 0.5)) * 255.0).round() as u8;
+            normal[i + 3] = 255;
+        }
+    }
+    (out, normal)
 }
 
 /// Material cache key for one terrain shader.
@@ -950,18 +975,17 @@ pub(super) fn terrain_material_for_shader(
     }
     let base_name = shader.textures.first()?;
     let base = load_indexed_image(tex_index, base_name)?;
-    let overlay_name = shader
-        .textures
-        .get(1)
-        .cloned()
-        .unwrap_or_else(|| "microtex.ace".to_string());
-    let overlay = load_indexed_image(tex_index, &overlay_name);
+    let overlay_name = shader.textures.get(1).cloned();
+    let overlay = overlay_name
+        .as_deref()
+        .and_then(|name| load_indexed_image(tex_index, name));
     let size = match quality {
         Quality::High => 1024,
         Quality::Medium => 768,
         Quality::Low => 512,
     };
-    let pixels = composite_terrain_texture(&base, overlay.as_ref(), size, shader.overlay_scale);
+    let (pixels, normal_pixels) =
+        composite_terrain_texture(&base, overlay.as_ref(), size, shader.overlay_scale);
     let image = Image::new(
         Extent3d {
             width: size,
@@ -974,10 +998,23 @@ pub(super) fn terrain_material_for_shader(
         RenderAssetUsages::RENDER_WORLD | RenderAssetUsages::MAIN_WORLD,
     );
     let image_handle = images.add(image);
+    let normal = Image::new(
+        Extent3d {
+            width: size,
+            height: size,
+            depth_or_array_layers: 1,
+        },
+        TextureDimension::D2,
+        normal_pixels,
+        TextureFormat::Rgba8Unorm,
+        RenderAssetUsages::RENDER_WORLD | RenderAssetUsages::MAIN_WORLD,
+    );
+    let normal_handle = images.add(normal);
     let material = materials.add(StandardMaterial {
-        base_color: Color::WHITE,
+        base_color: Color::srgb(0.62, 0.72, 0.50),
         base_color_texture: Some(image_handle.clone()),
-        perceptual_roughness: 0.96,
+        normal_map_texture: Some(normal_handle),
+        perceptual_roughness: 0.94,
         metallic: 0.0,
         cull_mode: None,
         double_sided: true,
@@ -985,7 +1022,11 @@ pub(super) fn terrain_material_for_shader(
     });
     info!(
         "OpenRails terrain material: {} + {} (overlay x{:.0}, {}x{})",
-        base_name, overlay_name, shader.overlay_scale, size, size
+        base_name,
+        overlay_name.as_deref().unwrap_or("none"),
+        shader.overlay_scale,
+        size,
+        size
     );
     cache.entries.insert(
         key,
@@ -1045,8 +1086,12 @@ pub(super) fn spawn_terrain_tile(
         Quality::Low => 4usize,
         Quality::Medium | Quality::High => 2usize,
     };
-    let patch_samples = if tile.patch_count > 0 {
-        (n_raw - 1) / tile.patch_count
+    // Each tile has `patch_count` patches along one side, and
+    // `patch_count * 16` height samples (256 samples for 16 patches).
+    // A patch spans 16 samples, not 15: using (n-1)/count left an 8 m
+    // crack between every patch and across every tile edge.
+    let patch_samples = if tile.patch_count > 0 && n_raw >= tile.patch_count * 2 {
+        n_raw / tile.patch_count
     } else {
         16
     };
@@ -1054,7 +1099,6 @@ pub(super) fn spawn_terrain_tile(
         return (Vec::new(), Vec::new(), 0);
     }
     let cells = (patch_samples / sample_step).max(1);
-    let u_step = patch_samples as f32 / cells as f32;
 
     struct Group {
         positions: Vec<[f32; 3]>,
@@ -1110,9 +1154,10 @@ pub(super) fn spawn_terrain_tile(
                 let n = Vec3::new(-dx, 1.0, -dz).normalize_or_zero();
                 let gv = map_vec(n.x, n.z);
                 group.normals.push([gv[0], n.y, gv[1]]);
-                // OpenRails terrain UV matrix: U = u*W + v*B + X, V = u*C + v*H + Y.
-                let u_coord = local_x as f32 / u_step;
-                let v_coord = local_z as f32 / u_step;
+                // OpenRails terrain UV matrix: U = u*W + v*B + X, V = u*C + v*H + Y,
+                // where u and v are the 0..16 patch vertex grid indices.
+                let u_coord = local_x as f32;
+                let v_coord = local_z as f32;
                 let u = u_coord * patch.uv_w + v_coord * patch.uv_b + patch.uv_x;
                 let v = u_coord * patch.uv_c + v_coord * patch.uv_h + patch.uv_y;
                 group.uvs.push([u, v]);
@@ -1129,30 +1174,16 @@ pub(super) fn spawn_terrain_tile(
             }
         }
     }
-    // Water surface: the whole tile at the tile's water height, as OpenRails
-    // `WaterPrimitive` does. Terrain above the water hides it; river channels
-    // and other low openings show the water surface instead of the sky.
+    // Water surface: only on patches whose flags say water is enabled, as
+    // OpenRails `WaterPrimitive.LoadGeometry` does. Each water patch is a
+    // 17 x 17 grid with heights interpolated from the four tile water levels
+    // (SW, SE, NE, NW, in metres). A whole-tile sheet would cut through hills
+    // and flood valleys with flat grey-blue triangles.
     let mut water_positions: Vec<[f32; 3]> = Vec::new();
     let mut water_normals: Vec<[f32; 3]> = Vec::new();
     let mut water_uvs: Vec<[f32; 2]> = Vec::new();
     let mut water_indices: Vec<u32> = Vec::new();
-    // Every tile gets a low water sheet: at the route water level when the
-    // tile has one, else just under its lowest ground. It fills river beds
-    // and any low gap in the terrain with water instead of sky.
-    let floor_level = tile
-        .heights
-        .iter()
-        .copied()
-        .filter(|h| h.is_finite())
-        .fold(f32::INFINITY, f32::min);
-    let water_levels = tile.water.unwrap_or([
-        floor_level - 1.5,
-        floor_level - 1.5,
-        floor_level - 1.5,
-        floor_level - 1.5,
-    ]);
-    if floor_level.is_finite() {
-        let [sw, se, ne, nw] = water_levels;
+    if let Some([sw, se, ne, nw]) = tile.water {
         let n = (n_raw - 1).max(1) as f32;
         let water_y = |sx: usize, sz: usize| -> f32 {
             let a = sx as f32 / n;
@@ -1161,27 +1192,37 @@ pub(super) fn spawn_terrain_tile(
             let south = sw + (se - sw) * a;
             north + (south - north) * b
         };
-        const WATER_CELLS: usize = 32;
-        for gz in 0..=WATER_CELLS {
-            for gx in 0..=WATER_CELLS {
-                let sx = ((gx * (n_raw - 1)) / WATER_CELLS).min(n_raw - 1);
-                let sz = ((gz * (n_raw - 1)) / WATER_CELLS).min(n_raw - 1);
-                let real_x = tile.tile_x as f32 * 2048.0 - 1024.0 + sx as f32 * tile.sample_size;
-                let real_z = tile.tile_z as f32 * 2048.0 + 1024.0 - sz as f32 * tile.sample_size;
-                let game = map_to_game(real_x, real_z);
-                water_positions.push([game[0], water_y(sx, sz) - GROUND_DROP, game[1]]);
-                water_normals.push([0.0, 1.0, 0.0]);
-                water_uvs.push([gx as f32 / 8.0, gz as f32 / 8.0]);
+        const WATER_CELLS: usize = 16;
+        for patch in &tile.patches {
+            if patch.flags & 0xC0 == 0 {
+                continue;
             }
-        }
-        let stride = WATER_CELLS + 1;
-        for iz in 0..WATER_CELLS {
-            for ix in 0..WATER_CELLS {
-                let a = (iz * stride + ix) as u32;
-                let b = a + 1;
-                let c = a + stride as u32;
-                let d = c + 1;
-                water_indices.extend_from_slice(&[a, c, b, b, c, d]);
+            let base_vertex = water_positions.len() as u32;
+            let p0x = (patch.x * patch_samples).min(n_raw - 1);
+            let p0z = (patch.z * patch_samples).min(n_raw - 1);
+            for gz in 0..=WATER_CELLS {
+                for gx in 0..=WATER_CELLS {
+                    let sx = (p0x + (gx * patch_samples) / WATER_CELLS).min(n_raw - 1);
+                    let sz = (p0z + (gz * patch_samples) / WATER_CELLS).min(n_raw - 1);
+                    let real_x =
+                        tile.tile_x as f32 * 2048.0 - 1024.0 + sx as f32 * tile.sample_size;
+                    let real_z =
+                        tile.tile_z as f32 * 2048.0 + 1024.0 - sz as f32 * tile.sample_size;
+                    let game = map_to_game(real_x, real_z);
+                    water_positions.push([game[0], water_y(sx, sz) - GROUND_DROP, game[1]]);
+                    water_normals.push([0.0, 1.0, 0.0]);
+                    water_uvs.push([gx as f32 / 4.0, gz as f32 / 4.0]);
+                }
+            }
+            let stride = WATER_CELLS + 1;
+            for iz in 0..WATER_CELLS {
+                for ix in 0..WATER_CELLS {
+                    let a = base_vertex + (iz * stride + ix) as u32;
+                    let b = a + 1;
+                    let c = a + stride as u32;
+                    let d = c + 1;
+                    water_indices.extend_from_slice(&[a, c, b, b, c, d]);
+                }
             }
         }
     }
@@ -1198,8 +1239,10 @@ pub(super) fn spawn_terrain_tile(
         mesh.insert_attribute(Mesh::ATTRIBUTE_UV_0, water_uvs);
         mesh.insert_indices(Indices::U32(water_indices));
         let water_material = materials.add(StandardMaterial {
-            base_color: Color::srgb(0.10, 0.30, 0.40),
-            unlit: true,
+            base_color: Color::srgb(0.045, 0.13, 0.16),
+            perceptual_roughness: 0.10,
+            metallic: 0.15,
+            reflectance: 0.7,
             cull_mode: None,
             double_sided: true,
             ..default()
