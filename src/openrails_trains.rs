@@ -394,11 +394,21 @@ pub fn vehicle_physics_from_root(
         _ => BearingType::Friction,
     };
 
-    // Dimensions and bogies.
+    // Dimensions and bogies. OpenRails MSTSWagon: coupler-face length is
+    // Size length unless ORTSLengthCouplerFace is given; car body length is
+    // coupler-face length - 0.8 m; bogie centre length is coupler-face
+    // length - 4.3 m.
+    let face_length = first_distance(root, "ORTSLengthCouplerFace")
+        .map(|v| v.clamp(1.0, 80.0))
+        .unwrap_or(length);
+    p.coupler_face_length_m = face_length;
+    p.car_body_length_m = first_distance(root, "ORTSLengthCarBody")
+        .map(|v| v.clamp(1.0, 80.0))
+        .unwrap_or_else(|| (face_length - 0.8).max(1.0));
     let bogie_centre = first_distance(root, "ORTSLengthBogieCentre")
         .or_else(|| first_distance(root, "BogieCentreLength"))
-        .unwrap_or_else(|| (length - physics::BOGIE_CENTRE_INSET_M).max(1.0));
-    p.bogie_centre_length_m = bogie_centre.clamp(0.5, length);
+        .unwrap_or_else(|| (face_length - 4.3).max(1.0));
+    p.bogie_centre_length_m = bogie_centre.clamp(0.5, face_length);
     if let Some(v) = first_distance(root, "ORTSBogiePivotHeight") {
         p.bogie_pivot_height_m = v;
     }
@@ -507,6 +517,8 @@ pub fn physics_to_spec(p: &VehiclePhysics) -> VehiclePhysicsSpec {
         max_tractive_kn: Some(p.max_tractive_force_n / 1000.0),
         max_brake_kn: Some(p.max_braking_force_n / 1000.0),
         max_speed_kmh: Some(p.max_speed_mps * 3.6),
+        length_carbody_m: Some(p.car_body_length_m),
+        length_coupler_face_m: Some(p.coupler_face_length_m),
         bogie_centre_length_m: Some(p.bogie_centre_length_m),
         bogie_pivot_height_m: Some(p.bogie_pivot_height_m),
         bogie_count: Some(p.bogie_count),

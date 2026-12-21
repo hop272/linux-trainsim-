@@ -26,7 +26,9 @@ pub fn classify_matrix_name(name: &str) -> Option<ShapePartBinding> {
     let tail = |prefix: &str| -> Option<&str> { upper.strip_prefix(prefix) };
     if let Some(rest) = tail("BOGIE") {
         let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
-        if rest.len() == digits.len() {
+        // OpenRails only treats `BOGIE` and `BOGIE1`..`BOGIE9` as bogie
+        // roots. A name such as `BOGIE11` is a child of `BOGIE1`.
+        if rest.len() == digits.len() && digits.len() <= 1 {
             let index = if digits.is_empty() {
                 0
             } else {
@@ -34,6 +36,7 @@ pub fn classify_matrix_name(name: &str) -> Option<ShapePartBinding> {
             };
             return Some(ShapePartBinding::Bogie(index));
         }
+        return None;
     }
     if let Some(rest) = tail("WHEELS").or_else(|| tail("WHEEL")) {
         let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
@@ -111,6 +114,49 @@ pub fn resolve_bindings(names: &[Option<String>], parents: &[i32]) -> Vec<ShapeP
     out
 }
 
+/// True for a matrix name that OpenRails adds as a bogie part in
+/// `MSTSWagonViewer.MatchMatrixToPart`: `BOGIE` or `BOGIE1`..`BOGIE9`.
+pub fn is_bogie_root_name(name: &str) -> bool {
+    let upper = name.trim().to_ascii_uppercase();
+    if upper == "BOGIE" {
+        return true;
+    }
+    let Some(rest) = upper.strip_prefix("BOGIE") else {
+        return false;
+    };
+    rest.len() == 1 && rest.as_bytes()[0].is_ascii_digit()
+}
+
+/// For every matrix, find the nearest matrix in its hierarchy chain that is
+/// a bogie root. Geometry of that matrix and its children moves with the
+/// bogie frame, as OpenRails does when it animates the bogie matrix.
+pub fn animated_bogie_roots(
+    names: &[Option<String>],
+    parents: &[i32],
+) -> Vec<Option<usize>> {
+    let mut out = vec![None; names.len()];
+    for i in 0..names.len() {
+        let mut at = i as i32;
+        let mut guard = 0;
+        while at >= 0 && (at as usize) < names.len() && guard < names.len() + 1 {
+            let idx = at as usize;
+            if let Some(name) = names.get(idx).and_then(|n| n.as_deref()) {
+                if is_bogie_root_name(name) {
+                    out[i] = Some(idx);
+                    break;
+                }
+            }
+            let next = parents.get(idx).copied().unwrap_or(-1);
+            if next == at {
+                break;
+            }
+            at = next;
+            guard += 1;
+        }
+    }
+    out
+}
+
 /// Split a flat list of triangle vertex indices into body / bogie / wheel
 /// groups for rendering. `triangle_binding` has one entry per triangle.
 pub fn group_triangles(
@@ -176,8 +222,34 @@ mod tests {
             Some(ShapePartBinding::Wheel { bogie: 3, axle: 2 })
         );
         assert_eq!(classify_matrix_name("BODY"), Some(ShapePartBinding::Body));
+        assert_eq!(classify_matrix_name("BOGIE11"), None);
         assert_eq!(classify_matrix_name(""), None);
         assert_eq!(classify_matrix_name("random_part"), None);
+    }
+
+    #[test]
+    fn bogie_roots_bind_bogies_and_their_children() {
+        let names = vec![
+            Some("BODY".to_string()),
+            Some("BOGIE1".to_string()),
+            Some("BOGIE11".to_string()),
+            Some("WHEELS11".to_string()),
+            Some("BOGIE2".to_string()),
+            None,
+            Some("WHEELS22".to_string()),
+            Some("WHEELS12".to_string()),
+        ];
+        let parents = vec![-1, -1, 1, 2, -1, 4, 5, -1];
+        let roots = animated_bogie_roots(&names, &parents);
+        assert_eq!(roots[0], None);
+        assert_eq!(roots[1], Some(1));
+        assert_eq!(roots[2], Some(1));
+        assert_eq!(roots[3], Some(1));
+        assert_eq!(roots[4], Some(4));
+        assert_eq!(roots[5], Some(4));
+        assert_eq!(roots[6], Some(4));
+        // A wheelset matrix that is not under a bogie stays on the body.
+        assert_eq!(roots[7], None);
     }
 
     #[test]

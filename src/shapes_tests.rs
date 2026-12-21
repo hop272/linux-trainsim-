@@ -24,6 +24,65 @@ fn parses_points_images_and_triangles() {
 }
 
 #[test]
+fn structured_text_shape_applies_matrix_hierarchy() {
+    let text = "SIMISA@@@@@@@@@@JINX0T1t______\n\
+shape ( \"Test loco\"\n\
+  matrices ( 3\n\
+    matrix BODY ( 1 0 0 0 1 0 0 0 1 0 0 0 )\n\
+    matrix BOGIE1 ( 1 0 0 0 1 0 0 0 1 0 0 2 )\n\
+    matrix BOGIE11 ( 0 0 1 0 1 0 -1 0 0 0 0 0 )\n\
+  )\n\
+  hierarchy ( 3 -1 0 1 )\n\
+  images ( 1 image ( \"loco.ace\" ) )\n\
+  textures ( 1 texture ( 0 0 -3 ff000000 ) )\n\
+  vtx_states ( 3\n\
+    vtx_state ( 000000ff 0 0 00000000 )\n\
+    vtx_state ( 000000ff 1 0 00000000 )\n\
+    vtx_state ( 000000ff 2 0 00000000 )\n\
+  )\n\
+  prim_states ( 2\n\
+    prim_state ( 000000ff 0 0 0 1.0 00000000 1 tex_idxs ( 1 0 ) )\n\
+    prim_state ( 000000ff 0 0 1 1.0 00000000 1 tex_idxs ( 1 0 ) )\n\
+  )\n\
+  lod_controls ( 1 lod_control ( distance_levels ( 1 distance_level (\n\
+    sub_objects ( 1 sub_object (\n\
+      vertices ( 9\n\
+        vertex ( 0 0 0 00000000 00000000 vertex_uvs ( 1 0 ) )\n\
+        vertex ( 0 1 0 00000000 00000000 vertex_uvs ( 1 0 ) )\n\
+        vertex ( 0 2 0 00000000 00000000 vertex_uvs ( 1 0 ) )\n\
+        vertex ( 0 3 0 00000000 00000000 vertex_uvs ( 1 0 ) )\n\
+        vertex ( 0 0 0 00000000 00000000 vertex_uvs ( 1 0 ) )\n\
+        vertex ( 0 1 0 00000000 00000000 vertex_uvs ( 1 0 ) )\n\
+        vertex ( 0 2 0 00000000 00000000 vertex_uvs ( 1 0 ) )\n\
+        vertex ( 0 0 0 00000000 00000000 vertex_uvs ( 1 0 ) )\n\
+        vertex ( 0 3 0 00000000 00000000 vertex_uvs ( 1 0 ) )\n\
+      )\n\
+      primitives ( 2\n\
+        prim_state_idx ( 0 )\n\
+        indexed_trilist ( 0 0 vertex_idxs ( 3 0 1 2 ) )\n\
+        prim_state_idx ( 1 )\n\
+        indexed_trilist ( 0 0 vertex_idxs ( 3 6 7 8 ) )\n\
+      )\n\
+    ) ) ) ) ) )\n\
+  points ( 4 0 0 0  1 0 0  0 1 0  0 0 1 )\n\
+  normals ( 4 0 0 1  0 0 1  0 0 1  0 0 1 )\n\
+  uv_points ( 4 0 0  1 0  1 1  0 1 )\n\
+)\n";
+    let shape = parse_shape(text, "loco.s").unwrap();
+    assert_eq!(shape.images, vec!["loco.ace".to_string()]);
+    assert_eq!(shape.triangle_count(), 2);
+    assert_eq!(shape.tri_matrix, vec![0, 1]);
+    assert_eq!(shape.matrix_names, vec![Some("BODY".to_string()), Some("BOGIE1".to_string()), Some("BOGIE11".to_string())]);
+    assert_eq!(shape.matrix_parents, vec![-1, 0, 1]);
+    assert!((shape.matrix_translations[1][2] - 2.0).abs() < 1e-6);
+    // The BOGIE11 child inherits BOGIE1's translation, keeps its own rotation.
+    assert!((shape.matrix_translations[2][2] - 2.0).abs() < 1e-6);
+    assert!((shape.positions[5][2] - 3.0).abs() < 1e-6, "{:?}", shape.positions[5]);
+    assert!((shape.matrix_rotations[1][3] - 1.0).abs() < 1e-4);
+    assert!((shape.matrix_rotations[2][3].abs() - std::f32::consts::FRAC_1_SQRT_2).abs() < 1e-3);
+}
+
+#[test]
 fn broken_shapes_give_a_reason() {
     assert!(parse_shape("shape ( \"empty\" )", "a.s").is_err());
     let bad = "shape ( points ( 3 0 0 0 1 0 0 1 1 0 ) primitives ( 1 indexed_trilist ( 0 0 vertex_idxs ( 3 0 1 9 ) ) ) )";

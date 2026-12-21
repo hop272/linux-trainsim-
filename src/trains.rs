@@ -67,6 +67,10 @@ pub struct VehiclePhysicsSpec {
     pub max_tractive_kn: Option<f32>,
     pub max_brake_kn: Option<f32>,
     pub max_speed_kmh: Option<f32>,
+    /// OpenRails `ORTSLengthCarBody`, m.
+    pub length_carbody_m: Option<f32>,
+    /// OpenRails `ORTSLengthCouplerFace`, m.
+    pub length_coupler_face_m: Option<f32>,
     pub bogie_centre_length_m: Option<f32>,
     pub bogie_pivot_height_m: Option<f32>,
     pub bogie_count: Option<usize>,
@@ -147,29 +151,91 @@ pub struct TrainSpec {
     pub vehicles: Vec<VehicleSpec>,
 }
 
+/// Extra spacing used only by code-built vehicles, which draw couplers and
+/// buffers outside their nominal body length. Real OpenRails shapes carry
+/// their coupler faces in the model and use the vehicle data instead.
+const BUILTIN_COUPLER_GAP_M: f32 = 0.9;
+
 impl TrainSpec {
+    /// Length between the coupler faces of vehicle `index`, m. This is the
+    /// MSTS `Size` length unless `ORTSLengthCouplerFace` (or the car body
+    /// length plus the OpenRails 0.8 m coupler overhang) gives a real value.
+    pub fn vehicle_coupler_face_length_m(&self, index: usize) -> f32 {
+        let Some(vehicle) = self.vehicles.get(index) else {
+            return 0.0;
+        };
+        let o = &vehicle.physics;
+        // OpenRails MSTSWagon: coupler-face length defaults to Size length;
+        // car body length defaults to coupler-face length minus 0.8 m.
+        let length = o
+            .length_coupler_face_m
+            .or_else(|| o.length_carbody_m.map(|b| b + 0.8))
+            .unwrap_or_else(|| {
+                if vehicle.shape.is_some() {
+                    vehicle.length_m
+                } else {
+                    vehicle.length_m + BUILTIN_COUPLER_GAP_M
+                }
+            });
+        length.max(2.0)
+    }
+
+    /// Gap between the coupler faces of vehicles `index` and `index + 1`.
+    /// This is the OpenRails coupler zero length (`Coupler.R0X`).
+    pub fn vehicle_coupler_gap_m(&self, index: usize) -> f32 {
+        let Some(a) = self.vehicles.get(index) else {
+            return 0.0;
+        };
+        let Some(b) = self.vehicles.get(index + 1) else {
+            return 0.0;
+        };
+        a.physics
+            .r0_x_m
+            .unwrap_or(0.0)
+            .max(b.physics.r0_x_m.unwrap_or(0.0))
+            .clamp(0.0, 0.5)
+    }
+
     pub fn consist_length_m(&self) -> f32 {
-        self.vehicles.iter().map(|v| v.length_m).sum::<f32>()
-            + (self.vehicles.len().saturating_sub(1)) as f32 * 0.9
+        if self.vehicles.is_empty() {
+            return 0.0;
+        }
+        let mut length = self.vehicle_coupler_face_length_m(0) * 0.5;
+        for i in 1..self.vehicles.len() {
+            length += (self.vehicle_coupler_face_length_m(i - 1)
+                + self.vehicle_coupler_face_length_m(i))
+                * 0.5
+                + self.vehicle_coupler_gap_m(i - 1);
+        }
+        length += self.vehicle_coupler_face_length_m(self.vehicles.len() - 1) * 0.5;
+        length
     }
 
     /// Distance from the front of the train back to the centre of vehicle `index`.
     pub fn vehicle_center_offset(&self, index: usize) -> f32 {
-        let mut offset = 0.0;
-        for (i, vehicle) in self.vehicles.iter().enumerate() {
-            if i == index {
-                return offset + vehicle.length_m / 2.0;
-            }
-            offset += vehicle.length_m + 0.9;
+        if self.vehicles.is_empty() {
+            return 0.0;
         }
-        offset
+        let mut center = self.vehicle_coupler_face_length_m(0) * 0.5;
+        for i in 0..self.vehicles.len() {
+            if i == index {
+                return center;
+            }
+            if i + 1 < self.vehicles.len() {
+                center += (self.vehicle_coupler_face_length_m(i)
+                    + self.vehicle_coupler_face_length_m(i + 1))
+                    * 0.5
+                    + self.vehicle_coupler_gap_m(i);
+            }
+        }
+        center
     }
 
     /// Distance from the front to the centre of the leading vehicle.
     pub fn loco_center_offset(&self) -> f32 {
         self.vehicles
             .first()
-            .map(|v| v.length_m / 2.0)
+            .map(|_| self.vehicle_coupler_face_length_m(0) / 2.0)
             .unwrap_or(10.0)
     }
 
@@ -185,6 +251,10 @@ impl TrainSpec {
         let o = &vehicle.physics;
         let length = vehicle.length_m.max(2.0).min(60.0);
         let mut p = VehiclePhysics::default_vehicle(length);
+        p.coupler_face_length_m = self.vehicle_coupler_face_length_m(index);
+        p.car_body_length_m = o
+            .length_carbody_m
+            .unwrap_or((p.coupler_face_length_m - 0.8).max(1.0));
         let powered_vehicles = self
             .vehicles
             .iter()

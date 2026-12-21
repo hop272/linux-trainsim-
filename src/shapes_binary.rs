@@ -228,91 +228,6 @@ fn read_int_list(block: &BinBlock) -> Result<Vec<i32>, String> {
     Ok(out)
 }
 
-#[derive(Clone, Copy)]
-struct Mat4([[f32; 4]; 4]);
-
-impl Mat4 {
-    fn identity() -> Self {
-        let mut m = [[0.0f32; 4]; 4];
-        for (i, row) in m.iter_mut().enumerate() {
-            row[i] = 1.0;
-        }
-        Self(m)
-    }
-
-    /// MSTS matrix values: rows A, B, C and translation row D.
-    fn from_msts(v: &[f32; 12]) -> Self {
-        Self([
-            [v[0], v[1], v[2], 0.0],
-            [v[3], v[4], v[5], 0.0],
-            [v[6], v[7], v[8], 0.0],
-            [v[9], v[10], v[11], 1.0],
-        ])
-    }
-
-    /// Row-vector multiply: `p * (a * b) = (p * a) * b`, as in XNA.
-    fn mul(a: &Mat4, b: &Mat4) -> Mat4 {
-        let mut out = [[0.0f32; 4]; 4];
-        for (i, row) in out.iter_mut().enumerate() {
-            for (j, cell) in row.iter_mut().enumerate() {
-                *cell = (0..4).map(|k| a.0[i][k] * b.0[k][j]).sum();
-            }
-        }
-        Mat4(out)
-    }
-
-    fn point(&self, p: [f32; 3]) -> [f32; 3] {
-        let m = &self.0;
-        [
-            p[0] * m[0][0] + p[1] * m[1][0] + p[2] * m[2][0] + m[3][0],
-            p[0] * m[0][1] + p[1] * m[1][1] + p[2] * m[2][1] + m[3][1],
-            p[0] * m[0][2] + p[1] * m[1][2] + p[2] * m[2][2] + m[3][2],
-        ]
-    }
-
-    fn normal(&self, n: [f32; 3]) -> [f32; 3] {
-        let m = &self.0;
-        let x = n[0] * m[0][0] + n[1] * m[1][0] + n[2] * m[2][0];
-        let y = n[0] * m[0][1] + n[1] * m[1][1] + n[2] * m[2][1];
-        let z = n[0] * m[0][2] + n[1] * m[1][2] + n[2] * m[2][2];
-        let len = (x * x + y * y + z * z).sqrt();
-        if len > 1e-8 && len.is_finite() {
-            [x / len, y / len, z / len]
-        } else {
-            [0.0, 1.0, 0.0]
-        }
-    }
-}
-
-fn world_matrices(matrices: &[Mat4], hierarchy: &[i32]) -> Vec<Mat4> {
-    fn resolve(
-        i: usize,
-        matrices: &[Mat4],
-        hierarchy: &[i32],
-        memo: &mut Vec<Option<Mat4>>,
-    ) -> Mat4 {
-        if let Some(m) = memo[i] {
-            return m;
-        }
-        let parent = hierarchy.get(i).copied().unwrap_or(-1);
-        let m = if parent >= 0 && (parent as usize) < matrices.len() && parent as usize != i {
-            let pm = resolve(parent as usize, matrices, hierarchy, memo);
-            Mat4::mul(&matrices[i], &pm)
-        } else {
-            matrices[i]
-        };
-        memo[i] = Some(m);
-        m
-    }
-    let mut memo = vec![None; matrices.len()];
-    for i in 0..matrices.len() {
-        resolve(i, matrices, hierarchy, &mut memo);
-    }
-    memo.into_iter()
-        .map(|m| m.unwrap_or_else(Mat4::identity))
-        .collect()
-}
-
 #[derive(Debug, Clone, Copy)]
 struct PrimState {
     texture: Option<usize>,
@@ -716,6 +631,7 @@ pub(super) fn parse_binary_shape(
             .iter()
             .map(|w| [w.0[3][0], w.0[3][1], w.0[3][2]])
             .collect(),
+        matrix_rotations: worlds.iter().map(|w| w.rotation_quat()).collect(),
         tri_matrix: out_tri_matrix,
     })
 }

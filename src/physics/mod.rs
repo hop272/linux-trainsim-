@@ -326,6 +326,11 @@ pub struct VehiclePhysics {
     pub max_braking_force_n: f32,
     pub max_speed_mps: f32,
     pub length_m: f32,
+    /// MSTS `Size` length or OpenRails `ORTSLengthCouplerFace`, m. Cars are
+    /// spaced by half of each coupler-face length plus the coupler gap.
+    pub coupler_face_length_m: f32,
+    /// OpenRails `ORTSLengthCarBody` (body ends), m.
+    pub car_body_length_m: f32,
     pub bogie_centre_length_m: f32,
     pub bogie_pivot_height_m: f32,
     pub bogie_count: usize,
@@ -382,6 +387,8 @@ impl VehiclePhysics {
             max_braking_force_n: 80_000.0,
             max_speed_mps: 100.0 / 3.6,
             length_m,
+            coupler_face_length_m: length_m,
+            car_body_length_m: (length_m - 0.8).max(1.0),
             bogie_centre_length_m: bogie_centre,
             bogie_pivot_height_m: BOGIE_PIVOT_HEIGHT_M,
             bogie_count: 2,

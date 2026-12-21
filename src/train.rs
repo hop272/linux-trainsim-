@@ -284,6 +284,12 @@ pub struct RollingPart {
     pub local_offset: Vec3,
     /// Mesh orientation inside the part frame.
     pub base_rot: Quat,
+    /// For a shape bogie part: the rest pivot in vehicle-root local space.
+    /// The part turns about this point relative to the body, as OpenRails
+    /// does when it replaces the bogie matrix.
+    pub root_pivot: Option<Vec3>,
+    /// Rest orientation of the bogie matrix in the shape frame.
+    pub rest_rot: Quat,
 }
 
 /// Place every vehicle on the track every frame.
@@ -321,6 +327,29 @@ pub fn update_vehicle_transforms(
         };
         let body_rot = frame.body_rotation();
         let root_origin = frame.position - frame.up * REFERENCE_HEIGHT_M;
+        if let Some(pivot) = part.root_pivot {
+            let Some(bogie) = frame
+                .bogies
+                .get(part.bogie)
+                .or_else(|| frame.bogies.last())
+            else {
+                continue;
+            };
+            let bogie_rot = Quat::from_mat4(&Mat4::from_cols(
+                bogie.side.extend(0.0),
+                bogie.up.extend(0.0),
+                bogie.forward.extend(0.0),
+                Vec4::W,
+            ));
+            // New bogie matrix rotation relative to the body, then remove
+            // the bogie matrix's own rest rotation (OpenRails replaces the
+            // matrix instead of adding to it). The pivot stays at its rest
+            // position in the body frame.
+            let delta = body_rot.inverse() * bogie_rot * part.rest_rot.inverse();
+            transform.translation = pivot - delta * pivot;
+            transform.rotation = delta * part.base_rot;
+            continue;
+        }
         let (anchor_pos, anchor_rot) = if let Some(axle_index) = part.axle {
             let Some(axle) = frame.axles.get(axle_index) else {
                 continue;
@@ -512,6 +541,8 @@ fn wheels(
             axle: None,
             local_offset: Vec3::new(x, y - REFERENCE_HEIGHT_M, z_off),
             base_rot: Quat::IDENTITY,
+            root_pivot: None,
+            rest_rot: Quat::IDENTITY,
         };
         // Bogie frame and side frames.
         rolling_cub(
@@ -546,6 +577,8 @@ fn wheels(
                     axle: Some(axle_index),
                     local_offset: Vec3::new(side * 0.75, 0.46 - REFERENCE_HEIGHT_M, 0.0),
                     base_rot: side_rot(),
+                    root_pivot: None,
+                    rest_rot: Quat::IDENTITY,
                 };
                 rolling_cyl(
                     p,

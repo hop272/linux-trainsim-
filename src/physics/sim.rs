@@ -124,7 +124,7 @@ impl TrainRuntime {
                 let prev = &self.cars[i - 1].physics;
                 let cur = &self.cars[i].physics;
                 let r0 = cur.coupler.zero_length_m().max(prev.coupler.zero_length_m());
-                s += (prev.length_m + cur.length_m) * 0.5 + r0;
+                s += (prev.coupler_face_length_m + cur.coupler_face_length_m) * 0.5 + r0;
             }
             self.cars[i].s_m = s;
         }
@@ -150,7 +150,11 @@ impl TrainRuntime {
         if self.cars.is_empty() {
             return 0.0;
         }
-        let sum: f32 = self.cars.iter().map(|c| c.physics.length_m).sum();
+        let sum: f32 = self
+            .cars
+            .iter()
+            .map(|c| c.physics.coupler_face_length_m)
+            .sum();
         let gaps: f32 = self
             .couplers
             .iter()
