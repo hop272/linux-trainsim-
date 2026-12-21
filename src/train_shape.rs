@@ -231,23 +231,42 @@ pub(super) fn build_vehicle_shape(
         );
         return Err(reason);
     }
+    // Search the shape folder first, then its trainset and parents (common
+    // textures and GLOBAL/Textures). OpenRails stores most train textures
+    // beside the shape, while shared wheels/trucks live in GLOBAL/Textures.
+    let mut roots = vec![folder.to_path_buf()];
+    let mut ancestor = folder.parent();
+    for _ in 0..4 {
+        if let Some(dir) = ancestor {
+            roots.push(dir.to_path_buf());
+            ancestor = dir.parent();
+        }
+    }
     for (material_index, indices) in groups {
         let mesh = shape_group_mesh(&shape, &positions, &normals, &indices);
         let mesh_handle = meshes.add(mesh);
         let material = if let Some(texture) = shape.images.get(material_index) {
-            match shapes::load_route_texture(folder, texture) {
+            // Reject texture references that exist only as another trainset's
+            // file: the roots list puts this shape folder first.
+            match shapes::load_route_texture_in(&roots, texture) {
                 Ok(Some((width, height, pixels))) => {
-                    let cutout = pixels.chunks_exact(4).any(|p| p[3] < 128);
+                    // Only cut out pixels when the texture truly has a
+                    // transparent background. Some cab/interior textures store
+                    // soft shading in alpha but must stay opaque; masking them
+                    // would punch holes in the body.
+                    let texels = (width as usize).saturating_mul(height as usize).max(1);
+                    let clear = pixels.chunks_exact(4).filter(|p| p[3] < 16).count();
+                    let has_alpha_cutout = clear * 200 > texels;
                     let image = image_from_rgba(width, height, pixels);
                     let handle = images.add(image);
                     materials.add(StandardMaterial {
                         base_color: Color::WHITE,
                         base_color_texture: Some(handle),
-                        perceptual_roughness: 0.65,
+                        perceptual_roughness: 0.72,
                         metallic: 0.0,
                         cull_mode: None,
                         double_sided: true,
-                        alpha_mode: if cutout {
+                        alpha_mode: if has_alpha_cutout {
                             AlphaMode::Mask(0.5)
                         } else {
                             AlphaMode::Opaque

@@ -1,5 +1,7 @@
 use super::util::*;
 use super::*;
+use std::fs;
+use std::path::PathBuf;
 
 /// Scenery is loaded mainly ahead of the train and kept a short way behind,
 /// then unloaded behind with a buffer as the train moves on.
@@ -783,4 +785,802 @@ pub(super) fn plain_shape_material(
         cull_mode: None,
         ..default()
     })
+}
+
+// --- Route terrain textures, multi-shader tiles and streaming --------------
+
+/// Index route textures by lower-case file name so terrain and streaming
+/// loads do not search the whole route folder for every texture.
+pub(super) fn build_texture_index(folder: &Path) -> HashMap<String, std::path::PathBuf> {
+    let mut out = HashMap::new();
+    let mut roots = vec![
+        folder.join("TERRTEX"),
+        folder.join("TerrTex"),
+        folder.join("terrtex"),
+        folder.join("TEXTURES"),
+        folder.join("Textures"),
+        folder.join("textures"),
+    ];
+    let mut ancestor = folder.parent();
+    for _ in 0..3 {
+        if let Some(dir) = ancestor {
+            for sub in ["GLOBAL/Textures", "Global/Textures", "global/textures"] {
+                roots.push(dir.join(sub));
+            }
+            ancestor = dir.parent();
+        }
+    }
+    for root in roots {
+        collect_texture_files(&root, &mut out, 0);
+    }
+    out
+}
+
+fn collect_texture_files(dir: &Path, out: &mut HashMap<String, std::path::PathBuf>, depth: usize) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            if depth < 3 {
+                collect_texture_files(&path, out, depth + 1);
+            }
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        let lower = name.to_ascii_lowercase();
+        out.entry(lower).or_insert(path);
+    }
+}
+
+fn load_indexed_image(
+    index: &HashMap<String, std::path::PathBuf>,
+    name: &str,
+) -> Option<(u32, u32, Vec<u8>)> {
+    let base = name.rsplit(['/', '\\']).next().unwrap_or(name);
+    let stem = Path::new(base)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or(base)
+        .to_ascii_lowercase();
+    for ext in ["ace", "dds", "png", "bmp", "tga"] {
+        let key = format!("{stem}.{ext}");
+        let Some(path) = index.get(&key) else {
+            continue;
+        };
+        let Ok(bytes) = fs::read(path) else {
+            continue;
+        };
+        let parsed = match ext {
+            "dds" => shapes::parse_dds(&bytes),
+            "png" => shapes::parse_png(&bytes),
+            "bmp" => shapes::parse_bmp(&bytes),
+            "tga" => shapes::parse_tga(&bytes),
+            _ => shapes::parse_ace(&bytes),
+        };
+        if let Ok(image) = parsed {
+            return Some(image);
+        }
+    }
+    None
+}
+
+fn sample_wrap(image: &(u32, u32, Vec<u8>), u: f32, v: f32) -> [f32; 3] {
+    let (w, h, pixels) = image;
+    if *w == 0 || *h == 0 || pixels.len() < (*w * *h * 4) as usize {
+        return [0.5, 0.5, 0.5];
+    }
+    let x = ((u.rem_euclid(1.0) * *w as f32) as u32).min(*w - 1);
+    let y = (((1.0 - v.rem_euclid(1.0)) * *h as f32) as u32).min(*h - 1);
+    let i = ((y * *w + x) * 4) as usize;
+    [
+        pixels[i] as f32 / 255.0,
+        pixels[i + 1] as f32 / 255.0,
+        pixels[i + 2] as f32 / 255.0,
+    ]
+}
+
+/// Combine the base terrain texture with the detail overlay exactly as
+/// OpenRails' terrain shader does (base * overlay * 2), tiled `scale` times
+/// per patch for the overlay. Returns an RGBA8 image of `size` square.
+fn composite_terrain_texture(
+    base: &(u32, u32, Vec<u8>),
+    overlay: Option<&(u32, u32, Vec<u8>)>,
+    size: u32,
+    scale: f32,
+) -> Vec<u8> {
+    let mut out = vec![255u8; (size * size * 4) as usize];
+    for y in 0..size {
+        for x in 0..size {
+            let u = (x as f32 + 0.5) / size as f32;
+            let v = (y as f32 + 0.5) / size as f32;
+            let b = sample_wrap(base, u, v);
+            let mut c = b;
+            if let Some(ov) = overlay {
+                let o = sample_wrap(ov, u * scale, v * scale);
+                c = [
+                    (b[0] * o[0] * 2.0).min(1.0),
+                    (b[1] * o[1] * 2.0).min(1.0),
+                    (b[2] * o[2] * 2.0).min(1.0),
+                ];
+            }
+            let i = ((y * size + x) * 4) as usize;
+            out[i] = (c[0] * 255.0).round() as u8;
+            out[i + 1] = (c[1] * 255.0).round() as u8;
+            out[i + 2] = (c[2] * 255.0).round() as u8;
+            out[i + 3] = 255;
+        }
+    }
+    out
+}
+
+/// Material cache key for one terrain shader.
+pub(super) fn terrain_material_key(shader: &openrails::TerrainShader, quality: Quality) -> String {
+    let base = shader
+        .textures
+        .first()
+        .cloned()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let overlay = shader
+        .textures
+        .get(1)
+        .cloned()
+        .unwrap_or_else(|| "microtex.ace".to_string())
+        .to_ascii_lowercase();
+    format!("{base}|{overlay}|{:.1}|{:?}", shader.overlay_scale, quality)
+}
+
+/// Get or build the composited material for a terrain shader.
+pub(super) fn terrain_material_for_shader(
+    cache: &mut TerrainMaterialCache,
+    materials: &mut Assets<StandardMaterial>,
+    images: &mut Assets<Image>,
+    tex_index: &HashMap<String, PathBuf>,
+    shader: &openrails::TerrainShader,
+    quality: Quality,
+) -> Option<Handle<StandardMaterial>> {
+    let key = terrain_material_key(shader, quality);
+    if let Some(entry) = cache.entries.get_mut(&key) {
+        entry.last_used = cache.generation;
+        return Some(entry.mat.clone());
+    }
+    let base_name = shader.textures.first()?;
+    let base = load_indexed_image(tex_index, base_name)?;
+    let overlay_name = shader
+        .textures
+        .get(1)
+        .cloned()
+        .unwrap_or_else(|| "microtex.ace".to_string());
+    let overlay = load_indexed_image(tex_index, &overlay_name);
+    let size = match quality {
+        Quality::High => 1024,
+        Quality::Medium => 768,
+        Quality::Low => 512,
+    };
+    let pixels = composite_terrain_texture(&base, overlay.as_ref(), size, shader.overlay_scale);
+    let image = Image::new(
+        Extent3d {
+            width: size,
+            height: size,
+            depth_or_array_layers: 1,
+        },
+        TextureDimension::D2,
+        pixels,
+        TextureFormat::Rgba8UnormSrgb,
+        RenderAssetUsages::RENDER_WORLD | RenderAssetUsages::MAIN_WORLD,
+    );
+    let image_handle = images.add(image);
+    let material = materials.add(StandardMaterial {
+        base_color: Color::WHITE,
+        base_color_texture: Some(image_handle.clone()),
+        perceptual_roughness: 0.96,
+        metallic: 0.0,
+        cull_mode: None,
+        double_sided: true,
+        ..default()
+    });
+    info!(
+        "OpenRails terrain material: {} + {} (overlay x{:.0}, {}x{})",
+        base_name, overlay_name, shader.overlay_scale, size, size
+    );
+    cache.entries.insert(
+        key,
+        TerrainMatEntry {
+            mat: material.clone(),
+            image: image_handle,
+            last_used: cache.generation,
+        },
+    );
+    Some(material)
+}
+
+/// Free cached terrain materials that no loaded tile uses any more.
+pub(super) fn retain_terrain_materials(
+    cache: &mut TerrainMaterialCache,
+    used: &std::collections::HashSet<String>,
+    materials: &mut Assets<StandardMaterial>,
+    images: &mut Assets<Image>,
+) {
+    let stale: Vec<String> = cache
+        .entries
+        .keys()
+        .filter(|key| !used.contains(*key))
+        .cloned()
+        .collect();
+    for key in stale {
+        if let Some(entry) = cache.entries.remove(&key) {
+            materials.remove(&entry.mat);
+            images.remove(&entry.image);
+        }
+    }
+}
+
+/// Build the terrain meshes of one `.t` tile. Patches are grouped by their
+/// terrain shader, so one tile uses several blended shader materials just as
+/// OpenRails does. Returns the spawned entities and the material keys used.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn spawn_terrain_tile(
+    commands: &mut Commands,
+    meshes: &mut Assets<Mesh>,
+    materials: &mut Assets<StandardMaterial>,
+    images: &mut Assets<Image>,
+    cache: &mut TerrainMaterialCache,
+    tex_index: &HashMap<String, PathBuf>,
+    tile: &openrails::TerrainTile,
+    tiles: &openrails::TerrainTiles,
+    quality: Quality,
+    fallback: Handle<StandardMaterial>,
+) -> (Vec<Entity>, Vec<String>, usize) {
+    let n_raw = tile.sample_count;
+    if n_raw < 3 || tile.heights.len() != n_raw * n_raw {
+        return (Vec::new(), Vec::new(), 0);
+    }
+    let map_to_game = |rx: f32, rz: f32| -> [f32; 2] { tiles.game_from_real(rx, rz) };
+    let map_vec = |rx: f32, rz: f32| -> [f32; 2] { [rx, rz] };
+    let sample_step = match quality {
+        Quality::Low => 4usize,
+        Quality::Medium | Quality::High => 2usize,
+    };
+    let patch_samples = if tile.patch_count > 0 {
+        (n_raw - 1) / tile.patch_count
+    } else {
+        16
+    };
+    if patch_samples < 2 {
+        return (Vec::new(), Vec::new(), 0);
+    }
+    let cells = (patch_samples / sample_step).max(1);
+    let u_step = patch_samples as f32 / cells as f32;
+
+    struct Group {
+        positions: Vec<[f32; 3]>,
+        normals: Vec<[f32; 3]>,
+        uvs: Vec<[f32; 2]>,
+        indices: Vec<u32>,
+    }
+    let mut groups: HashMap<usize, Group> = HashMap::new();
+    let height_at = |sx: isize, sz: isize| -> f32 {
+        let x = sx.clamp(0, n_raw as isize - 1) as usize;
+        let z = sz.clamp(0, n_raw as isize - 1) as usize;
+        tile.heights[z * n_raw + x]
+    };
+    for patch in &tile.patches {
+        if !patch.drawable() {
+            continue;
+        }
+        let shader_index = if patch.shader < tile.shaders.len() {
+            patch.shader
+        } else {
+            0
+        };
+        if tile.shaders.is_empty() {
+            continue;
+        }
+        let group = groups.entry(shader_index).or_insert_with(|| Group {
+            positions: Vec::new(),
+            normals: Vec::new(),
+            uvs: Vec::new(),
+            indices: Vec::new(),
+        });
+        let base_vertex = group.positions.len() as u32;
+        let p0x = patch.x * patch_samples;
+        let p0z = patch.z * patch_samples;
+        for vz in 0..=cells {
+            for vx in 0..=cells {
+                let local_x = (vx * sample_step).min(patch_samples);
+                let local_z = (vz * sample_step).min(patch_samples);
+                let sx = (p0x + local_x).min(n_raw - 1);
+                let sz = (p0z + local_z).min(n_raw - 1);
+                let real_x = tile.tile_x as f32 * 2048.0 - 1024.0 + sx as f32 * tile.sample_size;
+                let real_z = tile.tile_z as f32 * 2048.0 + 1024.0 - sz as f32 * tile.sample_size;
+                let h = tile.heights[sz * n_raw + sx];
+                let game = map_to_game(real_x, real_z);
+                group.positions.push([game[0], h - GROUND_DROP, game[1]]);
+                // Surface normal from the terrain sample grid, in real X/Z.
+                let dx = (height_at(sx as isize + 1, sz as isize)
+                    - height_at(sx as isize - 1, sz as isize))
+                    / (2.0 * tile.sample_size);
+                let dz = (height_at(sx as isize, sz as isize - 1)
+                    - height_at(sx as isize, sz as isize + 1))
+                    / (2.0 * tile.sample_size);
+                let n = Vec3::new(-dx, 1.0, -dz).normalize_or_zero();
+                let gv = map_vec(n.x, n.z);
+                group.normals.push([gv[0], n.y, gv[1]]);
+                // OpenRails terrain UV matrix: U = u*W + v*B + X, V = u*C + v*H + Y.
+                let u_coord = local_x as f32 / u_step;
+                let v_coord = local_z as f32 / u_step;
+                let u = u_coord * patch.uv_w + v_coord * patch.uv_b + patch.uv_x;
+                let v = u_coord * patch.uv_c + v_coord * patch.uv_h + patch.uv_y;
+                group.uvs.push([u, v]);
+            }
+        }
+        let stride = cells + 1;
+        for iz in 0..cells {
+            for ix in 0..cells {
+                let a = base_vertex + (iz * stride + ix) as u32;
+                let b = a + 1;
+                let d = a + stride as u32;
+                let e = d + 1;
+                group.indices.extend_from_slice(&[a, b, d, b, e, d]);
+            }
+        }
+    }
+    // Water surface: the whole tile at the tile's water height, as OpenRails
+    // `WaterPrimitive` does. Terrain above the water hides it; river channels
+    // and other low openings show the water surface instead of the sky.
+    let mut water_positions: Vec<[f32; 3]> = Vec::new();
+    let mut water_normals: Vec<[f32; 3]> = Vec::new();
+    let mut water_uvs: Vec<[f32; 2]> = Vec::new();
+    let mut water_indices: Vec<u32> = Vec::new();
+    // Every tile gets a low water sheet: at the route water level when the
+    // tile has one, else just under its lowest ground. It fills river beds
+    // and any low gap in the terrain with water instead of sky.
+    let floor_level = tile
+        .heights
+        .iter()
+        .copied()
+        .filter(|h| h.is_finite())
+        .fold(f32::INFINITY, f32::min);
+    let water_levels = tile.water.unwrap_or([
+        floor_level - 1.5,
+        floor_level - 1.5,
+        floor_level - 1.5,
+        floor_level - 1.5,
+    ]);
+    if floor_level.is_finite() {
+        let [sw, se, ne, nw] = water_levels;
+        let n = (n_raw - 1).max(1) as f32;
+        let water_y = |sx: usize, sz: usize| -> f32 {
+            let a = sx as f32 / n;
+            let b = sz as f32 / n;
+            let north = nw + (ne - nw) * a;
+            let south = sw + (se - sw) * a;
+            north + (south - north) * b
+        };
+        const WATER_CELLS: usize = 32;
+        for gz in 0..=WATER_CELLS {
+            for gx in 0..=WATER_CELLS {
+                let sx = ((gx * (n_raw - 1)) / WATER_CELLS).min(n_raw - 1);
+                let sz = ((gz * (n_raw - 1)) / WATER_CELLS).min(n_raw - 1);
+                let real_x = tile.tile_x as f32 * 2048.0 - 1024.0 + sx as f32 * tile.sample_size;
+                let real_z = tile.tile_z as f32 * 2048.0 + 1024.0 - sz as f32 * tile.sample_size;
+                let game = map_to_game(real_x, real_z);
+                water_positions.push([game[0], water_y(sx, sz) - GROUND_DROP, game[1]]);
+                water_normals.push([0.0, 1.0, 0.0]);
+                water_uvs.push([gx as f32 / 8.0, gz as f32 / 8.0]);
+            }
+        }
+        let stride = WATER_CELLS + 1;
+        for iz in 0..WATER_CELLS {
+            for ix in 0..WATER_CELLS {
+                let a = (iz * stride + ix) as u32;
+                let b = a + 1;
+                let c = a + stride as u32;
+                let d = c + 1;
+                water_indices.extend_from_slice(&[a, c, b, b, c, d]);
+            }
+        }
+    }
+    let mut entities = Vec::new();
+    let mut keys = Vec::new();
+    let mut triangles = 0usize;
+    if !water_indices.is_empty() {
+        let mut mesh = Mesh::new(
+            PrimitiveTopology::TriangleList,
+            RenderAssetUsages::default(),
+        );
+        mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, water_positions);
+        mesh.insert_attribute(Mesh::ATTRIBUTE_NORMAL, water_normals);
+        mesh.insert_attribute(Mesh::ATTRIBUTE_UV_0, water_uvs);
+        mesh.insert_indices(Indices::U32(water_indices));
+        let water_material = materials.add(StandardMaterial {
+            base_color: Color::srgb(0.10, 0.30, 0.40),
+            unlit: true,
+            cull_mode: None,
+            double_sided: true,
+            ..default()
+        });
+        entities.push(
+            commands
+                .spawn((
+                    Mesh3d(meshes.add(mesh)),
+                    MeshMaterial3d(water_material),
+                    Transform::default(),
+                    crate::settings::SessionEntity,
+                    RouteTerrainRoot,
+                ))
+                .id(),
+        );
+    }
+    for (shader_index, group) in groups {
+        if group.indices.is_empty() {
+            continue;
+        }
+        let shader = &tile.shaders[shader_index.min(tile.shaders.len() - 1)];
+        let key = terrain_material_key(shader, quality);
+        let material =
+            terrain_material_for_shader(cache, materials, images, tex_index, shader, quality)
+                .unwrap_or_else(|| fallback.clone());
+        keys.push(key);
+        let mut mesh = Mesh::new(
+            PrimitiveTopology::TriangleList,
+            RenderAssetUsages::default(),
+        );
+        mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, group.positions);
+        mesh.insert_attribute(Mesh::ATTRIBUTE_NORMAL, group.normals);
+        mesh.insert_attribute(Mesh::ATTRIBUTE_UV_0, group.uvs);
+        mesh.insert_indices(Indices::U32(group.indices));
+        triangles += mesh.indices().map(|i| i.len() / 3).unwrap_or(0);
+        let entity = commands
+            .spawn((
+                Mesh3d(meshes.add(mesh)),
+                MeshMaterial3d(material),
+                Transform::default(),
+                crate::settings::SessionEntity,
+                RouteTerrainRoot,
+            ))
+            .id();
+        entities.push(entity);
+    }
+    (entities, keys, triangles)
+}
+
+/// Load (or reuse) the mesh parts of one `.s` shape. Large backdrop or
+/// broken shapes are skipped. Keeps the shape material cache shared by all
+/// streamed tiles.
+#[allow(clippy::too_many_arguments)]
+fn cached_shape_parts(
+    shape_name: &str,
+    folder: &Path,
+    shape_cache: &mut HashMap<String, Option<Vec<(Handle<Mesh>, Handle<StandardMaterial>)>>>,
+    meshes: &mut Assets<Mesh>,
+    materials: &mut Assets<StandardMaterial>,
+    images: &mut Assets<Image>,
+) -> Option<Vec<(Handle<Mesh>, Handle<StandardMaterial>)>> {
+    let key = shape_name.to_ascii_lowercase();
+    let entry =
+        shape_cache
+            .entry(key)
+            .or_insert_with(|| match shapes::load_shape(folder, shape_name) {
+                Ok(data) => {
+                    let mut min = [f32::INFINITY; 3];
+                    let mut max = [f32::NEG_INFINITY; 3];
+                    let mut bad = data.positions.is_empty();
+                    for p in &data.positions {
+                        for axis in 0..3 {
+                            if !p[axis].is_finite() {
+                                bad = true;
+                            }
+                            min[axis] = min[axis].min(p[axis]);
+                            max[axis] = max[axis].max(p[axis]);
+                        }
+                    }
+                    let extent = if bad {
+                        f32::INFINITY
+                    } else {
+                        (0..3)
+                            .map(|axis| max[axis] - min[axis])
+                            .fold(0.0_f32, f32::max)
+                    };
+                    if extent > 900.0 {
+                        warn!(
+                            "OpenRails shape {}: extent {:.0} m is too big; skipped",
+                            shape_name, extent
+                        );
+                        return Some(Vec::new());
+                    }
+                    let shape_mats = shape_materials(materials, images, folder, &data, shape_name);
+                    let parts: Vec<(Handle<Mesh>, Handle<StandardMaterial>)> =
+                        shapes::material_groups(&data)
+                            .into_iter()
+                            .map(|(material_index, indices)| {
+                                let mesh = meshes.add(shape_mesh_part(&data, &indices));
+                                let material = shape_mats
+                                    .get(material_index)
+                                    .cloned()
+                                    .unwrap_or_else(|| shape_mats[0].clone());
+                                (mesh, material)
+                            })
+                            .collect();
+                    Some(parts)
+                }
+                Err(reason) => {
+                    info!("OpenRails shape {}: {reason} - skipped", shape_name);
+                    crate::content::problem("Shapes", format!("{shape_name}: {reason}"));
+                    None
+                }
+            });
+    entry.clone()
+}
+
+/// Spawn a slice of already aligned scenery items (one streamed `.w` tile).
+/// Real `.s` shapes are always preferred. A tree or bush whose shape cannot
+/// be read is skipped, never drawn as a cone or blob.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn spawn_scenery_tile(
+    commands: &mut Commands,
+    meshes: &mut Assets<Mesh>,
+    materials: &mut Assets<StandardMaterial>,
+    images: &mut Assets<Image>,
+    items: &[openrails::SceneryItem],
+    folder: Option<&Path>,
+    shape_cache: &mut HashMap<String, Option<Vec<(Handle<Mesh>, Handle<StandardMaterial>)>>>,
+    terrain_tiles: Option<&openrails::TerrainTiles>,
+) -> Vec<Entity> {
+    use openrails::SceneryKind;
+    let mut out = Vec::new();
+    let mut stand_ins = 0usize;
+    for item in items {
+        let ground_y = if let Some(tiles) = terrain_tiles {
+            tiles
+                .height_at_real(item.world[0], item.world[1])
+                .map(|h| h - GROUND_DROP)
+                .unwrap_or(item.position[1] - GROUND_DROP)
+        } else {
+            item.position[1]
+        };
+        let root = commands
+            .spawn((
+                Transform::from_xyz(item.position[0], ground_y, item.position[2])
+                    .with_rotation(Quat::from_rotation_y(item.yaw))
+                    .with_scale(Vec3::splat(item.scale)),
+                Visibility::default(),
+                SceneryRoot,
+                crate::settings::SessionEntity,
+            ))
+            .id();
+        let mut drew = false;
+        if let Some(folder) = folder {
+            if let Some(parts) =
+                cached_shape_parts(&item.shape, folder, shape_cache, meshes, materials, images)
+            {
+                if !parts.is_empty() {
+                    commands.entity(root).with_children(|p| {
+                        for (mesh, material) in parts {
+                            p.spawn((Mesh3d(mesh), MeshMaterial3d(material), Transform::default()));
+                        }
+                    });
+                    drew = true;
+                }
+            }
+        }
+        if !drew {
+            // No stand-in cones or blobs for plants. Small buildings and
+            // utility boxes keep a simple block fallback when a shape fails.
+            match item.kind {
+                SceneryKind::Tree | SceneryKind::Bush => {
+                    commands.entity(root).try_despawn();
+                    continue;
+                }
+                _ => {
+                    stand_ins += 1;
+                    let colour = match item.kind {
+                        SceneryKind::Building => Color::srgb(0.55, 0.45, 0.36),
+                        _ => Color::srgb(0.42, 0.36, 0.26),
+                    };
+                    let mat = plain(materials, colour, 0.0, 0.88);
+                    let mesh = meshes.add(Cuboid::new(3.0, 2.6, 3.0));
+                    commands.entity(root).with_children(|p| {
+                        p.spawn((
+                            Mesh3d(mesh),
+                            MeshMaterial3d(mat),
+                            Transform::from_xyz(0.0, 1.3, 0.0),
+                        ));
+                    });
+                }
+            }
+        }
+        out.push(root);
+    }
+    if stand_ins > 0 {
+        info!("OpenRails scenery tile: {stand_ins} simple fallback block(s)");
+    }
+    out
+}
+
+/// Spawn the road pieces of one streamed `.w` tile from the real `.s` road
+/// shapes. The pieces use the route/global road textures.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn spawn_road_tile(
+    commands: &mut Commands,
+    meshes: &mut Assets<Mesh>,
+    materials: &mut Assets<StandardMaterial>,
+    images: &mut Assets<Image>,
+    track: &TrackPath,
+    roads: &[openrails::RoadItem],
+    folder: &Path,
+    shape_cache: &mut HashMap<String, Option<Vec<(Handle<Mesh>, Handle<StandardMaterial>)>>>,
+    terrain_tiles: Option<&openrails::TerrainTiles>,
+) -> Vec<Entity> {
+    let mut out = Vec::new();
+    for road in roads {
+        let (pos, s, lateral) = crate::openrails::align_real_point(track, road.position);
+        if lateral.abs() > 900.0 || s < -50.0 || s > track.length + 100.0 {
+            continue;
+        }
+        let ground_y = terrain_tiles
+            .and_then(|t| t.height_at_real(road.world[0], road.world[1]))
+            .unwrap_or(road.position[1]);
+        let root = commands
+            .spawn((
+                Transform::from_xyz(pos[0], ground_y, pos[2])
+                    .with_rotation(Quat::from_rotation_y(road.yaw))
+                    .with_scale(Vec3::splat(road.scale)),
+                Visibility::default(),
+                crate::settings::SessionEntity,
+            ))
+            .id();
+        let mut drew = false;
+        if let Some(parts) =
+            cached_shape_parts(&road.shape, folder, shape_cache, meshes, materials, images)
+        {
+            if !parts.is_empty() {
+                commands.entity(root).with_children(|p| {
+                    for (mesh, material) in parts {
+                        p.spawn((Mesh3d(mesh), MeshMaterial3d(material), Transform::default()));
+                    }
+                });
+                drew = true;
+            }
+        }
+        if !drew {
+            // Simple asphalt ribbon along the road piece when its `.s` shape
+            // has no drawable parts.
+            let length = road
+                .shape
+                .chars()
+                .filter(|c| c.is_ascii_digit())
+                .collect::<String>()
+                .parse::<f32>()
+                .ok()
+                .filter(|v| (4.0..=400.0).contains(v))
+                .unwrap_or(30.0);
+            let asphalt = plain(materials, Color::srgb(0.22, 0.22, 0.23), 0.0, 0.92);
+            let mesh = meshes.add(Cuboid::new(8.0, 0.12, length));
+            commands.entity(root).with_children(|p| {
+                p.spawn((
+                    Mesh3d(mesh),
+                    MeshMaterial3d(asphalt),
+                    Transform::from_xyz(0.0, 0.08, 0.0),
+                ));
+            });
+        }
+        out.push(root);
+    }
+    out
+}
+
+/// Spawn the signal shape models of one streamed `.w` tile, read from
+/// `sigcfg.dat`. Active heads get an emissive lamp sphere that changes colour
+/// with the aspect state. Returns entities and new track signal sites.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn spawn_signal_tile(
+    commands: &mut Commands,
+    meshes: &mut Assets<Mesh>,
+    materials: &mut Assets<StandardMaterial>,
+    images: &mut Assets<Image>,
+    track: &TrackPath,
+    signals: &[openrails::SignalItem],
+    sigcfg: Option<&openrails::SigConfig>,
+    folder: &Path,
+    shape_cache: &mut HashMap<String, Option<Vec<(Handle<Mesh>, Handle<StandardMaterial>)>>>,
+    terrain_tiles: Option<&openrails::TerrainTiles>,
+    lamp_mesh: &Handle<Mesh>,
+    off_material: &Handle<StandardMaterial>,
+) -> (Vec<Entity>, Vec<crate::route::SignalSite>) {
+    let mut entities = Vec::new();
+    let mut sites = Vec::new();
+    for signal in signals {
+        let (pos, s, lateral) = crate::openrails::align_real_point(track, signal.position);
+        if lateral.abs() > 120.0 || s < -5.0 || s > track.length + 5.0 {
+            continue;
+        }
+        let ground_y = terrain_tiles
+            .and_then(|t| t.height_at_real(signal.world[0], signal.world[1]))
+            .unwrap_or(signal.position[1]);
+        let root = commands
+            .spawn((
+                Transform::from_xyz(pos[0], ground_y, pos[2])
+                    .with_rotation(Quat::from_rotation_y(signal.yaw)),
+                Visibility::default(),
+                SceneryRoot,
+                crate::settings::SessionEntity,
+            ))
+            .id();
+        let mut drew_shape = false;
+        if let Some(parts) = cached_shape_parts(
+            &signal.shape,
+            folder,
+            shape_cache,
+            meshes,
+            materials,
+            images,
+        ) {
+            if !parts.is_empty() {
+                commands.entity(root).with_children(|p| {
+                    for (mesh, material) in parts {
+                        p.spawn((Mesh3d(mesh), MeshMaterial3d(material), Transform::default()));
+                    }
+                });
+                drew_shape = true;
+            }
+        }
+        // Active head indices from the shape definition in sigcfg.dat.
+        let mut heads: Vec<(usize, String, f32)> = Vec::new();
+        if let (Some(cfg), Some(shape_cfg)) = (sigcfg, sigcfg.and_then(|c| c.shape(&signal.shape)))
+        {
+            for head in &shape_cfg.heads {
+                let bit_on = signal.subobj_bits == 0
+                    || (signal.subobj_bits & (1u32 << head.index)) != 0
+                    || signal.units.contains(&(head.index as u32));
+                if !bit_on {
+                    continue;
+                }
+                let radius = cfg
+                    .types
+                    .get(&head.signal_type.to_ascii_lowercase())
+                    .and_then(|t| t.lights.first())
+                    .map(|l| l.radius)
+                    .unwrap_or(0.112);
+                heads.push((head.index, head.signal_type.clone(), radius));
+            }
+        }
+        if heads.is_empty() {
+            heads.push((0, String::new(), 0.112));
+        }
+        let head_count = heads.len();
+        let mut lamp_ys: Vec<f32> = Vec::new();
+        for (slot, (_idx, _kind, radius)) in heads.into_iter().enumerate() {
+            let y = if head_count <= 1 {
+                4.45
+            } else if slot == 0 {
+                4.55
+            } else {
+                3.65
+            };
+            lamp_ys.push(y);
+            commands.entity(root).with_children(|p| {
+                let mesh = meshes.add(Sphere::new((radius * 1.7).max(0.17)).mesh().uv(12, 8));
+                p.spawn((
+                    Mesh3d(mesh),
+                    MeshMaterial3d(off_material.clone()),
+                    crate::signals::SignalLamp { index: 0, s },
+                    Transform::from_xyz(0.0, y, 0.0),
+                ));
+            });
+        }
+        entities.push(root);
+        sites.push(crate::route::SignalSite {
+            name: format!("Signal {}", signal.uid),
+            at_m: s,
+        });
+        if !drew_shape {
+            let _ = &lamp_ys;
+        }
+    }
+    (entities, sites)
 }

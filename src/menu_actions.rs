@@ -292,7 +292,7 @@ pub(super) fn save_session(
 }
 
 pub(super) fn rescan_folder(
-    settings: &Settings,
+    settings: &mut Settings,
     routes: &mut RouteCatalog,
     trains: &mut TrainCatalog,
     scan: &mut OpenRailsScan,
@@ -310,9 +310,72 @@ pub(super) fn rescan_folder(
         return scan.0.clone();
     }
     let findings = crate::openrails::load_folder(path, routes, trains);
+    ensure_route_train(settings, routes, trains);
     scan.0 = findings.message.clone();
     info!("OpenRails rescan: {}", scan.0);
     scan.0.clone()
+}
+
+/// When an OpenRails route is selected and the current train is a built-in
+/// British train, pick the first real consist that suits the route instead.
+pub(crate) fn ensure_route_train(
+    settings: &mut Settings,
+    routes: &RouteCatalog,
+    trains: &TrainCatalog,
+) {
+    let Some(route) = routes.routes.get(settings.selected_route) else {
+        return;
+    };
+    if !matches!(route.source, crate::route::RouteSource::OpenRails(_)) || trains.trains.is_empty()
+    {
+        return;
+    }
+    let current_is_builtin = trains
+        .trains
+        .get(settings.selected_train)
+        .is_none_or(|train| train.spec.vehicles.iter().all(|v| v.shape.is_none()));
+    if !current_is_builtin {
+        return;
+    }
+    let hint = route
+        .name
+        .split_whitespace()
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    // A real freight consist: one locomotive plus about 40 wagons. A single
+    // locomotive consist is only used when it is the only shape train.
+    let score = |train: &crate::trains::TrainInfo| -> Option<usize> {
+        let shaped = train
+            .spec
+            .vehicles
+            .iter()
+            .filter(|v| v.shape.is_some())
+            .count();
+        if shaped == 0 {
+            return None;
+        }
+        let name = train.name.to_ascii_lowercase();
+        let route_match = name.contains(&hint);
+        let freight = name.contains("manifest") || name.contains("intermodal");
+        let count = train.spec.vehicles.len();
+        let wagon_pref = if count > 1 { count.abs_diff(41) } else { 1000 };
+        Some((if route_match { 0 } else { 10000 }) + (if freight { 0 } else { 500 }) + wagon_pref)
+    };
+    let pick = trains
+        .trains
+        .iter()
+        .enumerate()
+        .filter_map(|(index, train)| score(train).map(|value| (value, index)))
+        .min_by_key(|(value, index)| (*value, *index))
+        .map(|(_, index)| index);
+    if let Some(index) = pick {
+        settings.selected_train = index;
+        info!(
+            "Route train selected automatically: {} (route {})",
+            trains.trains[index].name, route.name
+        );
+    }
 }
 
 pub(super) fn apply_action(action: MenuAction, ctx: &mut ActionCtx) {
@@ -327,11 +390,15 @@ pub(super) fn apply_action(action: MenuAction, ctx: &mut ActionCtx) {
     let paused = &mut *ctx.paused;
     let next = &mut *ctx.next;
     match action {
-        MenuAction::CycleRoute(step) => cycle_route(settings, routes, step),
+        MenuAction::CycleRoute(step) => {
+            cycle_route(settings, routes, step);
+            ensure_route_train(settings, routes, trains);
+        }
         MenuAction::SelectRoute(index) => {
             if index < routes.routes.len() {
                 settings.selected_route = index;
             }
+            ensure_route_train(settings, routes, trains);
         }
         MenuAction::CycleTrain(step) => cycle_train(settings, trains, step),
         MenuAction::SelectTrain(index) => {
@@ -699,7 +766,7 @@ pub fn menu_keyboard(
                 changed = true;
             }
             if keys.just_pressed(KeyCode::F5) {
-                rescan_folder(&settings, &mut routes, &mut trains, &mut scan);
+                rescan_folder(&mut settings, &mut routes, &mut trains, &mut scan);
                 changed = true;
             }
         }

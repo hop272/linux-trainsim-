@@ -4,6 +4,7 @@
 //! maps) come from `graphics.rs`. The quality setting changes shadowing,
 //! fog distance, tree and bush counts, and the texture size.
 
+use bevy::ecs::system::SystemParam;
 use bevy::{
     asset::RenderAssetUsages,
     light::{CascadeShadowConfigBuilder, NotShadowCaster},
@@ -11,8 +12,8 @@ use bevy::{
     prelude::*,
     render::render_resource::{Extent3d, TextureDimension, TextureFormat},
 };
-use std::collections::HashMap;
-use std::path::Path;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 
 use crate::{
     graphics::{self, Textures},
@@ -81,6 +82,53 @@ pub struct WorldTextures(pub Textures);
 #[derive(Resource, Default)]
 pub struct ShapeCache(pub HashMap<String, Option<Vec<(Handle<Mesh>, Handle<StandardMaterial>)>>>);
 
+/// Index of the route `.w` world tiles (file names only), plus road shape IDs.
+#[derive(Resource, Default, Debug, Clone)]
+pub struct RouteWorldIndex {
+    pub files: HashMap<(i32, i32), PathBuf>,
+    pub road_shapes: HashMap<u32, String>,
+}
+
+/// Parsed `sigcfg.dat` of the running route, when it has one.
+#[derive(Resource, Default)]
+pub struct RouteSigConfig(pub Option<crate::openrails::SigConfig>);
+
+/// Index of route texture files by lower-case file name.
+#[derive(Resource, Default)]
+pub struct RouteTextureIndex(pub HashMap<String, PathBuf>);
+
+/// Cached composited terrain materials (base + overlay) shared by tiles.
+#[derive(Resource, Default)]
+pub struct TerrainMaterialCache {
+    pub entries: HashMap<String, TerrainMatEntry>,
+    pub generation: u64,
+    pub fallback: Option<Handle<StandardMaterial>>,
+}
+
+pub struct TerrainMatEntry {
+    pub mat: Handle<StandardMaterial>,
+    pub image: Handle<Image>,
+    pub last_used: u64,
+}
+
+/// One streamed world tile: terrain meshes, scenery, roads and signals.
+#[derive(Default)]
+pub struct StreamedTile {
+    pub terrain: Vec<Entity>,
+    pub scenery: Vec<Entity>,
+    pub roads: Vec<Entity>,
+    pub signals: Vec<Entity>,
+    pub mat_keys: Vec<String>,
+}
+
+/// State of the on-demand world streaming around the train.
+#[derive(Resource, Default)]
+pub struct WorldStream {
+    pub tiles: HashMap<(i32, i32), StreamedTile>,
+    pub built: bool,
+    pub last_log_s: f32,
+}
+
 /// Marks the scenery roots of the current scenery window.
 #[derive(Component)]
 pub struct SceneryRoot;
@@ -124,11 +172,33 @@ pub fn setup_world(
     settings: Res<Settings>,
     scenery: Res<openrails::SceneryItems>,
     folder: Res<RouteFolder>,
-    terrain: Res<RouteTerrain>,
     mut shape_cache: ResMut<ShapeCache>,
     mut scenery_window: ResMut<SceneryWindow>,
+    mut terrain: ResMut<RouteTerrain>,
+    mut stream: ResMut<WorldStream>,
+    mut mat_cache: ResMut<TerrainMaterialCache>,
+    mut tex_index: ResMut<RouteTextureIndex>,
+    world_index: Res<RouteWorldIndex>,
 ) {
     let quality = settings.quality;
+    stream.tiles.clear();
+    stream.built = false;
+    stream.last_log_s = f32::NEG_INFINITY;
+    mat_cache.entries.clear();
+    mat_cache.generation = 0;
+    mat_cache.fallback = None;
+    if let Some(folder) = folder.0.as_deref() {
+        *tex_index = RouteTextureIndex(build_texture_index(folder));
+    } else {
+        tex_index.0.clear();
+    }
+    let streamed = folder.0.is_some()
+        && track.world_anchor.is_some()
+        && (!world_index.files.is_empty()
+            || terrain
+                .0
+                .as_ref()
+                .is_some_and(|tiles| !tiles.tile_files.is_empty()));
     info!(
         "Route: {} - {} (quality {})",
         track.name,
@@ -182,49 +252,75 @@ pub fn setup_world(
         built: true,
     });
     commands.insert_resource(NightLamp { head: lamp_head });
-    spawn_openrails_scenery(
-        &mut commands,
-        &mut meshes,
-        &mut materials,
-        &mut images,
-        &track,
-        &scenery.0,
-        quality,
-        folder.0.as_deref(),
-        window_center,
-        &mut shape_cache.0,
-        terrain.0.as_ref(),
-    );
-    spawn_route_terrain(
-        &mut commands,
-        &mut meshes,
-        &mut materials,
-        &mut images,
-        &track,
-        terrain.0.as_ref(),
-        &textures,
-        folder.0.as_deref(),
-        window_center,
-        quality,
-    );
+    // Real routes with indexed world/terrain tiles are loaded on demand by
+    // `stream_openrails_world` (already added to Update for this session).
+    if !streamed {
+        spawn_openrails_scenery(
+            &mut commands,
+            &mut meshes,
+            &mut materials,
+            &mut images,
+            &track,
+            &scenery.0,
+            quality,
+            folder.0.as_deref(),
+            window_center,
+            &mut shape_cache.0,
+            terrain.0.as_ref(),
+        );
+        spawn_route_terrain(
+            &mut commands,
+            &mut meshes,
+            &mut materials,
+            &mut images,
+            &track,
+            terrain.0.as_ref(),
+            &textures,
+            folder.0.as_deref(),
+            window_center,
+            quality,
+        );
+    } else {
+        info!(
+            "OpenRails streaming: indexed {} world tile(s) and {} terrain tile(s); loading ahead on demand",
+            world_index.files.len(),
+            terrain.0.as_ref().map(|t| t.tile_files.len()).unwrap_or(0)
+        );
+    }
     scenery_window.center = window_center;
-    scenery_window.built = true;
-    // Signal posts and heads along the line.
-    let signal_materials =
-        signals::spawn_signal_posts(&mut commands, &mut meshes, &mut materials, &track);
+    scenery_window.built = !streamed;
+    // Signal models: procedural posts for built-in/sample routes, route
+    // `.s` signal models and sigcfg lamp heads for streamed real routes.
+    let signal_materials = signals::signal_materials(&mut materials);
     commands.insert_resource(signal_materials);
+    if !streamed {
+        let _ = signals::spawn_signal_posts(&mut commands, &mut meshes, &mut materials, &track);
+        commands.insert_resource(signals::signal_materials(&mut materials));
+    }
 
-    // Gradient sky dome with clouds and a sun glow; it follows the camera.
-    let sky_mat = graphics::sky_material(&mut materials, textures.sky.clone());
+    // Route `.env` sky (dome, stars, clouds, sun and moon) when available,
+    // else the procedural gradient sky dome. Both follow the camera.
+    let _route_sky = crate::route_sky::setup_route_sky(
+        &mut commands,
+        &mut meshes,
+        &mut materials,
+        &mut images,
+        folder.0.as_deref(),
+        settings.weather,
+        quality,
+    );
+    if !_route_sky {
+        let sky_mat = graphics::sky_material(&mut materials, textures.sky.clone());
+        let sky_mesh = meshes.add(Sphere::new(2300.0).mesh().uv(32, 18));
+        commands.spawn((
+            SkyDome,
+            Mesh3d(sky_mesh),
+            MeshMaterial3d(sky_mat),
+            Transform::default(),
+            NotShadowCaster,
+        ));
+    }
     commands.insert_resource(WorldTextures(textures));
-    let sky_mesh = meshes.add(Sphere::new(2300.0).mesh().uv(32, 18));
-    commands.spawn((
-        SkyDome,
-        Mesh3d(sky_mesh),
-        MeshMaterial3d(sky_mat),
-        Transform::default(),
-        NotShadowCaster,
-    ));
 
     let fog = match quality {
         Quality::Low => (120.0, 1000.0),
@@ -361,5 +457,331 @@ pub fn follow_sky(
     };
     if let Ok(mut sky) = skies.single_mut() {
         sky.translation = camera.translation;
+    }
+}
+
+// --- On-demand OpenRails world streaming -----------------------------------
+
+#[derive(SystemParam)]
+pub struct StreamAssets<'w> {
+    meshes: ResMut<'w, Assets<Mesh>>,
+    materials: ResMut<'w, Assets<StandardMaterial>>,
+    images: ResMut<'w, Assets<Image>>,
+    textures: Res<'w, WorldTextures>,
+    shape_cache: ResMut<'w, ShapeCache>,
+    mat_cache: ResMut<'w, TerrainMaterialCache>,
+    tex_index: Res<'w, RouteTextureIndex>,
+    sig_cfg: Res<'w, RouteSigConfig>,
+    sig_mats: Res<'w, signals::SignalMaterials>,
+}
+
+#[derive(SystemParam)]
+pub struct StreamRefs<'w> {
+    track: ResMut<'w, TrackPath>,
+    state: Res<'w, crate::train::TrainState>,
+    settings: Res<'w, Settings>,
+    folder: Res<'w, RouteFolder>,
+    terrain: ResMut<'w, RouteTerrain>,
+    world_index: Res<'w, RouteWorldIndex>,
+    stream: ResMut<'w, WorldStream>,
+}
+
+/// Load terrain and scenery tiles ahead of the train in the direction of
+/// travel, and free them again behind it with a buffer. World `.w` files are
+/// read one tile at a time; terrain `.t` heights are read one tile at a time.
+/// Nothing from the whole route is held in memory or drawn up front.
+#[allow(clippy::too_many_arguments)]
+pub fn stream_openrails_world(
+    mut commands: Commands,
+    mut assets: StreamAssets,
+    mut refs: StreamRefs,
+) {
+    let StreamRefs {
+        mut track,
+        state,
+        settings,
+        folder,
+        mut terrain,
+        world_index,
+        mut stream,
+    } = refs;
+    let StreamAssets {
+        mut meshes,
+        mut materials,
+        mut images,
+        textures,
+        mut shape_cache,
+        mut mat_cache,
+        tex_index,
+        sig_cfg,
+        sig_mats,
+    } = assets;
+
+    if folder.0.is_none() || track.world_anchor.is_none() {
+        return;
+    }
+    let has_terrain = terrain
+        .0
+        .as_ref()
+        .is_some_and(|tiles| !tiles.tile_files.is_empty());
+    if world_index.files.is_empty() && !has_terrain {
+        return;
+    }
+    let quality = settings.quality;
+    let track_len = track.length;
+    let s_front = state.s_front.clamp(0.0, track_len);
+    let direction = if state.speed_mps.abs() > 0.2 {
+        if state.speed_mps > 0.0 { 1.0 } else { -1.0 }
+    } else if state.reverser == crate::train::Reverser::Reverse {
+        -1.0
+    } else {
+        1.0
+    };
+    // Buffer ahead and behind the train. Tile files are loaded when their
+    // centre is within TILE_LOAD_RADIUS_M of any track point in this window.
+    const TILE_LOAD_RADIUS_M: f32 = 3600.0;
+    let ahead = SCENERY_AHEAD_M + 900.0;
+    let behind = SCENERY_BACK_M + 300.0;
+    let (s_start, s_end) = if direction > 0.0 {
+        (
+            (s_front - behind).clamp(0.0, track_len),
+            (s_front + ahead).clamp(0.0, track_len),
+        )
+    } else {
+        (
+            (s_front + ahead).clamp(0.0, track_len),
+            (s_front - behind).clamp(0.0, track_len),
+        )
+    };
+    let span = (s_end - s_start).abs();
+    let sample_count = ((span / 100.0).ceil() as usize).max(1);
+    let mut real_samples: Vec<[f32; 2]> = Vec::with_capacity(sample_count + 1);
+    for i in 0..=sample_count {
+        let t = i as f32 / sample_count as f32;
+        let s = s_start + (s_end - s_start) * t;
+        let real = openrails::real_point_at_s(&track, s).unwrap_or_else(|| {
+            let p = track.sample(s).position;
+            terrain
+                .0
+                .as_ref()
+                .map(|tiles| tiles.real_from_game(p.x, p.z))
+                .unwrap_or([p.x, p.z])
+        });
+        real_samples.push(real);
+    }
+
+    // Desired tiles: every 2048 m tile whose centre is near the track window.
+    let mut desired: HashSet<(i32, i32)> = HashSet::new();
+    for p in &real_samples {
+        let kx = ((p[0] + 1024.0) / 2048.0).floor() as i32;
+        let kz = ((p[1] + 1024.0) / 2048.0).floor() as i32;
+        for ox in -2..=2 {
+            for oz in -2..=2 {
+                let key = (kx + ox, kz + oz);
+                let cx = key.0 as f32 * 2048.0;
+                let cz = key.1 as f32 * 2048.0;
+                if real_samples.iter().any(|q| {
+                    let dx = q[0] - cx;
+                    let dz = q[1] - cz;
+                    dx * dx + dz * dz <= TILE_LOAD_RADIUS_M * TILE_LOAD_RADIUS_M
+                }) {
+                    desired.insert(key);
+                }
+            }
+        }
+    }
+    // Also keep any already loaded tile while it is within a small buffer
+    // beyond the window, so tiles do not flicker at the edge.
+    let mut desired_list: Vec<(i32, i32)> = desired.iter().copied().collect();
+    desired_list.sort();
+
+    // Unload tiles that dropped out of the window (behind the train).
+    let loaded: Vec<(i32, i32)> = stream.tiles.keys().copied().collect();
+    let mut changed = false;
+    let mut unloaded = 0usize;
+    for key in loaded {
+        if desired.contains(&key) {
+            continue;
+        }
+        if let Some(tile) = stream.tiles.remove(&key) {
+            for e in tile
+                .terrain
+                .into_iter()
+                .chain(tile.scenery)
+                .chain(tile.roads)
+                .chain(tile.signals)
+            {
+                commands.entity(e).try_despawn();
+            }
+            if let Some(tiles) = terrain.0.as_mut() {
+                tiles.unload_tile(key);
+            }
+            unloaded += 1;
+            changed = true;
+        }
+    }
+
+    // Load missing tiles ahead of the train.
+    let cap = match quality {
+        Quality::Low => 160usize,
+        Quality::Medium => 420,
+        Quality::High => 850,
+    };
+    let mut spawned_terrain = 0usize;
+    let mut spawned_scenery = 0usize;
+    let mut spawned_roads = 0usize;
+    let mut spawned_signals = 0usize;
+    let mut site_added = false;
+    for key in desired_list {
+        if stream.tiles.contains_key(&key) {
+            continue;
+        }
+        let mut tile_state = StreamedTile::default();
+        // Terrain tile: read `.t` + `_y.raw` only now, when the train nears it.
+        if let Some(tiles) = terrain.0.as_mut() {
+            if tiles.has_tile_file(key) {
+                tiles.load_tile(key);
+            }
+        }
+        if let Some(tiles) = terrain.0.as_ref() {
+            if let Some(tile) = tiles.tiles.get(&key) {
+                let fallback = mat_cache
+                    .fallback
+                    .get_or_insert_with(|| {
+                        graphics::material(
+                            &mut materials,
+                            &textures.0.grass,
+                            Color::srgb(0.60, 0.73, 0.50),
+                            0.0,
+                            0.97,
+                            1.0,
+                        )
+                    })
+                    .clone();
+                let (ents, keys, _tris) = spawn_terrain_tile(
+                    &mut commands,
+                    &mut meshes,
+                    &mut materials,
+                    &mut images,
+                    &mut mat_cache,
+                    &tex_index.0,
+                    tile,
+                    tiles,
+                    quality,
+                    fallback,
+                );
+                spawned_terrain += 1;
+                tile_state.mat_keys.extend(keys);
+                tile_state.terrain.extend(ents);
+            }
+        }
+        // World tile: read the `.w` file only now.
+        if let Some(path) = world_index.files.get(&key).cloned() {
+            let mut data = openrails::load_world_tile(&path, &world_index.road_shapes);
+            openrails::align_scenery(&track, &mut data.scenery);
+            let mut statics: Vec<openrails::SceneryItem> = data
+                .scenery
+                .into_iter()
+                .filter(|item| {
+                    item.lateral.abs() <= SCENERY_LATERAL_M
+                        && item.s >= -20.0
+                        && item.s <= track_len + 20.0
+                })
+                .collect();
+            if statics.len() > cap {
+                statics.sort_by(|a, b| (a.s - s_front).abs().total_cmp(&(b.s - s_front).abs()));
+                statics.truncate(cap);
+            }
+            let folder_path = folder.0.as_deref().unwrap();
+            let scenery_ents = spawn_scenery_tile(
+                &mut commands,
+                &mut meshes,
+                &mut materials,
+                &mut images,
+                &statics,
+                Some(folder_path),
+                &mut shape_cache.0,
+                terrain.0.as_ref(),
+            );
+            spawned_scenery += scenery_ents.len();
+            tile_state.scenery = scenery_ents;
+            let road_ents = spawn_road_tile(
+                &mut commands,
+                &mut meshes,
+                &mut materials,
+                &mut images,
+                &track,
+                &data.roads,
+                folder_path,
+                &mut shape_cache.0,
+                terrain.0.as_ref(),
+            );
+            spawned_roads += road_ents.len();
+            tile_state.roads = road_ents;
+            // Lamp mesh shared per tile (one sphere per active head).
+            let lamp_mesh = meshes.add(Sphere::new(0.18).mesh().uv(12, 8));
+            let (signal_ents, sites) = spawn_signal_tile(
+                &mut commands,
+                &mut meshes,
+                &mut materials,
+                &mut images,
+                &track,
+                &data.signals,
+                sig_cfg.0.as_ref(),
+                folder_path,
+                &mut shape_cache.0,
+                terrain.0.as_ref(),
+                &lamp_mesh,
+                &sig_mats.off,
+            );
+            spawned_signals += signal_ents.len();
+            for site in sites {
+                if !track
+                    .signals
+                    .iter()
+                    .any(|old| (old.at_m - site.at_m).abs() < 3.0)
+                {
+                    track.signals.push(site);
+                    site_added = true;
+                }
+            }
+            tile_state.signals = signal_ents;
+        }
+        stream.tiles.insert(key, tile_state);
+        changed = true;
+    }
+    if site_added {
+        track.signals.sort_by(|a, b| a.at_m.total_cmp(&b.at_m));
+    }
+
+    // Free terrain materials that no loaded tile uses now.
+    mat_cache.generation = mat_cache.generation.wrapping_add(1);
+    let used: HashSet<String> = stream
+        .tiles
+        .values()
+        .flat_map(|tile| tile.mat_keys.iter().cloned())
+        .collect();
+    retain_terrain_materials(&mut mat_cache, &used, &mut materials, &mut images);
+
+    // Report streaming state at the start and then about every 300 m.
+    let should_log = !stream.built || changed || (s_front - stream.last_log_s).abs() > 300.0;
+    if should_log {
+        let scenery_total: usize = stream.tiles.values().map(|t| t.scenery.len()).sum();
+        let road_total: usize = stream.tiles.values().map(|t| t.roads.len()).sum();
+        let signal_total: usize = stream.tiles.values().map(|t| t.signals.len()).sum();
+        let terrain_total = terrain.0.as_ref().map(|t| t.loaded_tiles()).unwrap_or(0);
+        info!(
+            "OpenRails streaming: {} tile(s) loaded (terrain {terrain_total} tile(s), scenery {scenery_total}, roads {road_total}, signals {signal_total}), {spawned_terrain} new, {unloaded} freed, direction {direction:+.0}, centre {s_front:.0} m",
+            stream.tiles.len()
+        );
+        crate::content::info(
+            "Streaming",
+            format!(
+                "{} tile(s) in memory: {terrain_total} terrain, {scenery_total} scenery, {road_total} road pieces, {signal_total} signals; loaded ahead and freed behind while driving",
+                stream.tiles.len()
+            ),
+        );
+        stream.built = true;
+        stream.last_log_s = s_front;
     }
 }

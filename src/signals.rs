@@ -72,6 +72,8 @@ pub struct AwsState {
 #[derive(Component)]
 pub struct SignalLamp {
     pub index: usize,
+    /// Distance along the track of the signal site this lamp belongs to.
+    pub s: f32,
 }
 
 #[derive(Resource)]
@@ -333,6 +335,7 @@ pub fn update_signals(
 /// Colour the lamp on each signal post to match the current aspect.
 pub fn update_signal_lamps(
     signal_state: Res<SignalState>,
+    track: Option<Res<TrackPath>>,
     materials: Option<Res<SignalMaterials>>,
     mut lamps: Query<(&SignalLamp, &mut MeshMaterial3d<StandardMaterial>)>,
 ) {
@@ -340,9 +343,23 @@ pub fn update_signal_lamps(
         return;
     };
     for (lamp, mut material) in &mut lamps {
+        // Streamed route lamps carry their track distance; find the nearest
+        // signal site so the lamp follows the same aspect as the HUD logic.
+        let mut index = lamp.index;
+        if let Some(track) = track.as_ref() {
+            if let Some((found, site)) = track.signals.iter().enumerate().min_by(|a, b| {
+                (a.1.at_m - lamp.s)
+                    .abs()
+                    .total_cmp(&(b.1.at_m - lamp.s).abs())
+            }) {
+                if (site.at_m - lamp.s).abs() < 8.0 {
+                    index = found;
+                }
+            }
+        }
         let aspect = signal_state
             .aspects
-            .get(lamp.index)
+            .get(index)
             .copied()
             .unwrap_or(Aspect::Green);
         material.0 = match aspect {
@@ -355,12 +372,7 @@ pub fn update_signal_lamps(
 
 /// Spawn a signal post and head for every signal in the route.
 /// Returns the lamp materials so the lamp colour can change with the aspect.
-pub fn spawn_signal_posts(
-    commands: &mut Commands,
-    meshes: &mut Assets<Mesh>,
-    materials: &mut Assets<StandardMaterial>,
-    track: &TrackPath,
-) -> SignalMaterials {
+pub fn signal_materials(materials: &mut Assets<StandardMaterial>) -> SignalMaterials {
     let mat = |materials: &mut Assets<StandardMaterial>, colour: Color, emissive: f32| {
         materials.add(StandardMaterial {
             base_color: colour,
@@ -382,6 +394,29 @@ pub fn spawn_signal_posts(
     let amber = mat(materials, Color::srgb(1.0, 0.62, 0.10), 5.0);
     let danger = mat(materials, Color::srgb(1.0, 0.15, 0.12), 5.5);
     let off = mat(materials, Color::srgb(0.05, 0.05, 0.05), 0.0);
+    SignalMaterials {
+        green,
+        amber,
+        danger,
+        off,
+    }
+}
+
+/// Spawn a signal post and head for every signal in the route.
+/// Returns the lamp materials so the lamp colour can change with the aspect.
+pub fn spawn_signal_posts(
+    commands: &mut Commands,
+    meshes: &mut Assets<Mesh>,
+    materials: &mut Assets<StandardMaterial>,
+    track: &TrackPath,
+) -> SignalMaterials {
+    let mats = signal_materials(materials);
+    let (green, amber, danger, off) = (
+        mats.green.clone(),
+        mats.amber.clone(),
+        mats.danger.clone(),
+        mats.off.clone(),
+    );
     let post = materials.add(StandardMaterial {
         base_color: Color::srgb(0.42, 0.44, 0.46),
         metallic: 0.3,
@@ -419,17 +454,15 @@ pub fn spawn_signal_posts(
                 parent.spawn((
                     Mesh3d(lamp_mesh.clone()),
                     MeshMaterial3d(off.clone()),
-                    SignalLamp { index },
+                    SignalLamp {
+                        index,
+                        s: signal.at_m,
+                    },
                     Transform::from_xyz(0.0, 1.60, -0.16),
                 ));
             });
     }
-    SignalMaterials {
-        green,
-        amber,
-        danger,
-        off,
-    }
+    mats
 }
 
 /// Pick the branch state for every switch name; true is Branch.

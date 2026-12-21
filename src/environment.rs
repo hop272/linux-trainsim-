@@ -12,6 +12,7 @@ use std::f32::consts::PI;
 
 use crate::{
     route::TrackPath,
+    route_sky::{RouteEnvironment, RouteSkyLayer, RouteSkyState},
     settings::{Quality, SessionEntity, Settings, Weather, format_time_of_day},
     world::{MainCamera, NightLamp, SkyDome, SunLight},
 };
@@ -58,24 +59,62 @@ pub struct EnvironmentLook {
     pub fog_end: f32,
     pub lamp_glow: f32,
     pub sky_tint: [f32; 3],
+    /// Colour of the distance fog and horizon haze.
+    pub fog_colour: [f32; 3],
 }
 
 pub fn look(settings: &Settings, quality: Quality) -> EnvironmentLook {
+    look_with_route(settings, quality, None)
+}
+
+/// Look with optional colours and sky data from the route `.env` file.
+pub fn look_with_route(
+    settings: &Settings,
+    quality: Quality,
+    route: Option<&RouteEnvironment>,
+) -> EnvironmentLook {
     let t = settings.time_of_day.rem_euclid(24.0);
     let alt: f32 = sun_altitude(t);
     let day = smooth((alt + 0.02) / 0.28);
     let night = 1.0 - smooth((alt + 0.16) / 0.34);
     let dl = 0.03 + 0.97 * day;
 
-    let day_sky = [0.72, 0.80, 0.86];
-    let dusk_sky = [0.86, 0.52, 0.34];
-    let night_sky = [0.025, 0.035, 0.07];
+    // Route `.env` colours replace the default clear-sky palette. The day
+    // sky comes from the route's own day-sky texture horizon, the dusk sky
+    // from the sun's set colour, and the night sky is dark blue-black.
+    let mut day_sky = [0.72, 0.80, 0.86];
+    let mut dusk_sky = [0.86, 0.52, 0.34];
+    let mut night_sky = [0.025, 0.035, 0.07];
+    let mut route_ambient: Option<[f32; 3]> = None;
+    if let Some(env) = route {
+        if env.horizon.iter().sum::<f32>() > 0.08 {
+            day_sky = env.horizon;
+        }
+        if let Some(sun) = env.sun() {
+            if sun.dir_set.iter().sum::<f32>() > 0.05 {
+                dusk_sky = mix(env.horizon, sun.dir_set, 0.42);
+            }
+            if sun.amb_set.iter().sum::<f32>() > 0.03 {
+                night_sky = [
+                    (sun.amb_set[0] * 0.10).max(0.018),
+                    (sun.amb_set[1] * 0.11).max(0.024),
+                    (sun.amb_set[2] * 0.15).max(0.045),
+                ];
+            }
+        }
+        route_ambient = Some(env.ambient_colour(alt));
+    }
     let mut sky = mix(
         night_sky,
         mix(dusk_sky, day_sky, day),
         smooth((alt + 0.20) / 0.24),
     );
     let mut sun_colour = mix([1.0, 0.60, 0.36], [1.0, 0.95, 0.86], smooth(alt / 0.55));
+    if let Some(env) = route {
+        if env.sun().is_some() {
+            sun_colour = env.sun_colour(alt);
+        }
+    }
     let mut light: f32 = 1.0;
     match settings.weather {
         Weather::Clear => {}
@@ -119,14 +158,40 @@ pub fn look(settings: &Settings, quality: Quality) -> EnvironmentLook {
 
     let day_ambient = [0.72, 0.80, 0.95];
     let night_ambient = [0.30, 0.38, 0.62];
-    let ambient_colour = mix(night_ambient, day_ambient, day);
-    let ambient_brightness = 520.0 * (0.12 + 0.88 * day) * (0.55 + 0.45 * light);
+    let ambient_colour = match route_ambient {
+        Some(amb) => mix([amb[0] * 0.14, amb[1] * 0.16, amb[2] * 0.22], amb, day),
+        None => mix(night_ambient, day_ambient, day),
+    };
+    // Scale ambient light by the route's ambient brightness (mid-grey
+    // 0x80 is neutral, matching the default look).
+    let route_ambient_scale = route_ambient
+        .map(|amb| {
+            let luma = (0.2126 * amb[0] + 0.7152 * amb[1] + 0.0722 * amb[2]).max(0.05);
+            (luma / 0.5).clamp(0.35, 1.45)
+        })
+        .unwrap_or(1.0);
+    let ambient_brightness =
+        520.0 * route_ambient_scale * (0.12 + 0.88 * day) * (0.55 + 0.45 * light);
 
-    let (fog_start, fog_end) = match quality {
+    let (mut fog_start, mut fog_end) = match quality {
         Quality::Low => (100.0, 600.0),
         Quality::Medium => (150.0, 950.0),
         Quality::High => (180.0, 1400.0),
     };
+    // The route `.env` gives a fog distance hint (`world_sky_satellite_fog`).
+    // Use it for a longer, softer valley haze like OpenRails does.
+    if let Some(env) = route {
+        if env.fog_hint > 0.0 {
+            let scale = match quality {
+                Quality::Low => 0.55,
+                Quality::Medium => 0.78,
+                Quality::High => 1.0,
+            };
+            let end = (env.fog_hint * 18.0 * scale).clamp(900.0, 3600.0);
+            fog_start = (end * 0.10).max(80.0);
+            fog_end = end;
+        }
+    }
     let (start_scale, end_scale) = match settings.weather {
         Weather::Clear => (1.0, 1.0),
         Weather::Rain => (0.45, 0.55),
@@ -145,6 +210,21 @@ pub fn look(settings: &Settings, quality: Quality) -> EnvironmentLook {
         Weather::Fog => mix([0.06, 0.07, 0.10], [0.86, 0.88, 0.90], day),
     };
 
+    let fog_colour = route
+        .map(|env| {
+            let base = env.fog_colour(day, night);
+            match settings.weather {
+                Weather::Clear => base,
+                Weather::Rain => mix(base, [0.42, 0.45, 0.50], 0.55),
+                Weather::Fog => mix(base, [0.76, 0.78, 0.81], 0.55),
+            }
+        })
+        .unwrap_or(match settings.weather {
+            Weather::Clear => sky,
+            Weather::Rain => mix(sky, [0.72, 0.75, 0.80], 0.3),
+            Weather::Fog => mix(sky, [0.90, 0.92, 0.94], 0.35),
+        });
+
     EnvironmentLook {
         night,
         sky,
@@ -157,6 +237,7 @@ pub fn look(settings: &Settings, quality: Quality) -> EnvironmentLook {
         fog_end: fog_end.max(fog_start + 40.0),
         lamp_glow: smooth((night - 0.25) / 0.45),
         sky_tint,
+        fog_colour,
     }
 }
 
@@ -279,12 +360,13 @@ pub fn update_environment(
     time: Res<Time>,
     settings: Res<Settings>,
     track: Res<TrackPath>,
+    route_sky: Option<Res<RouteSkyState>>,
     lamp: Option<Res<NightLamp>>,
     mut clear: ResMut<ClearColor>,
     mut ambient: ResMut<GlobalAmbientLight>,
     mut materials: ResMut<Assets<StandardMaterial>>,
     mut suns: Query<(&mut DirectionalLight, &mut Transform), With<SunLight>>,
-    skies: Query<&MeshMaterial3d<StandardMaterial>, With<SkyDome>>,
+    skies: Query<&MeshMaterial3d<StandardMaterial>, (With<SkyDome>, Without<RouteSkyLayer>)>,
     mut fogs: Query<&mut DistanceFog, With<MainCamera>>,
     cameras: Query<&GlobalTransform, With<MainCamera>>,
     mut roots: Query<
@@ -305,9 +387,14 @@ pub fn update_environment(
         ),
     >,
 ) {
-    let look = look(&settings, settings.quality);
+    let look = look_with_route(
+        &settings,
+        settings.quality,
+        route_sky.as_ref().and_then(|r| r.environment.as_ref()),
+    );
     let sky = Color::srgb(look.sky[0], look.sky[1], look.sky[2]);
-    clear.0 = sky;
+    let fog_colour = Color::srgb(look.fog_colour[0], look.fog_colour[1], look.fog_colour[2]);
+    clear.0 = fog_colour;
     ambient.color = Color::srgb(
         look.ambient_colour[0],
         look.ambient_colour[1],
@@ -327,7 +414,7 @@ pub fn update_environment(
         }
     }
     for mut fog in &mut fogs {
-        fog.color = sky;
+        fog.color = fog_colour;
         fog.falloff = FogFalloff::Linear {
             start: look.fog_start,
             end: look.fog_end,

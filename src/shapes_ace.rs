@@ -422,19 +422,42 @@ pub fn parse_ace(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
     }
     let mut channels: Vec<AceChannel> = Vec::with_capacity(channel_count);
     for _ in 0..channel_count {
-        if pos + 9 > body.len() {
+        // OpenRails `AceFile.cs` reads each channel as two 64-bit values:
+        // size (1 or 8 bits) then type (2 mask, 3/4/5 RGB, 6 alpha).
+        if pos + 16 > body.len() {
             return Err("ACE channel table is too short".to_string());
         }
-        let size = body[pos];
-        let kind = body[pos + 8];
-        pos += 9;
-        if size != 1 && size != 8 {
-            return Err(format!("ACE channel size {size} bits is not supported"));
+        let size_u64 = u64::from_le_bytes([
+            body[pos],
+            body[pos + 1],
+            body[pos + 2],
+            body[pos + 3],
+            body[pos + 4],
+            body[pos + 5],
+            body[pos + 6],
+            body[pos + 7],
+        ]);
+        let kind_u64 = u64::from_le_bytes([
+            body[pos + 8],
+            body[pos + 9],
+            body[pos + 10],
+            body[pos + 11],
+            body[pos + 12],
+            body[pos + 13],
+            body[pos + 14],
+            body[pos + 15],
+        ]);
+        pos += 16;
+        if size_u64 != 1 && size_u64 != 8 {
+            return Err(format!("ACE channel size {size_u64} bits is not supported"));
         }
-        if !(2..=6).contains(&kind) {
-            return Err(format!("ACE channel type {kind} is not known"));
+        if !(2..=6).contains(&kind_u64) {
+            return Err(format!("ACE channel type {kind_u64} is not known"));
         }
-        channels.push(AceChannel { size, kind });
+        channels.push(AceChannel {
+            size: size_u64 as u8,
+            kind: kind_u64 as u8,
+        });
     }
 
     if raw_data {

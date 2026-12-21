@@ -17,6 +17,7 @@ mod hud;
 mod menu;
 mod openrails;
 mod route;
+mod route_sky;
 mod save;
 mod settings;
 mod shapes;
@@ -46,6 +47,8 @@ struct PreloadedRoute {
     scenery: Vec<openrails::SceneryItem>,
     folder: Option<PathBuf>,
     terrain: Option<openrails::TerrainTiles>,
+    world_index: world::RouteWorldIndex,
+    sigcfg: Option<openrails::SigConfig>,
 }
 
 #[derive(Resource, Default)]
@@ -110,19 +113,51 @@ fn start_loading(
                         _ => None,
                     });
             let mut scenery = Vec::new();
-            if let Some(path) = folder.as_ref() {
-                if let Ok(mut p) = progress.lock() {
-                    *p = (0.25, "Loading route scenery...".to_string());
-                }
-                scenery = openrails::world_scenery(path);
-                openrails::align_scenery(&track, &mut scenery);
-            }
+            let mut world_index = world::RouteWorldIndex::default();
+            let mut sigcfg = None;
             if let Ok(mut p) = progress.lock() {
-                *p = (0.70, "Loading route terrain...".to_string());
+                *p = (0.25, "Indexing route terrain...".to_string());
             }
             let terrain = folder
                 .as_ref()
                 .and_then(|path| openrails::load_terrain_tiles(path, &track));
+            if let Some(path) = folder.as_ref() {
+                let indexed = track.world_anchor.is_some()
+                    && terrain
+                        .as_ref()
+                        .is_some_and(|tiles| !tiles.tile_files.is_empty());
+                if indexed {
+                    // Real route: only read the tile file names, road shape
+                    // table and sigcfg now. Tiles are streamed on demand.
+                    if let Ok(mut p) = progress.lock() {
+                        *p = (
+                            0.45,
+                            "Indexing route world tiles and signals...".to_string(),
+                        );
+                    }
+                    let files: std::collections::HashMap<_, _> =
+                        openrails::world_tile_files(path).into_iter().collect();
+                    world_index.files = files;
+                    world_index.road_shapes = openrails::load_road_shapes(path);
+                    sigcfg = openrails::load_sigcfg(path);
+                    info!(
+                        "OpenRails route index: {} world tile(s), {} road shape(s), sigcfg {}",
+                        world_index.files.len(),
+                        world_index.road_shapes.len(),
+                        if sigcfg.is_some() {
+                            "loaded"
+                        } else {
+                            "missing"
+                        }
+                    );
+                } else {
+                    if let Ok(mut p) = progress.lock() {
+                        *p = (0.45, "Loading route scenery...".to_string());
+                    }
+                    scenery = openrails::world_scenery(path);
+                    openrails::align_scenery(&track, &mut scenery);
+                }
+            }
             if let Ok(mut p) = progress.lock() {
                 *p = (1.0, "Building the world...".to_string());
             }
@@ -132,6 +167,8 @@ fn start_loading(
                 scenery,
                 folder,
                 terrain,
+                world_index,
+                sigcfg,
             })
         })();
         let _ = tx.send(result);
@@ -230,7 +267,7 @@ fn main() {
     let track = TrackPath::load_default().unwrap_or_else(|error| {
         panic!("Could not load the route data (assets/route.ron): {error}");
     });
-    let settings = Settings::load();
+    let mut settings = Settings::load();
     content::clear_all();
     content::info(
         "Session",
@@ -248,6 +285,7 @@ fn main() {
         let path = Path::new(&openrails_folder);
         let findings = openrails::load_folder(path, &mut routes, &mut trains);
         info!("OpenRails folder {}: {}", path.display(), findings.message);
+        menu::actions::ensure_route_train(&mut settings, &routes, &trains);
     }
     let state = TrainState::new(track.length, trains.trains[0].spec.clone());
 
@@ -290,6 +328,11 @@ fn main() {
         .init_resource::<save::SaveSlotState>()
         .init_resource::<world::ShapeCache>()
         .init_resource::<world::SceneryWindow>()
+        .init_resource::<world::RouteWorldIndex>()
+        .init_resource::<world::RouteSigConfig>()
+        .init_resource::<world::RouteTextureIndex>()
+        .init_resource::<world::TerrainMaterialCache>()
+        .init_resource::<world::WorldStream>()
         .init_resource::<PreloadedRouteSlot>()
         .init_resource::<LoadingTask>()
         .init_resource::<save::SaveNotice>()
@@ -340,25 +383,33 @@ fn main() {
         .add_systems(
             Update,
             (
-                camera_input,
-                handle_driving_input,
-                drive::speed_limit_assist,
-                drive_train,
-                world::stream_world_window,
-                world::stream_world_scenery,
-                signals::update_signals,
-                signals::update_signal_lamps,
-                cab::update_cab,
-                cab::update_cab_controls,
-                audio::update_audio,
-                update_vehicle_transforms,
-                graphics::update_effects,
-                environment::environment_input,
-                environment::update_environment,
-                world::follow_sky,
-                camera::update_camera,
-                save::advance_clock,
-                hud::update_hud,
+                (
+                    camera_input,
+                    handle_driving_input,
+                    drive::speed_limit_assist,
+                    drive_train,
+                    world::stream_world_window,
+                    world::stream_world_scenery,
+                    world::stream_openrails_world,
+                )
+                    .chain(),
+                (
+                    signals::update_signals,
+                    signals::update_signal_lamps,
+                    cab::update_cab,
+                    cab::update_cab_controls,
+                    audio::update_audio,
+                    update_vehicle_transforms,
+                    graphics::update_effects,
+                    environment::environment_input,
+                    environment::update_environment,
+                    world::follow_sky,
+                    route_sky::update_route_sky_visuals,
+                    camera::update_camera,
+                    save::advance_clock,
+                    hud::update_hud,
+                )
+                    .chain(),
             )
                 .chain()
                 .run_if(gameplay_active),
@@ -380,6 +431,8 @@ fn prepare_session(
     mut scenery: ResMut<openrails::SceneryItems>,
     mut folder: ResMut<world::RouteFolder>,
     mut terrain_tiles: ResMut<world::RouteTerrain>,
+    mut world_index: ResMut<world::RouteWorldIndex>,
+    mut sigcfg: ResMut<world::RouteSigConfig>,
     mut reload: ResMut<train::ReloadKeep>,
     mut preloaded: ResMut<PreloadedRouteSlot>,
 ) {
@@ -410,6 +463,8 @@ fn prepare_session(
         *scenery = openrails::SceneryItems(data.scenery);
         folder.0 = data.folder;
         terrain_tiles.0 = data.terrain;
+        *world_index = data.world_index;
+        sigcfg.0 = data.sigcfg;
         info!(
             "Starting on preloaded route: {} ({}) - {} switch(es), {} signal(s), switches set to branch: {:?}",
             track.name,
@@ -457,11 +512,28 @@ fn prepare_session(
             .0
             .as_ref()
             .and_then(|route_folder| openrails::load_terrain_tiles(route_folder, &track));
+        *world_index = world::RouteWorldIndex::default();
+        sigcfg.0 = None;
+        if let Some(route_folder) = folder.0.as_ref() {
+            let indexed = track.world_anchor.is_some()
+                && terrain_tiles
+                    .0
+                    .as_ref()
+                    .is_some_and(|tiles| !tiles.tile_files.is_empty());
+            if indexed {
+                world_index.files = openrails::world_tile_files(route_folder)
+                    .into_iter()
+                    .collect();
+                world_index.road_shapes = openrails::load_road_shapes(route_folder);
+                sigcfg.0 = openrails::load_sigcfg(route_folder);
+            }
+        }
     }
     content::info("Session", format!("start route: {}", track.name));
     if let Some(tiles) = terrain_tiles.0.as_ref() {
         info!(
-            "OpenRails terrain: loaded {} real .t tile(s), base height {:.1} m",
+            "OpenRails terrain: indexed {} real .t tile(s) ({} loaded now), base height {:.1} m",
+            tiles.tile_files.len(),
             tiles.tiles.len(),
             tiles.base_y
         );

@@ -525,7 +525,7 @@ impl MenuDirty {
 // --- Submodules -------------------------------------------------------------
 
 #[path = "menu_actions.rs"]
-mod actions;
+pub(crate) mod actions;
 #[path = "menu_pause.rs"]
 mod pause;
 #[path = "menu_settings_ui.rs"]

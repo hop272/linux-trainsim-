@@ -359,10 +359,14 @@ pub fn find_shape_in(roots: &[PathBuf], shape_name: &str) -> Option<PathBuf> {
         let mut ancestor = root.parent();
         for _ in 0..4 {
             if let Some(dir) = ancestor {
-                for sub in ["GLOBAL/Shapes", "Global/Shapes", "global/shapes"] {
-                    let candidate = dir.join(sub).join(&wanted);
-                    if candidate.is_file() {
-                        return Some(candidate);
+                // The folder is `GLOBAL/SHAPES` on some content and
+                // `GLOBAL/Shapes` on others; file names can be lower-case.
+                for sub in ["GLOBAL", "Global", "global"] {
+                    let global = dir.join(sub);
+                    if global.is_dir() {
+                        if let Some(found) = find_file_ci(&global, &wanted, 0) {
+                            return Some(found);
+                        }
                     }
                 }
                 ancestor = dir.parent();
