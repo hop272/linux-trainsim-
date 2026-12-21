@@ -65,6 +65,7 @@ pub(super) fn build_vehicle_body(
     vehicle: &crate::trains::VehicleSpec,
     l: f32,
     dir: f32,
+    car_index: usize,
 ) {
     let dark = colors.dark.clone();
     let steel = colors.steel.clone();
@@ -92,10 +93,10 @@ pub(super) fn build_vehicle_body(
         );
     }
     match vehicle.kind {
-        VehicleKind::Loco => build_loco(p, meshes, colors, l, dir),
-        VehicleKind::PowerCar => build_power_car(p, meshes, colors, l, dir),
-        VehicleKind::DmuCar => build_dmu_car(p, meshes, colors, l, dir),
-        VehicleKind::Coach => build_coach(p, meshes, colors, l, dir),
-        VehicleKind::Wagon => build_wagon(p, meshes, colors, l, dir),
+        VehicleKind::Loco => build_loco(p, meshes, colors, l, dir, car_index),
+        VehicleKind::PowerCar => build_power_car(p, meshes, colors, l, dir, car_index),
+        VehicleKind::DmuCar => build_dmu_car(p, meshes, colors, l, dir, car_index),
+        VehicleKind::Coach => build_coach(p, meshes, colors, l, dir, car_index),
+        VehicleKind::Wagon => build_wagon(p, meshes, colors, l, dir, car_index),
     }
 }

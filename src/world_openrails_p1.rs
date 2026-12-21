@@ -15,7 +15,6 @@ pub(super) const SCENERY_LATERAL_M: f32 = 700.0;
 pub(super) const TERRAIN_RADIUS_M: f32 = 2100.0;
 /// The real terrain height is for the bare ground; the track ballast and
 /// sleepers sit above it. This drop keeps the ground under the rail top.
-const GROUND_DROP: f32 = 0.9;
 
 /// Draw the scenery objects read from OpenRails `.w` files as simple
 /// procedural shapes: conifers, bushes, small buildings and crates. The cloud
@@ -130,8 +129,7 @@ pub(super) fn spawn_openrails_scenery(
         let ground_y = if let Some(tiles) = terrain_tiles {
             tiles
                 .height_at_real(item.world[0], item.world[1])
-                .map(|h| h - GROUND_DROP)
-                .unwrap_or(sample.position.y - GROUND_DROP)
+                .unwrap_or(sample.position.y)
         } else {
             let y_extra = if anchored {
                 0.0

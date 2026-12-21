@@ -150,9 +150,12 @@ fn parse_sequence(tokens: &[Token], index: &mut usize, inside_group: bool, out: 
             }
             Token::Open => {
                 *index += 1;
-                // A bare group without a name: skip it.
-                let mut ignored = Vec::new();
-                parse_sequence(tokens, index, true, &mut ignored);
+                // A bare group without a name: keep it as an anonymous node
+                // so nested lists (tractive force curves, coupler tables)
+                // stay readable.
+                let mut anon = Node::default();
+                parse_group(tokens, index, &mut anon);
+                out.push(anon);
             }
             Token::Word(word) => {
                 let name = word.clone();
@@ -181,8 +184,9 @@ fn parse_group(tokens: &[Token], index: &mut usize, node: &mut Node) {
             }
             Token::Open => {
                 *index += 1;
-                let mut ignored = Node::default();
-                parse_group(tokens, index, &mut ignored);
+                let mut anon = Node::default();
+                parse_group(tokens, index, &mut anon);
+                node.children.push(anon);
             }
             Token::Word(word) => {
                 let word = word.clone();
@@ -660,7 +664,7 @@ pub use track::{load_route_track, load_route_track_with};
 pub use trains::load_trains;
 #[allow(unused_imports)]
 pub use world::{
-    RoadItem, SceneryItem, SceneryItems, SceneryKind, SigConfig, SigHeadCfg, SigShapeCfg,
+    DynTrackItem, DynTrackSection, RoadItem, SceneryItem, SceneryItems, SceneryKind, SigConfig, SigHeadCfg, SigShapeCfg,
     SigTypeCfg, SignalItem, TerrainGrid, TerrainPatch, TerrainShader, TerrainTile, TerrainTiles,
     TrackItem, WorldTileData, align_local_point, align_real_point, align_scenery, classify_shape,
     decode_terrain_tile_name, load_road_shapes, load_sigcfg, load_terrain_tiles, load_track_shapes,

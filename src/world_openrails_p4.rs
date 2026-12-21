@@ -116,8 +116,7 @@ pub(super) fn spawn_scenery_tile(
         let ground_y = if let Some(tiles) = terrain_tiles {
             tiles
                 .height_at_real(item.world[0], item.world[1])
-                .map(|h| h - GROUND_DROP)
-                .unwrap_or(item.position[1] - GROUND_DROP)
+                .unwrap_or(item.position[1])
         } else {
             item.position[1]
         };
@@ -444,6 +443,7 @@ mod tests {
             indices: vec![0, 1, 2],
             images: vec!["test.ace".to_string()],
             tri_material: vec![Some(0)],
+            ..Default::default()
         };
         let mesh = shape_mesh_part(&shape, &[0, 1, 2]);
         let Some(bevy::mesh::VertexAttributeValues::Float32x2(uvs)) =

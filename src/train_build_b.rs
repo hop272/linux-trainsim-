@@ -8,6 +8,7 @@ pub(super) fn build_dmu_car(
     colors: &VehicleColors,
     l: f32,
     dir: f32,
+    car_index: usize,
 ) {
     let VehicleColors {
         body,
@@ -23,7 +24,7 @@ pub(super) fn build_dmu_car(
         tail,
     } = colors.clone();
     // Sprinter car: each car has a cab at its outer end and a gangway at the inner end.
-    wheels(p, meshes, &dark, &wheel, &steel, l, 3.65, &[-1.0, 1.0]);
+    wheels(p, meshes, &dark, &wheel, &steel, l, 3.65, &[-1.0, 1.0], car_index);
     buffers(p, meshes, &dark, &steel, l);
     cub(p, meshes, &dark, [2.72, 0.36, l - 0.2], [0.0, 1.18, 0.0]);
     // Underfloor engine and equipment.
@@ -133,6 +134,7 @@ pub(super) fn build_coach(
     colors: &VehicleColors,
     l: f32,
     dir: f32,
+    car_index: usize,
 ) {
     let VehicleColors {
         body,
@@ -148,7 +150,7 @@ pub(super) fn build_coach(
         tail,
     } = colors.clone();
     // Mk3 coach: 23 m body, doors at the ends and centre, gangways both ends.
-    wheels(p, meshes, &dark, &wheel, &steel, l, 3.55, &[-1.0, 1.0]);
+    wheels(p, meshes, &dark, &wheel, &steel, l, 3.55, &[-1.0, 1.0], car_index);
     buffers(p, meshes, &dark, &steel, l);
     cub(p, meshes, &dark, [2.72, 0.36, l - 0.2], [0.0, 1.18, 0.0]);
     cub(p, meshes, &dark, [2.0, 0.66, 3.0], [0.0, 0.78, 0.0]);
@@ -206,6 +208,7 @@ pub(super) fn build_wagon(
     colors: &VehicleColors,
     l: f32,
     dir: f32,
+    car_index: usize,
 ) {
     let VehicleColors {
         body,
@@ -221,7 +224,7 @@ pub(super) fn build_wagon(
         tail,
     } = colors.clone();
     // HOA aggregate hopper: bogies, underframe, ribbed tub and a coal load.
-    wheels(p, meshes, &dark, &wheel, &steel, l, 2.15, &[-0.95, 0.95]);
+    wheels(p, meshes, &dark, &wheel, &steel, l, 2.15, &[-0.95, 0.95], car_index);
     buffers(p, meshes, &dark, &steel, l);
     cub(p, meshes, &dark, [2.68, 0.28, l - 0.15], [0.0, 1.16, 0.0]);
     cub(p, meshes, &body, [2.62, 0.55, l - 1.2], [0.0, 1.55, 0.0]);

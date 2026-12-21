@@ -211,6 +211,8 @@ pub(super) fn spawn_terrain_tile(
     tiles: &openrails::TerrainTiles,
     quality: Quality,
     fallback: Handle<crate::terrain_overlay::TerrainMaterial>,
+    folder: Option<&Path>,
+    water_layers: &[crate::route_sky::RouteWaterLayer],
     water_normal: Handle<Image>,
 ) -> (Vec<Entity>, Vec<String>, usize) {
     let n_raw = tile.sample_count;
@@ -291,7 +293,7 @@ pub(super) fn spawn_terrain_tile(
                 let real_z = tile.tile_z as f32 * 2048.0 + 1024.0 - sz as f32 * tile.sample_size;
                 let h = tile.heights[sz * n_raw + sx];
                 let game = map_to_game(real_x, real_z);
-                grid_pos.push([game[0], h - GROUND_DROP, game[1]]);
+                grid_pos.push([game[0], h, game[1]]);
                 // Surface normal from the terrain sample grid, in real X/Z.
                 let dx = (height_at(sx as isize + 1, sz as isize)
                     - height_at(sx as isize - 1, sz as isize))
@@ -365,9 +367,11 @@ pub(super) fn spawn_terrain_tile(
     // Water surface: only on patches whose flags say water is enabled, as
     // OpenRails `WaterPrimitive.LoadGeometry` does. Each water patch is a
     // 17 x 17 grid with heights interpolated from the four tile water levels
-    // (SW, SE, NE, NW, in metres). A whole-tile sheet would cut through hills
-    // and flood valleys with flat grey-blue triangles.
-    let mut water_positions: Vec<[f32; 3]> = Vec::new();
+    // (SW, SE, NE, NW, in metres), and UVs 4 grid steps per patch. OpenRails
+    // draws one copy of this mesh for each `world_water_layer` in the route
+    // `.env`, offset vertically by the layer height and textured from
+    // `ENVFILES/TEXTURES`.
+    let mut water_base: Vec<[f32; 3]> = Vec::new();
     let mut water_normals: Vec<[f32; 3]> = Vec::new();
     let mut water_uvs: Vec<[f32; 2]> = Vec::new();
     let mut water_indices: Vec<u32> = Vec::new();
@@ -385,7 +389,7 @@ pub(super) fn spawn_terrain_tile(
             if patch.flags & 0xC0 == 0 {
                 continue;
             }
-            let base_vertex = water_positions.len() as u32;
+            let base_vertex = water_base.len() as u32;
             let p0x = (patch.x * patch_samples).min(n_raw - 1);
             let p0z = (patch.z * patch_samples).min(n_raw - 1);
             for gz in 0..=WATER_CELLS {
@@ -397,9 +401,9 @@ pub(super) fn spawn_terrain_tile(
                     let real_z =
                         tile.tile_z as f32 * 2048.0 + 1024.0 - sz as f32 * tile.sample_size;
                     let game = map_to_game(real_x, real_z);
-                    water_positions.push([game[0], water_y(sx, sz) - GROUND_DROP, game[1]]);
+                    water_base.push([game[0], water_y(sx, sz), game[1]]);
                     water_normals.push([0.0, 1.0, 0.0]);
-                    water_uvs.push([gx as f32 / 4.0, gz as f32 / 4.0]);
+                    water_uvs.push([gx as f32 * 4.0, gz as f32 * 4.0]);
                 }
             }
             let stride = WATER_CELLS + 1;
@@ -414,46 +418,105 @@ pub(super) fn spawn_terrain_tile(
             }
         }
     }
+    // Build the shared water layer materials once per route. Layer 0 (the
+    // river bed in the default environment) is opaque; the upper layers blend
+    // over it with their texture alpha.
+    if cache.water_layers.is_empty() {
+        if let Some(route_folder) = folder {
+            for (index, layer) in water_layers.iter().enumerate() {
+                let env_dir = route_folder.join("ENVFILES");
+                let loaded = shapes::load_route_texture(&env_dir, &layer.texture)
+                    .ok()
+                    .flatten()
+                    .or_else(|| {
+                        shapes::load_route_texture(route_folder, &layer.texture)
+                            .ok()
+                            .flatten()
+                    });
+                let Some((width, height, pixels)) = loaded else {
+                    info!(
+                        "OpenRails water: no texture file for {} layer {}",
+                        layer.texture,
+                        index
+                    );
+                    continue;
+                };
+                let image = crate::texture_util::mip_image(width, height, pixels, true, 4, true);
+                let texture_handle = images.add(image);
+                let opaque = cache.water_layers.is_empty();
+                let material = materials.add(StandardMaterial {
+                    base_color: Color::WHITE,
+                    base_color_texture: Some(texture_handle),
+                    perceptual_roughness: 1.0,
+                    metallic: 0.0,
+                    reflectance: 0.0,
+                    cull_mode: None,
+                    double_sided: true,
+                    alpha_mode: if opaque {
+                        AlphaMode::Opaque
+                    } else {
+                        AlphaMode::Blend
+                    },
+                    depth_bias: 0.02 + index as f32 * 0.02,
+                    ..default()
+                });
+                info!(
+                    "OpenRails water: layer {} texture {} ({}x{}) height {:.2} m",
+                    index,
+                    layer.texture,
+                    width,
+                    height,
+                    layer.height
+                );
+                cache.water_layers.push((layer.height, material));
+            }
+        }
+        if cache.water_layers.is_empty() {
+            // No environment water textures: keep a plain blue surface at the
+            // tile water level so water still renders.
+            let material = materials.add(StandardMaterial {
+                base_color: Color::srgb(0.035, 0.105, 0.13),
+                perceptual_roughness: 0.07,
+                metallic: 0.28,
+                reflectance: 0.82,
+                normal_map_texture: Some(water_normal),
+                cull_mode: None,
+                double_sided: true,
+                depth_bias: 0.02,
+                ..default()
+            });
+            cache.water_layers.push((0.0, material));
+        }
+    }
     let mut entities = Vec::new();
     let mut keys = Vec::new();
     let mut triangles = 0usize;
     if !water_indices.is_empty() {
-        let mut mesh = Mesh::new(
-            PrimitiveTopology::TriangleList,
-            RenderAssetUsages::default(),
-        );
-        mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, water_positions);
-        mesh.insert_attribute(Mesh::ATTRIBUTE_NORMAL, water_normals);
-        mesh.insert_attribute(Mesh::ATTRIBUTE_UV_0, water_uvs);
-        mesh.insert_indices(Indices::U32(water_indices));
-        let water_material = materials.add(StandardMaterial {
-            base_color: Color::srgb(0.035, 0.105, 0.13),
-            perceptual_roughness: 0.07,
-            metallic: 0.28,
-            reflectance: 0.82,
-            normal_map_texture: Some(water_normal),
-            uv_transform: Affine2::from_scale_angle_translation(
-                Vec2::new(0.11, 0.09),
-                0.0,
-                Vec2::ZERO,
-            ),
-            cull_mode: None,
-            double_sided: true,
-            depth_bias: 0.02,
-            ..default()
-        });
-        entities.push(
-            commands
-                .spawn((
-                    Mesh3d(meshes.add(mesh)),
-                    MeshMaterial3d(water_material),
-                    Transform::default(),
-                    crate::settings::SessionEntity,
-                    RouteTerrainRoot,
-                    crate::world::RouteWater,
-                ))
-                .id(),
-        );
+        for (layer_height, water_material) in cache.water_layers.clone() {
+            let mut mesh = Mesh::new(
+                PrimitiveTopology::TriangleList,
+                RenderAssetUsages::default(),
+            );
+            let positions: Vec<[f32; 3]> = water_base
+                .iter()
+                .map(|p| [p[0], p[1] + layer_height, p[2]])
+                .collect();
+            mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, positions);
+            mesh.insert_attribute(Mesh::ATTRIBUTE_NORMAL, water_normals.clone());
+            mesh.insert_attribute(Mesh::ATTRIBUTE_UV_0, water_uvs.clone());
+            mesh.insert_indices(Indices::U32(water_indices.clone()));
+            entities.push(
+                commands
+                    .spawn((
+                        Mesh3d(meshes.add(mesh)),
+                        MeshMaterial3d(water_material),
+                        Transform::default(),
+                        crate::settings::SessionEntity,
+                        RouteTerrainRoot,
+                    ))
+                    .id(),
+            );
+        }
     }
     for ((shader_index, is_rock), group) in groups {
         if group.indices.is_empty() {

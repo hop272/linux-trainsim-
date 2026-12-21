@@ -348,6 +348,9 @@ pub struct TrackSample {
     pub heading: f32,
     pub grade_percent: f32,
     pub curvature: f32,
+    /// Superelevation (cant) of the rails in metres. Positive = the outer
+    /// (left) rail is higher on a left curve.
+    pub cant_m: f32,
 }
 
 impl TrackSample {
@@ -696,6 +699,7 @@ impl TrackPath {
                 heading: h,
                 grade_percent,
                 curvature,
+                cant_m: 0.0,
             });
         }
 
@@ -853,6 +857,7 @@ impl TrackPath {
                 heading: wrap_angle(h),
                 grade_percent: piece.grade_percent,
                 curvature: piece.curvature,
+                cant_m: 0.0,
             });
         }
         self.steps = steps;
@@ -989,6 +994,7 @@ impl TrackPath {
             heading: a.heading + (b.heading - a.heading) * fraction,
             grade_percent: a.grade_percent + (b.grade_percent - a.grade_percent) * fraction,
             curvature: a.curvature + (b.curvature - a.curvature) * fraction,
+            cant_m: a.cant_m + (b.cant_m - a.cant_m) * fraction,
         }
     }
 

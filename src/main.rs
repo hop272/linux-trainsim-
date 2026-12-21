@@ -17,10 +17,12 @@ mod hud;
 mod menu;
 mod openrails;
 mod openrails_frame;
+mod physics;
 mod route;
 mod route_sky;
 mod save;
 mod settings;
+mod shape_parts;
 mod shapes;
 mod signals;
 mod simisa;
@@ -41,7 +43,7 @@ use settings::{AppState, Paused, SessionEntity, Settings, gameplay_active};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, TryRecvError};
 use std::sync::{Arc, Mutex};
-use train::{TrainState, step_physics, update_vehicle_transforms};
+use train::{TrainState, step_physics_on_track, update_vehicle_transforms};
 use trains::TrainCatalog;
 
 /// Route data built on a background thread so the window stays responsive.
@@ -766,13 +768,23 @@ fn handle_driving_input(keys: Res<ButtonInput<KeyCode>>, mut state: ResMut<Train
 }
 
 /// Run one physics step using the grade under the locomotive.
-fn drive_train(time: Res<Time>, track: Res<TrackPath>, mut state: ResMut<TrainState>) {
+fn drive_train(
+    time: Res<Time>,
+    track: Res<TrackPath>,
+    settings: Res<Settings>,
+    mut state: ResMut<TrainState>,
+) {
     let dt = time.delta_secs().min(0.1);
     if dt <= 0.0 {
         return;
     }
-    let grade = track
-        .sample((state.s_front - state.loco_center_offset).max(0.0))
-        .grade_percent;
-    step_physics(&mut state, grade, track.length, dt);
+    // Weather affects wheel/rail adhesion and curve resistance.
+    let (weather, friction) = match settings.weather {
+        settings::Weather::Clear => (physics::Weather::Clear, 0.35),
+        settings::Weather::Rain => (physics::Weather::Rain, 0.25),
+        settings::Weather::Fog => (physics::Weather::Rain, 0.28),
+    };
+    state.runtime.weather = weather;
+    state.runtime.wagon_friction = friction;
+    step_physics_on_track(&mut state, &track, dt);
 }
