@@ -52,6 +52,11 @@ impl TerrainOverlay {
                 base_color_texture: Some(base_texture),
                 perceptual_roughness: 0.94,
                 metallic: 0.0,
+                // The main camera mirrors clip-space X, which reverses
+                // triangle winding. Draw both sides and keep `double_sided`
+                // off so the PBR shader keeps the authored terrain normals.
+                cull_mode: None,
+                double_sided: false,
                 ..default()
             },
             extension: TerrainOverlay::new(overlay_texture, overlay_scale),
