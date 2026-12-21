@@ -1,7 +1,9 @@
 use super::util::*;
 use super::*;
+use bevy::math::Affine2;
 use std::fs;
 use std::path::PathBuf;
+use std::sync::{Mutex, OnceLock};
 
 /// Scenery is loaded mainly ahead of the train and kept a short way behind,
 /// then unloaded behind with a buffer as the train moves on.
@@ -643,6 +645,25 @@ pub(super) fn shape_mesh_part(shape: &ShapeData, indices: &[u32]) -> Mesh {
     mesh
 }
 
+/// Shared material cache keyed by folder and texture name. Thousands of
+/// route shapes reuse the same texture files; loading one image and one
+/// material per texture instead of per shape saves several GB of memory.
+static SHARED_SHAPE_MATERIALS: OnceLock<Mutex<HashMap<String, Handle<StandardMaterial>>>> =
+    OnceLock::new();
+
+fn shared_shape_materials() -> &'static Mutex<HashMap<String, Handle<StandardMaterial>>> {
+    SHARED_SHAPE_MATERIALS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Drop shared shape materials at the start of a new session.
+pub(super) fn clear_shared_shape_materials() {
+    if let Some(cache) = SHARED_SHAPE_MATERIALS.get() {
+        if let Ok(mut map) = cache.lock() {
+            map.clear();
+        }
+    }
+}
+
 /// One material per image of a shape: its route texture (PPM, DDS or ACE)
 /// when one can be read, else a plain colour chosen from the image name.
 /// Anything unsupported is logged with the reason.
@@ -662,8 +683,31 @@ pub(super) fn shape_materials(
         .iter()
         .enumerate()
         .map(|(index, texture)| {
-            match shapes::load_route_texture(folder, texture) {
+            let cache_key = format!(
+                "{}|{}|{}",
+                folder.display(),
+                texture.to_ascii_lowercase(),
+                index
+            );
+            if let Ok(map) = shared_shape_materials().lock() {
+                if let Some(handle) = map.get(&cache_key) {
+                    return handle.clone();
+                }
+            }
+            let handled = match shapes::load_route_texture(folder, texture) {
                 Ok(Some((width, height, pixels))) => {
+                    let lower = texture.to_ascii_lowercase();
+                    let is_plant = [
+                        "tree", "fir", "pine", "bush", "grass", "decid", "leaf", "leav", "weed",
+                        "conifer", "spruce",
+                    ]
+                    .iter()
+                    .any(|key| lower.contains(key));
+                    let clear = pixels.chunks_exact(4).filter(|p| p[3] < 128).count();
+                    let has_alpha_cutout = clear > 0;
+                    // Route scenery has thousands of unique shape textures;
+                    // keeping them without extra mip copies avoids running
+                    // out of memory on the route's 6400 streamed shapes.
                     let image = Image::new(
                         Extent3d {
                             width,
@@ -671,7 +715,7 @@ pub(super) fn shape_materials(
                             depth_or_array_layers: 1,
                         },
                         TextureDimension::D2,
-                        pixels.clone(),
+                        pixels,
                         TextureFormat::Rgba8UnormSrgb,
                         RenderAssetUsages::RENDER_WORLD | RenderAssetUsages::MAIN_WORLD,
                     );
@@ -684,26 +728,25 @@ pub(super) fn shape_materials(
                         "Textures",
                         format!("{shape_name}: {texture} loaded ({width}x{height})"),
                     );
-                    // Tree and plant textures are dark in OpenRails content.
-                    // Lift them a little so they keep detail in daylight.
-                    let lower = texture.to_ascii_lowercase();
-                    let is_plant = [
-                        "tree", "fir", "pine", "bush", "grass", "decid", "leaf", "leav", "weed",
-                        "conifer", "spruce",
-                    ]
-                    .iter()
-                    .any(|key| lower.contains(key));
                     materials.add(StandardMaterial {
+                        // Tree and plant textures are dark in OpenRails content.
+                        // Lift them slightly so they keep detail in daylight.
                         base_color: if is_plant {
-                            Color::srgb(1.30, 1.38, 1.18)
+                            Color::srgb(1.55, 1.80, 1.38)
                         } else {
                             Color::WHITE
                         },
+                        emissive: if is_plant {
+                            LinearRgba::new(0.015, 0.030, 0.012, 1.0)
+                        } else {
+                            LinearRgba::BLACK
+                        },
                         base_color_texture: Some(handle),
-                        perceptual_roughness: 0.9,
+                        perceptual_roughness: if is_plant { 0.82 } else { 0.76 },
+                        metallic: 0.0,
                         cull_mode: None,
-                        alpha_mode: if pixels.chunks_exact(4).any(|p| p[3] < 128) {
-                            AlphaMode::Mask(0.5)
+                        alpha_mode: if has_alpha_cutout {
+                            AlphaMode::Mask(0.42)
                         } else {
                             AlphaMode::Opaque
                         },
@@ -731,7 +774,11 @@ pub(super) fn shape_materials(
                     );
                     placeholder_shape_material(materials, images, texture, index)
                 }
+            };
+            if let Ok(mut map) = shared_shape_materials().lock() {
+                map.insert(cache_key, handled.clone());
             }
+            handled
         })
         .collect()
 }
@@ -883,14 +930,94 @@ fn sample_wrap(image: &(u32, u32, Vec<u8>), u: f32, v: f32) -> [f32; 3] {
     ]
 }
 
-/// Combine the base terrain texture with the detail overlay exactly as
-/// OpenRails' terrain shader does (base * overlay * 2), tiled `scale` times
-/// per patch for the overlay. Returns an RGBA8 image of `size` square.
+/// Bilinear wrapped sample. Smooth sampling of the micro-detail overlay stops
+/// nearest-pixel dots and moire in the baked terrain texture.
+fn sample_wrap_smooth(image: &(u32, u32, Vec<u8>), u: f32, v: f32) -> [f32; 3] {
+    let (w, h, pixels) = image;
+    if *w == 0 || *h == 0 || pixels.len() < (*w * *h * 4) as usize {
+        return [0.5, 0.5, 0.5];
+    }
+    let fx = u.rem_euclid(1.0) * *w as f32 - 0.5;
+    let fy = (1.0 - v.rem_euclid(1.0)) * *h as f32 - 0.5;
+    let x0 = fx.floor() as i64;
+    let y0 = fy.floor() as i64;
+    let tx = fx - fx.floor();
+    let ty = fy - fy.floor();
+    let at = |x: i64, y: i64| -> [f32; 3] {
+        let sx = x.rem_euclid(*w as i64) as usize;
+        let sy = y.rem_euclid(*h as i64) as usize;
+        let i = (sy * *w as usize + sx) * 4;
+        [
+            pixels[i] as f32 / 255.0,
+            pixels[i + 1] as f32 / 255.0,
+            pixels[i + 2] as f32 / 255.0,
+        ]
+    };
+    let a = at(x0, y0);
+    let b = at(x0 + 1, y0);
+    let c = at(x0, y0 + 1);
+    let d = at(x0 + 1, y0 + 1);
+    let mix = |p: f32, q: f32, t: f32| p + (q - p) * t;
+    [
+        mix(mix(a[0], b[0], tx), mix(c[0], d[0], tx), ty),
+        mix(mix(a[1], b[1], tx), mix(c[1], d[1], tx), ty),
+        mix(mix(a[2], b[2], tx), mix(c[2], d[2], tx), ty),
+    ]
+}
+
+/// Smooth value noise on a world-space grid, used for ground macro variation.
+fn terrain_noise(x: f32, y: f32, seed: u32) -> f32 {
+    let hash = |ix: i32, iy: i32| -> f32 {
+        let mut h = (ix as u32)
+            .wrapping_mul(0x9E37_79B1)
+            .wrapping_add((iy as u32).wrapping_mul(0x85EB_CA6B))
+            .wrapping_add(seed.wrapping_mul(0xC2B2_AE35));
+        h ^= h >> 15;
+        h = h.wrapping_mul(0x2C1B_3C6D);
+        h ^= h >> 12;
+        (h & 0xFFFF) as f32 / 65_535.0
+    };
+    let x0 = x.floor() as i32;
+    let y0 = y.floor() as i32;
+    let fx = x - x.floor();
+    let fy = y - y.floor();
+    let sx = fx * fx * (3.0 - 2.0 * fx);
+    let sy = fy * fy * (3.0 - 2.0 * fy);
+    let a = hash(x0, y0);
+    let b = hash(x0 + 1, y0);
+    let c = hash(x0, y0 + 1);
+    let d = hash(x0 + 1, y0 + 1);
+    (a + (b - a) * sx) * (1.0 - sy) + (c + (d - c) * sx) * sy
+}
+
+/// Macro colour variation for a world position: broad light and dark patches
+/// plus a slight warm/cool drift so large fields never look evenly painted.
+fn terrain_macro_tint(x: f32, z: f32) -> [f32; 4] {
+    let a = terrain_noise(x * 0.0052, z * 0.0052, 3);
+    let b = terrain_noise(x * 0.017, z * 0.017, 17);
+    let c = terrain_noise(x * 0.061, z * 0.061, 41);
+    let m = (0.58 * a + 0.30 * b + 0.12 * c).clamp(0.0, 1.0);
+    let tone = 0.66 + 0.62 * m;
+    let warm = (terrain_noise(x * 0.0031 + 7.0, z * 0.0031 + 3.0, 29) - 0.5) * 0.20;
+    [
+        tone * (1.0 + warm),
+        tone * (1.0 - 0.02 * warm),
+        tone * (1.0 - warm),
+        1.0,
+    ]
+}
+
+/// Combine the base terrain texture with the detail overlay as OpenRails'
+/// terrain shader does (base * overlay * 2), then add a second, rotated
+/// detail octave, richer saturation and contrast so the ground is not pale.
+/// The overlay is tiled `scale` times per patch. Returns an RGBA8 colour map
+/// and a matching normal map of `size` square.
 fn composite_terrain_texture(
     base: &(u32, u32, Vec<u8>),
     overlay: Option<&(u32, u32, Vec<u8>)>,
     size: u32,
     scale: f32,
+    rock: bool,
 ) -> (Vec<u8>, Vec<u8>) {
     let mut out = vec![255u8; (size * size * 4) as usize];
     let mut lum = vec![0f32; (size * size) as usize];
@@ -898,15 +1025,45 @@ fn composite_terrain_texture(
         for x in 0..size {
             let u = (x as f32 + 0.5) / size as f32;
             let v = (y as f32 + 0.5) / size as f32;
-            let b = sample_wrap(base, u, v);
+            let b = sample_wrap_smooth(base, u, v);
             let mut c = b;
             if let Some(ov) = overlay {
-                let o = sample_wrap(ov, u * scale, v * scale);
+                let o = sample_wrap_smooth(ov, u * scale, v * scale);
                 c = [
                     (b[0] * o[0] * 2.0).min(1.0),
                     (b[1] * o[1] * 2.0).min(1.0),
                     (b[2] * o[2] * 2.0).min(1.0),
                 ];
+                // Second detail octave at 2.3x the scale, rotated 0.6 rad,
+                // breaks up the repeated overlay pattern.
+                let (ru, rv) = (u * scale * 2.3, v * scale * 2.3);
+                let (cu, su) = (0.6_f32.cos(), 0.6_f32.sin());
+                let du = ru * cu - rv * su;
+                let dv = ru * su + rv * cu;
+                let o2 = sample_wrap_smooth(ov, du, dv);
+                c = [
+                    (c[0] * (0.62 + 0.76 * o2[0])).clamp(0.0, 1.0),
+                    (c[1] * (0.62 + 0.76 * o2[1])).clamp(0.0, 1.0),
+                    (c[2] * (0.62 + 0.76 * o2[2])).clamp(0.0, 1.0),
+                ];
+            }
+            // Rock is grey-brown and desaturated from the same route map.
+            if rock {
+                let grey = (c[0] * 0.30 + c[1] * 0.52 + c[2] * 0.18) * 0.82;
+                c = [
+                    (grey * 1.06 + c[0] * 0.16).min(1.0),
+                    (grey * 0.98 + c[1] * 0.14).min(1.0),
+                    (grey * 0.90 + c[2] * 0.12).min(1.0),
+                ];
+            }
+            // Contrast and saturation grade: stops the wash-out look.
+            let luma = c[0] * 0.2126 + c[1] * 0.7152 + c[2] * 0.0722;
+            let sat = 1.24_f32;
+            let contrast = if rock { 1.32_f32 } else { 1.24_f32 };
+            for channel in &mut c {
+                let s = luma + (*channel - luma) * sat;
+                *channel =
+                    ((s - 0.5) * contrast + (if rock { 0.44 } else { 0.46 })).clamp(0.0, 1.0);
             }
             let i = ((y * size + x) * 4) as usize;
             out[i] = (c[0] * 255.0).round() as u8;
@@ -926,7 +1083,7 @@ fn composite_terrain_texture(
         let sy = py.rem_euclid(size as i64) as usize;
         lum[sy * size as usize + sx]
     };
-    let strength = 2.6_f32;
+    let strength = if rock { 4.2_f32 } else { 3.3_f32 };
     for y in 0..size {
         for x in 0..size {
             let dx = (sample(x as i64 + 1, y as i64) - sample(x as i64 - 1, y as i64)) * strength;
@@ -980,41 +1137,22 @@ pub(super) fn terrain_material_for_shader(
         .as_deref()
         .and_then(|name| load_indexed_image(tex_index, name));
     let size = match quality {
-        Quality::High => 1024,
-        Quality::Medium => 768,
-        Quality::Low => 512,
+        Quality::High => 768,
+        Quality::Medium => 640,
+        Quality::Low => 384,
     };
     let (pixels, normal_pixels) =
-        composite_terrain_texture(&base, overlay.as_ref(), size, shader.overlay_scale);
-    let image = Image::new(
-        Extent3d {
-            width: size,
-            height: size,
-            depth_or_array_layers: 1,
-        },
-        TextureDimension::D2,
-        pixels,
-        TextureFormat::Rgba8UnormSrgb,
-        RenderAssetUsages::RENDER_WORLD | RenderAssetUsages::MAIN_WORLD,
-    );
+        composite_terrain_texture(&base, overlay.as_ref(), size, shader.overlay_scale, false);
+    let aniso = crate::texture_util::aniso_for(quality);
+    let image = crate::texture_util::mip_image(size, size, pixels, true, aniso, true);
     let image_handle = images.add(image);
-    let normal = Image::new(
-        Extent3d {
-            width: size,
-            height: size,
-            depth_or_array_layers: 1,
-        },
-        TextureDimension::D2,
-        normal_pixels,
-        TextureFormat::Rgba8Unorm,
-        RenderAssetUsages::RENDER_WORLD | RenderAssetUsages::MAIN_WORLD,
-    );
+    let normal = crate::texture_util::mip_image(size, size, normal_pixels, false, aniso, true);
     let normal_handle = images.add(normal);
     let material = materials.add(StandardMaterial {
-        base_color: Color::srgb(0.62, 0.72, 0.50),
+        base_color: Color::srgb(0.86, 0.86, 0.82),
         base_color_texture: Some(image_handle.clone()),
         normal_map_texture: Some(normal_handle),
-        perceptual_roughness: 0.94,
+        perceptual_roughness: 0.92,
         metallic: 0.0,
         cull_mode: None,
         double_sided: true,
@@ -1028,6 +1166,80 @@ pub(super) fn terrain_material_for_shader(
         size,
         size
     );
+    cache.entries.insert(
+        key,
+        TerrainMatEntry {
+            mat: material.clone(),
+            image: image_handle,
+            last_used: cache.generation,
+        },
+    );
+    Some(material)
+}
+
+/// Get or build the steep-slope rock material for a terrain shader. It uses
+/// the route rock texture when the route has one, blended with the same
+/// detail overlay and graded grey-brown with a strong normal map.
+fn terrain_rock_material_for_shader(
+    cache: &mut TerrainMaterialCache,
+    materials: &mut Assets<StandardMaterial>,
+    images: &mut Assets<Image>,
+    tex_index: &HashMap<String, PathBuf>,
+    shader: &openrails::TerrainShader,
+    quality: Quality,
+) -> Option<Handle<StandardMaterial>> {
+    // One shared rock material per quality preset, so steep slopes on every
+    // terrain shader do not each keep a second 1024x1024 texture pair.
+    let key = format!("shared-rock|{quality:?}");
+    if let Some(entry) = cache.entries.get_mut(&key) {
+        entry.last_used = cache.generation;
+        return Some(entry.mat.clone());
+    }
+    let base_name = shader.textures.first()?;
+    // Prefer a real route rock texture; fall back to the base ground map.
+    let rock = [
+        "rock.dds",
+        "rock.ace",
+        "rock2.dds",
+        "rock2.ace",
+        "cliff.dds",
+    ]
+    .iter()
+    .find_map(|name| load_indexed_image(tex_index, name))
+    .or_else(|| load_indexed_image(tex_index, base_name))?;
+    let overlay_name = shader.textures.get(1).cloned();
+    let overlay = overlay_name
+        .as_deref()
+        .and_then(|name| load_indexed_image(tex_index, name));
+    let size = match quality {
+        Quality::High => 768,
+        Quality::Medium => 640,
+        Quality::Low => 384,
+    };
+    let (pixels, normal_pixels) =
+        composite_terrain_texture(&rock, overlay.as_ref(), size, shader.overlay_scale, true);
+    let aniso = crate::texture_util::aniso_for(quality);
+    let image_handle = images.add(crate::texture_util::mip_image(
+        size, size, pixels, true, aniso, true,
+    ));
+    let normal_handle = images.add(crate::texture_util::mip_image(
+        size,
+        size,
+        normal_pixels,
+        false,
+        aniso,
+        true,
+    ));
+    let material = materials.add(StandardMaterial {
+        base_color: Color::srgb(0.80, 0.79, 0.76),
+        base_color_texture: Some(image_handle.clone()),
+        normal_map_texture: Some(normal_handle),
+        perceptual_roughness: 0.88,
+        metallic: 0.0,
+        cull_mode: None,
+        double_sided: true,
+        ..default()
+    });
     cache.entries.insert(
         key,
         TerrainMatEntry {
@@ -1075,6 +1287,7 @@ pub(super) fn spawn_terrain_tile(
     tiles: &openrails::TerrainTiles,
     quality: Quality,
     fallback: Handle<StandardMaterial>,
+    water_normal: Handle<Image>,
 ) -> (Vec<Entity>, Vec<String>, usize) {
     let n_raw = tile.sample_count;
     if n_raw < 3 || tile.heights.len() != n_raw * n_raw {
@@ -1104,9 +1317,19 @@ pub(super) fn spawn_terrain_tile(
         positions: Vec<[f32; 3]>,
         normals: Vec<[f32; 3]>,
         uvs: Vec<[f32; 2]>,
+        colors: Vec<[f32; 4]>,
         indices: Vec<u32>,
     }
-    let mut groups: HashMap<usize, Group> = HashMap::new();
+    let new_group = || Group {
+        positions: Vec::new(),
+        normals: Vec::new(),
+        uvs: Vec::new(),
+        colors: Vec::new(),
+        indices: Vec::new(),
+    };
+    // Groups are split by terrain shader AND by surface type: flat ground
+    // uses the route ground material, steep slopes use the rock material.
+    let mut groups: HashMap<(usize, bool), Group> = HashMap::new();
     let height_at = |sx: isize, sz: isize| -> f32 {
         let x = sx.clamp(0, n_raw as isize - 1) as usize;
         let z = sz.clamp(0, n_raw as isize - 1) as usize;
@@ -1124,15 +1347,33 @@ pub(super) fn spawn_terrain_tile(
         if tile.shaders.is_empty() {
             continue;
         }
-        let group = groups.entry(shader_index).or_insert_with(|| Group {
-            positions: Vec::new(),
-            normals: Vec::new(),
-            uvs: Vec::new(),
-            indices: Vec::new(),
-        });
-        let base_vertex = group.positions.len() as u32;
         let p0x = patch.x * patch_samples;
         let p0z = patch.z * patch_samples;
+
+        // Per-patch UV variation: mix scale and rotation so neighbouring
+        // patches never show the same texture tile in the same direction.
+        let patch_hash = ((patch.x as u32).wrapping_mul(0x9E37_79B1)
+            ^ (patch.z as u32).wrapping_mul(0x85EB_CA6B)
+            ^ (tile.tile_x as u32).wrapping_mul(0xC2B2_AE35)
+            ^ (tile.tile_z as u32).wrapping_mul(0x27D4_EB2F))
+        .wrapping_mul(0x1656_67B1);
+        let rand_rot = ((patch_hash & 0x3FF) as f32 / 1023.0 - 0.5) * 0.50;
+        let rand_scale = 0.84 + (((patch_hash >> 10) & 0x3FF) as f32 / 1023.0) * 0.32;
+        let rand_offset = (
+            (((patch_hash >> 20) & 0x7F) as f32 / 127.0) * 1.7,
+            (((patch_hash >> 27) & 0x1F) as f32 / 31.0) * 1.3,
+        );
+        // Centre of the patch UV rectangle so the rotation stays in place.
+        let centre_u = 8.0 * patch.uv_w + 8.0 * patch.uv_b + patch.uv_x;
+        let centre_v = 8.0 * patch.uv_c + 8.0 * patch.uv_h + patch.uv_y;
+
+        // Build the patch vertex grid once, then merge each cell into the
+        // ground or rock group depending on its slope.
+        let stride = cells + 1;
+        let mut grid_pos: Vec<[f32; 3]> = Vec::with_capacity(stride * stride);
+        let mut grid_norm: Vec<[f32; 3]> = Vec::with_capacity(stride * stride);
+        let mut grid_uv: Vec<[f32; 2]> = Vec::with_capacity(stride * stride);
+        let mut grid_col: Vec<[f32; 4]> = Vec::with_capacity(stride * stride);
         for vz in 0..=cells {
             for vx in 0..=cells {
                 let local_x = (vx * sample_step).min(patch_samples);
@@ -1143,7 +1384,7 @@ pub(super) fn spawn_terrain_tile(
                 let real_z = tile.tile_z as f32 * 2048.0 + 1024.0 - sz as f32 * tile.sample_size;
                 let h = tile.heights[sz * n_raw + sx];
                 let game = map_to_game(real_x, real_z);
-                group.positions.push([game[0], h - GROUND_DROP, game[1]]);
+                grid_pos.push([game[0], h - GROUND_DROP, game[1]]);
                 // Surface normal from the terrain sample grid, in real X/Z.
                 let dx = (height_at(sx as isize + 1, sz as isize)
                     - height_at(sx as isize - 1, sz as isize))
@@ -1153,25 +1394,68 @@ pub(super) fn spawn_terrain_tile(
                     / (2.0 * tile.sample_size);
                 let n = Vec3::new(-dx, 1.0, -dz).normalize_or_zero();
                 let gv = map_vec(n.x, n.z);
-                group.normals.push([gv[0], n.y, gv[1]]);
+                grid_norm.push([gv[0], n.y, gv[1]]);
                 // OpenRails terrain UV matrix: U = u*W + v*B + X, V = u*C + v*H + Y,
                 // where u and v are the 0..16 patch vertex grid indices.
+                // Add the per-patch scale, rotation and offset.
                 let u_coord = local_x as f32;
                 let v_coord = local_z as f32;
-                let u = u_coord * patch.uv_w + v_coord * patch.uv_b + patch.uv_x;
-                let v = u_coord * patch.uv_c + v_coord * patch.uv_h + patch.uv_y;
-                group.uvs.push([u, v]);
+                let u0 = u_coord * patch.uv_w + v_coord * patch.uv_b + patch.uv_x;
+                let v0 = u_coord * patch.uv_c + v_coord * patch.uv_h + patch.uv_y;
+                let du = (u0 - centre_u) * rand_scale;
+                let dv = (v0 - centre_v) * rand_scale;
+                let (cu, su) = (rand_rot.cos(), rand_rot.sin());
+                let u = centre_u + du * cu - dv * su + rand_offset.0;
+                let v = centre_v + du * su + dv * cu + rand_offset.1;
+                grid_uv.push([u, v]);
+                grid_col.push(terrain_macro_tint(real_x, real_z));
             }
         }
-        let stride = cells + 1;
+        let mut cells_local: Vec<(usize, usize, bool)> = Vec::with_capacity(cells * cells);
         for iz in 0..cells {
             for ix in 0..cells {
-                let a = base_vertex + (iz * stride + ix) as u32;
-                let b = a + 1;
-                let d = a + stride as u32;
-                let e = d + 1;
-                group.indices.extend_from_slice(&[a, b, d, b, e, d]);
+                let corners = [
+                    grid_norm[iz * stride + ix][1],
+                    grid_norm[iz * stride + ix + 1][1],
+                    grid_norm[(iz + 1) * stride + ix][1],
+                    grid_norm[(iz + 1) * stride + ix + 1][1],
+                ];
+                let avg = (corners[0] + corners[1] + corners[2] + corners[3]) * 0.25;
+                // Normal.y below ~0.78 means a slope steeper than about 38 deg.
+                cells_local.push((ix, iz, avg < 0.86));
             }
+        }
+        for (ix, iz, is_rock) in cells_local {
+            let group = groups
+                .entry((shader_index, is_rock))
+                .or_insert_with(new_group);
+            let base_vertex = group.positions.len() as u32;
+            let ids = [
+                iz * stride + ix,
+                iz * stride + ix + 1,
+                (iz + 1) * stride + ix,
+                (iz + 1) * stride + ix + 1,
+            ];
+            for id in ids {
+                let mut col = grid_col[id];
+                if is_rock {
+                    col[0] *= 0.94;
+                    col[1] *= 0.93;
+                    col[2] *= 0.92;
+                }
+                group.positions.push(grid_pos[id]);
+                group.normals.push(grid_norm[id]);
+                group.uvs.push(grid_uv[id]);
+                group.colors.push(col);
+            }
+            group.indices.extend_from_slice(&[
+                base_vertex,
+                base_vertex + 1,
+                base_vertex + 2,
+                base_vertex + 1,
+                base_vertex + 3,
+                base_vertex + 2,
+            ]);
         }
     }
     // Water surface: only on patches whose flags say water is enabled, as
@@ -1239,12 +1523,19 @@ pub(super) fn spawn_terrain_tile(
         mesh.insert_attribute(Mesh::ATTRIBUTE_UV_0, water_uvs);
         mesh.insert_indices(Indices::U32(water_indices));
         let water_material = materials.add(StandardMaterial {
-            base_color: Color::srgb(0.045, 0.13, 0.16),
-            perceptual_roughness: 0.10,
-            metallic: 0.15,
-            reflectance: 0.7,
+            base_color: Color::srgb(0.035, 0.105, 0.13),
+            perceptual_roughness: 0.07,
+            metallic: 0.28,
+            reflectance: 0.82,
+            normal_map_texture: Some(water_normal),
+            uv_transform: Affine2::from_scale_angle_translation(
+                Vec2::new(0.11, 0.09),
+                0.0,
+                Vec2::ZERO,
+            ),
             cull_mode: None,
             double_sided: true,
+            depth_bias: 0.02,
             ..default()
         });
         entities.push(
@@ -1255,20 +1546,29 @@ pub(super) fn spawn_terrain_tile(
                     Transform::default(),
                     crate::settings::SessionEntity,
                     RouteTerrainRoot,
+                    crate::world::RouteWater,
                 ))
                 .id(),
         );
     }
-    for (shader_index, group) in groups {
+    for ((shader_index, is_rock), group) in groups {
         if group.indices.is_empty() {
             continue;
         }
         let shader = &tile.shaders[shader_index.min(tile.shaders.len() - 1)];
         let key = terrain_material_key(shader, quality);
-        let material =
+        let material = if is_rock {
+            terrain_rock_material_for_shader(cache, materials, images, tex_index, shader, quality)
+                .unwrap_or_else(|| fallback.clone())
+        } else {
             terrain_material_for_shader(cache, materials, images, tex_index, shader, quality)
-                .unwrap_or_else(|| fallback.clone());
-        keys.push(key);
+                .unwrap_or_else(|| fallback.clone())
+        };
+        keys.push(if is_rock {
+            format!("shared-rock|{quality:?}")
+        } else {
+            key
+        });
         let mut mesh = Mesh::new(
             PrimitiveTopology::TriangleList,
             RenderAssetUsages::default(),
@@ -1276,6 +1576,7 @@ pub(super) fn spawn_terrain_tile(
         mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, group.positions);
         mesh.insert_attribute(Mesh::ATTRIBUTE_NORMAL, group.normals);
         mesh.insert_attribute(Mesh::ATTRIBUTE_UV_0, group.uvs);
+        mesh.insert_attribute(Mesh::ATTRIBUTE_COLOR, group.colors);
         mesh.insert_indices(Indices::U32(group.indices));
         triangles += mesh.indices().map(|i| i.len() / 3).unwrap_or(0);
         let entity = commands
@@ -1373,11 +1674,35 @@ pub(super) fn spawn_scenery_tile(
     folder: Option<&Path>,
     shape_cache: &mut HashMap<String, Option<Vec<(Handle<Mesh>, Handle<StandardMaterial>)>>>,
     terrain_tiles: Option<&openrails::TerrainTiles>,
+    quality: Quality,
 ) -> Vec<Entity> {
     use openrails::SceneryKind;
     let mut out = Vec::new();
     let mut stand_ins = 0usize;
     for item in items {
+        let plant = matches!(item.kind, SceneryKind::Tree | SceneryKind::Bush);
+        // Deterministic variation per object: stable across frames and runs.
+        let mut h = item.position[0].to_bits().wrapping_mul(0x9E37_79B1)
+            ^ item.position[2].to_bits().wrapping_mul(0x85EB_CA6B)
+            ^ item.position[1].to_bits().wrapping_mul(0xC2B2_AE35);
+        for b in item.shape.bytes() {
+            h = h.wrapping_mul(31).wrapping_add(b as u32);
+        }
+        h = h.wrapping_mul(0x1656_67B1);
+        let frac = (h & 0xFFFF) as f32 / 65_535.0;
+        // Density by preset: High draws every plant, Medium drops one in ten,
+        // Low keeps three in ten of the smallest/nearest extras to stay fast.
+        if plant {
+            let bucket = h % 10;
+            let keep = match quality {
+                Quality::High => true,
+                Quality::Medium => bucket != 0,
+                Quality::Low => bucket < 6,
+            };
+            if !keep {
+                continue;
+            }
+        }
         let ground_y = if let Some(tiles) = terrain_tiles {
             tiles
                 .height_at_real(item.world[0], item.world[1])
@@ -1386,16 +1711,36 @@ pub(super) fn spawn_scenery_tile(
         } else {
             item.position[1]
         };
+        // Plants get varied sizes and a small yaw change so a group of the
+        // same shape does not look cloned.
+        let scale = if plant {
+            item.scale * (0.80 + 0.48 * frac)
+        } else {
+            item.scale
+        };
+        let yaw = if plant {
+            item.yaw + ((((h >> 16) & 0xFF) as f32 / 255.0) - 0.5) * 0.9
+        } else {
+            item.yaw
+        };
+        let rotation = Quat::from_rotation_y(yaw);
         let root = commands
             .spawn((
                 Transform::from_xyz(item.position[0], ground_y, item.position[2])
-                    .with_rotation(Quat::from_rotation_y(item.yaw))
-                    .with_scale(Vec3::splat(item.scale)),
+                    .with_rotation(rotation)
+                    .with_scale(Vec3::splat(scale)),
                 Visibility::default(),
                 SceneryRoot,
                 crate::settings::SessionEntity,
             ))
             .id();
+        if plant {
+            commands.entity(root).insert(crate::world::WindSway {
+                base: rotation,
+                phase: frac * 6.283,
+                amplitude: 0.65 + 0.55 * frac,
+            });
+        }
         let mut drew = false;
         if let Some(folder) = folder {
             if let Some(parts) =
@@ -1404,7 +1749,23 @@ pub(super) fn spawn_scenery_tile(
                 if !parts.is_empty() {
                     commands.entity(root).with_children(|p| {
                         for (mesh, material) in parts {
-                            p.spawn((Mesh3d(mesh), MeshMaterial3d(material), Transform::default()));
+                            if plant {
+                                // Alpha-cutout foliage cards must not cast
+                                // solid quad shadows, which made dark blobs
+                                // under tree clusters on slopes.
+                                p.spawn((
+                                    Mesh3d(mesh),
+                                    MeshMaterial3d(material),
+                                    Transform::default(),
+                                    NotShadowCaster,
+                                ));
+                            } else {
+                                p.spawn((
+                                    Mesh3d(mesh),
+                                    MeshMaterial3d(material),
+                                    Transform::default(),
+                                ));
+                            }
                         }
                     });
                     drew = true;

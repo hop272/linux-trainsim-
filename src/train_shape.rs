@@ -1,6 +1,72 @@
 use super::mesh::VehicleColors;
 use super::*;
+use crate::texture_util::mip_image;
 use std::path::PathBuf;
+
+/// Build a simple tangent-space normal map from the luminance of a colour
+/// texture, so rolling stock and containers catch light on ribs and seams.
+fn normal_from_rgba(width: u32, height: u32, pixels: &[u8]) -> Vec<u8> {
+    let w = width as usize;
+    let h = height as usize;
+    if w < 2 || h < 2 || pixels.len() < w * h * 4 {
+        return vec![128, 128, 255, 255].repeat(w.max(1) * h.max(1));
+    }
+    let lum = |x: usize, y: usize| -> f32 {
+        let i = (y * w + x) * 4;
+        (pixels[i] as f32 * 0.30 + pixels[i + 1] as f32 * 0.59 + pixels[i + 2] as f32 * 0.11)
+            / 255.0
+    };
+    let mut out = vec![0u8; w * h * 4];
+    for y in 0..h {
+        for x in 0..w {
+            let xl = if x == 0 { w - 1 } else { x - 1 };
+            let xr = if x + 1 == w { 0 } else { x + 1 };
+            let yu = if y == 0 { h - 1 } else { y - 1 };
+            let yd = if y + 1 == h { 0 } else { y + 1 };
+            let dx = (lum(xl, y) - lum(xr, y)) * 1.4;
+            let dy = (lum(x, yu) - lum(x, yd)) * 1.4;
+            let len = (dx * dx + dy * dy + 1.0).sqrt();
+            let i = (y * w + x) * 4;
+            out[i] = ((dx / len * 0.5 + 0.5).clamp(0.0, 1.0) * 255.0) as u8;
+            out[i + 1] = ((dy / len * 0.5 + 0.5).clamp(0.0, 1.0) * 255.0) as u8;
+            out[i + 2] = ((1.0 / len * 0.5 + 0.5).clamp(0.0, 1.0) * 255.0) as u8;
+            out[i + 3] = 255;
+        }
+    }
+    out
+}
+
+/// True for the simple container FreightAnim shapes (40/48/53 ft boxes).
+fn is_container_shape(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.contains("container") || lower.starts_with("40ft_iso")
+}
+
+/// Real container load shapes that exist in the trainset folder, so empty
+/// well cars pick real shapes from the route instead of a fixed short list.
+fn available_container_shapes(folder: &Path) -> Vec<String> {
+    let mut out = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(folder) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let is_shape = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("s"));
+            if !is_shape {
+                continue;
+            }
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if is_container_shape(name) {
+                out.push(name.to_string());
+            }
+        }
+    }
+    out.sort();
+    out
+}
 
 pub fn spawn_train(
     mut commands: Commands,
@@ -222,13 +288,14 @@ fn push_shape_parts(
     images: &mut Assets<Image>,
     meshes: &mut Assets<Mesh>,
     parts: &mut Vec<(Handle<Mesh>, Handle<StandardMaterial>)>,
+    container_fix: bool,
 ) -> Result<(), String> {
     let groups = shapes::material_groups(shape);
     if groups.is_empty() {
         return Err("shape has no material groups".to_string());
     }
     for (material_index, indices) in groups {
-        let mesh = shape_group_mesh(shape, positions, normals, &indices);
+        let mesh = shape_group_mesh(shape, positions, normals, &indices, container_fix);
         let mesh_handle = meshes.add(mesh);
         let material = if let Some(texture) = shape.images.get(material_index) {
             // Reject texture references that exist only as another trainset's
@@ -242,17 +309,24 @@ fn push_shape_parts(
                     let texels = (width as usize).saturating_mul(height as usize).max(1);
                     let clear = pixels.chunks_exact(4).filter(|p| p[3] < 16).count();
                     let has_alpha_cutout = clear * 200 > texels;
-                    let image = image_from_rgba(width, height, pixels);
-                    let handle = images.add(image);
+                    let normal_pixels = normal_from_rgba(width, height, &pixels);
+                    // Normal maps are stored at half resolution: they keep
+                    // the rib and seam relief but use a quarter of the memory.
+                    let (nw, nh, np) =
+                        crate::texture_util::downsample_half(width, height, &normal_pixels);
+                    let handle = images.add(mip_image(width, height, pixels, true, 8, true));
+                    let normal_handle = images.add(mip_image(nw, nh, np, false, 8, true));
                     materials.add(StandardMaterial {
                         base_color: Color::WHITE,
                         base_color_texture: Some(handle),
-                        perceptual_roughness: 0.72,
-                        metallic: 0.0,
+                        normal_map_texture: Some(normal_handle),
+                        perceptual_roughness: if container_fix { 0.46 } else { 0.56 },
+                        metallic: if container_fix { 0.32 } else { 0.22 },
+                        reflectance: 0.55,
                         cull_mode: None,
                         double_sided: true,
                         alpha_mode: if has_alpha_cutout {
-                            AlphaMode::Mask(0.5)
+                            AlphaMode::Mask(0.42)
                         } else {
                             AlphaMode::Opaque
                         },
@@ -311,12 +385,84 @@ fn push_shape_parts(
 }
 
 /// Build one Bevy mesh for the triangles in `indices` (one material group).
+/// When `container_fix` is true, the container top faces get new UVs that
+/// sample the container's own livery band instead of the atlas door panel
+/// (which is plain or white), so the lettering and colour show all round
+/// from the chase view above the train.
 pub(super) fn shape_group_mesh(
     shape: &ShapeData,
     positions: &[[f32; 3]],
     normals: &[[f32; 3]],
     indices: &[u32],
+    container_fix: bool,
 ) -> Mesh {
+    if container_fix {
+        // Bounds for mapping roof corners to the livery strip.
+        let mut min = Vec3::splat(f32::INFINITY);
+        let mut max = Vec3::splat(f32::NEG_INFINITY);
+        for p in positions {
+            let v = Vec3::from_array(*p);
+            min = min.min(v);
+            max = max.max(v);
+        }
+        let size = (max - min).max(Vec3::splat(0.01));
+        let normal_at = |i: u32| -> Vec3 {
+            if normals.len() == positions.len() {
+                Vec3::from_array(normals[i as usize]).normalize_or_zero()
+            } else {
+                Vec3::ZERO
+            }
+        };
+        let mut vpos: Vec<[f32; 3]> = Vec::with_capacity(indices.len());
+        let mut vnorm: Vec<[f32; 3]> = Vec::with_capacity(indices.len());
+        let mut vuv: Vec<[f32; 2]> = Vec::with_capacity(indices.len());
+        let mut vidx: Vec<u32> = Vec::with_capacity(indices.len());
+        for tri in indices.chunks_exact(3) {
+            let a = Vec3::from_array(positions[tri[0] as usize]);
+            let b = Vec3::from_array(positions[tri[1] as usize]);
+            let c = Vec3::from_array(positions[tri[2] as usize]);
+            let mut tn = (b - a).cross(c - a);
+            let mut tn_avg = (normal_at(tri[0]) + normal_at(tri[1]) + normal_at(tri[2])) / 3.0;
+            if tn_avg == Vec3::ZERO {
+                tn_avg = tn.normalize_or_zero();
+            }
+            let up = tn_avg.y;
+            for &i in tri {
+                let p = Vec3::from_array(positions[i as usize]);
+                let n = if normals.len() == positions.len() {
+                    normals[i as usize]
+                } else {
+                    [0.0, up, 0.0]
+                };
+                let mut uv = shape.uvs.get(i as usize).copied().unwrap_or([0.0, 0.0]);
+                if up > 0.55 {
+                    // Top face: map along the length (z) and across the width
+                    // (x) onto the brand/livery strip at the top of the atlas.
+                    let along = ((p.z - min.z) / size.z).clamp(0.0, 1.0);
+                    let across = ((p.x - min.x) / size.x).clamp(0.0, 1.0);
+                    uv = [along, 0.805 + across * 0.16];
+                } else if up < -0.55 {
+                    // Underside: keep dark door/roof colour instead of white.
+                    let along = ((p.z - min.z) / size.z).clamp(0.0, 1.0);
+                    let across = ((p.x - min.x) / size.x).clamp(0.0, 1.0);
+                    uv = [along, 0.41 + across * 0.16];
+                }
+                vidx.push(vpos.len() as u32);
+                vpos.push(positions[i as usize]);
+                vnorm.push(n);
+                vuv.push(uv);
+            }
+        }
+        let mut mesh = Mesh::new(
+            PrimitiveTopology::TriangleList,
+            RenderAssetUsages::RENDER_WORLD | RenderAssetUsages::MAIN_WORLD,
+        );
+        mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, vpos);
+        mesh.insert_attribute(Mesh::ATTRIBUTE_NORMAL, vnorm);
+        mesh.insert_attribute(Mesh::ATTRIBUTE_UV_0, vuv);
+        mesh.insert_indices(Indices::U32(vidx));
+        return mesh;
+    }
     let mut mesh = Mesh::new(
         PrimitiveTopology::TriangleList,
         RenderAssetUsages::RENDER_WORLD | RenderAssetUsages::MAIN_WORLD,
@@ -354,17 +500,7 @@ pub(super) fn shape_group_mesh(
 }
 
 pub(super) fn image_from_rgba(width: u32, height: u32, pixels: Vec<u8>) -> Image {
-    Image::new(
-        Extent3d {
-            width,
-            height,
-            depth_or_array_layers: 1,
-        },
-        TextureDimension::D2,
-        pixels,
-        TextureFormat::Rgba8UnormSrgb,
-        RenderAssetUsages::RENDER_WORLD | RenderAssetUsages::MAIN_WORLD,
-    )
+    mip_image(width, height, pixels, true, 8, true)
 }
 
 /// Load a vehicle shape and build one mesh and textured material per shape
@@ -423,6 +559,7 @@ pub(super) fn build_vehicle_shape(
     }
     if let Err(reason) = push_shape_parts(
         &shape, &positions, &normals, shape_name, &roots, materials, images, meshes, &mut parts,
+        false,
     ) {
         content::problem(
             "Trains",
@@ -443,23 +580,29 @@ pub(super) fn build_vehicle_shape(
     if load_shapes.is_empty() {
         let lower = shape_name.to_ascii_lowercase();
         if lower.starts_with("rttx") || lower.starts_with("dttx") {
-            let candidates = [
-                "53ftcontainer1a.s",
-                "53ftcontainer1b.s",
-                "53ftcontainer1c.s",
-                "53ftcontainer1d.s",
-                "48ftcontainer2.s",
-                "40ft_ISO1.s",
-            ];
-            let hash = wagon_label
-                .bytes()
-                .fold(0usize, |a, b| a.wrapping_add(b as usize));
-            for i in 0..candidates.len() {
-                let name = candidates[(hash + i) % candidates.len()];
-                if roots.iter().any(|r| r.join(name).is_file()) {
-                    load_shapes.push(name.to_string());
-                    break;
+            // Use every real container shape the route trainset has, not a
+            // fixed list, so empty well cars carry real route loads.
+            let mut candidates = available_container_shapes(folder);
+            if candidates.is_empty() {
+                for name in [
+                    "53ftcontainer1a.s",
+                    "53ftcontainer1b.s",
+                    "53ftcontainer1c.s",
+                    "53ftcontainer1d.s",
+                    "48ftcontainer2.s",
+                    "40ft_ISO1.s",
+                ] {
+                    if roots.iter().any(|r| r.join(name).is_file()) {
+                        candidates.push(name.to_string());
+                    }
                 }
+            }
+            if !candidates.is_empty() {
+                let hash = wagon_label
+                    .bytes()
+                    .fold(0usize, |a, b| a.wrapping_add(b as usize));
+                let pick = candidates[(hash + (hash >> 3)) % candidates.len()].clone();
+                load_shapes.push(pick);
             }
         }
     }
@@ -472,6 +615,9 @@ pub(super) fn build_vehicle_shape(
                 if load_normals.len() != load_positions.len() {
                     load_normals.clear();
                 }
+                // Container box loads get the roof livery UV fix; other
+                // loads (trailers, machinery) keep their own UVs.
+                let container_fix = is_container_shape(&anim_name) && load.triangle_count() <= 60;
                 match push_shape_parts(
                     &load,
                     &load_positions,
@@ -482,6 +628,7 @@ pub(super) fn build_vehicle_shape(
                     images,
                     meshes,
                     &mut parts,
+                    container_fix,
                 ) {
                     Ok(()) => content::info(
                         "Trains",

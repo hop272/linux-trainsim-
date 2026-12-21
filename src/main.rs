@@ -23,6 +23,7 @@ mod settings;
 mod shapes;
 mod signals;
 mod simisa;
+mod texture_util;
 mod topology;
 mod train;
 mod trains;
@@ -401,14 +402,25 @@ fn main() {
                     signals::update_signal_lamps,
                     cab::update_cab,
                     cab::update_cab_controls,
+                    cab::update_cab_light,
                     audio::update_audio,
                     update_vehicle_transforms,
                     graphics::update_effects,
                     environment::environment_input,
+                )
+                    .chain(),
+                (
                     environment::update_environment,
+                    environment::apply_exposure,
+                    graphics::update_track_weather,
+                    world::animate_water,
                     world::follow_sky,
                     route_sky::update_route_sky_visuals,
+                )
+                    .chain(),
+                (
                     camera::update_camera,
+                    world::update_wind_sway,
                     save::advance_clock,
                     hud::update_hud,
                 )

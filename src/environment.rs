@@ -61,6 +61,18 @@ pub struct EnvironmentLook {
     pub sky_tint: [f32; 3],
     /// Colour of the distance fog and horizon haze.
     pub fog_colour: [f32; 3],
+    /// Camera exposure value (EV100) for this time and weather.
+    pub ev100: f32,
+    /// 0 when dry, 1 in rain (used for wet rails, ballast and sleepers).
+    pub wet: f32,
+}
+
+/// Values shared with other systems (headlights, wet track, cab light).
+#[derive(Resource, Debug, Clone, Copy, Default)]
+pub struct EnvironmentVisuals {
+    pub night: f32,
+    pub wet: f32,
+    pub ev100: f32,
 }
 
 pub fn look(settings: &Settings, quality: Quality) -> EnvironmentLook {
@@ -138,17 +150,26 @@ pub fn look_with_route(
         }
     }
 
-    // Sun path: rises in the east (+X) at 06:00, sets in the west at 18:00.
-    let theta = ((t.clamp(6.0, 18.0) - 6.0) / 12.0) * PI;
+    // Sun path: rises in the east (+X) at 06:00, peaks in the south at
+    // 12:00 and sets in the west (-X) at 18:00. The elevation angle scales
+    // with the time-of-day altitude, with a realistic 68 degree noon peak.
+    let theta = ((t - 6.0) / 12.0) * PI;
     let sun_to = if night > 0.6 {
         // Moon: a fixed light high in the south-west.
         Vec3::new(-0.35, 0.72, 0.42).normalize()
     } else {
-        let elev: f32 = alt.max(0.10_f32) + 0.05;
-        Vec3::new(theta.cos(), elev, 0.35 * theta.sin() + 0.18).normalize()
+        let max_elevation: f32 = 68.0_f32.to_radians();
+        let elevation = alt.clamp(-0.12, 1.0) * max_elevation;
+        let cos_el = elevation.cos();
+        Vec3::new(
+            theta.cos() * cos_el,
+            elevation.sin(),
+            theta.sin() * cos_el * 0.92 + 0.12 * cos_el,
+        )
+        .normalize()
     };
     let sun_illuminance = if night > 0.6 {
-        900.0_f32 * light.max(0.5_f32)
+        1400.0_f32 * light.max(0.5_f32)
     } else {
         34_000.0 * day * light + 900.0 * (1.0 - day)
     };
@@ -171,7 +192,22 @@ pub fn look_with_route(
         })
         .unwrap_or(1.0);
     let ambient_brightness =
-        520.0 * route_ambient_scale * (0.12 + 0.88 * day) * (0.55 + 0.45 * light);
+        400.0 * route_ambient_scale * (0.13 + 0.87 * day) * (0.55 + 0.45 * light);
+
+    // Camera exposure: physical sunlight needs about EV 12 (bright day) and
+    // drops a little at night so the moon, lamps and headlights stay visible.
+    // This keeps the sunlit ground and sky from washing out to pale grey.
+    let ev100 = match settings.weather {
+        Weather::Clear => 12.1 - 1.15 * night,
+        Weather::Rain => 11.7 - 0.95 * night,
+        Weather::Fog => 11.8 - 0.95 * night,
+    };
+    let wet = match settings.weather {
+        Weather::Clear => 0.0,
+        Weather::Rain => 1.0,
+        // Fog weather follows rain in the Y key cycle: rails stay damp.
+        Weather::Fog => 0.35,
+    };
 
     let (mut fog_start, mut fog_end) = match quality {
         Quality::Low => (100.0, 600.0),
@@ -238,6 +274,21 @@ pub fn look_with_route(
         lamp_glow: smooth((night - 0.25) / 0.45),
         sky_tint,
         fog_colour,
+        ev100,
+        wet,
+    }
+}
+
+/// Apply the camera exposure from the shared environment state.
+pub fn apply_exposure(
+    visuals: Option<Res<EnvironmentVisuals>>,
+    mut exposures: Query<&mut bevy::camera::Exposure, With<MainCamera>>,
+) {
+    let ev100 = visuals.as_ref().map(|v| v.ev100).unwrap_or(12.0);
+    for mut exposure in &mut exposures {
+        if (exposure.ev100 - ev100).abs() > 0.001 {
+            exposure.ev100 = ev100;
+        }
     }
 }
 
@@ -262,6 +313,7 @@ pub fn setup_environment(
     mut materials: ResMut<Assets<StandardMaterial>>,
     settings: Res<Settings>,
 ) {
+    commands.insert_resource(EnvironmentVisuals::default());
     let drops = match settings.quality {
         Quality::Low => 36,
         Quality::Medium => 80,
@@ -365,6 +417,7 @@ pub fn update_environment(
     mut clear: ResMut<ClearColor>,
     mut ambient: ResMut<GlobalAmbientLight>,
     mut materials: ResMut<Assets<StandardMaterial>>,
+    mut visual_state: Option<ResMut<EnvironmentVisuals>>,
     mut suns: Query<(&mut DirectionalLight, &mut Transform), With<SunLight>>,
     skies: Query<&MeshMaterial3d<StandardMaterial>, (With<SkyDome>, Without<RouteSkyLayer>)>,
     mut fogs: Query<&mut DistanceFog, With<MainCamera>>,
@@ -392,7 +445,6 @@ pub fn update_environment(
         settings.quality,
         route_sky.as_ref().and_then(|r| r.environment.as_ref()),
     );
-    let sky = Color::srgb(look.sky[0], look.sky[1], look.sky[2]);
     let fog_colour = Color::srgb(look.fog_colour[0], look.fog_colour[1], look.fog_colour[2]);
     clear.0 = fog_colour;
     ambient.color = Color::srgb(
@@ -401,6 +453,11 @@ pub fn update_environment(
         look.ambient_colour[2],
     );
     ambient.brightness = look.ambient_brightness;
+    if let Some(state) = visual_state.as_mut() {
+        state.night = look.night;
+        state.wet = look.wet;
+        state.ev100 = look.ev100;
+    }
 
     for (mut light, mut transform) in &mut suns {
         light.color = Color::srgb(look.sun_colour[0], look.sun_colour[1], look.sun_colour[2]);

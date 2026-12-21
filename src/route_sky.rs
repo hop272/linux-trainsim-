@@ -631,6 +631,97 @@ fn sphere_mesh(meshes: &mut Assets<Mesh>, radius: f32) -> Handle<Mesh> {
     meshes.add(Sphere::new(radius).mesh().uv(48, 24))
 }
 
+/// A blue gradient sky for route sky textures that are only a flat grey
+/// placeholder. The route cloud layer, sun and horizon haze still draw on it.
+fn sky_gradient_image(images: &mut Assets<Image>) -> Handle<Image> {
+    let (w, h) = (512_u32, 256_u32);
+    let mut pixels = Vec::with_capacity((w * h * 4) as usize);
+    let zenith = [0.12, 0.32, 0.74];
+    let middle = [0.36, 0.60, 0.90];
+    let horizon = [0.78, 0.85, 0.90];
+    let haze = [0.93, 0.91, 0.86];
+    let ground = [0.32, 0.37, 0.32];
+    for y in 0..h {
+        let v = y as f32 / (h - 1) as f32;
+        let c = if v < 0.44 {
+            let t = (v / 0.44).powf(0.85);
+            [
+                zenith[0] + (middle[0] - zenith[0]) * t,
+                zenith[1] + (middle[1] - zenith[1]) * t,
+                zenith[2] + (middle[2] - zenith[2]) * t,
+            ]
+        } else if v < 0.56 {
+            let t = ((v - 0.44) / 0.12).clamp(0.0, 1.0);
+            [
+                middle[0] + (horizon[0] - middle[0]) * t,
+                middle[1] + (horizon[1] - middle[1]) * t,
+                middle[2] + (horizon[2] - middle[2]) * t,
+            ]
+        } else if v < 0.61 {
+            let t = ((v - 0.56) / 0.05).clamp(0.0, 1.0);
+            [
+                horizon[0] + (haze[0] - horizon[0]) * t,
+                horizon[1] + (haze[1] - horizon[1]) * t,
+                horizon[2] + (haze[2] - horizon[2]) * t,
+            ]
+        } else {
+            let t = ((v - 0.61) / 0.39).clamp(0.0, 1.0);
+            [
+                haze[0] + (ground[0] - haze[0]) * t,
+                haze[1] + (ground[1] - haze[1]) * t,
+                haze[2] + (ground[2] - haze[2]) * t,
+            ]
+        };
+        for _ in 0..w {
+            pixels.extend_from_slice(&[
+                (c[0] * 255.0) as u8,
+                (c[1] * 255.0) as u8,
+                (c[2] * 255.0) as u8,
+                255,
+            ]);
+        }
+    }
+    let image = Image::new(
+        Extent3d {
+            width: w,
+            height: h,
+            depth_or_array_layers: 1,
+        },
+        TextureDimension::D2,
+        pixels,
+        TextureFormat::Rgba8UnormSrgb,
+        RenderAssetUsages::RENDER_WORLD | RenderAssetUsages::MAIN_WORLD,
+    );
+    images.add(image)
+}
+
+/// True when the image is almost flat grey (a placeholder sky texture).
+fn is_flat_grey_sky(image: &Image) -> bool {
+    let data = image.data.as_deref().unwrap_or(&[]);
+    if data.len() < 16 {
+        return false;
+    }
+    let mut min = [255u8; 3];
+    let mut max = [0u8; 3];
+    let mut sum = [0.0_f64; 3];
+    let mut count = 0.0_f64;
+    for px in data.chunks_exact(4).step_by(31) {
+        for c in 0..3 {
+            min[c] = min[c].min(px[c]);
+            max[c] = max[c].max(px[c]);
+            sum[c] += px[c] as f64;
+        }
+        count += 1.0;
+    }
+    if count == 0.0 {
+        return false;
+    }
+    let mean: Vec<f64> = (0..3).map(|c| sum[c] / count).collect();
+    let spread = (max[0] - min[0]).max(max[1] - min[1]).max(max[2] - min[2]);
+    let grey_diff = (mean[0] - mean[1]).abs().max(mean[1] - mean[2]).abs();
+    spread < 14 && grey_diff < 12.0 && mean[0] > 60.0 && mean[0] < 210.0
+}
+
 /// Load the route `.env` sky and spawn the sky dome, night stars, cloud layer,
 /// sun and moon. Returns `true` when the route sky was built; the caller then
 /// must not spawn the old procedural sky dome. Returns `false` when the route
@@ -657,9 +748,14 @@ pub fn setup_route_sky(
     let Some(day) = env.day_layer().cloned() else {
         return false;
     };
-    let Some(base_texture) = load_env_image(images, folder, &day.texture, true) else {
+    let Some(mut base_texture) = load_env_image(images, folder, &day.texture, true) else {
         return false;
     };
+    // Some routes ship a plain grey sky texture and rely on colours; replace
+    // it with a real blue gradient so the sky does not look washed out grey.
+    if images.get(&base_texture).is_some_and(is_flat_grey_sky) {
+        base_texture = sky_gradient_image(images);
+    }
 
     let mut state = RouteSkyState {
         environment: Some(env.clone()),
@@ -704,7 +800,7 @@ pub fn setup_route_sky(
                 SkyDome,
                 RouteSkyLayer,
                 RouteSkyNight,
-                Mesh3d(sphere_mesh(meshes, 2288.0)),
+                Mesh3d(sphere_mesh(meshes, 2310.0)),
                 MeshMaterial3d(mat),
                 Transform::default(),
                 Visibility::Hidden,
@@ -734,7 +830,7 @@ pub fn setup_route_sky(
         state
             .cloud_materials
             .push((mat.clone(), layer.scroll, layer.tiles));
-        let radius = 2276.0 - index as f32 * 12.0;
+        let radius = 2320.0 - index as f32 * 6.0;
         commands.spawn((
             SkyDome,
             RouteSkyLayer,
@@ -764,7 +860,7 @@ pub fn setup_route_sky(
             commands.spawn((
                 RouteSkyLayer,
                 RouteSkySun,
-                Mesh3d(sphere_mesh(meshes, 110.0)),
+                Mesh3d(sphere_mesh(meshes, 2335.0)),
                 MeshMaterial3d(mat),
                 Transform::default(),
                 Visibility::Hidden,
@@ -788,7 +884,7 @@ pub fn setup_route_sky(
             commands.spawn((
                 RouteSkyLayer,
                 RouteSkyMoon,
-                Mesh3d(sphere_mesh(meshes, 82.0)),
+                Mesh3d(sphere_mesh(meshes, 2340.0)),
                 MeshMaterial3d(mat),
                 Transform::default(),
                 Visibility::Hidden,
@@ -858,7 +954,7 @@ pub fn update_route_sky_visuals(
     let Some(env) = route.environment.as_ref() else {
         return;
     };
-    let look = crate::environment::look(&settings, settings.quality);
+    let look = crate::environment::look_with_route(&settings, settings.quality, Some(env));
     let day = (1.0 - look.night).clamp(0.0, 1.0);
     let elapsed = time.elapsed_secs();
     let camera = cameras.single().ok().map(|c| c.translation());

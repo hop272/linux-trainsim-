@@ -5,6 +5,7 @@
 //! fog distance, tree and bush counts, and the texture size.
 
 use bevy::ecs::system::SystemParam;
+use bevy::math::Affine2;
 use bevy::{
     asset::RenderAssetUsages,
     light::{CascadeShadowConfigBuilder, NotShadowCaster},
@@ -76,6 +77,55 @@ pub struct WorldWindow {
 /// Procedural textures kept so a new window can reuse the same materials.
 #[derive(Resource)]
 pub struct WorldTextures(pub Textures);
+
+/// Track materials of the current window, adjusted for wet weather.
+#[derive(Resource, Clone)]
+pub struct TrackMaterials {
+    pub ballast: Handle<StandardMaterial>,
+    pub rail: Handle<StandardMaterial>,
+    pub rail_head: Handle<StandardMaterial>,
+    pub sleeper: Handle<StandardMaterial>,
+}
+
+/// Marks water surface meshes so their ripples move each frame.
+#[derive(Component)]
+pub struct RouteWater;
+
+/// Gentle wind sway for trees and bushes. The sway only tilts the root, so
+/// it costs no extra draw calls.
+#[derive(Component)]
+pub struct WindSway {
+    pub base: Quat,
+    pub phase: f32,
+    pub amplitude: f32,
+}
+
+/// Sway vegetation in the wind. Low quality halves the movement.
+pub fn update_wind_sway(
+    time: Res<Time>,
+    settings: Res<Settings>,
+    mut plants: Query<(&WindSway, &mut Transform)>,
+) {
+    let t = time.elapsed_secs();
+    let quality_scale = if settings.quality == Quality::Low {
+        0.45
+    } else {
+        1.0
+    };
+    for (sway, mut transform) in &mut plants {
+        let amp = sway.amplitude * quality_scale;
+        let gust = 0.65 + 0.35 * (t * 0.37 + sway.phase * 0.21).sin();
+        let pitch = ((t * 1.35 + sway.phase).sin() * 0.013
+            + (t * 2.9 + sway.phase * 1.7).sin() * 0.005)
+            * amp
+            * gust;
+        let roll = ((t * 1.72 + sway.phase * 0.6).cos() * 0.010
+            + (t * 3.3 + sway.phase * 1.3).sin() * 0.004)
+            * amp
+            * gust;
+        transform.rotation = sway.base * Quat::from_euler(EulerRot::XYZ, pitch, 0.0, roll);
+    }
+}
 
 /// Parsed `.s` shapes (one mesh and material per shape material group) kept
 /// between scenery windows. `None` means the shape could not be read.
@@ -184,6 +234,7 @@ pub fn setup_world(
     stream.tiles.clear();
     stream.built = false;
     stream.last_log_s = f32::NEG_INFINITY;
+    openrails_scenery::clear_shared_shape_materials();
     mat_cache.entries.clear();
     mat_cache.generation = 0;
     mat_cache.fallback = None;
@@ -226,8 +277,10 @@ pub fn setup_world(
             .looking_to(Vec3::new(-0.38, -0.62, 0.55).normalize(), Vec3::Y),
         CascadeShadowConfigBuilder {
             num_cascades: cascades,
-            first_cascade_far_bound: 35.0,
+            minimum_distance: 0.5,
+            first_cascade_far_bound: 28.0,
             maximum_distance,
+            overlap_proportion: 0.22,
             ..default()
         }
         .build(),
@@ -331,6 +384,13 @@ pub fn setup_world(
         .spawn((
             MainCamera,
             Camera3d::default(),
+            bevy::camera::Exposure::SUNLIGHT,
+            Msaa::Off,
+            if quality != Quality::Low {
+                bevy::light::ShadowFilteringMethod::Temporal
+            } else {
+                bevy::light::ShadowFilteringMethod::Gaussian
+            },
             Projection::Perspective(PerspectiveProjection {
                 fov: 52.0_f32.to_radians(),
                 near: 0.1,
@@ -348,6 +408,23 @@ pub fn setup_world(
             },
         ))
         .id();
+
+    // Temporal anti-aliasing runs on the internal camera before FSR upscales
+    // the frame. It is on for Medium and High; Low stays on plain FSR 1 so
+    // weak machines keep a smooth frame rate.
+    if quality != Quality::Low {
+        commands
+            .entity(camera)
+            .insert(bevy::anti_alias::taa::TemporalAntiAliasing::default());
+    }
+    info!(
+        "Anti-aliasing: FSR 1 EASU+RCAS with temporal AA {}",
+        if quality != Quality::Low {
+            "on (Medium/High)"
+        } else {
+            "off (Low)"
+        }
+    );
 
     // Ray-traced screen-space effects, scaled by the quality preset.
     //  - contact shadows: short ray march under wheels and wagons
@@ -503,6 +580,26 @@ pub fn follow_sky(
     };
     if let Ok(mut sky) = skies.single_mut() {
         sky.translation = camera.translation;
+    }
+}
+
+/// Move the water ripple normal map so route water surfaces flow gently.
+pub fn animate_water(
+    time: Res<Time>,
+    mut materials: ResMut<Assets<StandardMaterial>>,
+    water: Query<&MeshMaterial3d<StandardMaterial>, With<RouteWater>>,
+) {
+    let t = time.elapsed_secs();
+    for handle in &water {
+        if let Some(mut mat) = materials.get_mut(&handle.0) {
+            let flow_a = t * 0.035;
+            let flow_b = t * 0.021;
+            mat.uv_transform = Affine2::from_scale_angle_translation(
+                Vec2::new(0.11, 0.09),
+                0.18 * (t * 0.05).sin(),
+                Vec2::new(flow_a, flow_b),
+            );
+        }
     }
 }
 
@@ -669,9 +766,9 @@ pub fn stream_openrails_world(
 
     // Load missing tiles ahead of the train.
     let cap = match quality {
-        Quality::Low => 160usize,
-        Quality::Medium => 420,
-        Quality::High => 850,
+        Quality::Low => 100usize,
+        Quality::Medium => 160,
+        Quality::High => 220,
     };
     let mut spawned_terrain = 0usize;
     let mut spawned_scenery = 0usize;
@@ -715,6 +812,7 @@ pub fn stream_openrails_world(
                     tiles,
                     quality,
                     fallback,
+                    textures.0.water.1.clone(),
                 );
                 spawned_terrain += 1;
                 tile_state.mat_keys.extend(keys);
@@ -748,6 +846,7 @@ pub fn stream_openrails_world(
                 Some(folder_path),
                 &mut shape_cache.0,
                 terrain.0.as_ref(),
+                quality,
             );
             spawned_scenery += scenery_ents.len();
             tile_state.scenery = scenery_ents;

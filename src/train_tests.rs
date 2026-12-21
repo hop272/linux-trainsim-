@@ -126,7 +126,7 @@ fn vehicle_shape_mesh_keeps_the_group_triangles() {
         images: vec!["body.ace".to_string()],
         tri_material: vec![Some(0), Some(0)],
     };
-    let mesh = shape_group_mesh(&shape, &shape.positions, &[], &[0, 1, 2]);
+    let mesh = shape_group_mesh(&shape, &shape.positions, &[], &[0, 1, 2], false);
     assert_eq!(mesh.count_vertices(), 4);
     assert_eq!(mesh.indices().map(|i| i.len()), Some(3));
 }
