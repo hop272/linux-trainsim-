@@ -130,7 +130,7 @@ pub fn update_wind_sway(
 /// Parsed `.s` shapes (one mesh and material per shape material group) kept
 /// between scenery windows. `None` means the shape could not be read.
 #[derive(Resource, Default)]
-pub struct ShapeCache(pub HashMap<String, Option<Vec<(Handle<Mesh>, Handle<StandardMaterial>)>>>);
+pub struct ShapeCache(pub HashMap<String, Option<crate::world::openrails_scenery::ShapeParts>>);
 
 /// Index of the route `.w` world tiles (file names only), plus road shape IDs.
 #[derive(Resource, Default, Debug, Clone)]
@@ -152,11 +152,13 @@ pub struct RouteTextureIndex(pub HashMap<String, PathBuf>);
 pub struct TerrainMaterialCache {
     pub entries: HashMap<String, TerrainMatEntry>,
     pub generation: u64,
-    pub fallback: Option<Handle<StandardMaterial>>,
+    pub fallback: Option<Handle<crate::terrain_overlay::TerrainMaterial>>,
+    /// Shared OpenRails `microtex` detail overlay for every terrain shader.
+    pub overlay_image: Option<Handle<Image>>,
 }
 
 pub struct TerrainMatEntry {
-    pub mat: Handle<StandardMaterial>,
+    pub mat: Handle<crate::terrain_overlay::TerrainMaterial>,
     pub image: Handle<Image>,
     pub last_used: u64,
 }
@@ -197,6 +199,7 @@ pub struct SceneryWindow {
 mod build;
 #[path = "world_openrails.rs"]
 mod openrails_scenery;
+pub(crate) use openrails_scenery::plant_materials;
 #[path = "world_util.rs"]
 mod util;
 
@@ -238,6 +241,7 @@ pub fn setup_world(
     mat_cache.entries.clear();
     mat_cache.generation = 0;
     mat_cache.fallback = None;
+    mat_cache.overlay_image = None;
     if let Some(folder) = folder.0.as_deref() {
         *tex_index = RouteTextureIndex(build_texture_index(folder));
     } else {
@@ -524,6 +528,7 @@ pub fn stream_world_scenery(
     folder: Res<RouteFolder>,
     terrain: Res<RouteTerrain>,
     textures: Res<WorldTextures>,
+    mut terrain_materials: ResMut<Assets<crate::terrain_overlay::TerrainMaterial>>,
     mut shape_cache: ResMut<ShapeCache>,
     mut window: ResMut<SceneryWindow>,
     old: Query<Entity, With<SceneryRoot>>,
@@ -578,7 +583,7 @@ pub fn follow_sky(
     let Ok(camera) = cameras.single() else {
         return;
     };
-    if let Ok(mut sky) = skies.single_mut() {
+    for mut sky in &mut skies {
         sky.translation = camera.translation;
     }
 }
@@ -609,6 +614,7 @@ pub fn animate_water(
 pub struct StreamAssets<'w> {
     meshes: ResMut<'w, Assets<Mesh>>,
     materials: ResMut<'w, Assets<StandardMaterial>>,
+    terrain_materials: ResMut<'w, Assets<crate::terrain_overlay::TerrainMaterial>>,
     images: ResMut<'w, Assets<Image>>,
     textures: Res<'w, WorldTextures>,
     shape_cache: ResMut<'w, ShapeCache>,
@@ -651,6 +657,7 @@ pub fn stream_openrails_world(
     let StreamAssets {
         mut meshes,
         mut materials,
+        mut terrain_materials,
         mut images,
         textures,
         mut shape_cache,
@@ -788,23 +795,29 @@ pub fn stream_openrails_world(
         }
         if let Some(tiles) = terrain.0.as_ref() {
             if let Some(tile) = tiles.tiles.get(&key) {
-                let fallback = mat_cache
-                    .fallback
-                    .get_or_insert_with(|| {
-                        graphics::material(
-                            &mut materials,
-                            &textures.0.grass,
+                let fallback = if let Some(handle) = mat_cache.fallback.clone() {
+                    handle
+                } else {
+                    let overlay = openrails_scenery::terrain_overlay_texture(
+                        &mut mat_cache,
+                        &mut images,
+                        &tex_index.0,
+                    );
+                    let handle =
+                        terrain_materials.add(crate::terrain_overlay::TerrainOverlay::material(
+                            textures.0.grass.0.clone(),
                             Color::srgb(0.60, 0.73, 0.50),
-                            0.0,
-                            0.97,
-                            1.0,
-                        )
-                    })
-                    .clone();
+                            overlay,
+                            8.0,
+                        ));
+                    mat_cache.fallback = Some(handle.clone());
+                    handle
+                };
                 let (ents, keys, _tris) = spawn_terrain_tile(
                     &mut commands,
                     &mut meshes,
                     &mut materials,
+                    &mut terrain_materials,
                     &mut images,
                     &mut mat_cache,
                     &tex_index.0,
@@ -906,7 +919,7 @@ pub fn stream_openrails_world(
         .values()
         .flat_map(|tile| tile.mat_keys.iter().cloned())
         .collect();
-    retain_terrain_materials(&mut mat_cache, &used, &mut materials, &mut images);
+    retain_terrain_materials(&mut mat_cache, &used, &mut terrain_materials, &mut images);
 
     // Report streaming state at the start and then about every 300 m.
     let should_log = !stream.built || changed || (s_front - stream.last_log_s).abs() > 300.0;

@@ -23,6 +23,7 @@ mod settings;
 mod shapes;
 mod signals;
 mod simisa;
+mod terrain_overlay;
 mod texture_util;
 mod topology;
 mod train;
@@ -291,15 +292,31 @@ fn main() {
     }
     let state = TrainState::new(track.length, trains.trains[0].spec.clone());
 
+    // Bevy looks for `assets/` beside the executable by default; the game is
+    // run from the repository (target/debug or target/release), where the
+    // assets folder is two levels up. Fall back to a local assets folder.
+    let asset_dir = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(|dir| dir.join("../../assets")))
+        .filter(|dir| dir.is_dir())
+        .unwrap_or_else(|| PathBuf::from("assets"));
     App::new()
-        .add_plugins(DefaultPlugins.set(WindowPlugin {
-            primary_window: Some(Window {
-                title: "linux-trainsim".to_string(),
-                resolution: WindowResolution::new(1280, 720),
-                ..default()
-            }),
-            ..default()
-        }))
+        .add_plugins(
+            DefaultPlugins
+                .set(AssetPlugin {
+                    file_path: asset_dir.to_string_lossy().into_owned(),
+                    ..default()
+                })
+                .set(WindowPlugin {
+                    primary_window: Some(Window {
+                        title: "linux-trainsim".to_string(),
+                        resolution: WindowResolution::new(1280, 720),
+                        ..default()
+                    }),
+                    ..default()
+                }),
+        )
+        .add_plugins(MaterialPlugin::<terrain_overlay::TerrainMaterial>::default())
         .add_plugins(upscale::UpscalePlugin)
         .insert_resource(ClearColor(world::sky_color()))
         .insert_resource(GlobalAmbientLight {

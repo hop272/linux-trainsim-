@@ -191,8 +191,11 @@ pub fn look_with_route(
             (luma / 0.5).clamp(0.35, 1.45)
         })
         .unwrap_or(1.0);
+    // OpenRails scenery lighting keeps shadow sides readable: its ambient
+    // term is a large share of the sun, not a 1 % fill. A low fill made
+    // shaded wagon sides and foliage look black.
     let ambient_brightness =
-        400.0 * route_ambient_scale * (0.13 + 0.87 * day) * (0.55 + 0.45 * light);
+        4_600.0 * route_ambient_scale * (0.13 + 0.87 * day) * (0.55 + 0.45 * light);
 
     // Camera exposure: physical sunlight needs about EV 12 (bright day) and
     // drops a little at night so the moon, lamps and headlights stay visible.
@@ -459,6 +462,16 @@ pub fn update_environment(
         state.ev100 = look.ev100;
     }
 
+    // Foliage: OpenRails multiplies vegetation colour by a flat ambient
+    // modifier that falls at night. Scale the plant materials' emissive term
+    // so trees read as leaves in daylight and darken with the sun.
+    let plant_boost = 0.03 + 0.97 * (1.0 - look.night);
+    for handle in crate::world::plant_materials() {
+        if let Some(mut material) = materials.get_mut(&handle) {
+            material.emissive =
+                LinearRgba::new(4.0 * plant_boost, 4.3 * plant_boost, 3.6 * plant_boost, 1.0);
+        }
+    }
     for (mut light, mut transform) in &mut suns {
         light.color = Color::srgb(look.sun_colour[0], look.sun_colour[1], look.sun_colour[2]);
         light.illuminance = look.sun_illuminance;

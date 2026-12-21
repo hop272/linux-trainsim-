@@ -440,12 +440,18 @@ pub(super) fn shape_group_mesh(
                     // (x) onto the brand/livery strip at the top of the atlas.
                     let along = ((p.z - min.z) / size.z).clamp(0.0, 1.0);
                     let across = ((p.x - min.x) / size.x).clamp(0.0, 1.0);
-                    uv = [along, 0.805 + across * 0.16];
+                    uv = [1.0 - along, 0.805 + across * 0.16];
                 } else if up < -0.55 {
                     // Underside: keep dark door/roof colour instead of white.
                     let along = ((p.z - min.z) / size.z).clamp(0.0, 1.0);
                     let across = ((p.x - min.x) / size.x).clamp(0.0, 1.0);
-                    uv = [along, 0.41 + across * 0.16];
+                    uv = [1.0 - along, 0.41 + across * 0.16];
+                } else {
+                    // Msts shapes are left handed and OpenRails mirrors Z to
+                    // draw them in a right handed frame. Our shapes keep the
+                    // Msts axes, so the view is mirrored left to right; flip U
+                    // on every face so lettering reads the OpenRails way.
+                    uv = [1.0 - uv[0], uv[1]];
                 }
                 vidx.push(vpos.len() as u32);
                 vpos.push(positions[i as usize]);
@@ -494,7 +500,10 @@ pub(super) fn shape_group_mesh(
             .collect()
     };
     mesh.insert_attribute(Mesh::ATTRIBUTE_NORMAL, normals);
-    mesh.insert_attribute(Mesh::ATTRIBUTE_UV_0, shape.uvs.clone());
+    // See the container comment above: flip U so livery lettering reads the
+    // right way round in this right handed frame.
+    let flipped: Vec<[f32; 2]> = shape.uvs.iter().map(|uv| [1.0 - uv[0], uv[1]]).collect();
+    mesh.insert_attribute(Mesh::ATTRIBUTE_UV_0, flipped);
     mesh.insert_indices(Indices::U32(indices.to_vec()));
     mesh
 }

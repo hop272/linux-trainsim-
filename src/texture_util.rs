@@ -89,7 +89,7 @@ pub fn mip_image(
             depth_or_array_layers: 1,
         },
         TextureDimension::D2,
-        data,
+        pixels,
         if srgb {
             TextureFormat::Rgba8UnormSrgb
         } else {
@@ -97,6 +97,9 @@ pub fn mip_image(
         },
         RenderAssetUsages::RENDER_WORLD | RenderAssetUsages::MAIN_WORLD,
     );
+    // `Image::new` checks the data against level 0 only. Add the rest of the
+    // mip chain after the size check so debug builds do not panic.
+    image.data = Some(data);
     image.texture_descriptor.mip_level_count = levels;
     let mut sampler = ImageSamplerDescriptor::linear();
     if aniso > 1 {
