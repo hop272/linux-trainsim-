@@ -10,6 +10,9 @@ use bevy::{
 use serde::Deserialize;
 use std::path::PathBuf;
 
+/// Rail top height above the OpenRails track pin point, in metres.
+pub const RAIL_TOP_ABOVE_PIN_M: f32 = 0.325;
+
 pub const ROUTE_RON: &str = include_str!("../assets/route.ron");
 pub const PENNINE_RON: &str = include_str!("../assets/routes/pennine.ron");
 pub const NORTHLINE_RON: &str = include_str!("../assets/routes/northline.ron");
@@ -810,7 +813,10 @@ impl TrackPath {
             let y = y0 + (end_y - y0) * t;
             let heading = h0 + wrap(end_h - h0) * t;
             let step = &mut self.steps[sample_index];
-            step.position = Vec3::new(x, y, z);
+            // Real OpenRails track shapes sit with the rail top about
+            // 0.325 m above the track pin point. Put the running surface
+            // (used by wheels) at the real rail top.
+            step.position = Vec3::new(x, y + RAIL_TOP_ABOVE_PIN_M, z);
             step.heading = heading;
         }
         for step in &mut self.steps {
@@ -1065,5 +1071,87 @@ mod tests {
         let unknown =
             TrackPath::from_ron_with(NORTHLINE_RON, &["No Such Switch".to_string()]).unwrap();
         assert!((unknown.length - main.length).abs() < 0.01);
+    }
+
+    /// Check that consecutive track samples join without gaps and that each
+    /// step heading points along the line between its neighbours.
+    fn assert_track_is_continuous(track: &TrackPath, label: &str) {
+        assert!(track.steps.len() > 10, "{label}: too few samples");
+        let mut worst_gap = 0.0_f32;
+        let mut worst_tangent = 0.0_f32;
+        let mut worst_turn = 0.0_f32;
+        for i in 1..track.steps.len() {
+            let a = track.steps[i - 1];
+            let b = track.steps[i];
+            let d = b.position - a.position;
+            let flat = Vec3::new(d.x, 0.0, d.z);
+            let step = flat.length();
+            if step > 0.05 {
+                // No gaps or jumps: each step is the uniform 2 m sample step
+                // (curves shorten the horizontal chord only slightly).
+                worst_gap = worst_gap.max((step - track.step_len).abs());
+                let tangent = Vec3::new(b.heading.sin(), 0.0, b.heading.cos());
+                let cos = (flat / step).dot(tangent);
+                worst_tangent = worst_tangent.max(1.0 - cos);
+            }
+            // Curves are smooth: a 2 m step never turns sharply.
+            let mut dh = b.heading - a.heading;
+            while dh > std::f32::consts::PI {
+                dh -= std::f32::consts::TAU;
+            }
+            while dh < -std::f32::consts::PI {
+                dh += std::f32::consts::TAU;
+            }
+            worst_turn = worst_turn.max(dh.abs());
+        }
+        assert!(
+            worst_gap < 0.6,
+            "{label}: track gap or jump of {worst_gap:.2} m between samples"
+        );
+        assert!(
+            worst_tangent < 0.02,
+            "{label}: heading leaves the tangent (1-cos {worst_tangent:.4})"
+        );
+        assert!(
+            worst_turn < 0.05,
+            "{label}: sharp heading change of {worst_turn:.3} rad in one step"
+        );
+    }
+
+    #[test]
+    fn builtin_tracks_are_continuous_and_headings_follow_tangent() {
+        let first = TrackPath::load_default().unwrap();
+        assert_track_is_continuous(&first, "Cedar Valley Line");
+        let second = RouteCatalog::builtin().load_track(1).unwrap();
+        assert_track_is_continuous(&second, "Pennine Moors Line");
+    }
+
+    #[test]
+    fn openrails_sample_track_is_continuous_and_headings_follow_tangent() {
+        let folder =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/openrails/SampleLine");
+        let track = crate::openrails::load_route_track(&folder).unwrap();
+        assert_track_is_continuous(&track, "Sample OpenRails Line");
+    }
+
+    #[test]
+    fn track_obj_quaternion_points_along_the_track_tangent() {
+        // A TrackObj quaternion for forward heading h stores the opposite
+        // Y rotation (OpenRails Z-flipped convention). The converted Bevy
+        // rotation must send local +Z along the raw world tangent.
+        for h in [-1.2_f32, -0.4, 0.0, 0.35, 1.7, 2.6] {
+            let q = crate::openrails::track_piece_rotation([
+                0.0,
+                -(h * 0.5).sin(),
+                0.0,
+                (h * 0.5).cos(),
+            ]);
+            let forward = q * Vec3::Z;
+            let tangent = Vec3::new(h.sin(), 0.0, h.cos());
+            assert!(
+                forward.distance(tangent) < 1e-3,
+                "heading {h}: forward {forward:?} != tangent {tangent:?}"
+            );
+        }
     }
 }

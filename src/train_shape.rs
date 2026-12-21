@@ -320,11 +320,13 @@ fn push_shape_parts(
                         base_color: Color::WHITE,
                         base_color_texture: Some(handle),
                         normal_map_texture: Some(normal_handle),
-                        perceptual_roughness: if container_fix { 0.46 } else { 0.56 },
-                        metallic: if container_fix { 0.32 } else { 0.22 },
-                        reflectance: 0.55,
+                        perceptual_roughness: 0.62,
+                        // No environment map is bound, so metal would turn
+                        // black; keep paint and wood fully diffuse.
+                        metallic: 0.0,
+                        reflectance: 0.45,
                         cull_mode: None,
-                        double_sided: true,
+                        double_sided: false,
                         alpha_mode: if has_alpha_cutout {
                             AlphaMode::Mask(0.42)
                         } else {
@@ -347,7 +349,7 @@ fn push_shape_parts(
                         base_color_texture: Some(handle),
                         perceptual_roughness: 0.9,
                         cull_mode: None,
-                        double_sided: true,
+                        double_sided: false,
                         ..default()
                     })
                 }
@@ -365,7 +367,7 @@ fn push_shape_parts(
                         base_color_texture: Some(handle),
                         perceptual_roughness: 0.9,
                         cull_mode: None,
-                        double_sided: true,
+                        double_sided: false,
                         ..default()
                     })
                 }
@@ -375,7 +377,7 @@ fn push_shape_parts(
                 base_color: Color::srgb(0.55, 0.56, 0.6),
                 perceptual_roughness: 0.75,
                 cull_mode: None,
-                double_sided: true,
+                double_sided: false,
                 ..default()
             })
         };
@@ -427,19 +429,28 @@ pub(super) fn shape_group_mesh(
                 tn_avg = tn.normalize_or_zero();
             }
             let up = tn_avg.y;
+            // Use an outward face normal so every container face is lit.
+            let centre = (min + max) * 0.5;
+            let face_mid = (a + b + c) / 3.0;
+            let mut face_normal = tn.normalize_or_zero();
+            if face_normal.dot(face_mid - centre) < 0.0 {
+                face_normal = -face_normal;
+            }
+            if face_normal == Vec3::ZERO {
+                face_normal = tn_avg.normalize_or_zero();
+            }
             for &i in tri {
                 let p = Vec3::from_array(positions[i as usize]);
-                let n = if normals.len() == positions.len() {
-                    normals[i as usize]
-                } else {
-                    [0.0, up, 0.0]
-                };
+                let n = [face_normal.x, face_normal.y, face_normal.z];
                 let mut uv = shape.uvs.get(i as usize).copied().unwrap_or([0.0, 0.0]);
                 if up > 0.55 {
                     // Top face: map along the length (z) and across the width
-                    // (x) onto the brand/livery strip at the top of the atlas.
+                    // (x) onto the livery band of the container atlas.
                     let along = ((p.z - min.z) / size.z).clamp(0.0, 1.0);
                     let across = ((p.x - min.x) / size.x).clamp(0.0, 1.0);
+                    // Livery band at the top of the container atlas, as
+                    // stage-13 mapped it (along runs the same way now that
+                    // the camera gives the OpenRails view).
                     uv = [along, 0.805 + across * 0.16];
                 } else if up < -0.55 {
                     // Underside: keep dark door/roof colour instead of white.
@@ -494,6 +505,8 @@ pub(super) fn shape_group_mesh(
             .collect()
     };
     mesh.insert_attribute(Mesh::ATTRIBUTE_NORMAL, normals);
+    // OpenRails keeps the UV values from the shape file. The camera's
+    // mirrored projection supplies the OpenRails view, so no U flip is needed.
     mesh.insert_attribute(Mesh::ATTRIBUTE_UV_0, shape.uvs.clone());
     mesh.insert_indices(Indices::U32(indices.to_vec()));
     mesh
@@ -538,6 +551,8 @@ pub(super) fn build_vehicle_shape(
     };
 
     let mut positions = shape.positions.clone();
+    // OpenRails keeps the MSTS X axis for shapes and negates Z; the camera's
+    // mirrored projection gives the same displayed view as OpenRails.
     let (fit_scale, fit_centre) = shape_fit(&positions, target_len);
     apply_shape_fit(&mut positions, fit_scale, fit_centre);
     let mut normals = shape.normals.clone();

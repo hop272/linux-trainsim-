@@ -385,6 +385,12 @@ fn consist_file_builds_full_train_rake() {
     assert!((consist.spec.mass_kg - 270_000.0).abs() < 1.0);
     assert!((consist.spec.power_kw - 6600.0).abs() < 1.0);
     assert!((consist.spec.max_speed_kmh - 70.0 * 1.609_344).abs() < 0.5);
+    // Brake forces are summed in kN (250 + 250 + 80), not divided by 1000.
+    assert!(
+        (consist.spec.max_brake_kn - 580.0).abs() < 1.0,
+        "consist brake {} kN",
+        consist.spec.max_brake_kn
+    );
     assert!(trains.iter().all(|t| !t.name.contains("AI Copy")));
     let _ = fs::remove_dir_all(&dir);
 }
