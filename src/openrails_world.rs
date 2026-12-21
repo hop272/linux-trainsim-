@@ -1298,6 +1298,10 @@ pub struct TrackItem {
     pub s: f32,
     pub lateral: f32,
     pub world: [f32; 2],
+    /// Real world X/Z in f64. The world files use ~26 million metre tile
+    /// coordinates where f32 has 2 m steps; keep f64 until the route origin
+    /// has been subtracted, so each drawn piece lands on its true rails.
+    pub precise: [f64; 2],
 }
 
 /// One trackside signal placed in a `.w` world file.
@@ -1415,6 +1419,18 @@ pub fn load_track_shapes(folder: &Path) -> HashMap<u32, String> {
             ancestor = dir.parent();
         }
     }
+    // Route-local tsection files (for example sample.tsection.dat) also
+    // define the TrackShape table the renderer uses for TrackObj pieces.
+    let mut local = Vec::new();
+    files_recursive(folder, "dat", &mut local, 0);
+    local.retain(|p| {
+        p.file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.to_ascii_lowercase().contains("tsection"))
+            && !candidates.contains(p)
+    });
+    local.sort();
+    candidates.extend(local);
     // Global first, route-specific override last so the route wins.
     candidates.reverse();
     let mut out = HashMap::new();
@@ -1551,7 +1567,11 @@ pub fn load_world_tile(
                 uid: block_u32(item, 408).unwrap_or(0),
                 s: 0.0,
                 lateral: 0.0,
-                world: [pos[0] + ox, pos[2] + oz],
+                world: [ox, oz],
+                precise: [
+                    ox_i as f64 * 2048.0 + pos[0] as f64,
+                    oz_i as f64 * 2048.0 + pos[2] as f64,
+                ],
             });
         }
         // Trackside signals.
@@ -1647,7 +1667,8 @@ pub fn load_world_tile(
                     .unwrap_or(0.0) as u32,
                 s: 0.0,
                 lateral: 0.0,
-                world: [pos[0] + ox, pos[2] + oz],
+                world: [ox, oz],
+                precise: [ox as f64 + pos[0] as f64, oz as f64 + pos[2] as f64],
             });
         }
         let mut signals = Vec::new();
@@ -1734,17 +1755,24 @@ fn text_yaw(item: &Node) -> f32 {
         .unwrap_or(0.0)
 }
 
+/// Place a point already in the local track frame and give its distance
+/// along the line and sideways offset.
+pub fn align_local_point(track: &TrackPath, local: [f32; 3]) -> ([f32; 3], f32, f32) {
+    let probe = bevy::prelude::Vec3::new(local[0], local[1], local[2]);
+    let s = track.nearest_s(probe);
+    let sample = track.sample(s);
+    let right = sample.right();
+    let lateral =
+        (local[0] - sample.position.x) * right.x + (local[2] - sample.position.z) * right.z;
+    (local, s, lateral)
+}
+
 /// Place one real-world point on the baked track frame and give its distance
 /// along the line and sideways offset.
 pub fn align_real_point(track: &TrackPath, real: [f32; 3]) -> ([f32; 3], f32, f32) {
     let px = real[0] - track.world_origin[0];
     let pz = real[2] - track.world_origin[1];
-    let probe = bevy::prelude::Vec3::new(px, real[1], pz);
-    let s = track.nearest_s(probe);
-    let sample = track.sample(s);
-    let right = sample.right();
-    let lateral = (px - sample.position.x) * right.x + (pz - sample.position.z) * right.z;
-    ([px, real[1], pz], s, lateral)
+    align_local_point(track, [px, real[1], pz])
 }
 
 // --- Signal configuration (`sigcfg.dat`) ------------------------------------

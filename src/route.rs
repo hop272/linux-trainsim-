@@ -357,6 +357,19 @@ impl TrackSample {
     }
 }
 
+/// One exact OpenRails track piece in travel order, in world metres.
+/// The path starts at `start` on the `.tdb` row pin with `heading`, then
+/// follows an exact circular arc (or straight line) of `length`.
+#[derive(Debug, Clone)]
+pub struct ExactPiece {
+    pub name: String,
+    pub length: f32,
+    pub curvature: f32,
+    pub grade_percent: f32,
+    pub start: Vec3,
+    pub heading: f32,
+}
+
 /// The baked track centre line of the route.
 #[derive(Debug, Resource)]
 pub struct TrackPath {
@@ -385,6 +398,9 @@ pub struct TrackPath {
     /// Real world X/Z of the local origin, so local X/Z plus this value is a
     /// real world coordinate for terrain tile and height lookups.
     pub world_origin: [f32; 2],
+    /// The same origin in f64, used to keep track-piece placement precise
+    /// before converting local coordinates to f32.
+    pub world_origin_precise: [f64; 2],
     steps: Vec<TrackSample>,
     segment_ends: Vec<f32>,
     segment_names: Vec<String>,
@@ -761,9 +777,85 @@ impl TrackPath {
             world_anchor: None,
             world_path: Vec::new(),
             world_origin: [0.0, 0.0],
+            world_origin_precise: [0.0, 0.0],
             segment_ends,
             segment_names,
         })
+    }
+
+    /// Rebuild the baked centre line from exact OpenRails track pieces.
+    ///
+    /// Each piece starts at the position and heading stored on its `.tdb`
+    /// row and follows the exact TrackSection straight or circular arc, like
+    /// OpenRails Traveller does. Positions are moved into the local route
+    /// frame (real minus the first piece start), with the rail top offset on
+    /// Y. `segment_ends` and `segment_names` follow the exact pieces.
+    pub fn bake_exact_path(&mut self, pieces: &[ExactPiece], world_origin: [f64; 2]) {
+        if pieces.is_empty() || self.steps.is_empty() {
+            return;
+        }
+        let mut pieces = pieces.to_vec();
+        // Keep headings continuous from one piece to the next so linear
+        // interpolation of nearby samples never crosses a +/-PI seam.
+        let mut prev_end = pieces[0].heading;
+        for (k, piece) in pieces.iter_mut().enumerate() {
+            let mut raw = piece.heading;
+            if raw > std::f32::consts::PI || raw < -std::f32::consts::PI {
+                raw = wrap_angle(raw);
+            }
+            if k == 0 {
+                piece.heading = raw;
+            } else {
+                piece.heading = prev_end + wrap_angle(raw - prev_end);
+            }
+            prev_end = piece.heading + piece.curvature * piece.length;
+        }
+        self.world_origin = [world_origin[0] as f32, world_origin[1] as f32];
+        self.world_origin_precise = world_origin;
+        self.length = pieces.iter().map(|p| p.length.max(0.0)).sum();
+        self.segment_ends.clear();
+        self.segment_names.clear();
+        let mut ends = Vec::with_capacity(pieces.len());
+        let mut names = Vec::with_capacity(pieces.len());
+        let mut total = 0.0_f32;
+        for piece in &pieces {
+            total += piece.length.max(0.0);
+            ends.push(total);
+            names.push(piece.name.clone());
+        }
+        self.length = total;
+        self.segment_ends = ends;
+        self.segment_names = names;
+        let sample_count = ((total / SAMPLE_SPACING_M).ceil() as usize).max(1);
+        self.step_len = total / sample_count as f32;
+        let mut steps = Vec::with_capacity(sample_count + 1);
+        let mut piece_index = 0usize;
+        let mut piece_start_s = 0.0_f32;
+        for sample_index in 0..=sample_count {
+            let s = sample_index as f32 * self.step_len;
+            while piece_index + 1 < pieces.len() && s >= self.segment_ends[piece_index] - 1e-4 {
+                piece_start_s = self.segment_ends[piece_index];
+                piece_index += 1;
+            }
+            let piece = &pieces[piece_index];
+            let u = (s - piece_start_s).clamp(0.0, piece.length.max(0.0));
+            let (p, h, y) = advance(
+                piece.start,
+                piece.heading,
+                0.0,
+                piece.curvature,
+                piece.grade_percent,
+                u,
+            );
+            // ExactPiece starts are already in the local route frame.
+            steps.push(TrackSample {
+                position: Vec3::new(p.x, p.y + y + RAIL_TOP_ABOVE_PIN_M, p.z),
+                heading: wrap_angle(h),
+                grade_percent: piece.grade_percent,
+                curvature: piece.curvature,
+            });
+        }
+        self.steps = steps;
     }
 
     /// Move the baked track onto the real OpenRails world frame. `marks`
@@ -911,6 +1003,17 @@ impl TrackPath {
             .unwrap_or(self.segment_ends.len() - 1);
         &self.segment_names[index]
     }
+}
+
+/// Wrap an angle to `[-PI, PI]`.
+fn wrap_angle(mut a: f32) -> f32 {
+    while a > std::f32::consts::PI {
+        a -= std::f32::consts::TAU;
+    }
+    while a < -std::f32::consts::PI {
+        a += std::f32::consts::TAU;
+    }
+    a
 }
 
 /// Move along a constant-curvature, constant-grade segment.

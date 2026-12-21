@@ -1,14 +1,66 @@
 SIMISA@@@@@@@@@@JINX0T1t______
 TrackDB (
-	TrackNodes ( 10 )
-	TrackNode ( 0 TrackSection ( 0 ) )
-	TrackNode ( 1 TrackSection ( 1 ) )
-	TrackNode ( 2 TrackSection ( 2 ) )
-	TrackNode ( 3 TrackSection ( 3 ) )
-	TrackNode ( 4 TrackSection ( 4 ) )
-	TrackNode ( 5 TrackSection ( 5 ) )
-	TrackNode ( 6 TrackSection ( 6 ) )
-	TrackNode ( 7 TrackSection ( 7 ) )
-	TrackNode ( 8 TrackSection ( 8 ) )
-	TrackNode ( 9 TrackSection ( 9 ) )
+	TrackNodes ( 12 )
+	TrackNode ( 10 TrEndNode ( 0 ) TrPins ( 1 0 TrPin ( 0 1 ) ) )
+	TrackNode ( 0
+		TrVectorNode (
+			TrVectorSections ( 1 100 100 0 0 1 0 1 0 0 0 3.50000 0.00000 0.00000 -0.0000000 0.0000000 0 )
+			TrPins ( 1 1 TrPin ( 10 0 ) TrPin ( 1 1 ) )
+		)
+	)
+	TrackNode ( 1
+		TrVectorNode (
+			TrVectorSections ( 1 101 101 0 0 2 0 1 0 0 0 3.50000 0.00000 160.00000 -0.0060000 0.0000000 0 )
+			TrPins ( 1 1 TrPin ( 0 0 ) TrPin ( 2 1 ) )
+		)
+	)
+	TrackNode ( 2
+		TrVectorNode (
+			TrVectorSections ( 1 102 102 0 0 3 0 1 0 0 0 51.12417 1.32000 372.96973 -0.0120000 0.4400000 0 )
+			TrPins ( 1 1 TrPin ( 1 0 ) TrPin ( 3 1 ) )
+		)
+	)
+	TrackNode ( 3
+		TrVectorNode (
+			TrVectorSections ( 1 103 103 0 0 4 0 1 0 0 0 161.86843 4.44000 608.20516 -0.0080000 0.4400000 0 )
+			TrPins ( 1 1 TrPin ( 2 0 ) TrPin ( 4 1 ) )
+		)
+	)
+	TrackNode ( 4
+		TrVectorNode (
+			TrVectorSections ( 1 104 104 0 0 5 0 1 0 0 0 217.78959 6.84000 899.76304 -0.0000000 -0.0610003 0 )
+			TrPins ( 1 1 TrPin ( 3 0 ) TrPin ( 5 1 ) )
+		)
+	)
+	TrackNode ( 5
+		TrVectorNode (
+			TrVectorSections ( 1 105 105 0 0 6 0 1 0 0 0 206.81633 6.84000 1079.42825 0.0050000 -0.0610003 0 )
+			TrPins ( 1 1 TrPin ( 4 0 ) TrPin ( 6 1 ) )
+		)
+	)
+	TrackNode ( 6
+		TrVectorNode (
+			TrVectorSections ( 1 106 106 0 0 7 0 1 0 0 0 262.78333 5.64000 1309.12435 0.0100000 0.5389997 0 )
+			TrPins ( 1 1 TrPin ( 5 0 ) TrPin ( 7 1 ) )
+		)
+	)
+	TrackNode ( 7
+		TrVectorNode (
+			TrVectorSections ( 1 107 107 0 0 8 0 1 0 0 0 333.56181 2.84000 1576.26261 -0.0000000 -0.0210003 0 )
+			TrPins ( 1 1 TrPin ( 6 0 ) TrPin ( 8 1 ) )
+		)
+	)
+	TrackNode ( 8
+		TrVectorNode (
+			TrVectorSections ( 1 108 108 0 0 9 0 1 0 0 0 329.36205 2.84000 1776.21851 -0.0040000 -0.0210003 0 )
+			TrPins ( 1 1 TrPin ( 7 0 ) TrPin ( 9 1 ) )
+		)
+	)
+	TrackNode ( 9
+		TrVectorNode (
+			TrVectorSections ( 1 109 109 0 0 10 0 1 0 0 0 371.90135 3.80000 2010.78929 -0.0000000 0.3797999 0 )
+			TrPins ( 1 1 TrPin ( 8 0 ) TrPin ( 11 1 ) )
+		)
+	)
+	TrackNode ( 11 TrEndNode ( 0 ) TrPins ( 1 0 TrPin ( 9 0 ) ) )
 )

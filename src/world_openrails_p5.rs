@@ -32,7 +32,14 @@ pub(super) fn spawn_track_tile(
     let mut out = Vec::new();
     let mut missing_logged = 0usize;
     for piece in tracks {
-        let (pos, s, lateral) = crate::openrails::align_real_point(track, piece.position);
+        // Subtract the f64 route origin before narrowing to f32, so every
+        // piece is drawn at its exact local rail position.
+        let local = [
+            (piece.precise[0] - track.world_origin_precise[0]) as f32,
+            piece.position[1],
+            (piece.precise[1] - track.world_origin_precise[1]) as f32,
+        ];
+        let (pos, s, lateral) = crate::openrails::align_local_point(track, local);
         if lateral.abs() > 900.0 || s < -50.0 || s > track.length + 100.0 {
             continue;
         }

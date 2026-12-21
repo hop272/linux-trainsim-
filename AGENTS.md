@@ -23,6 +23,7 @@ true scenery, true consists, true sound and a clear menu.
 - Make a new branch for each stage. Leave `main` and old branches alone.
 - Keep every test passing. Run the check that covers each change.
 - Take screenshots as proof of visual work. Do not commit screenshots.
+- Delete proof screenshots and temporary route content after use. Keep them out of the repository.
 - Stop and report at the end of the stage.
 
 ## OpenRails source

@@ -554,11 +554,14 @@ fn collect_texture_files(dir: &Path, out: &mut HashMap<String, std::path::PathBu
     let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
+    // Index top-level files before subfolders so a seasonal copy such as
+    // `SNOW/terrain.dds` never replaces the route's `terrain.dds`.
+    let mut subfolders = Vec::new();
     for entry in entries.flatten() {
         let path = entry.path();
         if path.is_dir() {
             if depth < 3 {
-                collect_texture_files(&path, out, depth + 1);
+                subfolders.push(path);
             }
             continue;
         }
@@ -567,6 +570,9 @@ fn collect_texture_files(dir: &Path, out: &mut HashMap<String, std::path::PathBu
         };
         let lower = name.to_ascii_lowercase();
         out.entry(lower).or_insert(path);
+    }
+    for path in subfolders {
+        collect_texture_files(&path, out, depth + 1);
     }
 }
 
