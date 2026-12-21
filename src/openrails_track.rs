@@ -1,4 +1,6 @@
 use super::*;
+use bevy::prelude::Vec3;
+use std::collections::HashMap;
 
 /// One track section: `(index, length_m, curvature_rad_per_m, grade_percent)`.
 /// + curvature turns left.
@@ -126,6 +128,34 @@ fn section_files(folder: &Path) -> Vec<PathBuf> {
     candidates
 }
 
+/// Read each TrackShape's `MainRoute` from the route and global tsection.dat
+/// files. OpenRails uses this to pick the default switch route at a junction.
+fn track_shape_main_routes(folder: &Path) -> HashMap<usize, usize> {
+    let mut out = HashMap::new();
+    for path in section_files(folder) {
+        let Ok(nodes) = parse_file(&path) else {
+            continue;
+        };
+        let mut shapes = Vec::new();
+        for node in &nodes {
+            node.collect("TrackShape", &mut shapes);
+        }
+        for shape in shapes {
+            let Some(id) = shape.args.iter().find_map(|a| a.parse::<usize>().ok()) else {
+                continue;
+            };
+            if let Some(route) = shape
+                .child("MainRoute")
+                .and_then(|n| n.numbers().first().copied())
+                .filter(|v| v.is_finite() && *v >= 0.0)
+            {
+                out.insert(id, route as usize);
+            }
+        }
+    }
+    out
+}
+
 fn read_sections(folder: &Path, tdb: Option<&Path>) -> Result<Vec<(usize, f32, f32, f32)>, String> {
     let mut sections: Vec<(usize, f32, f32, f32)> = Vec::new();
     let mut parsed_any_file = false;
@@ -219,6 +249,113 @@ fn read_tdb_order(tdb: Option<&Path>) -> Vec<usize> {
     out
 }
 
+/// Build exact path pieces from the planned `.tdb` rows and the TrackSection
+/// geometry `(index, length_m, curvature, grade_percent)`. Returns the
+/// pieces in the local route frame and the real-world origin.
+fn build_exact_pieces(
+    rows: &[crate::topology::TdbRow],
+    reversals: &[bool],
+    sections: &[(usize, f32, f32, f32)],
+) -> Option<(Vec<crate::route::ExactPiece>, [f64; 2])> {
+    let mut by_index: HashMap<usize, (usize, f32, f32, f32)> = HashMap::new();
+    for section in sections {
+        by_index.insert(section.0, *section);
+    }
+    // Travel start in real world f64 first, so subtracting the origin keeps
+    // centimetre precision instead of f32's 2 m steps at 26 million metres.
+    let mut raw: Vec<(f64, f64, f32, f32, f32, f32, f32, usize)> = Vec::with_capacity(rows.len());
+    for (k, row) in rows.iter().enumerate() {
+        let Some(section) = by_index.get(&row.section) else {
+            return None;
+        };
+        let length = section.1;
+        if !length.is_finite() || length <= 0.0 {
+            return None;
+        }
+        let reversed = reversals.get(k).copied().unwrap_or(false);
+        let forward_curvature = section.2;
+        let (x, y, z, heading, curvature, grade_percent) = if !reversed {
+            // `.tdb` rows store the pin at the start of the piece. Pitch AX is
+            // positive downhill in the raw world frame: dy/du = -AX.
+            (
+                row.x,
+                row.y,
+                row.z,
+                row.ay,
+                forward_curvature,
+                -row.ax * 100.0,
+            )
+        } else {
+            // Walk the same arc from its far end, facing the other way.
+            let (end_x, end_z) = arc_end_f64(row.x, row.z, row.ay, forward_curvature, length);
+            let end_heading = row.ay + forward_curvature * length + std::f32::consts::PI;
+            (
+                end_x,
+                row.y - row.ax * length,
+                end_z,
+                end_heading,
+                -forward_curvature,
+                row.ax * 100.0,
+            )
+        };
+        raw.push((
+            x,
+            z,
+            y,
+            heading,
+            curvature,
+            grade_percent,
+            length,
+            row.section,
+        ));
+    }
+    if raw.is_empty() {
+        return None;
+    }
+    let origin = [raw[0].0, raw[0].1];
+    let mut pieces = Vec::with_capacity(raw.len());
+    for (x, z, y, heading, curvature, grade_percent, length, section) in raw {
+        pieces.push(crate::route::ExactPiece {
+            name: format!("Section {section}"),
+            length,
+            curvature,
+            grade_percent,
+            start: Vec3::new((x - origin[0]) as f32, y, (z - origin[1]) as f32),
+            heading,
+        });
+    }
+    // Guard against unreadable geometry: every piece must be finite.
+    if pieces
+        .iter()
+        .any(|p| !p.length.is_finite() || !p.curvature.is_finite() || !p.start.is_finite())
+    {
+        return None;
+    }
+    Some((pieces, origin))
+}
+
+/// Horizontal end point of an exact constant-curvature piece in world f64.
+fn arc_end_f64(x: f64, z: f64, heading: f32, curvature: f32, length: f32) -> (f64, f64) {
+    let yaw = heading as f64;
+    let curvature = curvature as f64;
+    let length = length as f64;
+    if curvature.abs() < 1e-7 {
+        (x + yaw.sin() * length, z + yaw.cos() * length)
+    } else {
+        let forward_x = yaw.sin();
+        let forward_z = yaw.cos();
+        let left_x = yaw.cos();
+        let left_z = -yaw.sin();
+        let turn = curvature * length;
+        let along = turn.sin() / curvature;
+        let sideways = (1.0 - turn.cos()) / curvature;
+        (
+            x + forward_x * along + left_x * sideways,
+            z + forward_z * along + left_z * sideways,
+        )
+    }
+}
+
 /// Load an OpenRails route folder as a track for driving.
 pub fn load_route_track(folder: &Path) -> Result<TrackPath, String> {
     load_route_track_with(folder, &[])
@@ -253,16 +390,17 @@ pub fn load_route_track_with(folder: &Path, branches: &[String]) -> Result<Track
     let mut planned_order = false;
     let mut junction_count = 0usize;
     let mut world_anchor: Option<([f32; 2], [f32; 2])> = None;
-    let mut world_rows: Vec<[f32; 4]> = Vec::new();
+    let mut plan_rows: Vec<crate::topology::TdbRow> = Vec::new();
     if let Some(tdb_path) = tdb.as_deref() {
-        match crate::topology::tdb_plan(tdb_path, branches) {
+        let main_routes = track_shape_main_routes(folder);
+        match crate::topology::tdb_plan_with_main_routes(tdb_path, branches, &main_routes) {
             Ok(plan) => {
                 order = plan.sections;
                 reversals = plan.reversals;
                 planned_order = plan.linked && !order.is_empty();
                 junction_count = plan.junctions;
                 world_anchor = plan.anchor;
-                world_rows = plan.path;
+                plan_rows = plan.rows;
             }
             Err(error) => {
                 bevy::log::warn!(
@@ -335,23 +473,37 @@ pub fn load_route_track_with(folder: &Path, branches: &[String]) -> Result<Track
 
     let mut track = TrackPath::from_ron(&ron).map_err(|e| format!("OpenRails track: {e}"))?;
     track.world_anchor = world_anchor;
-    // Real world start of every planned section, paired with its distance
-    // along the baked track, so scenery can follow the line along the route.
-    if planned_order && world_rows.len() == ordered.len() {
+    // Build the driven path from the same geometry the track renderer draws:
+    // each planned `.tdb` row gives the exact shape-path start and heading,
+    // and its TrackSection gives the exact straight or circular arc. This is
+    // what OpenRails Traveller does, so curves and switches keep the wheels
+    // on the drawn rails instead of cutting a chord between row starts.
+    let exact = if planned_order && plan_rows.len() == ordered.len() {
+        // Pass the raw sections: `ordered` has the legacy reversal sign
+        // already applied, and `build_exact_pieces` applies it once from
+        // `reversals` for both the start point and the curvature.
+        build_exact_pieces(&plan_rows, &reversals, &sections)
+    } else {
+        None
+    };
+    if let Some((exact_pieces, origin)) = exact {
         let mut s = 0.0_f32;
-        let origin = [world_rows[0][0], world_rows[0][1]];
-        let mut marks: Vec<(f32, [f32; 2], f32, f32)> = Vec::with_capacity(world_rows.len());
-        for (row, section) in world_rows.iter().zip(ordered.iter()) {
-            track
-                .world_path
-                .push(([row[0] - origin[0], row[1] - origin[1]], s));
-            marks.push((s, [row[0], row[1]], row[2], row[3]));
-            s += section.1;
+        for piece in &exact_pieces {
+            track.world_path.push(([piece.start.x, piece.start.z], s));
+            s += piece.length;
         }
-        // Put the baked track on the real world positions, heights and
-        // headings from the .tdb, so terrain, scenery and rails share one
-        // frame and the rail height matches the ground everywhere.
-        track.apply_real_world(&marks);
+        if exact_pieces.len() > 1 {
+            let p0 = [
+                (origin[0] + exact_pieces[0].start.x as f64) as f32,
+                (origin[1] + exact_pieces[0].start.z as f64) as f32,
+            ];
+            let p1 = [
+                (origin[0] + exact_pieces[1].start.x as f64) as f32,
+                (origin[1] + exact_pieces[1].start.z as f64) as f32,
+            ];
+            track.world_anchor = Some((p0, p1));
+        }
+        track.bake_exact_path(&exact_pieces, origin);
     }
     bevy::log::info!(
         "OpenRails route {}: {} sections, {:.0} m, {junction_count} junction(s)",

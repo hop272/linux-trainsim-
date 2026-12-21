@@ -1,5 +1,7 @@
 use super::track::section_from_node;
 use super::*;
+use bevy::prelude::Vec3;
+use std::collections::HashMap;
 
 fn sample_route() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("assets/openrails/SampleLine")
@@ -50,7 +52,7 @@ fn bundled_sample_route_loads() {
     let end = track.sample(track.length);
     assert!(end.position.x.abs() > 5.0 || end.position.z.abs() > 100.0);
     let (t, r, s) = world_summary(&folder);
-    assert_eq!((t, r, s), (1, 1, 2));
+    assert_eq!((t, r, s), (10, 1, 2));
     let shapes = shape_definitions(&folder);
     assert!(shapes.contains(&"sample.s".to_string()));
     assert!(shapes.contains(&"sample_tree.s".to_string()));
@@ -393,4 +395,229 @@ fn consist_file_builds_full_train_rake() {
     );
     assert!(trains.iter().all(|t| !t.name.contains("AI Copy")));
     let _ = fs::remove_dir_all(&dir);
+}
+
+/// TrackShape path data used by the renderer placement test.
+struct SampleShapePath {
+    x: f32,
+    z: f32,
+    sections: Vec<usize>,
+}
+
+fn sample_shape_table(
+    folder: &Path,
+) -> (
+    HashMap<u32, Vec<SampleShapePath>>,
+    HashMap<usize, (usize, f32, f32, f32)>,
+) {
+    let nodes = parse_file(&folder.join("sample.tsection.dat")).unwrap();
+    let mut shapes: HashMap<u32, Vec<SampleShapePath>> = HashMap::new();
+    let mut sections: HashMap<usize, (usize, f32, f32, f32)> = HashMap::new();
+    for node in &nodes {
+        let mut found = Vec::new();
+        node.collect("TrackShape", &mut found);
+        for shape in found {
+            let Some(id) = shape.args.iter().find_map(|a| a.parse::<u32>().ok()) else {
+                continue;
+            };
+            let mut paths = Vec::new();
+            for child in &shape.children {
+                if !child.name.eq_ignore_ascii_case("SectionIdx") {
+                    continue;
+                }
+                let nums = child.numbers();
+                let count = nums.first().copied().unwrap_or(0.0) as usize;
+                if nums.len() >= 5 + count && count > 0 {
+                    paths.push(SampleShapePath {
+                        x: nums[1],
+                        z: nums[3],
+                        sections: nums[5..5 + count].iter().map(|v| *v as usize).collect(),
+                    });
+                }
+            }
+            shapes.insert(id, paths);
+        }
+        let mut found = Vec::new();
+        node.collect("TrackSection", &mut found);
+        for section in found {
+            if let Some(parsed) = section_from_node(section) {
+                sections.insert(parsed.0, parsed);
+            }
+        }
+    }
+    (shapes, sections)
+}
+
+fn arc_point_and_heading(x: f32, z: f32, heading: f32, curvature: f32, u: f32) -> (f32, f32, f32) {
+    if curvature.abs() < 1e-7 {
+        (x + heading.sin() * u, z + heading.cos() * u, heading)
+    } else {
+        let turn = curvature * u;
+        let along = turn.sin() / curvature;
+        let sideways = (1.0 - turn.cos()) / curvature;
+        (
+            x + heading.sin() * along + heading.cos() * sideways,
+            z + heading.cos() * along - heading.sin() * sideways,
+            heading + turn,
+        )
+    }
+}
+
+fn point_segment_distance_2d(p: [f32; 2], a: [f32; 2], b: [f32; 2]) -> f32 {
+    let dx = b[0] - a[0];
+    let dz = b[1] - a[1];
+    let len2 = dx * dx + dz * dz;
+    let t = if len2 < 1e-9 {
+        0.0
+    } else {
+        (((p[0] - a[0]) * dx + (p[1] - a[1]) * dz) / len2).clamp(0.0, 1.0)
+    };
+    let q = [a[0] + dx * t, a[1] + dz * t];
+    ((p[0] - q[0]).powi(2) + (p[1] - q[1]).powi(2)).sqrt()
+}
+
+/// Compare the driven path with the renderer's own TrackObj placement and
+/// tsection shape geometry over the built-in OpenRails sample track.
+#[test]
+fn train_path_matches_renderer_piece_placement_on_sample_track() {
+    let folder = sample_route();
+    let track = load_route_track(&folder).unwrap();
+    let (shape_paths, sections) = sample_shape_table(&folder);
+    // The first piece is a two-track shape; its TDB row uses one track.
+    assert_eq!(shape_paths[&100].len(), 2);
+    assert!((shape_paths[&100][0].x + 3.5).abs() < 1e-3);
+
+    let shapes = load_track_shapes(&folder);
+    let roads = HashMap::new();
+    let mut pieces = Vec::new();
+    for (_key, path) in world_tile_files(&folder) {
+        pieces.extend(load_world_tile(&path, &roads, &shapes).tracks);
+    }
+    assert_eq!(pieces.len(), 10, "renderer must place every sample piece");
+
+    let tdb = folder.join("sample.tdb");
+    let plan = crate::topology::tdb_plan_with_main_routes(&tdb, &[], &HashMap::new()).unwrap();
+    assert_eq!(plan.rows.len(), 10);
+    assert!(plan.reversals.iter().all(|r| !*r));
+
+    let mut s_piece = 0.0_f32;
+    let mut worst_gap = 0.0_f32;
+    let mut worst_heading = 0.0_f32;
+    for (index, row) in plan.rows.iter().enumerate() {
+        let piece = pieces
+            .iter()
+            .find(|p| p.uid == row.uid as u32)
+            .unwrap_or_else(|| panic!("no renderer TrackObj for row {index} UID {}", row.uid));
+        let origin = [
+            (piece.precise[0] - track.world_origin_precise[0]) as f32,
+            piece.position[1],
+            (piece.precise[1] - track.world_origin_precise[1]) as f32,
+        ];
+        let q = track_piece_rotation(piece.quat);
+        let yaw = 2.0 * q.y.atan2(q.w);
+        let row_start = [
+            (row.x - track.world_origin_precise[0]) as f32,
+            (row.z - track.world_origin_precise[1]) as f32,
+        ];
+        let paths = shape_paths.get(&(row.shape as u32)).unwrap();
+        // Pick the drawn shape path that starts on this TDB row.
+        let selected = paths
+            .iter()
+            .map(|p| {
+                let local = q * Vec3::new(p.x, 0.0, p.z);
+                let start = [origin[0] + local.x, origin[2] + local.z];
+                let d =
+                    ((start[0] - row_start[0]).powi(2) + (start[1] - row_start[1]).powi(2)).sqrt();
+                (d, p, start)
+            })
+            .min_by(|a, b| a.0.total_cmp(&b.0))
+            .unwrap();
+        assert!(
+            selected.0 < 0.05,
+            "renderer path starts {:.3} m from TDB row {index}",
+            selected.0
+        );
+        let mut polyline: Vec<[f32; 2]> = Vec::new();
+        let mut px = selected.2[0];
+        let mut pz = selected.2[1];
+        let mut heading = yaw;
+        polyline.push([px, pz]);
+        let mut path_length = 0.0_f32;
+        for sid in &selected.1.sections {
+            let (_, length, curvature, _) = sections[sid];
+            path_length += length;
+            let step = 0.25_f32;
+            let count = (length / step).ceil() as usize;
+            for k in 1..=count {
+                let u = (k as f32 * step).min(length);
+                let (nx, nz, nh) = arc_point_and_heading(px, pz, heading, curvature, u);
+                polyline.push([nx, nz]);
+                let _ = nh;
+            }
+            let (nx, nz, nh) = arc_point_and_heading(px, pz, heading, curvature, length);
+            px = nx;
+            pz = nz;
+            heading = nh;
+        }
+        let piece_len = path_length;
+        for k in 0..=8 {
+            let u = piece_len * k as f32 / 8.0;
+            let s = s_piece + u;
+            let sample = track.sample(s);
+            let p = [sample.position.x, sample.position.z];
+            let mut best = f32::INFINITY;
+            for w in polyline.windows(2) {
+                best = best.min(point_segment_distance_2d(p, w[0], w[1]));
+            }
+            worst_gap = worst_gap.max(best);
+            let mut dh = (sample.heading - (heading_at_start(yaw, selected.1, &sections, u)))
+                .rem_euclid(std::f32::consts::TAU);
+            if dh > std::f32::consts::PI {
+                dh -= std::f32::consts::TAU;
+            }
+            worst_heading = worst_heading.max(dh.abs());
+        }
+        s_piece += piece_len;
+    }
+    assert!(
+        (s_piece - track.length).abs() < 0.05,
+        "path length {:.3} != renderer pieces {:.3}",
+        track.length,
+        s_piece
+    );
+    println!(
+        "sample track: largest wheel-to-rail gap {:.4} m, heading gap {:.5} rad",
+        worst_gap, worst_heading
+    );
+    assert!(
+        worst_gap < 0.05,
+        "train path drifts {:.3} m from the rendered track pieces",
+        worst_gap
+    );
+    assert!(
+        worst_heading < 0.01,
+        "train heading drifts {:.4} rad from the rendered track pieces",
+        worst_heading
+    );
+}
+
+/// Heading at distance `u` along the selected shape path.
+fn heading_at_start(
+    yaw: f32,
+    path: &SampleShapePath,
+    sections: &HashMap<usize, (usize, f32, f32, f32)>,
+    u: f32,
+) -> f32 {
+    let mut heading = yaw;
+    let mut left = u;
+    for sid in &path.sections {
+        let (_, length, curvature, _) = sections[sid];
+        let step = left.min(length);
+        heading += curvature * step;
+        left -= step;
+        if left <= 0.0 {
+            break;
+        }
+    }
+    heading
 }
