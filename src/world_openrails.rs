@@ -703,6 +703,16 @@ pub(super) fn shape_materials(
                     ]
                     .iter()
                     .any(|key| lower.contains(key));
+                    let mut pixels = pixels;
+                    if is_plant {
+                        // Route foliage textures are nearly black (mean RGB
+                        // about 7/255). Lift them so trees read as green.
+                        for p in pixels.chunks_exact_mut(4) {
+                            p[0] = (p[0] as f32 * 2.2).min(255.0) as u8;
+                            p[1] = (p[1] as f32 * 2.7).min(255.0) as u8;
+                            p[2] = (p[2] as f32 * 1.8).min(255.0) as u8;
+                        }
+                    }
                     let clear = pixels.chunks_exact(4).filter(|p| p[3] < 128).count();
                     let has_alpha_cutout = clear > 0;
                     // Route scenery has thousands of unique shape textures;
@@ -732,21 +742,19 @@ pub(super) fn shape_materials(
                         // Tree and plant textures are dark in OpenRails content.
                         // Lift them slightly so they keep detail in daylight.
                         base_color: if is_plant {
-                            Color::srgb(1.55, 1.80, 1.38)
+                            Color::srgb(0.72, 0.84, 0.66)
                         } else {
                             Color::WHITE
                         },
-                        emissive: if is_plant {
-                            LinearRgba::new(0.015, 0.030, 0.012, 1.0)
-                        } else {
-                            LinearRgba::BLACK
-                        },
+                        // Unlit foliage keeps its green colour on both sides
+                        // of each billboard card, away from direct sun too.
+                        unlit: is_plant,
                         base_color_texture: Some(handle),
                         perceptual_roughness: if is_plant { 0.82 } else { 0.76 },
                         metallic: 0.0,
                         cull_mode: None,
                         alpha_mode: if has_alpha_cutout {
-                            AlphaMode::Mask(0.42)
+                            AlphaMode::Mask(0.35)
                         } else {
                             AlphaMode::Opaque
                         },
@@ -1357,12 +1365,12 @@ pub(super) fn spawn_terrain_tile(
             ^ (tile.tile_x as u32).wrapping_mul(0xC2B2_AE35)
             ^ (tile.tile_z as u32).wrapping_mul(0x27D4_EB2F))
         .wrapping_mul(0x1656_67B1);
-        let rand_rot = ((patch_hash & 0x3FF) as f32 / 1023.0 - 0.5) * 0.50;
-        let rand_scale = 0.84 + (((patch_hash >> 10) & 0x3FF) as f32 / 1023.0) * 0.32;
-        let rand_offset = (
-            (((patch_hash >> 20) & 0x7F) as f32 / 127.0) * 1.7,
-            (((patch_hash >> 27) & 0x1F) as f32 / 31.0) * 1.3,
-        );
+        // Keep route mosaic patches continuous: no random rotation, scale
+        // or offset, which broke the painted ground texture into noise.
+        let _ = patch_hash;
+        let rand_rot = 0.0_f32;
+        let rand_scale = 1.0_f32;
+        let rand_offset = (0.0_f32, 0.0_f32);
         // Centre of the patch UV rectangle so the rotation stays in place.
         let centre_u = 8.0 * patch.uv_w + 8.0 * patch.uv_b + patch.uv_x;
         let centre_v = 8.0 * patch.uv_c + 8.0 * patch.uv_h + patch.uv_y;
@@ -1802,6 +1810,76 @@ pub(super) fn spawn_scenery_tile(
     }
     if stand_ins > 0 {
         info!("OpenRails scenery tile: {stand_ins} simple fallback block(s)");
+    }
+    out
+}
+
+/// Convert a TrackObj `QDirection` quaternion to a Bevy rotation for the
+/// raw MSTS world frame used by the game.
+///
+/// OpenRails builds its world matrix in Z-flipped coordinates and negates
+/// the quaternion Z. In our raw frame (Z kept) the matching rotation flips
+/// the quaternion X and Y signs, so a piece points along the track tangent.
+pub fn track_piece_rotation(quat: [f32; 4]) -> Quat {
+    let q = Quat::from_xyzw(-quat[0], -quat[1], quat[2], quat[3]);
+    if q.length_squared() > 1e-8 {
+        q.normalize()
+    } else {
+        Quat::IDENTITY
+    }
+}
+
+/// Spawn the track pieces of one streamed `.w` tile from the TrackObj records.
+/// Each piece uses the real shape model named in tsection.dat, at the exact
+/// world position and quaternion from the world file, as OpenRails does.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn spawn_track_tile(
+    commands: &mut Commands,
+    meshes: &mut Assets<Mesh>,
+    materials: &mut Assets<StandardMaterial>,
+    images: &mut Assets<Image>,
+    track: &TrackPath,
+    tracks: &[openrails::TrackItem],
+    folder: &Path,
+    shape_cache: &mut HashMap<String, Option<Vec<(Handle<Mesh>, Handle<StandardMaterial>)>>>,
+) -> Vec<Entity> {
+    let mut out = Vec::new();
+    let mut missing_logged = 0usize;
+    for piece in tracks {
+        let (pos, s, lateral) = crate::openrails::align_real_point(track, piece.position);
+        if lateral.abs() > 900.0 || s < -50.0 || s > track.length + 100.0 {
+            continue;
+        }
+        let q = track_piece_rotation(piece.quat);
+        let Some(parts) =
+            cached_shape_parts(&piece.shape, folder, shape_cache, meshes, materials, images)
+        else {
+            missing_logged += 1;
+            continue;
+        };
+        if parts.is_empty() {
+            continue;
+        }
+        let root = commands
+            .spawn((
+                Transform::from_xyz(pos[0], pos[1], pos[2]).with_rotation(q),
+                Visibility::default(),
+                crate::settings::SessionEntity,
+            ))
+            .id();
+        commands.entity(root).with_children(|p| {
+            for (mesh, material) in &parts {
+                p.spawn((
+                    Mesh3d(mesh.clone()),
+                    MeshMaterial3d(material.clone()),
+                    Transform::default(),
+                ));
+            }
+        });
+        out.push(root);
+    }
+    if missing_logged > 0 {
+        info!("OpenRails track: {missing_logged} piece(s) had no usable shape model");
     }
     out
 }

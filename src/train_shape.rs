@@ -320,9 +320,11 @@ fn push_shape_parts(
                         base_color: Color::WHITE,
                         base_color_texture: Some(handle),
                         normal_map_texture: Some(normal_handle),
-                        perceptual_roughness: if container_fix { 0.46 } else { 0.56 },
-                        metallic: if container_fix { 0.32 } else { 0.22 },
-                        reflectance: 0.55,
+                        perceptual_roughness: 0.62,
+                        // No environment map is bound, so metal would turn
+                        // black; keep paint and wood fully diffuse.
+                        metallic: 0.0,
+                        reflectance: 0.45,
                         cull_mode: None,
                         double_sided: true,
                         alpha_mode: if has_alpha_cutout {
@@ -427,25 +429,32 @@ pub(super) fn shape_group_mesh(
                 tn_avg = tn.normalize_or_zero();
             }
             let up = tn_avg.y;
+            // Use an outward face normal so every container face is lit.
+            let centre = (min + max) * 0.5;
+            let face_mid = (a + b + c) / 3.0;
+            let mut face_normal = tn.normalize_or_zero();
+            if face_normal.dot(face_mid - centre) < 0.0 {
+                face_normal = -face_normal;
+            }
+            if face_normal == Vec3::ZERO {
+                face_normal = tn_avg.normalize_or_zero();
+            }
             for &i in tri {
                 let p = Vec3::from_array(positions[i as usize]);
-                let n = if normals.len() == positions.len() {
-                    normals[i as usize]
-                } else {
-                    [0.0, up, 0.0]
-                };
+                let n = [face_normal.x, face_normal.y, face_normal.z];
                 let mut uv = shape.uvs.get(i as usize).copied().unwrap_or([0.0, 0.0]);
                 if up > 0.55 {
                     // Top face: map along the length (z) and across the width
-                    // (x) onto the brand/livery strip at the top of the atlas.
+                    // (x) onto the livery band of the container atlas.
                     let along = ((p.z - min.z) / size.z).clamp(0.0, 1.0);
                     let across = ((p.x - min.x) / size.x).clamp(0.0, 1.0);
-                    uv = [along, 0.805 + across * 0.16];
+                    // Plain green roof area at the top-left of the atlas.
+                    uv = [0.02 + along * 0.06, 0.02 + across * 0.08];
                 } else if up < -0.55 {
                     // Underside: keep dark door/roof colour instead of white.
                     let along = ((p.z - min.z) / size.z).clamp(0.0, 1.0);
                     let across = ((p.x - min.x) / size.x).clamp(0.0, 1.0);
-                    uv = [along, 0.41 + across * 0.16];
+                    uv = [0.02 + along * 0.06, 0.62 + across * 0.30];
                 }
                 vidx.push(vpos.len() as u32);
                 vpos.push(positions[i as usize]);
@@ -538,11 +547,20 @@ pub(super) fn build_vehicle_shape(
     };
 
     let mut positions = shape.positions.clone();
+    // MSTS shapes use a left-handed frame. Bevy is right-handed, so mirror
+    // X to keep livery lettering readable instead of reversed.
+    for p in positions.iter_mut() {
+        p[0] = -p[0];
+    }
     let (fit_scale, fit_centre) = shape_fit(&positions, target_len);
     apply_shape_fit(&mut positions, fit_scale, fit_centre);
     let mut normals = shape.normals.clone();
     if normals.len() != positions.len() {
         normals.clear();
+    } else {
+        for n in normals.iter_mut() {
+            n[0] = -n[0];
+        }
     }
 
     let mut parts = Vec::new();
@@ -610,10 +628,17 @@ pub(super) fn build_vehicle_shape(
         match shapes::load_shape_in(&roots, &anim_name) {
             Ok(load) if load.triangle_count() > 0 => {
                 let mut load_positions = load.positions.clone();
+                for p in load_positions.iter_mut() {
+                    p[0] = -p[0];
+                }
                 apply_shape_fit(&mut load_positions, fit_scale, fit_centre);
                 let mut load_normals = load.normals.clone();
                 if load_normals.len() != load_positions.len() {
                     load_normals.clear();
+                } else {
+                    for n in load_normals.iter_mut() {
+                        n[0] = -n[0];
+                    }
                 }
                 // Container box loads get the roof livery UV fix; other
                 // loads (trailers, machinery) keep their own UVs.

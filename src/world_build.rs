@@ -693,9 +693,11 @@ pub(super) fn spawn_route_window(
 ) -> Handle<StandardMaterial> {
     let (from, to) = window_range(track.length, center);
     let head = spawn_lamp_material(materials);
-    spawn_track(
-        commands, meshes, materials, track, textures, quality, from, to,
-    );
+    if !real_terrain {
+        spawn_track(
+            commands, meshes, materials, track, textures, quality, from, to,
+        );
+    }
     // A real route brings its own terrain, buildings, signals and vegetation
     // in OpenRails files. The procedural stand-ins would hide or clash with
     // them, so only the plain track ballast is added on such routes.

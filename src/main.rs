@@ -141,6 +141,7 @@ fn start_loading(
                         openrails::world_tile_files(path).into_iter().collect();
                     world_index.files = files;
                     world_index.road_shapes = openrails::load_road_shapes(path);
+                    world_index.track_shapes = openrails::load_track_shapes(path);
                     sigcfg = openrails::load_sigcfg(path);
                     info!(
                         "OpenRails route index: {} world tile(s), {} road shape(s), sigcfg {}",
@@ -161,7 +162,7 @@ fn start_loading(
                 }
             }
             if let Ok(mut p) = progress.lock() {
-                *p = (1.0, "Building the world...".to_string());
+                *p = (0.68, "Route data ready.".to_string());
             }
             Ok(PreloadedRoute {
                 route_index,
@@ -245,21 +246,24 @@ fn poll_loading(
             if let Ok(mut slot) = task.receiver.lock() {
                 *slot = None;
             }
-            next.set(AppState::Playing);
+            if let Ok(mut p) = task.progress.lock() {
+                *p = (0.72, "Preparing the world...".to_string());
+            }
+            next.set(AppState::Preparing);
         }
         Some(Ok(Err(error))) => {
             error!("Background route load failed: {error}");
             if let Ok(mut slot) = task.receiver.lock() {
                 *slot = None;
             }
-            next.set(AppState::Playing);
+            next.set(AppState::Preparing);
         }
         Some(Err(TryRecvError::Disconnected)) => {
             warn!("Background route load stopped early");
             if let Ok(mut slot) = task.receiver.lock() {
                 *slot = None;
             }
-            next.set(AppState::Playing);
+            next.set(AppState::Preparing);
         }
         _ => {}
     }
@@ -349,8 +353,18 @@ fn main() {
         .add_systems(OnExit(AppState::Menu), menu::exit_menu)
         .add_systems(OnEnter(AppState::Restarting), return_to_playing)
         .add_systems(OnEnter(AppState::Loading), start_loading)
-        .add_systems(OnExit(AppState::Loading), cleanup_loading)
+        .add_systems(OnExit(AppState::Preparing), cleanup_loading)
         .add_systems(Update, poll_loading.run_if(in_state(AppState::Loading)))
+        .add_systems(
+            Update,
+            (
+                update_loading_label,
+                world::stream_openrails_world,
+                finish_preparing,
+            )
+                .chain()
+                .run_if(in_state(AppState::Preparing)),
+        )
         .add_systems(
             Update,
             (
@@ -365,9 +379,10 @@ fn main() {
                 .chain(),
         )
         .add_observer(menu::on_menu_activate)
-        // Driving session.
+        // Session build. The loading screen stays up while the first world
+        // tiles stream in one at a time.
         .add_systems(
-            OnEnter(AppState::Playing),
+            OnEnter(AppState::Preparing),
             (
                 prepare_session,
                 (
@@ -540,6 +555,7 @@ fn prepare_session(
                     .into_iter()
                     .collect();
                 world_index.road_shapes = openrails::load_road_shapes(route_folder);
+                world_index.track_shapes = openrails::load_track_shapes(route_folder);
                 sigcfg.0 = openrails::load_sigcfg(route_folder);
             }
         }
@@ -659,6 +675,50 @@ fn cleanup_session(
 }
 
 fn return_to_playing(mut next: ResMut<NextState<AppState>>) {
+    next.set(AppState::Preparing);
+}
+
+/// Refresh the loading screen text from the shared progress value.
+fn update_loading_label(task: Res<LoadingTask>, mut labels: Query<&mut Text, With<LoadingText>>) {
+    if let Ok(p) = task.progress.lock() {
+        let (fraction, ref message) = *p;
+        for mut text in &mut labels {
+            text.0 = format!("{} ({}%)", message, (fraction * 100.0).round() as u32);
+        }
+    }
+}
+
+/// Keep the loading screen up while the first tiles load. Enter the driving
+/// session only when those tiles are spawned and the first frame is ready.
+fn finish_preparing(
+    stream: Res<world::WorldStream>,
+    task: Res<LoadingTask>,
+    mut labels: Query<&mut Text, With<LoadingText>>,
+    mut next: ResMut<NextState<AppState>>,
+) {
+    if stream.initial {
+        let total = stream.initial_total.max(1);
+        let fraction = 0.72 + 0.27 * (stream.initial_loaded as f32 / total as f32);
+        let message = format!(
+            "Loading route tiles ({}/{})",
+            stream.initial_loaded.min(total),
+            total
+        );
+        if let Ok(mut p) = task.progress.lock() {
+            *p = (fraction, message.clone());
+        }
+        for mut text in &mut labels {
+            text.0 = format!("{} ({}%)", message, (fraction * 100.0).round() as u32);
+        }
+        return;
+    }
+    if let Ok(mut p) = task.progress.lock() {
+        *p = (1.0, "Ready".to_string());
+    }
+    for mut text in &mut labels {
+        text.0 = "Ready (100%)".to_string();
+    }
+    info!("Route ready: first frame built, entering driving session");
     next.set(AppState::Playing);
 }
 

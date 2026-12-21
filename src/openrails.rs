@@ -653,6 +653,7 @@ mod trains;
 #[path = "openrails_world.rs"]
 mod world;
 
+pub use crate::world::track_piece_rotation;
 #[allow(unused_imports)]
 pub use track::{load_route_track, load_route_track_with};
 #[allow(unused_imports)]
@@ -661,10 +662,10 @@ pub use trains::load_trains;
 pub use world::{
     RoadItem, SceneryItem, SceneryItems, SceneryKind, SigConfig, SigHeadCfg, SigShapeCfg,
     SigTypeCfg, SignalItem, TerrainGrid, TerrainPatch, TerrainShader, TerrainTile, TerrainTiles,
-    WorldTileData, align_real_point, align_scenery, classify_shape, decode_terrain_tile_name,
-    load_road_shapes, load_sigcfg, load_terrain_tiles, load_world_tile, rail_height_at_s,
-    real_point_at_s, shape_definitions, world_scenery, world_summary, world_terrain,
-    world_tile_files,
+    TrackItem, WorldTileData, align_real_point, align_scenery, classify_shape,
+    decode_terrain_tile_name, load_road_shapes, load_sigcfg, load_terrain_tiles, load_track_shapes,
+    load_world_tile, rail_height_at_s, real_point_at_s, shape_definitions, world_scenery,
+    world_summary, world_terrain, world_tile_files,
 };
 
 #[cfg(test)]
