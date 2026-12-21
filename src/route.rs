@@ -10,6 +10,9 @@ use bevy::{
 use serde::Deserialize;
 use std::path::PathBuf;
 
+/// Rail top height above the OpenRails track pin point, in metres.
+pub const RAIL_TOP_ABOVE_PIN_M: f32 = 0.325;
+
 pub const ROUTE_RON: &str = include_str!("../assets/route.ron");
 pub const PENNINE_RON: &str = include_str!("../assets/routes/pennine.ron");
 pub const NORTHLINE_RON: &str = include_str!("../assets/routes/northline.ron");
@@ -354,6 +357,19 @@ impl TrackSample {
     }
 }
 
+/// One exact OpenRails track piece in travel order, in world metres.
+/// The path starts at `start` on the `.tdb` row pin with `heading`, then
+/// follows an exact circular arc (or straight line) of `length`.
+#[derive(Debug, Clone)]
+pub struct ExactPiece {
+    pub name: String,
+    pub length: f32,
+    pub curvature: f32,
+    pub grade_percent: f32,
+    pub start: Vec3,
+    pub heading: f32,
+}
+
 /// The baked track centre line of the route.
 #[derive(Debug, Resource)]
 pub struct TrackPath {
@@ -382,6 +398,9 @@ pub struct TrackPath {
     /// Real world X/Z of the local origin, so local X/Z plus this value is a
     /// real world coordinate for terrain tile and height lookups.
     pub world_origin: [f32; 2],
+    /// The same origin in f64, used to keep track-piece placement precise
+    /// before converting local coordinates to f32.
+    pub world_origin_precise: [f64; 2],
     steps: Vec<TrackSample>,
     segment_ends: Vec<f32>,
     segment_names: Vec<String>,
@@ -758,9 +777,85 @@ impl TrackPath {
             world_anchor: None,
             world_path: Vec::new(),
             world_origin: [0.0, 0.0],
+            world_origin_precise: [0.0, 0.0],
             segment_ends,
             segment_names,
         })
+    }
+
+    /// Rebuild the baked centre line from exact OpenRails track pieces.
+    ///
+    /// Each piece starts at the position and heading stored on its `.tdb`
+    /// row and follows the exact TrackSection straight or circular arc, like
+    /// OpenRails Traveller does. Positions are moved into the local route
+    /// frame (real minus the first piece start), with the rail top offset on
+    /// Y. `segment_ends` and `segment_names` follow the exact pieces.
+    pub fn bake_exact_path(&mut self, pieces: &[ExactPiece], world_origin: [f64; 2]) {
+        if pieces.is_empty() || self.steps.is_empty() {
+            return;
+        }
+        let mut pieces = pieces.to_vec();
+        // Keep headings continuous from one piece to the next so linear
+        // interpolation of nearby samples never crosses a +/-PI seam.
+        let mut prev_end = pieces[0].heading;
+        for (k, piece) in pieces.iter_mut().enumerate() {
+            let mut raw = piece.heading;
+            if raw > std::f32::consts::PI || raw < -std::f32::consts::PI {
+                raw = wrap_angle(raw);
+            }
+            if k == 0 {
+                piece.heading = raw;
+            } else {
+                piece.heading = prev_end + wrap_angle(raw - prev_end);
+            }
+            prev_end = piece.heading + piece.curvature * piece.length;
+        }
+        self.world_origin = [world_origin[0] as f32, world_origin[1] as f32];
+        self.world_origin_precise = world_origin;
+        self.length = pieces.iter().map(|p| p.length.max(0.0)).sum();
+        self.segment_ends.clear();
+        self.segment_names.clear();
+        let mut ends = Vec::with_capacity(pieces.len());
+        let mut names = Vec::with_capacity(pieces.len());
+        let mut total = 0.0_f32;
+        for piece in &pieces {
+            total += piece.length.max(0.0);
+            ends.push(total);
+            names.push(piece.name.clone());
+        }
+        self.length = total;
+        self.segment_ends = ends;
+        self.segment_names = names;
+        let sample_count = ((total / SAMPLE_SPACING_M).ceil() as usize).max(1);
+        self.step_len = total / sample_count as f32;
+        let mut steps = Vec::with_capacity(sample_count + 1);
+        let mut piece_index = 0usize;
+        let mut piece_start_s = 0.0_f32;
+        for sample_index in 0..=sample_count {
+            let s = sample_index as f32 * self.step_len;
+            while piece_index + 1 < pieces.len() && s >= self.segment_ends[piece_index] - 1e-4 {
+                piece_start_s = self.segment_ends[piece_index];
+                piece_index += 1;
+            }
+            let piece = &pieces[piece_index];
+            let u = (s - piece_start_s).clamp(0.0, piece.length.max(0.0));
+            let (p, h, y) = advance(
+                piece.start,
+                piece.heading,
+                0.0,
+                piece.curvature,
+                piece.grade_percent,
+                u,
+            );
+            // ExactPiece starts are already in the local route frame.
+            steps.push(TrackSample {
+                position: Vec3::new(p.x, p.y + y + RAIL_TOP_ABOVE_PIN_M, p.z),
+                heading: wrap_angle(h),
+                grade_percent: piece.grade_percent,
+                curvature: piece.curvature,
+            });
+        }
+        self.steps = steps;
     }
 
     /// Move the baked track onto the real OpenRails world frame. `marks`
@@ -810,7 +905,10 @@ impl TrackPath {
             let y = y0 + (end_y - y0) * t;
             let heading = h0 + wrap(end_h - h0) * t;
             let step = &mut self.steps[sample_index];
-            step.position = Vec3::new(x, y, z);
+            // Real OpenRails track shapes sit with the rail top about
+            // 0.325 m above the track pin point. Put the running surface
+            // (used by wheels) at the real rail top.
+            step.position = Vec3::new(x, y + RAIL_TOP_ABOVE_PIN_M, z);
             step.heading = heading;
         }
         for step in &mut self.steps {
@@ -905,6 +1003,17 @@ impl TrackPath {
             .unwrap_or(self.segment_ends.len() - 1);
         &self.segment_names[index]
     }
+}
+
+/// Wrap an angle to `[-PI, PI]`.
+fn wrap_angle(mut a: f32) -> f32 {
+    while a > std::f32::consts::PI {
+        a -= std::f32::consts::TAU;
+    }
+    while a < -std::f32::consts::PI {
+        a += std::f32::consts::TAU;
+    }
+    a
 }
 
 /// Move along a constant-curvature, constant-grade segment.
@@ -1065,5 +1174,87 @@ mod tests {
         let unknown =
             TrackPath::from_ron_with(NORTHLINE_RON, &["No Such Switch".to_string()]).unwrap();
         assert!((unknown.length - main.length).abs() < 0.01);
+    }
+
+    /// Check that consecutive track samples join without gaps and that each
+    /// step heading points along the line between its neighbours.
+    fn assert_track_is_continuous(track: &TrackPath, label: &str) {
+        assert!(track.steps.len() > 10, "{label}: too few samples");
+        let mut worst_gap = 0.0_f32;
+        let mut worst_tangent = 0.0_f32;
+        let mut worst_turn = 0.0_f32;
+        for i in 1..track.steps.len() {
+            let a = track.steps[i - 1];
+            let b = track.steps[i];
+            let d = b.position - a.position;
+            let flat = Vec3::new(d.x, 0.0, d.z);
+            let step = flat.length();
+            if step > 0.05 {
+                // No gaps or jumps: each step is the uniform 2 m sample step
+                // (curves shorten the horizontal chord only slightly).
+                worst_gap = worst_gap.max((step - track.step_len).abs());
+                let tangent = Vec3::new(b.heading.sin(), 0.0, b.heading.cos());
+                let cos = (flat / step).dot(tangent);
+                worst_tangent = worst_tangent.max(1.0 - cos);
+            }
+            // Curves are smooth: a 2 m step never turns sharply.
+            let mut dh = b.heading - a.heading;
+            while dh > std::f32::consts::PI {
+                dh -= std::f32::consts::TAU;
+            }
+            while dh < -std::f32::consts::PI {
+                dh += std::f32::consts::TAU;
+            }
+            worst_turn = worst_turn.max(dh.abs());
+        }
+        assert!(
+            worst_gap < 0.6,
+            "{label}: track gap or jump of {worst_gap:.2} m between samples"
+        );
+        assert!(
+            worst_tangent < 0.02,
+            "{label}: heading leaves the tangent (1-cos {worst_tangent:.4})"
+        );
+        assert!(
+            worst_turn < 0.05,
+            "{label}: sharp heading change of {worst_turn:.3} rad in one step"
+        );
+    }
+
+    #[test]
+    fn builtin_tracks_are_continuous_and_headings_follow_tangent() {
+        let first = TrackPath::load_default().unwrap();
+        assert_track_is_continuous(&first, "Cedar Valley Line");
+        let second = RouteCatalog::builtin().load_track(1).unwrap();
+        assert_track_is_continuous(&second, "Pennine Moors Line");
+    }
+
+    #[test]
+    fn openrails_sample_track_is_continuous_and_headings_follow_tangent() {
+        let folder =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/openrails/SampleLine");
+        let track = crate::openrails::load_route_track(&folder).unwrap();
+        assert_track_is_continuous(&track, "Sample OpenRails Line");
+    }
+
+    #[test]
+    fn track_obj_quaternion_points_along_the_track_tangent() {
+        // A TrackObj quaternion for forward heading h stores the opposite
+        // Y rotation (OpenRails Z-flipped convention). The converted Bevy
+        // rotation must send local +Z along the raw world tangent.
+        for h in [-1.2_f32, -0.4, 0.0, 0.35, 1.7, 2.6] {
+            let q = crate::openrails::track_piece_rotation([
+                0.0,
+                -(h * 0.5).sin(),
+                0.0,
+                (h * 0.5).cos(),
+            ]);
+            let forward = q * Vec3::Z;
+            let tangent = Vec3::new(h.sin(), 0.0, h.cos());
+            assert!(
+                forward.distance(tangent) < 1e-3,
+                "heading {h}: forward {forward:?} != tangent {tangent:?}"
+            );
+        }
     }
 }

@@ -27,6 +27,32 @@ pub enum NodeKind {
 pub struct GraphNode {
     pub id: usize,
     pub kind: NodeKind,
+    /// TrackShape index of a junction (`TrJunctionNode`), if present.
+    pub junction_shape: Option<usize>,
+    /// Main route of the junction's TrackShape (0 or 1), set from
+    /// tsection.dat so a junction keeps its main line like OpenRails.
+    pub main_route: usize,
+}
+
+/// One full row of a real `.tdb` `TrVectorSections` block.
+/// Positions are real world metres (tile * 2048 + local), angles are radians.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct TdbRow {
+    pub section: usize,
+    pub shape: usize,
+    pub uid: usize,
+    /// World file tile X/Z that holds the TrackObj for this row.
+    pub tile_x: i32,
+    pub tile_z: i32,
+    /// Real world metres in f64: tile * 2048 + local. World coordinates are
+    /// about 26 million metres, where f32 steps by 2 m, so keep f64 here
+    /// until the route origin has been subtracted.
+    pub x: f64,
+    pub y: f32,
+    pub z: f64,
+    pub ax: f32,
+    pub ay: f32,
+    pub az: f32,
 }
 
 #[derive(Debug, Clone)]
@@ -37,12 +63,14 @@ pub struct GraphEdge {
     pub to: Option<usize>,
     /// Section indices from the source node, in order.
     pub sections: Vec<usize>,
-    /// Real world start of each section row: `[x, z, y, heading]`, in the
-    /// same order as `sections` (empty for sample and built-in routes).
-    pub rows: Vec<[f32; 4]>,
+    /// Full `.tdb` rows for the edge sections, in travel order (raw rows in
+    /// reverse order when the edge is walked backward).
+    pub rows: Vec<TdbRow>,
     /// True when the edge walks the node sections in reverse, so each
     /// section curvature must be negated.
     pub reversed: bool,
+    /// Pin index inside the source node (`TrPins` order), when from real pins.
+    pub pin_index: Option<usize>,
 }
 
 #[derive(Debug, Clone)]
@@ -196,63 +224,92 @@ impl TrackGraph {
     ) -> Vec<usize> {
         let mut prev: Option<usize> = None;
         let mut cur = start;
-        let mut visited: Vec<usize> = Vec::new();
         let mut used: Vec<usize> = Vec::new();
         let mut out = Vec::new();
+        let mut arrived_reversed = false;
         loop {
             // An end node is only left when it is where the line starts.
             if prev.is_some() && self.kind(cur) == NodeKind::End {
                 break;
             }
             let outgoing_all = self.outgoing_from(cur, prev);
-            let mut outgoing: Vec<&GraphEdge> = outgoing_all
+            let all_unused: Vec<&GraphEdge> = outgoing_all
                 .iter()
                 .copied()
                 .filter(|e| !used.contains(&e.id))
                 .collect();
-            if outgoing.is_empty() {
+            if all_unused.is_empty() {
                 break;
             }
-            visited.push(cur);
-            if self.kind(cur) == NodeKind::Junction
-                && branches.iter().any(|b| *b == junction_name(cur))
-                && outgoing.len() > 1
-            {
-                // Pin 0 is the side the switch was entered from; the branch
-                // is the next pin after it.
-                outgoing.rotate_left(1);
-            }
-            let branch = self.kind(cur) == NodeKind::Junction
-                && branches.iter().any(|b| *b == junction_name(cur))
-                && outgoing.len() > 1;
-            let edge = if branch {
-                outgoing[0]
-            } else if outgoing.len() > 1 {
-                // No branch requested: follow the continuation with the
-                // largest reachable network, so the main line is kept and
-                // short sidings are left out. A tie keeps the first pin.
-                let mut best = outgoing[0];
-                let mut best_len = *reach_cache
-                    .entry(best.id)
-                    .or_insert_with(|| self.reach_len(best.id));
-                for candidate in &outgoing[1..] {
-                    let len = *reach_cache
-                        .entry(candidate.id)
-                        .or_insert_with(|| self.reach_len(candidate.id));
-                    if len > best_len {
-                        best_len = len;
-                        best = candidate;
+            let is_junction = self.kind(cur) == NodeKind::Junction;
+            let want_branch = is_junction && branches.iter().any(|b| *b == junction_name(cur));
+            let node = self.nodes.iter().find(|n| n.id == cur);
+            let main_route = node.map(|n| n.main_route).unwrap_or(0);
+            let edge = if is_junction {
+                let has_pins = all_unused.iter().any(|e| e.pin_index.is_some());
+                if arrived_reversed && !want_branch {
+                    // Entering a junction backward (from a branch or main
+                    // route output) leaves through its input pin, as
+                    // OpenRails Traveller does for a backward traveller.
+                    all_unused
+                        .iter()
+                        .copied()
+                        .find(|e| e.pin_index == Some(0))
+                        .unwrap_or(all_unused[0])
+                } else {
+                    let route = if want_branch {
+                        if main_route == 0 { 1 } else { 0 }
+                    } else {
+                        main_route
+                    };
+                    if has_pins {
+                        all_unused
+                            .iter()
+                            .copied()
+                            .find(|e| e.pin_index == Some(1 + route))
+                            .or_else(|| all_unused.get(route).copied())
+                            .unwrap_or(all_unused[0])
+                    } else {
+                        let mut outputs = all_unused.clone();
+                        if outputs.len() > 1 {
+                            if want_branch {
+                                outputs.rotate_left(1);
+                            } else if route > 0 && main_route != 0 {
+                                let shift = route.min(outputs.len() - 1);
+                                outputs.rotate_left(shift);
+                            }
+                        }
+                        if outputs.len() > 1 && !want_branch && main_route == 0 {
+                            // Legacy graphs without tsection MainRoute data
+                            // keep the longest continuation as the main line.
+                            let mut best = outputs[0];
+                            let mut best_len = *reach_cache
+                                .entry(best.id)
+                                .or_insert_with(|| self.reach_len(best.id));
+                            for candidate in &outputs[1..] {
+                                let len = *reach_cache
+                                    .entry(candidate.id)
+                                    .or_insert_with(|| self.reach_len(candidate.id));
+                                if len > best_len {
+                                    best_len = len;
+                                    best = candidate;
+                                }
+                            }
+                            best
+                        } else {
+                            outputs[0]
+                        }
                     }
                 }
-                best
             } else {
-                outgoing[0]
+                all_unused[0]
             };
             used.push(edge.id);
             out.push(edge.id);
             if out.len() > self.edges.len() {
                 break;
             }
+            arrived_reversed = edge.reversed;
             match edge.to {
                 Some(next) if self.has_node(next) => {
                     prev = Some(cur);
@@ -261,7 +318,6 @@ impl TrackGraph {
                 _ => break,
             }
         }
-        let _ = visited;
         out
     }
 
@@ -271,9 +327,7 @@ impl TrackGraph {
         for edge_id in self.plan(branches) {
             if let Some(edge) = self.edges.iter().find(|e| e.id == edge_id) {
                 for section in &edge.sections {
-                    if out.last() != Some(section) {
-                        out.push(*section);
-                    }
+                    out.push(*section);
                 }
             }
         }
@@ -299,6 +353,8 @@ pub fn parse_tdb(text: &str) -> TrackGraph {
     // Real .tdb files mark end nodes with TrEndNode and use TrPin blocks;
     // the sample layout has neither and is linked in node order instead.
     let mut has_real_pins = false;
+    let mut node_sections: HashMap<usize, (Vec<usize>, Vec<TdbRow>)> = HashMap::new();
+    let mut real_pin_specs: Vec<(usize, usize, bool, usize)> = Vec::new();
     for block in nested_blocks(&root, "TrackNode") {
         let Some(id) = block.numbers().first().copied() else {
             continue;
@@ -307,10 +363,18 @@ pub fn parse_tdb(text: &str) -> TrackGraph {
             continue;
         }
         let id = id as usize;
-        let junction = block.child("TrJunctionNode").is_some()
-            || !nested_blocks(&block, "TrJunctionNode").is_empty();
+        let junction_node = block
+            .child("TrJunctionNode")
+            .cloned()
+            .or_else(|| nested_blocks(&block, "TrJunctionNode").into_iter().next());
+        let junction = junction_node.is_some();
+        let junction_shape = junction_node
+            .as_ref()
+            .and_then(|n| n.numbers().get(1).copied())
+            .filter(|v| v.is_finite() && *v >= 0.0)
+            .map(|v| v as usize);
         let mut sections: Vec<usize> = Vec::new();
-        let mut rows: Vec<[f32; 4]> = Vec::new();
+        let mut rows: Vec<TdbRow> = Vec::new();
         for section in nested_blocks(&block, "TrVectorSection") {
             let index = section
                 .child("SectionIdx")
@@ -342,13 +406,23 @@ pub fn parse_tdb(text: &str) -> TrackGraph {
                     let index = nums[start];
                     if index.is_finite() && index >= 0.0 {
                         sections.push(index as usize);
-                        let tile_x = nums[start + 8];
-                        let tile_z = nums[start + 9];
-                        let x = tile_x * 2048.0 + nums[start + 10];
-                        let y = nums[start + 11];
-                        let z = tile_z * 2048.0 + nums[start + 12];
-                        let heading = nums[start + 14];
-                        rows.push([x, z, y, heading]);
+                        let row = &nums[start..start + 16];
+                        rows.push(TdbRow {
+                            section: row[0] as usize,
+                            shape: row[1] as usize,
+                            uid: row[4] as usize,
+                            // World file reference tile, not the tile base
+                            // used for the world coordinates: a row can sit
+                            // near a tile edge with a wrapped local offset.
+                            tile_x: row[2] as i32,
+                            tile_z: row[3] as i32,
+                            x: row[8] as f64 * 2048.0 + row[10] as f64,
+                            y: row[11],
+                            z: row[9] as f64 * 2048.0 + row[12] as f64,
+                            ax: row[13],
+                            ay: row[14],
+                            az: row[15],
+                        });
                     }
                 }
             }
@@ -397,7 +471,12 @@ pub fn parse_tdb(text: &str) -> TrackGraph {
             } else {
                 NodeKind::Plain
             };
-            graph.nodes.push(GraphNode { id, kind });
+            graph.nodes.push(GraphNode {
+                id,
+                kind,
+                junction_shape,
+                main_route: 0,
+            });
         }
         if junction {
             graph.switches.push(GraphSwitch {
@@ -408,42 +487,14 @@ pub fn parse_tdb(text: &str) -> TrackGraph {
         }
         if !real_pins.is_empty() {
             has_real_pins = true;
-            // Every real pin links to a neighbour. A vector node links to the
-            // nodes at both ends of its sections, so both edges carry the
-            // sections; the walk skips the edge it arrived on. A junction has
-            // the node behind it plus the normal and branch routes; an end
-            // node has only the link back.
-            for (target, forward) in &real_pins {
-                let edge_id = graph.edges.len();
-                let (edge_sections, edge_rows) = if junction {
-                    (Vec::new(), Vec::new())
-                } else if *forward {
-                    (sections.clone(), rows.clone())
-                } else {
-                    // Reversing the node reverses the section order and the
-                    // start of each section is the far end of the old one.
-                    let mut rev: Vec<usize> = sections.clone();
-                    rev.reverse();
-                    let mut rrev: Vec<[f32; 4]> = Vec::with_capacity(rows.len());
-                    for k in (0..rows.len()).rev() {
-                        let mut row = rows[k];
-                        if let Some(next) = rows.get(k + 1) {
-                            row[0] = next[0];
-                            row[1] = next[1];
-                        }
-                        row[3] += std::f32::consts::PI;
-                        rrev.push(row);
-                    }
-                    (rev, rrev)
-                };
-                graph.edges.push(GraphEdge {
-                    id: edge_id,
-                    from: id,
-                    to: Some(*target),
-                    sections: edge_sections,
-                    rows: edge_rows,
-                    reversed: !*forward,
-                });
+            // Real `.tdb` pins belong to the destination node's traversal:
+            // `TrPin ( link direction )` enters `link` at the forward end
+            // when direction is 1 and at the far end when it is 0. Remember
+            // this node's sections, then build the edges after every node is
+            // known so each edge carries the destination node's rows.
+            node_sections.insert(id, (sections.clone(), rows.clone()));
+            for (pin_pos, (target, forward)) in real_pins.iter().enumerate() {
+                real_pin_specs.push((id, *target, *forward, pin_pos));
             }
         } else if pins.is_empty() {
             // No pin data: one edge to a virtual next node with no sections.
@@ -455,6 +506,7 @@ pub fn parse_tdb(text: &str) -> TrackGraph {
                 sections,
                 rows,
                 reversed: false,
+                pin_index: None,
             });
         } else {
             for (pin_index, target) in pins.iter().enumerate() {
@@ -474,9 +526,44 @@ pub fn parse_tdb(text: &str) -> TrackGraph {
                         Vec::new()
                     },
                     reversed: false,
+                    pin_index: None,
                 });
             }
         }
+    }
+    // Build real-pin edges with the destination node's section rows in
+    // travel order. A junction and an end node have no sections of their own.
+    for (from, target, pin_forward, pin_pos) in real_pin_specs {
+        let edge_id = graph.edges.len();
+        // A junction pin points at a route leaving the switch. Its vector
+        // node always starts in forward order there; the pin direction is
+        // only a TDB marker for switch routing in some route files.
+        // The pin direction tells how the destination node is walked:
+        // 1 = forward from its first row, 0 = backward from its last row.
+        let forward = pin_forward;
+        let (edge_sections, edge_rows) = if let Some((sections, rows)) = node_sections.get(&target)
+        {
+            if forward {
+                (sections.clone(), rows.clone())
+            } else {
+                let mut rev = sections.clone();
+                rev.reverse();
+                let mut rrev = rows.clone();
+                rrev.reverse();
+                (rev, rrev)
+            }
+        } else {
+            (Vec::new(), Vec::new())
+        };
+        graph.edges.push(GraphEdge {
+            id: edge_id,
+            from,
+            to: Some(target),
+            sections: edge_sections,
+            rows: edge_rows,
+            reversed: !forward,
+            pin_index: Some(pin_pos),
+        });
     }
     // Sample-style files have no pins: link nodes in number order so the
     // section order is still planned as a chain.
@@ -514,42 +601,57 @@ pub struct TdbPlan {
     pub sections: Vec<usize>,
     /// Parallel to `sections`: true when that section is walked backward.
     pub reversals: Vec<bool>,
+    /// Parallel to `sections`: full `.tdb` row data in travel order.
+    pub rows: Vec<TdbRow>,
     pub switches: Vec<SwitchInfo>,
     pub junctions: usize,
     /// The .tdb linked its nodes (pins or end nodes), so the plan is the
     /// real track order and not a list of loose sections.
     pub linked: bool,
-    /// Real world X/Z of the first two section starts along the plan. Used to
-    /// line up OpenRails scenery with the baked track.
+    /// Real world X/Z of the first two planned section starts. Used to line
+    /// up OpenRails scenery with the baked track.
     pub anchor: Option<([f32; 2], [f32; 2])>,
-    /// Real world `[x, z, y, heading]` start of every planned section.
-    pub path: Vec<[f32; 4]>,
 }
 
 /// Plan the section order for a `.tdb` file and the switches it contains.
 pub fn tdb_plan(path: &Path, branches: &[String]) -> Result<TdbPlan, String> {
+    tdb_plan_with_main_routes(path, branches, &HashMap::new())
+}
+
+/// Like `tdb_plan`, with the junction `MainRoute` values read from
+/// tsection.dat. OpenRails sets the default switch route to the TrackShape
+/// MainRoute, so this keeps the planned line on the drawn main route.
+pub fn tdb_plan_with_main_routes(
+    path: &Path,
+    branches: &[String],
+    main_routes: &HashMap<usize, usize>,
+) -> Result<TdbPlan, String> {
     let text = read_text(path)?;
-    let graph = parse_tdb(&text);
+    let mut graph = parse_tdb(&text);
+    for node in &mut graph.nodes {
+        if let Some(shape) = node.junction_shape {
+            if let Some(route) = main_routes.get(&shape) {
+                node.main_route = *route;
+            }
+        }
+    }
     let edge_ids = graph.plan(branches);
     let mut planned: Vec<usize> = Vec::new();
     let mut reversals: Vec<bool> = Vec::new();
+    let mut rows: Vec<TdbRow> = Vec::new();
     let mut points: Vec<[f32; 2]> = Vec::new();
-    let mut path: Vec<[f32; 4]> = Vec::new();
     for edge_id in &edge_ids {
         if let Some(edge) = graph.edges.iter().find(|e| e.id == *edge_id) {
             let rows_match = edge.rows.len() == edge.sections.len();
             for (index, section) in edge.sections.iter().enumerate() {
-                if planned.last() != Some(section) {
-                    planned.push(*section);
-                    reversals.push(edge.reversed);
-                    if rows_match {
-                        path.push(edge.rows[index]);
+                planned.push(*section);
+                reversals.push(edge.reversed);
+                if rows_match {
+                    let row = edge.rows[index];
+                    rows.push(row);
+                    if points.len() < 2 {
+                        points.push([row.x as f32, row.z as f32]);
                     }
-                }
-            }
-            for row in &edge.rows {
-                if points.len() < 2 {
-                    points.push([row[0], row[1]]);
                 }
             }
         }
@@ -559,7 +661,6 @@ pub fn tdb_plan(path: &Path, branches: &[String]) -> Result<TdbPlan, String> {
     } else {
         None
     };
-    let sections = planned;
     let switches = graph
         .switches
         .iter()
@@ -568,14 +669,13 @@ pub fn tdb_plan(path: &Path, branches: &[String]) -> Result<TdbPlan, String> {
             options: s.options.clone(),
         })
         .collect();
-    let linked = graph.linked;
     Ok(TdbPlan {
-        sections,
+        sections: planned,
         switches,
         junctions: graph.switches.len(),
-        linked,
+        linked: graph.linked,
         anchor,
-        path,
+        rows,
         reversals,
     })
 }
@@ -588,10 +688,14 @@ pub fn route_graph(track: &TrackPath) -> TrackGraph {
         graph.nodes.push(GraphNode {
             id: 0,
             kind: NodeKind::End,
+            junction_shape: None,
+            main_route: 0,
         });
         graph.nodes.push(GraphNode {
             id: 1,
             kind: NodeKind::End,
+            junction_shape: None,
+            main_route: 0,
         });
         graph.edges.push(GraphEdge {
             id: 0,
@@ -600,16 +704,21 @@ pub fn route_graph(track: &TrackPath) -> TrackGraph {
             sections: Vec::new(),
             rows: Vec::new(),
             reversed: false,
+            pin_index: None,
         });
         return graph;
     }
     graph.nodes.push(GraphNode {
         id: 0,
         kind: NodeKind::Junction,
+        junction_shape: None,
+        main_route: 0,
     });
     graph.nodes.push(GraphNode {
         id: 1,
         kind: NodeKind::End,
+        junction_shape: None,
+        main_route: 0,
     });
     graph.edges.push(GraphEdge {
         id: 0,
@@ -618,6 +727,7 @@ pub fn route_graph(track: &TrackPath) -> TrackGraph {
         sections: Vec::new(),
         rows: Vec::new(),
         reversed: false,
+        pin_index: None,
     });
     graph.switches.push(GraphSwitch {
         name: "Route Start".to_string(),
@@ -632,6 +742,7 @@ pub fn route_graph(track: &TrackPath) -> TrackGraph {
             sections: Vec::new(),
             rows: Vec::new(),
             reversed: false,
+            pin_index: None,
         });
     }
     graph
@@ -690,7 +801,7 @@ TrackDB (\n\
   TrackNodes ( 6\n\
     TrackNode ( 1 TrEndNode ( 0 ) TrPins ( 1 0 TrPin ( 2 1 ) ) )\n\
     TrackNode ( 2 TrVectorNode ( TrVectorSections ( 2 {} {} ) ) TrPins ( 1 1 TrPin ( 1 0 ) TrPin ( 3 1 ) ) )\n\
-    TrackNode ( 3 TrJunctionNode ( 0 0 0 ) TrPins ( 1 2 TrPin ( 2 1 ) TrPin ( 4 0 ) TrPin ( 5 1 ) ) )\n\
+    TrackNode ( 3 TrJunctionNode ( 0 0 0 ) TrPins ( 1 2 TrPin ( 2 1 ) TrPin ( 4 1 ) TrPin ( 5 1 ) ) )\n\
     TrackNode ( 4 TrVectorNode ( TrVectorSections ( 2 {} {} ) ) TrPins ( 1 1 TrPin ( 3 0 ) TrPin ( 6 1 ) ) )\n\
     TrackNode ( 5 TrVectorNode ( TrVectorSections ( 1 {} ) ) TrPins ( 1 1 TrPin ( 3 0 ) TrPin ( 6 1 ) ) )\n\
     TrackNode ( 6 TrEndNode ( 0 ) TrPins ( 1 0 TrPin ( 4 0 ) ) )\n\

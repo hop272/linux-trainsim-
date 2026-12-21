@@ -18,6 +18,9 @@ pub enum AppState {
     /// Route, terrain and scenery load in the background while the window
     /// stays alive and shows progress.
     Loading,
+    /// Build the world for the first frame and stream its first tiles one
+    /// at a time while the loading screen stays visible.
+    Preparing,
     Playing,
     /// One-frame state used to rebuild the running session (restart).
     Restarting,

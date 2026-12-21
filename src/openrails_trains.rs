@@ -400,7 +400,9 @@ fn load_consist_file(con_path: &Path, trainset: &Path, folder: &Path) -> Result<
     };
     let power_kw = power_kw.max(50.0);
     let traction_kn = traction_kn.max(10.0);
-    let brake_total_kn = (brake_kn / 1000.0).max(10.0);
+    // `read_vehicle_file` already returns brake force in kN for every
+    // vehicle; summing gives the consist total in kN.
+    let brake_total_kn = brake_kn.max(10.0);
     let description = format!(
         "OpenRails consist from {}. {} vehicle(s): {} engine(s), {} wagon(s). {:.0} kW, {:.0} kN tractive effort, {:.1} t total, {:.0} km/h, {:.0} kN brake.",
         con_path.file_name().and_then(|s| s.to_str()).unwrap_or("?"),

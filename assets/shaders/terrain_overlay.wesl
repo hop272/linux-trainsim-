@@ -1,0 +1,39 @@
+// OpenRails ground detail: the route TERRTEX texture supplies the broad
+// colour, and a second tiling detail texture ("microtex") breaks up the blur
+// up close. This mirrors the OpenRails terrain shader, which multiplies the
+// base terrain colour by the overlay sample.
+import bevy_pbr::render::{
+    forward_io::{FragmentOutput, VertexOutput},
+    pbr_fragment::pbr_input_from_standard_material,
+    pbr_functions::{alpha_discard, apply_pbr_lighting, main_pass_post_lighting_processing},
+};
+
+@group(3) @binding(100) var<uniform> overlay_scale: f32;
+@group(3) @binding(101) var overlay_texture: texture_2d<f32>;
+@group(3) @binding(102) var overlay_sampler: sampler;
+
+@fragment
+fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> FragmentOutput {
+    var pbr_input = pbr_input_from_standard_material(in, is_front);
+    pbr_input.material.base_color = alpha_discard(
+        pbr_input.material.flags,
+        pbr_input.material.alpha_cutoff,
+        pbr_input.material.base_color,
+    );
+
+    // Detail texture, tiled at overlay_scale times the terrain UV.
+    let overlay = textureSample(overlay_texture, overlay_sampler, in.uv * overlay_scale).rgb;
+    // The route microtex is mid grey around 0.5 with a *2 boost in OpenRails.
+    // Rebuild that boost after linearisation so a neutral texel leaves the
+    // base terrain colour unchanged.
+    let detail = clamp(pow(max(overlay, vec3<f32>(0.001)), vec3<f32>(1.0 / 2.2)) * 2.0, vec3<f32>(0.35), vec3<f32>(1.9));
+    pbr_input.material.base_color = vec4<f32>(
+        pbr_input.material.base_color.rgb * detail,
+        pbr_input.material.base_color.a,
+    );
+
+    var out: FragmentOutput;
+    out.color = apply_pbr_lighting(pbr_input);
+    out.color = main_pass_post_lighting_processing(pbr_input, out.color);
+    return out;
+}

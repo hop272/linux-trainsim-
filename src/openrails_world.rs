@@ -1287,6 +1287,23 @@ pub struct RoadItem {
     pub world: [f32; 2],
 }
 
+/// One track piece placed in the world from a `.w` TrackObj. The shape file
+/// comes from the tsection.dat TrackShape table, as OpenRails does.
+#[derive(Debug, Clone)]
+pub struct TrackItem {
+    pub shape: String,
+    pub position: [f32; 3],
+    pub quat: [f32; 4],
+    pub uid: u32,
+    pub s: f32,
+    pub lateral: f32,
+    pub world: [f32; 2],
+    /// Real world X/Z in f64. The world files use ~26 million metre tile
+    /// coordinates where f32 has 2 m steps; keep f64 until the route origin
+    /// has been subtracted, so each drawn piece lands on its true rails.
+    pub precise: [f64; 2],
+}
+
 /// One trackside signal placed in a `.w` world file.
 #[derive(Debug, Clone)]
 pub struct SignalItem {
@@ -1307,6 +1324,7 @@ pub struct SignalItem {
 pub struct WorldTileData {
     pub scenery: Vec<SceneryItem>,
     pub roads: Vec<RoadItem>,
+    pub tracks: Vec<TrackItem>,
     pub signals: Vec<SignalItem>,
 }
 
@@ -1378,6 +1396,69 @@ pub fn load_road_shapes(folder: &Path) -> HashMap<u32, String> {
     out
 }
 
+/// All track shape IDs from the route, route overlay and global
+/// `tsection.dat` files, mapped to their shape file names. OpenRails uses
+/// this table for every TrackObj in the `.w` world files.
+pub fn load_track_shapes(folder: &Path) -> HashMap<u32, String> {
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    for relative in ["OpenRails/tsection.dat", "tsection.dat"] {
+        let path = folder.join(relative);
+        if path.is_file() {
+            candidates.push(path);
+        }
+    }
+    let mut ancestor = folder.parent();
+    for _ in 0..3 {
+        if let Some(dir) = ancestor {
+            for name in ["GLOBAL/tsection.dat", "global/tsection.dat"] {
+                let path = dir.join(name);
+                if path.is_file() && !candidates.contains(&path) {
+                    candidates.push(path);
+                }
+            }
+            ancestor = dir.parent();
+        }
+    }
+    // Route-local tsection files (for example sample.tsection.dat) also
+    // define the TrackShape table the renderer uses for TrackObj pieces.
+    let mut local = Vec::new();
+    files_recursive(folder, "dat", &mut local, 0);
+    local.retain(|p| {
+        p.file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.to_ascii_lowercase().contains("tsection"))
+            && !candidates.contains(p)
+    });
+    local.sort();
+    candidates.extend(local);
+    // Global first, route-specific override last so the route wins.
+    candidates.reverse();
+    let mut out = HashMap::new();
+    for path in candidates {
+        let Ok(nodes) = parse_file(&path) else {
+            continue;
+        };
+        for node in &nodes {
+            let mut shapes = Vec::new();
+            node.collect("TrackShape", &mut shapes);
+            for shape in shapes {
+                let Some(id) = shape.args.iter().find_map(|a| a.parse::<u32>().ok()) else {
+                    continue;
+                };
+                let Some(file) = shape
+                    .child("FileName")
+                    .and_then(|n| n.first_arg())
+                    .map(|s| s.to_string())
+                else {
+                    continue;
+                };
+                out.insert(id, file);
+            }
+        }
+    }
+    out
+}
+
 fn block_u32(block: &BinBlock, token: u32) -> Option<u32> {
     let data = &bin_child(block, token)?.data;
     data.get(0..4)
@@ -1397,6 +1478,11 @@ fn block_yaw(block: &BinBlock) -> f32 {
     bin_child(block, 945)
         .and_then(|q| bin_floats(&q.data, 4).map(|q| 2.0 * q[1].atan2(q[3])))
         .unwrap_or(0.0)
+}
+
+fn block_qdir(block: &BinBlock) -> Option<[f32; 4]> {
+    let q = bin_floats(&bin_child(block, 945)?.data, 4)?;
+    Some([q[0], q[1], q[2], q[3]])
 }
 
 fn parse_signal_units(block: &BinBlock) -> Vec<u32> {
@@ -1429,7 +1515,11 @@ fn parse_signal_units(block: &BinBlock) -> Vec<u32> {
 }
 
 /// Read one `.w` world tile: Static scenery, road pieces and signals.
-pub fn load_world_tile(path: &Path, road_shapes: &HashMap<u32, String>) -> WorldTileData {
+pub fn load_world_tile(
+    path: &Path,
+    road_shapes: &HashMap<u32, String>,
+    track_shapes: &HashMap<u32, String>,
+) -> WorldTileData {
     let (ox, oz) = tile_offset(path);
     let ox_i = (ox / 2048.0).round() as i32;
     let oz_i = (oz / 2048.0).round() as i32;
@@ -1458,27 +1548,30 @@ pub fn load_world_tile(path: &Path, road_shapes: &HashMap<u32, String>) -> World
                 });
             }
         }
-        // TrackObj blocks whose track shape is a road piece.
+        // TrackObj blocks: every track piece in the tile, with its shape
+        // file from the tsection.dat TrackShape table (as OpenRails draws it).
         let mut tracks = Vec::new();
         collect_bin(&root, 305, &mut tracks);
         for item in tracks {
-            let Some(shape_id) = block_u32(item, 419) else {
-                continue;
-            };
-            let Some(shape) = road_shapes.get(&shape_id).cloned() else {
+            let shape_id = block_u32(item, 419);
+            let Some(shape) = shape_id.and_then(|id| track_shapes.get(&id).cloned()) else {
                 continue;
             };
             let Some(pos) = block_position(item) else {
                 continue;
             };
-            out.roads.push(RoadItem {
+            out.tracks.push(TrackItem {
                 shape,
                 position: [pos[0] + ox, pos[1], pos[2] + oz],
-                yaw: block_yaw(item),
-                scale: 1.0,
+                quat: block_qdir(item).unwrap_or([0.0, 0.0, 0.0, 1.0]),
+                uid: block_u32(item, 408).unwrap_or(0),
                 s: 0.0,
                 lateral: 0.0,
-                world: [pos[0] + ox, pos[2] + oz],
+                world: [ox, oz],
+                precise: [
+                    ox_i as f64 * 2048.0 + pos[0] as f64,
+                    oz_i as f64 * 2048.0 + pos[2] as f64,
+                ],
             });
         }
         // Trackside signals.
@@ -1547,20 +1640,35 @@ pub fn load_world_tile(path: &Path, road_shapes: &HashMap<u32, String>) -> World
                 .child("SectionIdx")
                 .and_then(|n| n.numbers().first().copied())
                 .map(|v| v as u32);
-            let Some(shape) = shape_id.and_then(|id| road_shapes.get(&id).cloned()) else {
+            let Some(shape) = shape_id.and_then(|id| track_shapes.get(&id).cloned()) else {
                 continue;
             };
             let Some(pos) = text_position(item) else {
                 continue;
             };
-            out.roads.push(RoadItem {
+            let quat = item
+                .child("QDirection")
+                .map(|q| {
+                    let q = q.numbers();
+                    if q.len() >= 4 {
+                        [q[0], q[1], q[2], q[3]]
+                    } else {
+                        [0.0, 0.0, 0.0, 1.0]
+                    }
+                })
+                .unwrap_or([0.0, 0.0, 0.0, 1.0]);
+            out.tracks.push(TrackItem {
                 shape,
                 position: [pos[0] + ox, pos[1], pos[2] + oz],
-                yaw: text_yaw(item),
-                scale: 1.0,
+                quat,
+                uid: item
+                    .child("UiD")
+                    .and_then(|n| n.numbers().first().copied())
+                    .unwrap_or(0.0) as u32,
                 s: 0.0,
                 lateral: 0.0,
-                world: [pos[0] + ox, pos[2] + oz],
+                world: [ox, oz],
+                precise: [ox as f64 + pos[0] as f64, oz as f64 + pos[2] as f64],
             });
         }
         let mut signals = Vec::new();
@@ -1647,17 +1755,24 @@ fn text_yaw(item: &Node) -> f32 {
         .unwrap_or(0.0)
 }
 
+/// Place a point already in the local track frame and give its distance
+/// along the line and sideways offset.
+pub fn align_local_point(track: &TrackPath, local: [f32; 3]) -> ([f32; 3], f32, f32) {
+    let probe = bevy::prelude::Vec3::new(local[0], local[1], local[2]);
+    let s = track.nearest_s(probe);
+    let sample = track.sample(s);
+    let right = sample.right();
+    let lateral =
+        (local[0] - sample.position.x) * right.x + (local[2] - sample.position.z) * right.z;
+    (local, s, lateral)
+}
+
 /// Place one real-world point on the baked track frame and give its distance
 /// along the line and sideways offset.
 pub fn align_real_point(track: &TrackPath, real: [f32; 3]) -> ([f32; 3], f32, f32) {
     let px = real[0] - track.world_origin[0];
     let pz = real[2] - track.world_origin[1];
-    let probe = bevy::prelude::Vec3::new(px, real[1], pz);
-    let s = track.nearest_s(probe);
-    let sample = track.sample(s);
-    let right = sample.right();
-    let lateral = (px - sample.position.x) * right.x + (pz - sample.position.z) * right.z;
-    ([px, real[1], pz], s, lateral)
+    align_local_point(track, [px, real[1], pz])
 }
 
 // --- Signal configuration (`sigcfg.dat`) ------------------------------------

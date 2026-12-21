@@ -349,17 +349,20 @@ pub fn camera_input(
     }
 
     let looking = mouse_buttons.pressed(MouseButton::Right);
+    // The main camera mirrors clip X to give the OpenRails view, so screen
+    // right is the negative of the raw camera's right axis.
+    let look_x = -delta.x;
     match rig.mode {
         CameraMode::Cab => {
             if looking {
                 // Moving the mouse right turns the driver's head right.
-                rig.cab_yaw = (rig.cab_yaw - delta.x * sens).clamp(-2.6, 2.6);
+                rig.cab_yaw = (rig.cab_yaw - look_x * sens).clamp(-2.6, 2.6);
                 rig.cab_pitch = (rig.cab_pitch - delta.y * sens).clamp(-1.0, 1.0);
             }
         }
         CameraMode::Chase => {
             if looking {
-                rig.chase_yaw -= delta.x * sens;
+                rig.chase_yaw -= look_x * sens;
                 rig.chase_pitch = (rig.chase_pitch + delta.y * sens).clamp(-0.10, 1.35);
             }
             if scroll != 0.0 {
@@ -371,7 +374,7 @@ pub fn camera_input(
             let (default_eye, _) = free_start(&track, &state);
             let mut eye = rig.free_pos.unwrap_or(default_eye);
             if looking {
-                rig.free_yaw -= delta.x * sens;
+                rig.free_yaw -= look_x * sens;
                 rig.free_pitch = (rig.free_pitch + delta.y * sens).clamp(-1.45, 1.45);
             }
             let boost = if keys.pressed(KeyCode::ShiftLeft) || keys.pressed(KeyCode::ShiftRight) {
@@ -413,7 +416,9 @@ pub fn camera_input(
                 if keys.pressed(KeyCode::KeyQ) {
                     eye.y -= LIFT_SPEED_MPS * boost * dt;
                 }
-                let right = Vec3::new(-rig.free_yaw.cos(), 0.0, rig.free_yaw.sin());
+                // Raw camera right; the mirrored view puts screen right on
+                // its negative.
+                let right = Vec3::new(rig.free_yaw.cos(), 0.0, -rig.free_yaw.sin());
                 if keys.pressed(KeyCode::KeyL) {
                     eye += right * STRAFE_SPEED_MPS * boost * dt;
                 }
@@ -453,8 +458,14 @@ pub fn update_camera(
     };
     let (eye, target, fov) = camera_pose(&rig, &state, &track);
     *transform = Transform::from_translation(eye).looking_at(target, Vec3::Y);
-    if let Projection::Perspective(perspective) = &mut *projection {
-        perspective.fov = fov;
+    match &mut *projection {
+        Projection::Perspective(perspective) => perspective.fov = fov,
+        Projection::Custom(custom) => {
+            if let Some(perspective) = custom.get_mut::<crate::world::OpenRailsProjection>() {
+                perspective.inner.fov = fov;
+            }
+        }
+        _ => {}
     }
 }
 
