@@ -57,15 +57,28 @@ pub fn update_menu_labels(
         report.start_line = max_start;
     }
 
+    let route = routes.routes.get(settings.selected_route);
+    let activity = if settings.selected_activity == 0 {
+        None
+    } else {
+        route.and_then(|r| r.activities.get(settings.selected_activity - 1))
+    };
+    let train = trains.trains.get(settings.selected_train);
+    let clean_name = |name: &str| {
+        name.replace(" (OpenRails)", "")
+            .trim()
+            .to_string()
+    };
+
     for (mut text, mut color, label) in &mut labels {
         match label {
             MenuLabel::RouteName => {
-                if let Some(route) = routes.routes.get(settings.selected_route) {
+                if let Some(route) = route {
                     text.0 = route.name.clone();
                 }
             }
             MenuLabel::RouteDesc => {
-                if let Some(route) = routes.routes.get(settings.selected_route) {
+                if let Some(route) = route {
                     let tag = if matches!(route.source, RouteSource::OpenRails(_)) {
                         "OpenRails route. "
                     } else {
@@ -75,14 +88,91 @@ pub fn update_menu_labels(
                 }
             }
             MenuLabel::TrainName => {
-                if let Some(train) = trains.trains.get(settings.selected_train) {
-                    text.0 = train.name.clone();
+                if let Some(train) = train {
+                    text.0 = clean_name(&train.name);
                 }
             }
             MenuLabel::TrainDesc => {
-                if let Some(train) = trains.trains.get(settings.selected_train) {
+                if let Some(train) = train {
                     text.0 = train.description.clone();
                 }
+            }
+            MenuLabel::ActivityName => {
+                text.0 = match activity {
+                    Some(activity) => activity.name.clone(),
+                    None => "Explore Route".to_string(),
+                };
+            }
+            MenuLabel::DetailsRouteTitle => {
+                text.0 = match route {
+                    Some(route) => format!("Route: {}", route.name),
+                    None => "Route: (none)".to_string(),
+                };
+            }
+            MenuLabel::DetailsRouteDesc => {
+                text.0 = route.map(|r| r.description.clone()).unwrap_or_default();
+            }
+            MenuLabel::DetailsActivityTitle => {
+                text.0 = match activity {
+                    Some(activity) => format!("Activity: {}", activity.name),
+                    None => "Activity: Explore Route".to_string(),
+                };
+            }
+            MenuLabel::DetailsActivityDesc => {
+                text.0 = match activity {
+                    Some(activity) if !activity.description.trim().is_empty() => {
+                        activity.description.clone()
+                    }
+                    Some(_) => "No description in the activity file.".to_string(),
+                    None => {
+                        "Free drive. Pick a start point and direction. No schedule is forced."
+                            .to_string()
+                    }
+                };
+            }
+            MenuLabel::DetailsTrainTitle => {
+                text.0 = match train {
+                    Some(train) => format!(
+                        "Locomotive / consist: {}",
+                        clean_name(&train.name)
+                    ),
+                    None => "Locomotive / consist: (none)".to_string(),
+                };
+            }
+            MenuLabel::DetailsTrainDesc => {
+                text.0 = train.map(|t| t.description.clone()).unwrap_or_default();
+            }
+            MenuLabel::DetailsTrainSpecs => {
+                text.0 = match train {
+                    Some(train) => format!(
+                        "Number: {}\nVehicles: {}   Length: {:.0} m   Max. speed: {:.0} km/h",
+                        train.spec.number,
+                        train.spec.vehicles.len(),
+                        train.spec.consist_length_m(),
+                        train.spec.max_speed_kmh
+                    ),
+                    None => String::new(),
+                };
+            }
+            MenuLabel::DetailsPath => {
+                text.0 = format!(
+                    "Starting at: {}\nHeading to: {}",
+                    drive::start_label(settings.explore_start),
+                    if settings.explore_reverse {
+                        "Reverse"
+                    } else {
+                        "Forward"
+                    }
+                );
+            }
+            MenuLabel::DetailsContent => {
+                text.0 = match route {
+                    Some(route) => match &route.source {
+                        RouteSource::OpenRails(_) => "Content: OpenRails route".to_string(),
+                        RouteSource::Builtin(_) => "Content: Built-in route".to_string(),
+                    },
+                    None => String::new(),
+                };
             }
             MenuLabel::ModeName => text.0 = settings.drive_mode.label().to_string(),
             MenuLabel::ModeDesc => {
@@ -137,9 +227,9 @@ pub fn update_menu_labels(
                 };
             }
             MenuLabel::TimeOfDay => {
-                text.0 = format!("Time {}", format_time_of_day(settings.time_of_day));
+                text.0 = format_time_of_day(settings.time_of_day);
             }
-            MenuLabel::Weather => text.0 = format!("Weather: {}", settings.weather.label()),
+            MenuLabel::Weather => text.0 = settings.weather.label().to_string(),
             MenuLabel::OpenRails => {
                 let folder = settings.openrails_folder.trim();
                 let mut line = if folder.is_empty() {
@@ -206,11 +296,7 @@ pub fn update_menu_labels(
                 };
             }
             MenuLabel::SaveNoticeLabel => {
-                text.0 = if notice.0.is_empty() {
-                    "No save made this session yet.".to_string()
-                } else {
-                    notice.0.clone()
-                };
+                text.0 = notice.0.clone();
             }
         }
     }
@@ -232,6 +318,57 @@ pub(super) fn cycle_train(settings: &mut Settings, trains: &TrainCatalog, step: 
     }
     let count = trains.trains.len() as i32;
     settings.selected_train = (settings.selected_train as i32 + step).rem_euclid(count) as usize;
+}
+
+/// Pick the next activity for the selected route. 0 is Explore Route, then
+/// the route's activities in file name order.
+pub(super) fn cycle_activity(
+    settings: &mut Settings,
+    routes: &RouteCatalog,
+    trains: &TrainCatalog,
+    step: i32,
+) {
+    let Some(route) = routes.routes.get(settings.selected_route) else {
+        return;
+    };
+    let total = 1 + route.activities.len() as i32;
+    settings.selected_activity =
+        ((settings.selected_activity as i32 + step).rem_euclid(total)) as usize;
+    apply_activity(settings, routes, trains);
+}
+
+/// Apply the chosen activity's start time, weather and (when a matching
+/// consist is in the catalog) its consist. Explore Route leaves them alone.
+pub(crate) fn apply_activity(
+    settings: &mut Settings,
+    routes: &RouteCatalog,
+    trains: &TrainCatalog,
+) {
+    let Some(route) = routes.routes.get(settings.selected_route) else {
+        settings.selected_activity = 0;
+        return;
+    };
+    if settings.selected_activity == 0 {
+        return;
+    }
+    let Some(activity) = route.activities.get(settings.selected_activity - 1) else {
+        settings.selected_activity = 0;
+        return;
+    };
+    settings.time_of_day = activity.start_hours.rem_euclid(24.0);
+    settings.weather = activity.weather();
+    settings.explore_start = 0.0;
+    settings.explore_reverse = false;
+    if let Some(name) = activity.consist_name.as_deref() {
+        let wanted = name.trim().to_ascii_lowercase();
+        let clean = |n: &str| n.replace(" (OpenRails)", "").trim().to_ascii_lowercase();
+        if let Some(index) = trains.trains.iter().position(|t| {
+            let have = clean(&t.name);
+            have == wanted || have.contains(&wanted)
+        }) {
+            settings.selected_train = index;
+        }
+    }
 }
 
 /// Session resources needed by the resume and save actions. Bundled so the
@@ -399,12 +536,14 @@ pub(super) fn apply_action(action: MenuAction, ctx: &mut ActionCtx) {
     match action {
         MenuAction::CycleRoute(step) => {
             cycle_route(settings, routes, step);
+            settings.selected_activity = 0;
             ensure_route_train(settings, routes, trains);
         }
         MenuAction::SelectRoute(index) => {
             if index < routes.routes.len() {
                 settings.selected_route = index;
             }
+            settings.selected_activity = 0;
             ensure_route_train(settings, routes, trains);
         }
         MenuAction::CycleTrain(step) => cycle_train(settings, trains, step),
@@ -413,6 +552,7 @@ pub(super) fn apply_action(action: MenuAction, ctx: &mut ActionCtx) {
                 settings.selected_train = index;
             }
         }
+        MenuAction::CycleActivity(step) => cycle_activity(settings, routes, trains, step),
         MenuAction::CycleMode(step) => {
             settings.drive_mode = settings.drive_mode.next(step);
         }
@@ -520,9 +660,14 @@ pub(super) fn apply_action(action: MenuAction, ctx: &mut ActionCtx) {
         }
         MenuAction::ToggleReport => {
             report.open = !report.open;
+            report.help_open = false;
             if report.open {
                 report.start_line = 0;
             }
+        }
+        MenuAction::ToggleHelp => {
+            report.help_open = !report.help_open;
+            report.open = false;
         }
         MenuAction::ReportPage(step) => {
             let next = report.start_line as i64 + step as i64;
@@ -539,30 +684,65 @@ pub(super) fn apply_action(action: MenuAction, ctx: &mut ActionCtx) {
 
 /// Change button colours to show hover, press and selection.
 pub fn update_button_colors(
-    mut buttons: Query<(
-        &MenuButton,
-        &mut BackgroundColor,
-        Option<&Hovered>,
-        Option<&Pressed>,
-    )>,
+    mut buttons: Query<
+        (
+            &MenuButton,
+            &mut BackgroundColor,
+            Option<&Hovered>,
+            Option<&Pressed>,
+        ),
+        Without<PauseButton>,
+    >,
 ) {
+    let hover_blue = Color::srgb(0.898, 0.945, 0.984);
+    let press_blue = Color::srgb(0.80, 0.894, 0.969);
     for (button, mut color, hovered, pressed) in &mut buttons {
         let held = pressed.is_some();
         let hover = hovered.is_some_and(|h| h.0) || held;
-        let base = if button.selected {
-            match (hover, held) {
-                (_, true) => SELECTED_PRESSED,
-                (true, false) => SELECTED_HOVER,
-                (false, false) => SELECTED,
+        let base = match button.style {
+            ButtonStyle::Field => {
+                if held {
+                    press_blue
+                } else if hover {
+                    hover_blue
+                } else {
+                    FIELD_BG
+                }
             }
-        } else {
-            match (button.primary, hover, held) {
-                (true, _, true) => PRIMARY_PRESSED,
-                (true, true, false) => PRIMARY_HOVER,
-                (true, false, false) => PRIMARY,
-                (false, _, true) => BUTTON_PRESSED,
-                (false, true, false) => BUTTON_HOVER,
-                (false, false, false) => BUTTON,
+            ButtonStyle::Row => {
+                if button.selected {
+                    if held {
+                        SELECTED_PRESSED
+                    } else if hover {
+                        SELECTED_HOVER
+                    } else {
+                        SELECTED
+                    }
+                } else if held {
+                    press_blue
+                } else if hover {
+                    hover_blue
+                } else {
+                    LIST_BG
+                }
+            }
+            ButtonStyle::Primary => {
+                if held {
+                    PRIMARY_PRESSED
+                } else if hover {
+                    PRIMARY_HOVER
+                } else {
+                    PRIMARY
+                }
+            }
+            ButtonStyle::Button => {
+                if held {
+                    BUTTON_PRESSED
+                } else if hover {
+                    BUTTON_HOVER
+                } else {
+                    BUTTON
+                }
             }
         };
         if color.0 != base {
@@ -697,7 +877,7 @@ pub fn menu_keyboard(
                 changed = true;
             }
             if keys.just_pressed(KeyCode::KeyM) {
-                settings.drive_mode = settings.drive_mode.next(1);
+                cycle_activity(&mut settings, &routes, &trains, 1);
                 changed = true;
             }
             if keys.just_pressed(KeyCode::BracketLeft) {
@@ -721,13 +901,30 @@ pub fn menu_keyboard(
             if keys.just_pressed(KeyCode::F2) || keys.just_pressed(KeyCode::Tab) {
                 act!(MenuAction::Screen(MenuScreen::Settings));
             }
+            if keys.just_pressed(KeyCode::F1) {
+                act!(MenuAction::Screen(MenuScreen::Help));
+            }
             if keys.just_pressed(KeyCode::Escape) {
                 exit.write(AppExit::Success);
             }
         }
+        MenuScreen::Help => {
+            for _ in wheel.read() {}
+            if keys.just_pressed(KeyCode::Escape)
+                || keys.just_pressed(KeyCode::Enter)
+                || keys.just_pressed(KeyCode::NumpadEnter)
+                || keys.just_pressed(KeyCode::Backspace)
+                || keys.just_pressed(KeyCode::F1)
+            {
+                act!(MenuAction::Screen(MenuScreen::Main));
+            }
+        }
         MenuScreen::Settings => {
             for _ in wheel.read() {}
-            if keys.just_pressed(KeyCode::Escape) || keys.just_pressed(KeyCode::Backspace) {
+            if keys.just_pressed(KeyCode::Escape)
+                || keys.just_pressed(KeyCode::Backspace)
+                || keys.just_pressed(KeyCode::Tab)
+            {
                 act!(MenuAction::Screen(MenuScreen::Main));
             }
             if keys.just_pressed(KeyCode::KeyB) {

@@ -1,8 +1,12 @@
 //! Menu unit tests (included as the `tests` child module of menu.rs).
-use super::actions::{cycle_route, cycle_train};
+use super::actions::{apply_activity, cycle_activity, cycle_route, cycle_train};
 #[allow(unused_imports)]
 use super::*;
-use crate::{route::RouteCatalog, settings::Settings, trains::TrainCatalog};
+use crate::{
+    route::{ActivityInfo, RouteCatalog, RouteInfo, RouteSource},
+    settings::{Settings, Weather},
+    trains::TrainCatalog,
+};
 use std::path::PathBuf;
 
 #[test]
@@ -87,4 +91,67 @@ fn report_text_wraps_and_scroll_is_clamped() {
     assert_eq!(empty.len(), 1);
     assert_eq!(report_max_start(5, REPORT_ROWS), 0);
     assert_eq!(report_max_start(100, REPORT_ROWS), 76);
+}
+
+#[test]
+fn activity_cycles_between_explore_and_route_activities() {
+    let mut routes = RouteCatalog::builtin();
+    routes.routes.push(RouteInfo {
+        name: "Test route".to_string(),
+        description: String::new(),
+        source: RouteSource::Builtin(""),
+        activities: vec![ActivityInfo {
+            name: "1. Test Run".to_string(),
+            description: "Desc".to_string(),
+            start_hours: 6.5,
+            weather_index: 3,
+            consist_name: Some("InterCity 125 HST".to_string()),
+        }],
+    });
+    let trains = TrainCatalog::builtin();
+    let mut settings = Settings::default();
+    settings.selected_route = routes.routes.len() - 1;
+    assert_eq!(settings.selected_activity, 0);
+    cycle_activity(&mut settings, &routes, &trains, 1);
+    assert_eq!(settings.selected_activity, 1);
+    assert!((settings.time_of_day - 6.5).abs() < 0.01);
+    assert_eq!(settings.weather, Weather::Rain);
+    assert_eq!(trains.trains[settings.selected_train].name, "InterCity 125 HST");
+    cycle_activity(&mut settings, &routes, &trains, 1);
+    assert_eq!(settings.selected_activity, 0);
+    settings.selected_activity = 9;
+    apply_activity(&mut settings, &routes, &trains);
+    assert_eq!(settings.selected_activity, 0);
+}
+
+#[test]
+fn key_list_uses_the_real_bindings() {
+    // Each of these is handled in camera.rs, main.rs, environment.rs,
+    // signals.rs, audio.rs, menu_actions.rs or menu_pause.rs.
+    for needle in [
+        "W / Up",
+        "A / Left",
+        "R .....................",
+        "Space",
+        "X .....................",
+        "G .....................",
+        "F7 / F8",
+        "Y .....................",
+        "1 .....................",
+        "6 .....................",
+        "C .....................",
+        "B .....................",
+        "T .....................",
+        "F6",
+        "F1",
+        "F10",
+        "Backspace",
+        "F12",
+        "F2 or Tab",
+        "F9",
+        "F5",
+    ] {
+        assert!(CONTROLS_TEXT.contains(needle), "missing key help: {needle}");
+    }
+    assert!(!CONTROLS_TEXT.contains("F4: save"));
 }

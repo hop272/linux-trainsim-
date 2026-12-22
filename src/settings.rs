@@ -89,6 +89,9 @@ pub struct Settings {
     pub mouse_sensitivity: f32,
     pub selected_route: usize,
     pub selected_train: usize,
+    /// 0 is Explore Route (no activity). 1 and up pick an activity from the
+    /// selected route's activities list.
+    pub selected_activity: usize,
     /// Folder that holds OpenRails / MSTS content to load.
     pub openrails_folder: String,
     /// Explore Route or the Timetable stub.
@@ -165,6 +168,7 @@ impl Default for Settings {
             mouse_sensitivity: 1.0,
             selected_route: 0,
             selected_train: 0,
+            selected_activity: 0,
             openrails_folder: String::new(),
             drive_mode: DriveMode::Explore,
             explore_start: 0.0,
@@ -262,6 +266,10 @@ impl Settings {
 /// True when the player is in a driving session and not in the pause menu.
 #[derive(Resource, Default, Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Paused(pub bool);
+
+/// True when the on-screen display is hidden (F12) for clean screenshots.
+#[derive(Resource, Default, Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UiHidden(pub bool);
 
 pub fn gameplay_active(state: Res<State<AppState>>, paused: Res<Paused>) -> bool {
     *state.get() == AppState::Playing && !paused.0

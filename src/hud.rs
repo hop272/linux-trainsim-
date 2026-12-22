@@ -1,240 +1,170 @@
-//! Head-up display: speed, speed limit and next limit, throttle, brake,
-//! overspeed warning and a compact controls hint.
+//! Quiet OpenRails-style driving display.
 //!
-//! The layout keeps the middle of the screen clear. One slim strip at the top
-//! holds signal, limit, next station and AWS. One small panel at the bottom
-//! left holds speed, throttle, brake, switch and status. The controls hint is
-//! a small card at the top right. No value is repeated between panels.
+//! OpenRails draws the in-game HUD as small outlined Arial text in the corner
+//! of the view, with no boxes or cards. This display does the same: a short
+//! left-aligned column in the top-left corner with speed, throttle, brake,
+//! direction, time, speed limit and the next signal. It stays out of the
+//! middle of the view. One message line at the bottom carries notices such as
+//! "Route ready" and "Cab not found" instead of a pop-up window.
 
 use bevy::prelude::*;
 
 use crate::{
-    camera::CameraRig,
     route::TrackPath,
-    settings::Settings,
-    signals::{Aspect, AwsState, SignalState},
+    save::SessionClock,
+    settings::{Settings, UiHidden},
+    signals::{AwsState, SignalState},
     train::{MAX_BRAKE, MAX_THROTTLE, Reverser, TrainState},
+    ui_theme::{bold_font, text_font},
 };
 
 #[derive(Component)]
+pub struct HudRoot;
+
+#[derive(Component)]
+pub struct MessageLineRoot;
+
+#[derive(Component)]
+pub struct MessageLineText;
+
+#[derive(Component)]
 pub(crate) enum HudField {
-    Title,
-    SpeedKmh,
-    Warning,
+    Speed,
     Throttle,
     Brake,
-    Switch,
+    Direction,
+    Time,
+    Limit,
+    Signal,
+    Warning,
     Notice,
-    Status,
-    Forces,
-    StripSignal,
-    StripLimit,
-    StripStation,
-    StripAws,
 }
 
-const PANEL_BG: Color = Color::srgba(0.015, 0.025, 0.045, 0.74);
-const TEXT_MAIN: Color = Color::srgb(0.95, 0.96, 0.98);
-const TEXT_DIM: Color = Color::srgb(0.68, 0.74, 0.82);
-const ACCENT: Color = Color::srgb(0.95, 0.72, 0.24);
-const AMBER: Color = Color::srgb(1.0, 0.62, 0.10);
-const RED: Color = Color::srgb(1.0, 0.28, 0.22);
+/// The single on-screen message line. New messages replace the old one on the
+/// same line; it fades away after a few seconds.
+#[derive(Resource, Default, Debug, Clone)]
+pub struct MessageLine {
+    pub text: String,
+    pub remaining: f32,
+}
 
-pub fn setup_hud(mut commands: Commands, track: Res<TrackPath>) {
-    let title = format!("{}  |  0%", track.name.to_uppercase());
+impl MessageLine {
+    pub fn show(&mut self, text: impl Into<String>, seconds: f32) {
+        self.text = text.into();
+        self.remaining = seconds;
+    }
 
-    // Slim top strip, centred. It stays above the view and leaves the middle
-    // of the screen clear. Each value appears here only once.
-    commands
-        .spawn((
-            Node {
-                position_type: PositionType::Absolute,
-                top: px(10),
-                left: px(280),
-                right: px(280),
-                flex_direction: FlexDirection::Row,
-                justify_content: JustifyContent::SpaceBetween,
-                align_items: AlignItems::Center,
-                padding: UiRect::axes(px(16), px(6)),
-                border_radius: BorderRadius::all(px(10)),
-                ..default()
-            },
-            BackgroundColor(PANEL_BG),
-        ))
-        .with_children(|strip| {
-            let cells: [(&str, &str, Color, HudField); 4] = [
-                ("SIGNAL", "--", TEXT_DIM, HudField::StripSignal),
-                ("LIMIT", "--", ACCENT, HudField::StripLimit),
-                ("NEXT STATION", "--", TEXT_MAIN, HudField::StripStation),
-                ("AWS", "OFF", TEXT_DIM, HudField::StripAws),
-            ];
-            for (caption, value, colour, field) in cells {
-                strip
-                    .spawn(Node {
-                        flex_direction: FlexDirection::Column,
-                        align_items: AlignItems::Center,
-                        row_gap: px(1),
-                        ..default()
-                    })
-                    .with_children(|cell| {
-                        cell.spawn((
-                            Text::new(caption),
-                            TextFont::from_font_size(10.5),
-                            TextColor(TEXT_DIM),
-                        ));
-                        cell.spawn((
-                            Text::new(value),
-                            TextFont::from_font_size(18.0),
-                            TextColor(colour),
-                            field,
-                        ));
-                    });
-            }
+    pub fn clear(&mut self) {
+        self.text.clear();
+        self.remaining = 0.0;
+    }
+}
+
+const HUD_TEXT: Color = Color::srgb(1.0, 1.0, 1.0);
+const HUD_DIM: Color = Color::srgb(0.82, 0.82, 0.82);
+const HUD_AMBER: Color = Color::srgb(1.0, 0.72, 0.20);
+const HUD_RED: Color = Color::srgb(1.0, 0.42, 0.36);
+
+fn shadow() -> TextShadow {
+    TextShadow {
+        offset: Vec2::new(1.0, 1.0),
+        color: Color::srgba(0.0, 0.0, 0.0, 0.85),
+    }
+}
+
+fn hud_row(parent: &mut ChildSpawnerCommands, caption: &str, value: &str, field: HudField) {
+    parent
+        .spawn(Node {
+            flex_direction: FlexDirection::Row,
+            align_items: AlignItems::Center,
+            column_gap: px(8),
+            ..default()
+        })
+        .with_children(|row_cmd| {
+            row_cmd.spawn((
+                Text::new(caption),
+                text_font(12.0),
+                TextColor(HUD_DIM),
+                shadow(),
+                Node {
+                    width: px(86),
+                    flex_shrink: 0.0,
+                    ..default()
+                },
+            ));
+            row_cmd.spawn((
+                Text::new(value),
+                bold_font(13.0),
+                TextColor(HUD_TEXT),
+                shadow(),
+                field,
+            ));
         });
+}
 
-    // Compact driving panel, bottom left. No limit, signal, station or AWS
-    // value here: those live in the top strip only.
+pub fn setup_hud(mut commands: Commands, _track: Res<TrackPath>) {
+    // One small text column, top left, no background panel.
     commands
         .spawn((
+            HudRoot,
             Node {
                 position_type: PositionType::Absolute,
                 left: px(12),
-                bottom: px(12),
-                width: px(272),
-                padding: UiRect {
-                    left: px(10),
-                    right: px(10),
-                    top: px(7),
-                    bottom: px(8),
-                },
+                top: px(10),
                 flex_direction: FlexDirection::Column,
                 row_gap: px(1),
-                overflow: Overflow::clip(),
-                border_radius: BorderRadius::all(px(9)),
                 ..default()
             },
-            BackgroundColor(PANEL_BG),
+            Visibility::Inherited,
         ))
-        .with_children(|panel| {
-            panel.spawn((
-                Text::new(title),
-                TextFont::from_font_size(11.0),
-                TextColor(ACCENT),
-                HudField::Title,
-            ));
-
-            // One speed readout in km/h.
-            panel
-                .spawn(Node {
-                    flex_direction: FlexDirection::Row,
-                    align_items: AlignItems::Baseline,
-                    column_gap: px(6),
-                    ..default()
-                })
-                .with_children(|row| {
-                    row.spawn((
-                        Text::new("0"),
-                        TextFont::from_font_size(38.0),
-                        TextColor(TEXT_MAIN),
-                        HudField::SpeedKmh,
-                    ));
-                    row.spawn((
-                        Text::new("km/h"),
-                        TextFont::from_font_size(14.0),
-                        TextColor(TEXT_DIM),
-                    ));
-                });
-
-            panel.spawn((
+        .with_children(|hud| {
+            hud_row(hud, "SPEED", "0 km/h", HudField::Speed);
+            hud_row(hud, "THROTTLE", "0 %", HudField::Throttle);
+            hud_row(hud, "BRAKE", "0 %", HudField::Brake);
+            hud_row(hud, "DIRECTION", "Forward", HudField::Direction);
+            hud_row(hud, "TIME", "00:00:00", HudField::Time);
+            hud_row(hud, "LIMIT", "--", HudField::Limit);
+            hud_row(hud, "SIGNAL", "None", HudField::Signal);
+            // Only shown when there is something to say; no blank captions.
+            hud.spawn((
                 Text::new(""),
-                TextFont::from_font_size(13.0),
-                TextColor(AMBER),
+                bold_font(13.0),
+                TextColor(HUD_RED),
+                shadow(),
                 HudField::Warning,
             ));
-            panel.spawn((
-                Text::new("THROTTLE  [........]  0/8"),
-                TextFont::from_font_size(14.0),
-                TextColor(ACCENT),
-                HudField::Throttle,
-            ));
-            panel.spawn((
-                Text::new("BRAKE     [.....]     0/5"),
-                TextFont::from_font_size(14.0),
-                TextColor(Color::srgb(0.96, 0.56, 0.52)),
-                HudField::Brake,
-            ));
-            panel.spawn((
-                Text::new("SWITCH  none"),
-                TextFont::from_font_size(11.5),
-                TextColor(TEXT_DIM),
-                HudField::Switch,
-            ));
-            panel.spawn((
+            hud.spawn((
                 Text::new(""),
-                TextFont::from_font_size(11.5),
-                TextColor(AMBER),
+                text_font(12.0),
+                TextColor(HUD_AMBER),
+                shadow(),
                 HudField::Notice,
-            ));
-            panel.spawn((
-                Text::new("FORCES  trac 0 kN  brk 0 kN  cyl 0 psi"),
-                TextFont::from_font_size(10.5),
-                TextColor(TEXT_DIM),
-                HudField::Forces,
-            ));
-            panel.spawn((
-                Text::new("FWD  |  Grade +0.0%  |  Chase cam"),
-                TextFont::from_font_size(11.0),
-                TextColor(TEXT_DIM),
-                Node {
-                    margin: UiRect {
-                        top: px(2),
-                        ..default()
-                    },
-                    ..default()
-                },
-                HudField::Status,
             ));
         });
 
-    // Small controls card, top right, below the top strip. Short plain
-    // lines keep it out of the way of the view. Only ASCII text is used so
-    // the default font never draws missing-glyph boxes.
+    // Single message line at the bottom, plain outlined text, no box.
     commands
         .spawn((
+            MessageLineRoot,
             Node {
                 position_type: PositionType::Absolute,
-                right: px(12),
-                top: px(66),
-                width: px(170),
-                padding: UiRect {
-                    left: px(8),
-                    right: px(8),
-                    top: px(5),
-                    bottom: px(6),
-                },
-                flex_direction: FlexDirection::Column,
-                row_gap: px(2),
-                border_radius: BorderRadius::all(px(8)),
+                left: px(0),
+                right: px(0),
+                bottom: px(14),
+                justify_content: JustifyContent::Center,
                 ..default()
             },
-            BackgroundColor(PANEL_BG),
+            Visibility::Inherited,
         ))
-        .with_children(|panel| {
-            panel.spawn((
-                Text::new("CONTROLS"),
-                TextFont::from_font_size(9.5),
-                TextColor(ACCENT),
-            ));
-            panel.spawn((
-                Text::new(
-                    "W/S throttle | A/D brake\n\
-                     R reverser | Space horn\n\
-                     H bell | O mute | -/= vol\n\
-                     F4 sounds | 1-6 views\n\
-                     C cab/chase | B snap | Esc pause",
-                ),
-                TextFont::from_font_size(9.5),
-                TextColor(TEXT_DIM),
+        .with_children(|line| {
+            line.spawn((
+                MessageLineText,
+                Text::new(""),
+                text_font(13.5),
+                TextColor(HUD_TEXT),
+                shadow(),
+                TextLayout::justify(Justify::Center),
+                Visibility::Hidden,
             ));
         });
 }
@@ -242,264 +172,186 @@ pub fn setup_hud(mut commands: Commands, track: Res<TrackPath>) {
 pub fn update_hud(
     state: Res<TrainState>,
     track: Res<TrackPath>,
-    camera_rig: Res<CameraRig>,
     settings: Res<Settings>,
     signals: Res<SignalState>,
     aws: Res<AwsState>,
+    clock: Res<SessionClock>,
     mut fields: Query<(&mut Text, &mut TextColor, &HudField)>,
 ) {
-    let grade = track
-        .sample((state.s_front - state.loco_center_offset).max(0.0))
-        .grade_percent;
-    let progress = (state.s_front / track.length.max(1.0) * 100.0).clamp(0.0, 100.0);
-
-    let at_front_limit = state.s_front >= track.length - 0.05;
-    let at_rear_limit = state.s_front <= state.lower_bound() + 0.05;
-
-    let status = if at_front_limit && state.throttle > 0 && state.reverser != Reverser::Reverse {
-        format!(
-            "END OF LINE  |  {}  |  {}",
-            state.reverser.label(),
-            camera_rig.mode.label()
-        )
-    } else if at_rear_limit && state.throttle > 0 && state.reverser != Reverser::Forward {
-        format!(
-            "START OF LINE  |  {}  |  {}",
-            state.reverser.label(),
-            camera_rig.mode.label()
-        )
-    } else {
-        format!(
-            "{}  |  Grade {:+.1}%  |  {}",
-            state.reverser.label(),
-            grade,
-            camera_rig.mode.label()
-        )
-    };
-
-    let throttle_on = state.throttle.clamp(0, MAX_THROTTLE) as usize;
-    let throttle_bar = format!(
-        "[{}{}]",
-        "#".repeat(throttle_on),
-        ".".repeat(MAX_THROTTLE as usize - throttle_on)
-    );
-    let brake_on = state.brake.clamp(0, MAX_BRAKE) as usize;
-    let brake_bar = format!(
-        "[{}{}]",
-        "#".repeat(brake_on),
-        ".".repeat(MAX_BRAKE as usize - brake_on)
-    );
-
-    // Speed limits: current zone and the next change in the travel direction.
-    let current_limit = track.speed_limit_at(state.s_front).limit_kmh;
-    let next = if state.reverser == Reverser::Reverse {
-        track
-            .speed_limits
-            .iter()
-            .rev()
-            .find(|limit| limit.at_m < state.s_front - 0.5)
-            .map(|limit| {
-                (
-                    state.s_front - limit.at_m,
-                    limit.limit_kmh,
-                    limit.label.clone(),
-                )
-            })
-    } else {
-        track.next_speed_limit(state.s_front).map(|limit| {
-            (
-                limit.at_m - state.s_front,
-                limit.limit_kmh,
-                limit.label.clone(),
-            )
-        })
-    };
-    let strip_limit = match next {
-        Some((distance, limit, _)) => format!(
-            "{current_limit:.0} km/h  ›  {limit:.0} in {:.0} m",
-            distance.max(0.0)
-        ),
-        None => format!("{current_limit:.0} km/h"),
-    };
     let speed_kmh = state.speed_kmh();
+    let current_limit = track.speed_limit_at(state.s_front).limit_kmh;
     let excess = speed_kmh - current_limit;
-    let lead_car = state.runtime.cars.first();
-    let slip_or_skid = if state.runtime.any_wheel_slip {
-        "WHEEL SLIP"
-    } else if state.runtime.any_brake_skid {
-        "BRAKE SKID"
-    } else {
-        ""
-    };
-    let mut warning_text = if excess > 0.5 {
-        if excess > 5.0 {
-            format!(
-                "OVERSPEED +{excess:.0} km/h ({})",
-                if settings.enforce_speed_limit {
-                    "light brake assist"
-                } else {
-                    "warning only"
-                }
-            )
-        } else {
-            format!("OVERSPEED  +{excess:.0} km/h")
-        }
-    } else {
-        String::new()
-    };
-    if !slip_or_skid.is_empty() {
-        if warning_text.is_empty() {
-            warning_text = slip_or_skid.to_string();
-        } else {
-            warning_text = format!("{warning_text}  |  {slip_or_skid}");
-        }
+
+    let speed_text = format!("{speed_kmh:.0} km/h");
+    let throttle_text = format!("{:.0} %", state.throttle_fraction() * 100.0);
+    let brake_text = format!("{:.0} %", state.brake_fraction() * 100.0);
+    let direction_text = match state.reverser {
+        Reverser::Forward => "Forward",
+        Reverser::Neutral => "Neutral",
+        Reverser::Reverse => "Reverse",
     }
-    let forces_text = if let Some(car) = lead_car {
-        let coupler = car.coupler_force_n / 1000.0;
-        format!(
-            "FORCES  trac {:.0} kN  brk {:.0} kN  grav {:.0} kN  res {:.0} kN  curve {:.0} kN  cpl {:.0} kN  cyl {:.0}/{:.0} psi  pipe {:.0} psi  {}",
-            car.traction_force_n / 1000.0,
-            car.brake_force_n / 1000.0,
-            car.gravity_force_n / 1000.0,
-            car.resistance_force_n / 1000.0,
-            car.curve_force_n / 1000.0,
-            coupler,
-            state.runtime.air.brake_cylinder_psi(0),
-            car.physics.max_cylinder_pressure_psi,
-            state.runtime.air.brake_pipe_psi(0),
-            state.runtime.weather.name(),
-        )
+    .to_string();
+
+    // OpenRails shows the in-game clock as HH:MM:SS.
+    let hours = (settings.time_of_day + clock.elapsed_s as f32 / 3600.0).rem_euclid(24.0);
+    let secs = (hours * 3600.0).floor() as u32 % (24 * 3600);
+    let time_text = format!("{:02}:{:02}:{:02}", secs / 3600, (secs / 60) % 60, secs % 60);
+
+    let limit_text = if current_limit > 0.0 {
+        format!("{current_limit:.0} km/h")
     } else {
-        "FORCES  no vehicle".to_string()
+        "--".to_string()
     };
 
-    // Top strip values. Signal, limit, station and AWS appear only here.
-    let strip_signal = match (signals.next_index, signals.next_aspect) {
-        (Some(_), Some(aspect)) => format!(
-            "{}  {:.0} m",
-            aspect.label().to_uppercase(),
-            signals.next_distance_m.max(0.0)
+    let (signal_text, signal_colour) = match (signals.next_index, signals.next_aspect) {
+        (Some(_), Some(aspect)) => (
+            format!(
+                "{}  {:.0} m",
+                aspect.label(),
+                signals.next_distance_m.max(0.0)
+            ),
+            aspect.colour(),
         ),
-        _ => "NONE".to_string(),
-    };
-    let signal_colour = signals.next_aspect.map(Aspect::colour).unwrap_or(TEXT_DIM);
-    let station_text = match track
-        .stations
-        .iter()
-        .find(|station| station.at_m > state.s_front + 5.0)
-    {
-        Some(station) => format!(
-            "{}  {:.0} m",
-            station.name.to_uppercase(),
-            (station.at_m - state.s_front).max(0.0)
-        ),
-        None => "LINE END".to_string(),
-    };
-    let strip_aws = if aws.active {
-        "SUNFLOWER · X".to_string()
-    } else if settings.aws_enabled {
-        "ON".to_string()
-    } else {
-        "OFF".to_string()
-    };
-    let strip_aws_colour = if aws.active {
-        Color::srgb(1.0, 0.85, 0.10)
-    } else if settings.aws_enabled {
-        TEXT_MAIN
-    } else {
-        TEXT_DIM
+        _ => ("None".to_string(), HUD_DIM),
     };
 
-    // Bottom panel values. These are not shown in the top strip.
-    let switch_text = match &signals.next_switch {
-        Some((name, distance, branch)) => format!(
-            "SWITCH {name}  {:.0} m  [{}]  (G)",
-            distance.max(0.0),
-            if *branch { "BRANCH" } else { "NORMAL" }
-        ),
-        None => "SWITCH  none".to_string(),
-    };
-    // The AWS warning itself is in the top strip, so only show a switch
-    // notice here. It avoids repeating the same information.
-    let notice_text = if aws.active {
+    let warning_text = if excess > 0.5 {
+        format!("OVERSPEED  +{excess:.0} km/h")
+    } else {
         String::new()
+    };
+
+    let notice_text = if aws.active {
+        "AWS: SUNFLOWER - X".to_string()
     } else {
         signals.notice.clone()
     };
 
+    let speed_colour = if excess > 5.0 {
+        HUD_RED
+    } else if excess > 0.5 {
+        HUD_AMBER
+    } else {
+        HUD_TEXT
+    };
+    let limit_colour = if excess > 5.0 {
+        HUD_RED
+    } else if excess > 0.5 {
+        HUD_AMBER
+    } else {
+        HUD_TEXT
+    };
+    let throttle_colour = if state.throttle.clamp(0, MAX_THROTTLE) > 0 {
+        HUD_TEXT
+    } else {
+        HUD_DIM
+    };
+    let brake_colour = if state.brake.clamp(0, MAX_BRAKE) > 0 {
+        HUD_TEXT
+    } else {
+        HUD_DIM
+    };
+
     for (mut text, mut color, field) in &mut fields {
         match field {
-            HudField::Title => {
-                // One short line only. Signal, limit and station live in the
-                // top strip and are not repeated here.
-                text.0 = format!(
-                    "{}  |  {}  |  {:.0}%",
-                    track.name.to_uppercase(),
-                    state.train.number,
-                    progress
-                );
+            HudField::Speed => {
+                text.0 = speed_text.clone();
+                color.0 = speed_colour;
             }
-            HudField::SpeedKmh => {
-                text.0 = format!("{speed_kmh:.0}");
-                color.0 = if excess > 5.0 {
-                    RED
-                } else if excess > 0.5 {
-                    AMBER
-                } else {
-                    TEXT_MAIN
-                };
+            HudField::Throttle => {
+                text.0 = throttle_text.clone();
+                color.0 = throttle_colour;
+            }
+            HudField::Brake => {
+                text.0 = brake_text.clone();
+                color.0 = brake_colour;
+            }
+            HudField::Direction => {
+                text.0 = direction_text.clone();
+                color.0 = HUD_TEXT;
+            }
+            HudField::Time => {
+                text.0 = time_text.clone();
+                color.0 = HUD_TEXT;
+            }
+            HudField::Limit => {
+                text.0 = limit_text.clone();
+                color.0 = limit_colour;
+            }
+            HudField::Signal => {
+                text.0 = signal_text.clone();
+                color.0 = signal_colour;
             }
             HudField::Warning => {
                 text.0 = warning_text.clone();
-                color.0 = if excess > 5.0 { RED } else { AMBER };
-            }
-            HudField::Throttle => {
-                text.0 = format!("THROTTLE {throttle_bar} {throttle_on}/{MAX_THROTTLE}");
-            }
-            HudField::Brake => {
-                text.0 = format!("BRAKE    {brake_bar} {brake_on}/{MAX_BRAKE}");
-            }
-            HudField::Forces => {
-                text.0 = forces_text.clone();
-                color.0 = if state.runtime.any_wheel_slip || state.runtime.any_brake_skid {
-                    AMBER
+                color.0 = if warning_text.is_empty() {
+                    Color::NONE
+                } else if excess > 5.0 {
+                    HUD_RED
                 } else {
-                    TEXT_DIM
+                    HUD_AMBER
                 };
             }
-            HudField::Switch => {
-                text.0 = switch_text.clone();
-                color.0 = if signals
-                    .next_switch
-                    .as_ref()
-                    .is_some_and(|(_, _, branch)| *branch)
-                {
-                    AMBER
+            HudField::Notice => {
+                text.0 = notice_text.clone();
+                color.0 = if notice_text.trim().is_empty() {
+                    Color::NONE
+                } else if aws.active {
+                    HUD_AMBER
                 } else {
-                    TEXT_DIM
+                    HUD_TEXT
                 };
-            }
-            HudField::Notice => text.0 = notice_text.clone(),
-            HudField::Status => text.0 = status.clone(),
-            HudField::StripSignal => {
-                text.0 = strip_signal.clone();
-                color.0 = signal_colour;
-            }
-            HudField::StripLimit => {
-                text.0 = strip_limit.clone();
-                color.0 = if excess > 5.0 {
-                    RED
-                } else if excess > 0.5 {
-                    AMBER
-                } else {
-                    ACCENT
-                };
-            }
-            HudField::StripStation => text.0 = station_text.clone(),
-            HudField::StripAws => {
-                text.0 = strip_aws.clone();
-                color.0 = strip_aws_colour;
             }
         }
+    }
+}
+
+/// Tick the message line timer and hide the text when empty.
+pub fn update_message_line(
+    time: Res<Time>,
+    hidden: Res<UiHidden>,
+    paused: Res<crate::settings::Paused>,
+    mut message: ResMut<MessageLine>,
+    mut lines: Query<(&mut Text, &mut Visibility), With<MessageLineText>>,
+) {
+    if message.remaining > 0.0 {
+        message.remaining -= time.delta_secs();
+        if message.remaining <= 0.0 {
+            message.clear();
+        }
+    }
+    for (mut text, mut visibility) in &mut lines {
+        text.0 = message.text.clone();
+        *visibility = if message.text.is_empty() || hidden.0 || paused.0 {
+            Visibility::Hidden
+        } else {
+            Visibility::Inherited
+        };
+    }
+}
+
+/// Hide or show the whole driving HUD (F12) for clean screenshots.
+pub fn update_hud_visibility(
+    hidden: Res<UiHidden>,
+    paused: Res<crate::settings::Paused>,
+    mut roots: Query<&mut Visibility, With<HudRoot>>,
+) {
+    for mut visibility in &mut roots {
+        *visibility = if hidden.0 || paused.0 {
+            Visibility::Hidden
+        } else {
+            Visibility::Inherited
+        };
+    }
+}
+
+/// F12 toggles the on-screen display in a driving session.
+pub fn toggle_ui_hidden(
+    keys: Res<ButtonInput<KeyCode>>,
+    state: Res<State<crate::settings::AppState>>,
+    mut hidden: ResMut<UiHidden>,
+) {
+    if *state.get() == crate::settings::AppState::Playing && keys.just_pressed(KeyCode::F12) {
+        hidden.0 = !hidden.0;
     }
 }

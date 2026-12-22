@@ -27,11 +27,38 @@ pub enum RouteSource {
     OpenRails(PathBuf),
 }
 
+/// One OpenRails activity found in a route's ACTIVITIES folder.
+#[derive(Debug, Clone, Default)]
+pub struct ActivityInfo {
+    pub name: String,
+    pub description: String,
+    /// Start time in hours (0.0 to 24.0).
+    pub start_hours: f32,
+    /// OpenRails weather number: 0 clear, 1 partly cloudy, 2 overcast,
+    /// 3 rain, 4 snow.
+    pub weather_index: u8,
+    /// Consist name from the activity's player service, when it can be read.
+    pub consist_name: Option<String>,
+}
+
+impl ActivityInfo {
+    pub fn weather(&self) -> crate::settings::Weather {
+        match self.weather_index {
+            2 => crate::settings::Weather::Fog,
+            3 | 4 => crate::settings::Weather::Rain,
+            _ => crate::settings::Weather::Clear,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct RouteInfo {
     pub name: String,
     pub description: String,
     pub source: RouteSource,
+    /// Activities on this route. Empty for built-in routes and routes with
+    /// no ACTIVITIES folder.
+    pub activities: Vec<ActivityInfo>,
 }
 
 /// All routes the player can pick in the menu.
@@ -49,6 +76,7 @@ impl RouteCatalog {
                     name: track.name,
                     description: track.description,
                     source: RouteSource::Builtin(ron),
+                    activities: Vec::new(),
                 }),
                 Err(error) => error!("Built-in route is invalid: {error}"),
             }
@@ -76,6 +104,7 @@ impl RouteCatalog {
                         name: info.name,
                         description: info.description,
                         source: RouteSource::OpenRails(path),
+                        activities: info.activities,
                     });
                     added += 1;
                 }
