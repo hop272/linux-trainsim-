@@ -93,9 +93,12 @@ pub fn spawn_train(
             ))
             .id();
 
-        // The second DMU car has its cab at the rear end.
+        // The second DMU car, the trailing HST power car and the trailing
+        // Pendolino driving car have their cab at the rear end.
+        let last = spec.vehicles.len().saturating_sub(1);
         let cab_at_front = match vehicle.kind {
             VehicleKind::DmuCar => index == 0 || spec.kind != crate::trains::TrainKind::Dmu,
+            VehicleKind::PowerCar | VehicleKind::Loco => index == 0 || index != last,
             _ => true,
         };
 
@@ -169,6 +172,7 @@ pub fn spawn_train(
                                     base_rot: Quat::IDENTITY,
                                     root_pivot: Some(part.anchor),
                                     rest_rot: part.rest_rot,
+                                    group_rot: Quat::IDENTITY,
                                 },
                             ));
                         } else {
@@ -187,7 +191,7 @@ pub fn spawn_train(
         let l = vehicle.length_m;
         let dir = if cab_at_front { 1.0_f32 } else { -1.0 };
 
-        let colors = VehicleColors::new(&mut materials, vehicle.livery);
+        let colors = VehicleColors::new(&mut materials, &mut images, vehicle.livery);
 
         commands.entity(root).with_children(|p| {
             mesh::build_vehicle_body(p, meshes.as_mut(), &colors, vehicle, l, dir, index);
