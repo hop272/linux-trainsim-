@@ -11,26 +11,6 @@ struct WagonSpec {
     length_m: f32,
     shape: Option<String>,
     shape_folder: PathBuf,
-    sound_sms: Vec<String>,
-}
-
-/// Every `Sound ("name.sms")` in a vehicle file, in file order.
-fn vehicle_sounds(root: &Node) -> Vec<String> {
-    let mut nodes = Vec::new();
-    root.collect("Sound", &mut nodes);
-    let mut out = Vec::new();
-    for node in nodes {
-        if let Some(arg) = node.first_arg() {
-            let name = arg.trim().replace('\\', "/");
-            if !name.is_empty()
-                && name.to_ascii_lowercase().ends_with(".sms")
-                && !out.iter().any(|n: &String| n.eq_ignore_ascii_case(&name))
-            {
-                out.push(name);
-            }
-        }
-    }
-    out
 }
 
 /// Numbers in a block, allowing a unit suffix (for example `2.5m`).
@@ -79,6 +59,63 @@ fn wagon_length(root: &Node) -> Option<f32> {
     }
 }
 
+fn vec3_node(node: &Node) -> Option<[f32; 3]> {
+    let n = node.numbers();
+    if n.len() >= 3 {
+        Some([n[0], n[1], n[2]])
+    } else {
+        None
+    }
+}
+
+fn clean_cab_path(s: &str) -> Option<String> {
+    let t = s.trim().trim_matches('"').replace('\\', "/");
+    if t.is_empty() || t.eq_ignore_ascii_case("none") {
+        None
+    } else {
+        Some(t)
+    }
+}
+
+/// Read cab data from an `.eng` or `.wag` root block.
+fn parse_cab_spec(root: &Node, folder: &Path) -> Option<CabSpec> {
+    let cabview = root
+        .find("CabView")
+        .and_then(|n| n.args.first())
+        .and_then(|s| clean_cab_path(s));
+    let head_out = root.find("HeadOut").and_then(vec3_node);
+    let cab3d = root.find("ORTS3DCab");
+    let shape_3d = cab3d
+        .and_then(|b| b.find("ORTS3DCabFile"))
+        .or_else(|| root.find("ORTS3DCabFile"))
+        .and_then(|n| n.args.first())
+        .and_then(|s| clean_cab_path(s));
+    let head_pos = cab3d
+        .and_then(|b| b.find("ORTS3DCabHeadPos"))
+        .or_else(|| root.find("ORTS3DCabHeadPos"))
+        .and_then(vec3_node);
+    let rotation_limit = cab3d
+        .and_then(|b| b.find("ORTS3DCabRotationLimit"))
+        .or_else(|| root.find("ORTS3DCabRotationLimit"))
+        .and_then(vec3_node);
+    let start_direction = cab3d
+        .and_then(|b| b.find("ORTS3DCabStartDirection"))
+        .or_else(|| root.find("ORTS3DCabStartDirection"))
+        .and_then(vec3_node);
+    if cabview.is_none() && shape_3d.is_none() && head_out.is_none() {
+        return None;
+    }
+    Some(CabSpec {
+        cabview,
+        shape_3d,
+        head_pos,
+        rotation_limit,
+        start_direction,
+        head_out,
+        folder: Some(folder.to_path_buf()),
+    })
+}
+
 fn parse_engine_spec(path: &Path, wagons: &[WagonSpec]) -> Result<TrainInfo, String> {
     let nodes = parse_file(path)?;
     let root = Node {
@@ -90,6 +127,7 @@ fn parse_engine_spec(path: &Path, wagons: &[WagonSpec]) -> Result<TrainInfo, Str
         .parent()
         .map(Path::to_path_buf)
         .unwrap_or_else(|| PathBuf::from("."));
+    let cab = parse_cab_spec(&root, &loco_folder);
     let engine = root
         .find("Engine")
         .or_else(|| root.find("Diesel"))
@@ -138,7 +176,7 @@ fn parse_engine_spec(path: &Path, wagons: &[WagonSpec]) -> Result<TrainInfo, Str
         label: number.clone(),
         shape: wagon_shape(&root),
         shape_folder: Some(loco_folder),
-        sound_sms: vehicle_sounds(&root),
+        cab,
     }];
     let mut mass_kg = loco_mass_t * 1000.0;
     let mut brake_kn = brake_loco_kn * 1000.0;
@@ -150,7 +188,7 @@ fn parse_engine_spec(path: &Path, wagons: &[WagonSpec]) -> Result<TrainInfo, Str
             label: wagon.name.clone(),
             shape: wagon.shape.clone(),
             shape_folder: Some(wagon.shape_folder.clone()),
-            sound_sms: wagon.sound_sms.clone(),
+            cab: None,
         });
         mass_kg += wagon.mass_t * 1000.0;
         brake_kn += wagon.brake_kn * 1000.0;
@@ -271,6 +309,12 @@ fn read_vehicle_file(
     let traction_kn = node_quantity(&root, "MaxTractiveEffort", quantity_kn)
         .unwrap_or(if is_loco { 350.0 } else { 0.0 });
     let max_speed_kmh = node_quantity(&root, "MaxVelocity", quantity_kmh).unwrap_or(0.0);
+    let folder = path.parent().unwrap_or(path).to_path_buf();
+    let cab = if kind == VehicleKind::Loco {
+        parse_cab_spec(&root, &folder)
+    } else {
+        None
+    };
     let spec = VehicleSpec {
         kind,
         length_m: wagon_length(&root).unwrap_or(18.0),
@@ -281,8 +325,8 @@ fn read_vehicle_file(
         },
         label,
         shape: wagon_shape(&root),
-        shape_folder: Some(path.parent().unwrap_or(path).to_path_buf()),
-        sound_sms: vehicle_sounds(&root),
+        shape_folder: Some(folder),
+        cab,
     };
     Some((spec, mass_t, brake_kn, power_kw, traction_kn, max_speed_kmh))
 }
@@ -543,7 +587,6 @@ pub fn load_trains(folder: &Path) -> Vec<TrainInfo> {
                     length_m: wagon_length(&root).unwrap_or(12.1),
                     shape: wagon_shape(&root),
                     shape_folder: path.parent().unwrap_or(&parent).to_path_buf(),
-                    sound_sms: vehicle_sounds(&root),
                 })
             })
             .collect();

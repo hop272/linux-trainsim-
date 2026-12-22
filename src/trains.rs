@@ -70,10 +70,36 @@ pub struct VehicleSpec {
     /// files. Used with `shape`.
     #[serde(default)]
     pub shape_folder: Option<PathBuf>,
-    /// Sound definition files named by `Sound (...)` in the `.eng` or `.wag`.
-    /// Relative names are looked up in `<shape_folder>/SOUND/`.
+    /// Cab view data from the `.eng` file: `CabView`, `HeadOut`, and the
+    /// `ORTS3DCab` block when the content provides a 3D cab.
     #[serde(default)]
-    pub sound_sms: Vec<String>,
+    pub cab: Option<CabSpec>,
+}
+
+/// Cab view description read from a locomotive `.eng` file.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct CabSpec {
+    /// `.cvf` file name, normally relative to the train's `CABVIEW` folder.
+    #[serde(default)]
+    pub cabview: Option<String>,
+    /// `ORTS3DCabFile` shape, normally relative to `CABVIEW3D`.
+    #[serde(default)]
+    pub shape_3d: Option<String>,
+    /// `ORTS3DCabHeadPos`: eye position in the 3D shape.
+    #[serde(default)]
+    pub head_pos: Option<[f32; 3]>,
+    /// `ORTS3DCabRotationLimit`: pitch/yaw limits in degrees.
+    #[serde(default)]
+    pub rotation_limit: Option<[f32; 3]>,
+    /// `ORTS3DCabStartDirection`: initial pitch/yaw in degrees.
+    #[serde(default)]
+    pub start_direction: Option<[f32; 3]>,
+    /// `HeadOut` position in locomotive coordinates.
+    #[serde(default)]
+    pub head_out: Option<[f32; 3]>,
+    /// Folder of the `.eng` file, used to find `CABVIEW` and `CABVIEW3D`.
+    #[serde(default)]
+    pub folder: Option<PathBuf>,
 }
 
 /// Real-world performance figures for the whole consist.

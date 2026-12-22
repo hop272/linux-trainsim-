@@ -18,7 +18,7 @@ use serde::Deserialize;
 use crate::{
     content,
     route::{RouteCatalog, RouteInfo, RouteSource, TrackPath},
-    trains::{Livery, TrainCatalog, TrainInfo, TrainKind, TrainSpec, VehicleKind, VehicleSpec},
+    trains::{CabSpec, Livery, TrainCatalog, TrainInfo, TrainKind, TrainSpec, VehicleKind, VehicleSpec},
 };
 use std::{
     fs,

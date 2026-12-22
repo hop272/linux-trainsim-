@@ -8,8 +8,10 @@
 
 mod audio;
 mod cab;
+mod cabview;
 mod camera;
 mod content;
+mod cvf;
 mod drive;
 mod environment;
 mod graphics;
@@ -413,6 +415,7 @@ fn main() {
                     train::spawn_train,
                     hud::setup_hud,
                     cab::setup_cab,
+                    cabview::setup_cab_view,
                     environment::setup_environment,
                 ),
                 tag_session_entities,
@@ -438,6 +441,7 @@ fn main() {
                     upscale::update_upscale_target,
                     signals::update_signals,
                     signals::update_signal_lamps,
+                    cabview::update_cab_view,
                     cab::update_cab,
                     cab::update_cab_controls,
                     cab::update_cab_light,
@@ -693,6 +697,7 @@ fn cleanup_session(
         commands.entity(entity).try_despawn();
     }
     commands.remove_resource::<cab::CabScene>();
+    commands.remove_resource::<cabview::OpenRailsCab>();
     commands.remove_resource::<signals::SignalMaterials>();
     commands.remove_resource::<sound_engine::SmsAudio>();
     paused.0 = false;
