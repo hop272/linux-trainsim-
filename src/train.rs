@@ -18,7 +18,7 @@ use std::path::Path;
 use crate::content;
 use crate::physics::{TrainRuntime, Weather};
 use crate::route::TrackPath;
-use crate::shapes::{self, ShapeData};
+use crate::openrails::shapes::{self, ShapeData};
 use crate::trains::{Livery, TrainSpec, VehicleKind};
 
 pub const MAX_THROTTLE: i32 = 8;

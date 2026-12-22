@@ -363,7 +363,7 @@ fn decode_16bit(data: &[u8], width: u32, height: u32, format: u32) -> Result<Vec
 pub fn parse_ace(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
     let owned;
     let body: &[u8] = if bytes.starts_with(b"SIMISA@F") || bytes.starts_with(b"SIMISA@@") {
-        owned = crate::simisa::decompress_simisa(bytes)?;
+        owned = crate::openrails::simisa::decompress_simisa(bytes)?;
         &owned
     } else {
         bytes

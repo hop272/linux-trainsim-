@@ -166,7 +166,7 @@ fn compressed_simisa(body: &[u8]) -> Vec<u8> {
     let mut out = Vec::from(*b"SIMISA@F");
     out.extend_from_slice(&(body.len() as u32).to_le_bytes());
     out.extend_from_slice(b"@@@@");
-    out.extend_from_slice(&crate::simisa::zlib_stored(body));
+    out.extend_from_slice(&crate::openrails::simisa::zlib_stored(body));
     out
 }
 
@@ -265,7 +265,7 @@ fn png_texture_decodes() {
     let raw = [0u8, 255, 0, 0, 255, 0, 255, 0, 255];
     let mut png = Vec::from(*b"\x89PNG\r\n\x1a\n");
     png.extend_from_slice(&chunk(b"IHDR", &ihdr));
-    png.extend_from_slice(&chunk(b"IDAT", &crate::simisa::zlib_stored(&raw)));
+    png.extend_from_slice(&chunk(b"IDAT", &crate::openrails::simisa::zlib_stored(&raw)));
     png.extend_from_slice(&chunk(b"IEND", &[]));
     let (w, h, pixels) = parse_png(&png).unwrap();
     assert_eq!((w, h), (2, 1));

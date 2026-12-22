@@ -24,12 +24,12 @@ use std::{
 use crate::{
     camera::{CameraMode, CameraRig},
     openrails,
-    route::TrackPath,
-    settings::{Paused, SessionEntity, Settings},
-    sms::{
+    openrails::sms::{
         self, Action, Activation, SmsStream, SoundEnv, Trigger, TriggerDir, Variable, WavInfo,
         WorldSound, crossed,
     },
+    route::TrackPath,
+    settings::{Paused, SessionEntity, Settings},
     train::{Reverser, TrainState},
     world::MainCamera,
 };

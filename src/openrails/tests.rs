@@ -333,7 +333,7 @@ fn folder_scan_finds_nested_routes_trains_and_compressed_trk() {
     let mut compressed = Vec::from(*b"SIMISA@F");
     compressed.extend_from_slice(&(body.len() as u32).to_le_bytes());
     compressed.extend_from_slice(b"@@@@");
-    compressed.extend_from_slice(&crate::simisa::zlib_stored(body));
+    compressed.extend_from_slice(&crate::openrails::simisa::zlib_stored(body));
     fs::write(dir.join("ROUTES/Zipped/Z.trk"), compressed).unwrap();
 
     fs::write(
@@ -599,7 +599,7 @@ fn train_path_matches_renderer_piece_placement_on_sample_track() {
     assert_eq!(pieces.len(), 10, "renderer must place every sample piece");
 
     let tdb = folder.join("sample.tdb");
-    let plan = crate::topology::tdb_plan_with_main_routes(&tdb, &[], &HashMap::new()).unwrap();
+    let plan = crate::openrails::topology::tdb_plan_with_main_routes(&tdb, &[], &HashMap::new()).unwrap();
     assert_eq!(plan.rows.len(), 10);
     assert!(plan.reversals.iter().all(|r| !*r));
 

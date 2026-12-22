@@ -25,10 +25,10 @@ use std::{
 use crate::{
     camera::CameraMode,
     camera::CameraRig,
-    cvf::{self, CabControl, CabDefinition, ControlKind},
+    openrails::cvf::{self, CabControl, CabDefinition, ControlKind},
     route::TrackPath,
     settings::SessionEntity,
-    shapes::{self, ShapeData},
+    openrails::shapes::{self, ShapeData},
     texture_util::mip_image,
     train::{Reverser, TrainState, Vehicle, MAX_BRAKE, MAX_THROTTLE},
 };

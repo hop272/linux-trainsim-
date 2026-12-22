@@ -19,9 +19,9 @@ use std::path::{Path, PathBuf};
 use crate::{
     graphics::{self, Textures},
     openrails,
+    openrails::shapes::{self, ShapeData},
     route::TrackPath,
     settings::{Quality, Settings},
-    shapes::{self, ShapeData},
     signals,
 };
 
@@ -278,7 +278,7 @@ pub struct SceneryWindow {
 
 #[path = "world_build.rs"]
 mod build;
-#[path = "world_openrails.rs"]
+#[path = "openrails/world_openrails.rs"]
 mod openrails_scenery;
 pub(crate) use openrails_scenery::plant_materials;
 #[path = "world_util.rs"]
@@ -472,7 +472,7 @@ pub fn setup_world(
 
     // Route `.env` sky (dome, stars, clouds, sun and moon) when available,
     // else the procedural gradient sky dome. Both follow the camera.
-    let _route_sky = crate::route_sky::setup_route_sky(
+    let _route_sky = crate::openrails::route_sky::setup_route_sky(
         &mut commands,
         &mut meshes,
         &mut materials,
@@ -774,7 +774,7 @@ pub struct StreamRefs<'w> {
     terrain: ResMut<'w, RouteTerrain>,
     world_index: Res<'w, RouteWorldIndex>,
     stream: ResMut<'w, WorldStream>,
-    route_sky: Option<Res<'w, crate::route_sky::RouteSkyState>>,
+    route_sky: Option<Res<'w, crate::openrails::route_sky::RouteSkyState>>,
 }
 
 /// Load terrain and scenery tiles ahead of the train in the direction of
@@ -797,7 +797,7 @@ pub fn stream_openrails_world(
         mut stream,
         route_sky,
     } = refs;
-    let water_layers: Vec<crate::route_sky::RouteWaterLayer> = route_sky
+    let water_layers: Vec<crate::openrails::route_sky::RouteWaterLayer> = route_sky
         .as_ref()
         .and_then(|sky| sky.environment.as_ref())
         .map(|env| env.water_layers.clone())

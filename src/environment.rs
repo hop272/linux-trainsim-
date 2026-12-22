@@ -11,8 +11,8 @@ use bevy::{light::NotShadowCaster, prelude::*};
 use std::f32::consts::PI;
 
 use crate::{
+    openrails::route_sky::{RouteEnvironment, RouteSkyLayer, RouteSkyState},
     route::TrackPath,
-    route_sky::{RouteEnvironment, RouteSkyLayer, RouteSkyState},
     settings::{Quality, SessionEntity, Settings, Weather, format_time_of_day},
     world::{MainCamera, NightLamp, SkyDome, SunLight},
 };

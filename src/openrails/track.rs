@@ -253,7 +253,7 @@ fn read_tdb_order(tdb: Option<&Path>) -> Vec<usize> {
 /// geometry `(index, length_m, curvature, grade_percent)`. Returns the
 /// pieces in the local route frame and the real-world origin.
 fn build_exact_pieces(
-    rows: &[crate::topology::TdbRow],
+    rows: &[crate::openrails::topology::TdbRow],
     reversals: &[bool],
     sections: &[(usize, f32, f32, f32)],
 ) -> Option<(Vec<crate::route::ExactPiece>, [f64; 2])> {
@@ -512,10 +512,10 @@ pub fn load_route_track_with(folder: &Path, branches: &[String]) -> Result<Track
     let mut planned_order = false;
     let mut junction_count = 0usize;
     let mut world_anchor: Option<([f32; 2], [f32; 2])> = None;
-    let mut plan_rows: Vec<crate::topology::TdbRow> = Vec::new();
+    let mut plan_rows: Vec<crate::openrails::topology::TdbRow> = Vec::new();
     if let Some(tdb_path) = tdb.as_deref() {
         let main_routes = track_shape_main_routes(folder);
-        match crate::topology::tdb_plan_with_main_routes(tdb_path, branches, &main_routes) {
+        match crate::openrails::topology::tdb_plan_with_main_routes(tdb_path, branches, &main_routes) {
             Ok(plan) => {
                 order = plan.sections;
                 reversals = plan.reversals;
@@ -693,8 +693,8 @@ pub fn load_route_track_with(folder: &Path, branches: &[String]) -> Result<Track
 mod smooth_path_tests {
     use super::*;
 
-    fn row(section: usize, x: f64, y: f32, z: f64, ay: f32) -> crate::topology::TdbRow {
-        crate::topology::TdbRow {
+    fn row(section: usize, x: f64, y: f32, z: f64, ay: f32) -> crate::openrails::topology::TdbRow {
+        crate::openrails::topology::TdbRow {
             section,
             shape: 0,
             uid: 0,

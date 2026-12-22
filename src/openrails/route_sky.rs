@@ -23,8 +23,8 @@ use std::path::{Path, PathBuf};
 
 use crate::{
     openrails::{self, Node},
+    openrails::shapes,
     settings::{Quality, Settings, Weather},
-    shapes,
     world::{MainCamera, SkyDome},
 };
 

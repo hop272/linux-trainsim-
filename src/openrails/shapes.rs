@@ -686,7 +686,7 @@ pub fn parse_shape_bytes(bytes: &[u8], name: &str) -> Result<ShapeData, String> 
         return parse_shape(&String::from_utf16_lossy(&units), name);
     }
     if bytes.len() >= 16 && &bytes[0..6] == b"SIMISA" {
-        let payload = crate::simisa::decompress_simisa(bytes)?;
+        let payload = crate::openrails::simisa::decompress_simisa(bytes)?;
         if payload.len() >= 16 {
             let sub = &payload[0..16];
             if sub[7] == b'b' {
@@ -849,13 +849,13 @@ pub fn load_shape_in(roots: &[PathBuf], shape_name: &str) -> Result<ShapeData, S
     parse_shape_bytes(&bytes, shape_name)
 }
 
-#[path = "shapes_ace.rs"]
+#[path = "ace.rs"]
 mod ace;
-#[path = "shapes_binary.rs"]
+#[path = "binary.rs"]
 mod binary;
-#[path = "shapes_png.rs"]
+#[path = "png.rs"]
 mod png;
-#[path = "shapes_texfind.rs"]
+#[path = "texfind.rs"]
 mod texfind;
 
 use binary::parse_binary_shape;

@@ -536,7 +536,7 @@ pub(super) fn spawn_terrain_tile(
     quality: Quality,
     fallback: Handle<crate::terrain_overlay::TerrainMaterial>,
     folder: Option<&Path>,
-    water_layers: &[crate::route_sky::RouteWaterLayer],
+    water_layers: &[crate::openrails::route_sky::RouteWaterLayer],
     water_normal: Handle<Image>,
 ) -> (Vec<Entity>, Vec<String>, usize) {
     let n_raw = tile.sample_count;

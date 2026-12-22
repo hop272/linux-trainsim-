@@ -212,7 +212,7 @@ fn parse_group(tokens: &[Token], index: &mut usize, node: &mut Node) {
 /// header, UTF-16LE/BE (MSTS/OpenRails) and UTF-8.
 pub fn read_text(path: &Path) -> Result<String, String> {
     let raw = fs::read(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
-    let mut bytes = crate::simisa::decompress_simisa(&raw)
+    let mut bytes = crate::openrails::simisa::decompress_simisa(&raw)
         .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
     // A decompressed stream starts with the sub-header token, for example
     // `JINX0T1t______`. Drop that one token (and only that token) so the
@@ -806,11 +806,21 @@ pub fn scan_routes(folder: &Path) -> Vec<PathBuf> {
 // They are child modules of `openrails`, so `crate::openrails::...` paths and
 // the public API stay exactly the same.
 
-#[path = "openrails_track.rs"]
+// OpenRails-only modules: file formats (.s, .ace, SIMISA), .tdb track
+// topology, .sms/.cvf sound, route sky and OpenRails frame rules.
+pub mod cvf;
+pub mod frame;
+pub mod route_sky;
+pub mod shapes;
+pub mod simisa;
+pub mod sms;
+pub mod topology;
+
+#[path = "track.rs"]
 mod track;
-#[path = "openrails_trains.rs"]
+#[path = "trains.rs"]
 mod trains;
-#[path = "openrails_world.rs"]
+#[path = "world_data.rs"]
 mod world;
 
 pub use crate::world::track_piece_rotation;
@@ -829,9 +839,9 @@ pub use world::{
 };
 
 #[cfg(test)]
-#[path = "openrails_tests.rs"]
+#[path = "tests.rs"]
 mod tests;
 
 #[cfg(test)]
-#[path = "openrails_smooth_tests.rs"]
+#[path = "smooth_tests.rs"]
 mod smooth_tests;

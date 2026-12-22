@@ -11,28 +11,21 @@ mod cab;
 mod cabview;
 mod camera;
 mod content;
-mod cvf;
 mod drive;
 mod environment;
 mod graphics;
 mod hud;
 mod menu;
 mod openrails;
-mod openrails_frame;
 mod physics;
 mod route;
-mod route_sky;
 mod save;
 mod settings;
 mod shape_parts;
-mod shapes;
 mod signals;
-mod simisa;
-mod sms;
 mod sound_engine;
 mod terrain_overlay;
 mod texture_util;
-mod topology;
 mod train;
 mod trains;
 mod ui_theme;
@@ -403,7 +396,7 @@ fn main() {
         )
         .add_plugins(MaterialPlugin::<terrain_overlay::TerrainMaterial>::default())
         .add_plugins(upscale::UpscalePlugin)
-        .add_systems(Update, openrails_frame::enforce_two_sided_materials)
+        .add_systems(Update, openrails::frame::enforce_two_sided_materials)
         .insert_resource(ClearColor(world::sky_color()))
         .insert_resource(GlobalAmbientLight {
             color: Color::srgb(0.72, 0.80, 0.95),
@@ -540,14 +533,14 @@ fn main() {
                 )
                     .chain(),
                 (
-                    route_sky::refresh_route_sky_weather,
+                    openrails::route_sky::refresh_route_sky_weather,
                     environment::update_environment,
                     world::update_terrain_snow,
                     environment::apply_exposure,
                     graphics::update_track_weather,
                     world::animate_water,
                     world::follow_sky,
-                    route_sky::update_route_sky_visuals,
+                    openrails::route_sky::update_route_sky_visuals,
                 )
                     .chain(),
                 (

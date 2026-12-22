@@ -105,7 +105,7 @@ pub fn parse_png(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
     let w = width as usize;
     let h = height as usize;
     let row_len = w * bpp;
-    let raw = crate::simisa::inflate_zlib(&idat)?;
+    let raw = crate::openrails::simisa::inflate_zlib(&idat)?;
     if raw.len() < h * (row_len + 1) {
         return Err(format!(
             "PNG image data is too short ({} bytes, need {})",

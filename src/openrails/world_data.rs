@@ -890,7 +890,7 @@ fn terrain_patches_from_root(root: &BinBlock) -> (usize, Vec<TerrainPatch>) {
 /// Read one `.t` terrain file and its `_y.raw` height samples.
 fn read_terrain_tile(path: &Path) -> Result<TerrainTile, String> {
     let raw = std::fs::read(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
-    let payload = crate::simisa::decompress_simisa(&raw)?;
+    let payload = crate::openrails::simisa::decompress_simisa(&raw)?;
     if payload.len() < 24 {
         return Err("terrain file is too short".to_string());
     }
@@ -1038,7 +1038,7 @@ struct BinBlock {
 /// return the root block. Returns `None` for text world files.
 fn read_binary_world(file: &Path) -> Option<BinBlock> {
     let bytes = std::fs::read(file).ok()?;
-    let data = crate::simisa::decompress_simisa(&bytes).ok()?;
+    let data = crate::openrails::simisa::decompress_simisa(&bytes).ok()?;
     if !data.starts_with(b"JINX0w0b") {
         return None;
     }
