@@ -403,7 +403,11 @@ pub struct ExactPiece {
     pub length: f32,
     pub curvature: f32,
     pub grade_percent: f32,
-    pub start: Vec3,
+    /// Start point in the local route frame, kept in f64 so long routes do
+    /// not lose millimetres at every joint.
+    pub start_x: f64,
+    pub start_y: f64,
+    pub start_z: f64,
     pub heading: f32,
 }
 
@@ -444,6 +448,9 @@ pub struct TrackPath {
     /// before converting local coordinates to f32.
     pub world_origin_precise: [f64; 2],
     steps: Vec<TrackSample>,
+    /// Exact straight/arc pieces in travel order, used to evaluate the path
+    /// analytically at any distance like the OpenRails `Traveller`.
+    pub(crate) pieces: Vec<ExactPiece>,
     segment_ends: Vec<f32>,
     segment_names: Vec<String>,
 }
@@ -664,6 +671,7 @@ impl TrackPath {
 
         // Start state of every segment: position, heading, elevation, curvature.
         let mut starts: Vec<(Vec3, f32, f32, f32)> = Vec::with_capacity(segments.len());
+        let mut pieces: Vec<ExactPiece> = Vec::with_capacity(segments.len());
         let mut segment_ends = Vec::with_capacity(segments.len());
         let mut segment_names = Vec::with_capacity(segments.len());
         let mut position = Vec3::ZERO;
@@ -687,6 +695,16 @@ impl TrackPath {
                 return Err(format!("segment '{segment_name}': curvature is not valid"));
             }
             starts.push((position, heading, elevation, curvature));
+            pieces.push(ExactPiece {
+                name: segment_name.clone(),
+                length: length_m,
+                curvature,
+                grade_percent,
+                start_x: position.x as f64,
+                start_y: elevation as f64,
+                start_z: position.z as f64,
+                heading,
+            });
             let (next_position, next_heading, next_elevation) = advance(
                 position,
                 heading,
@@ -823,6 +841,7 @@ impl TrackPath {
             signals,
             trains_ahead: Vec::new(),
             steps,
+            pieces,
             world_anchor: None,
             world_path: Vec::new(),
             world_origin: [0.0, 0.0],
@@ -859,6 +878,11 @@ impl TrackPath {
             }
             prev_end = piece.heading + piece.curvature * piece.length;
         }
+        // Put the rail running surface at the real rail top once, so the
+        // analytic sampler and the baked cache use the same height.
+        for piece in &mut pieces {
+            piece.start_y += RAIL_TOP_ABOVE_PIN_M as f64;
+        }
         self.world_origin = [world_origin[0] as f32, world_origin[1] as f32];
         self.world_origin_precise = world_origin;
         self.length = pieces.iter().map(|p| p.length.max(0.0)).sum();
@@ -888,24 +912,17 @@ impl TrackPath {
             }
             let piece = &pieces[piece_index];
             let u = (s - piece_start_s).clamp(0.0, piece.length.max(0.0));
-            let (p, h, y) = advance(
-                piece.start,
-                piece.heading,
-                0.0,
-                piece.curvature,
-                piece.grade_percent,
-                u,
-            );
-            // ExactPiece starts are already in the local route frame.
+            let (position, h) = piece_pose(piece, u as f64);
             steps.push(TrackSample {
-                position: Vec3::new(p.x, p.y + y + RAIL_TOP_ABOVE_PIN_M, p.z),
-                heading: wrap_angle(h),
+                position,
+                heading: h,
                 grade_percent: piece.grade_percent,
                 curvature: piece.curvature,
                 cant_m: 0.0,
             });
         }
         self.steps = steps;
+        self.pieces = pieces;
     }
 
     /// Move the baked track onto the real OpenRails world frame. `marks`
@@ -966,6 +983,8 @@ impl TrackPath {
                 step.grade_percent = 0.0;
             }
         }
+        // The exact arcs no longer match the re-centred polyline cache.
+        self.pieces.clear();
     }
 
     /// Replace the speed limits with OpenRails `.tdb` speed posts. The list
@@ -1139,12 +1158,51 @@ impl TrackPath {
                 best = index;
             }
         }
-        best as f32 * self.step_len
+        // Project onto the nearest 2 m segment so the result does not jump
+        // in whole step lengths (the old value quantised camera ground
+        // height to 2 m steps on gradients).
+        let mut best_s = best as f32 * self.step_len;
+        let mut best_proj = best_distance;
+        let mut segment = |a: usize, b: usize| {
+            let p0 = self.steps[a].position;
+            let p1 = self.steps[b].position;
+            let dx = p1.x - p0.x;
+            let dz = p1.z - p0.z;
+            let len2 = dx * dx + dz * dz;
+            if len2 <= 1e-9 {
+                return;
+            }
+            let t = (((position.x - p0.x) * dx + (position.z - p0.z) * dz) / len2).clamp(0.0, 1.0);
+            let qx = p0.x + dx * t;
+            let qz = p0.z + dz * t;
+            let d = (qx - position.x).powi(2) + (qz - position.z).powi(2);
+            if d < best_proj {
+                best_proj = d;
+                best_s = (a as f32 + t) * self.step_len;
+            }
+        };
+        if self.steps.len() > 1 {
+            if best > 0 {
+                segment(best - 1, best);
+            }
+            if best + 1 < self.steps.len() {
+                segment(best, best + 1);
+            }
+        }
+        best_s.clamp(0.0, self.length)
     }
 
     /// Sample the track at a distance `s` from the start. Values outside the
     /// route are clamped to the two ends.
+    ///
+    /// With exact pieces available, the point is evaluated analytically on
+    /// the straight or circular arc that contains `s`, like OpenRails
+    /// `Traveller.SetLocation`: position and heading change smoothly with
+    /// distance instead of following a 2 m chord polyline.
     pub fn sample(&self, s: f32) -> TrackSample {
+        if !self.pieces.is_empty() {
+            return self.sample_exact(s as f64);
+        }
         let last = self.steps.len() - 1;
         if !s.is_finite() || s <= 0.0 {
             return self.steps[0];
@@ -1166,6 +1224,37 @@ impl TrackPath {
         }
     }
 
+    /// Evaluate the exact piece at distance `s` in double precision.
+    fn sample_exact(&self, s: f64) -> TrackSample {
+        let length = self.length as f64;
+        let s = if !s.is_finite() || s <= 0.0 {
+            0.0
+        } else if s >= length {
+            length
+        } else {
+            s
+        };
+        let index = self
+            .segment_ends
+            .partition_point(|end| (*end as f64) <= s)
+            .min(self.pieces.len() - 1);
+        let piece_start_s = if index == 0 {
+            0.0_f64
+        } else {
+            self.segment_ends[index - 1] as f64
+        };
+        let piece = &self.pieces[index];
+        let u = (s - piece_start_s).clamp(0.0, piece.length.max(0.0) as f64);
+        let (position, heading) = piece_pose(piece, u);
+        TrackSample {
+            position,
+            heading,
+            grade_percent: piece.grade_percent,
+            curvature: piece.curvature,
+            cant_m: 0.0,
+        }
+    }
+
     /// Name of the route segment that contains `s`. Used for HUD or debug text.
     #[allow(dead_code)]
     pub fn segment_name_at(&self, s: f32) -> &str {
@@ -1177,6 +1266,36 @@ impl TrackPath {
             .unwrap_or(self.segment_ends.len() - 1);
         &self.segment_names[index]
     }
+}
+
+/// Evaluate an exact piece at distance `u` from its start, in double
+/// precision. `piece.start_y` already includes the rail top offset for
+/// OpenRails pieces, and the base elevation for RON pieces.
+fn piece_pose(piece: &ExactPiece, u: f64) -> (Vec3, f32) {
+    let heading = piece.heading as f64;
+    let curvature = piece.curvature as f64;
+    let (dx, dz) = if curvature.abs() < 1e-9 {
+        (heading.sin() * u, heading.cos() * u)
+    } else {
+        let forward_x = heading.sin();
+        let forward_z = heading.cos();
+        let left_x = heading.cos();
+        let left_z = -heading.sin();
+        let turn = curvature * u;
+        let along = turn.sin() / curvature;
+        let sideways = (1.0 - turn.cos()) / curvature;
+        (
+            forward_x * along + left_x * sideways,
+            forward_z * along + left_z * sideways,
+        )
+    };
+    let x = piece.start_x + dx;
+    let z = piece.start_z + dz;
+    let y = piece.start_y + u * piece.grade_percent as f64 / 100.0;
+    (
+        Vec3::new(x as f32, y as f32, z as f32),
+        (heading + curvature * u) as f32,
+    )
 }
 
 /// Wrap an angle to `[-PI, PI]`.
@@ -1474,5 +1593,100 @@ mod tests {
         assert!((next.0 - 50.0).abs() < 0.01 && (next.1 - 80.0).abs() < 0.01);
         let back = track.next_limit_for(850.0, 100.0, false).unwrap();
         assert!((back.0 - 50.0).abs() < 0.01 && (back.1 - 40.0).abs() < 0.01);
+    }
+}
+
+#[cfg(test)]
+mod smooth_path_tests {
+    use super::*;
+
+    fn test_track() -> TrackPath {
+        TrackPath::from_parts(
+            "smooth-test".to_string(),
+            "synthetic".to_string(),
+            vec![
+                ("straight".to_string(), 100.0, 0.0, 0.0),
+                ("climb".to_string(), 120.0, 0.0, 1.5),
+                ("curve".to_string(), 200.0, 1.0 / 300.0, 0.0),
+                ("descent".to_string(), 100.0, -1.0 / 450.0, -1.2),
+                ("exit".to_string(), 280.0, 0.0, 0.0),
+            ],
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn exact_piece_sampling_follows_the_arc_not_a_chord() {
+        let track = test_track();
+        // Straight: 10 m along +Z.
+        let p = track.sample(10.0).position;
+        assert!((p.x).abs() < 1e-5 && (p.z - 10.0).abs() < 1e-4, "{p:?}");
+        // On the left curve the sample must stay on the circle of radius 300,
+        // not cut a straight chord between 2 m samples.
+        let curve_start = 220.0_f32;
+        let start = track.sample(curve_start);
+        let center = start.position + Vec3::new(start.heading.cos(), 0.0, -start.heading.sin()) * 300.0;
+        for u in [0.37_f32, 1.1, 37.4, 99.9, 173.2] {
+            let sample = track.sample(curve_start + u);
+            let radius = ((sample.position.x - center.x).powi(2)
+                + (sample.position.z - center.z).powi(2))
+            .sqrt();
+            assert!((radius - 300.0).abs() < 0.01, "u {u}: radius {radius}");
+            let expected_heading = start.heading + u / 300.0;
+            assert!(
+                (sample.heading - expected_heading).abs() < 2e-5,
+                "u {u}: heading {} != {expected_heading}",
+                sample.heading
+            );
+        }
+        // Across a section joint the sample must not jump.
+        for joint in [100.0_f32, 220.0, 420.0, 520.0] {
+            let before = track.sample(joint - 1e-3).position;
+            let after = track.sample(joint + 1e-3).position;
+            let gap = before.distance(after);
+            assert!(gap < 0.01, "joint {joint}: gap {gap}");
+        }
+    }
+
+    #[test]
+    fn unwrapped_heading_crosses_the_pi_seam_without_a_jump() {
+        // R = 20 m over 100 m turns 5 rad, well past +/-PI.
+        let track = TrackPath::from_parts(
+            "seam".to_string(),
+            String::new(),
+            vec![("turn".to_string(), 100.0, 1.0 / 20.0, 0.0)],
+        )
+        .unwrap();
+        let mut previous = track.sample(0.0).position;
+        let mut previous_heading = track.sample(0.0).heading;
+        let mut s = 0.25_f32;
+        while s <= 100.0 {
+            let sample = track.sample(s);
+            let dh = sample.heading - previous_heading;
+            assert!(dh.abs() < 0.05, "heading jump {dh} at s {s}");
+            assert!(
+                sample.position.distance(previous) < 1.0,
+                "position jump at s {s}"
+            );
+            previous = sample.position;
+            previous_heading = sample.heading;
+            s += 0.25;
+        }
+        assert!(
+            previous_heading - track.sample(0.0).heading > std::f32::consts::PI,
+            "heading was wrapped: {previous_heading}"
+        );
+    }
+
+    #[test]
+    fn nearest_s_is_continuous_between_steps() {
+        let track = test_track();
+        // Points halfway between 2 m step samples must return a halfway s,
+        // not a value quantised to the 2 m step grid.
+        let a = track.sample(400.5).position;
+        let b = track.sample(401.5).position;
+        let mid = a.lerp(b, 0.5);
+        let nearest = track.nearest_s(mid);
+        assert!((nearest - 401.0).abs() < 0.05, "nearest_s {nearest}");
     }
 }

@@ -314,20 +314,40 @@ fn build_exact_pieces(
     }
     let origin = [raw[0].0, raw[0].1];
     let mut pieces = Vec::with_capacity(raw.len());
-    for (x, z, y, heading, curvature, grade_percent, length, section) in raw {
+    // `.tdb` rows store each section start independently, and rounding in
+    // the file leaves gaps of a few millimetres to centimetres between rows.
+    // OpenRails starts every section from its own row start; following those
+    // raw starts makes the train jump at every joint. Chain each piece from
+    // the exact end of the previous piece instead, in double precision, so
+    // the path is continuous like the rail it represents. The row headings
+    // and TrackSection shapes still come from the route data.
+    let mut chain_x = raw[0].0;
+    let mut chain_z = raw[0].1;
+    for (_row_x, _row_z, y, heading, curvature, grade_percent, length, section) in raw {
+        let (end_x, end_z) = arc_end_f64(chain_x, chain_z, heading, curvature, length);
         pieces.push(crate::route::ExactPiece {
             name: format!("Section {section}"),
             length,
             curvature,
             grade_percent,
-            start: Vec3::new((x - origin[0]) as f32, y, (z - origin[1]) as f32),
+            start_x: chain_x - origin[0],
+            start_y: y as f64,
+            start_z: chain_z - origin[1],
             heading,
         });
+        chain_x = end_x;
+        chain_z = end_z;
     }
     // Guard against unreadable geometry: every piece must be finite.
     if pieces
         .iter()
-        .any(|p| !p.length.is_finite() || !p.curvature.is_finite() || !p.start.is_finite())
+        .any(|p| {
+            !p.length.is_finite()
+                || !p.curvature.is_finite()
+                || !p.start_x.is_finite()
+                || !p.start_y.is_finite()
+                || !p.start_z.is_finite()
+        })
     {
         return None;
     }
@@ -614,17 +634,17 @@ pub fn load_route_track_with(folder: &Path, branches: &[String]) -> Result<Track
     if let Some((exact_pieces, origin)) = exact {
         let mut s = 0.0_f32;
         for piece in &exact_pieces {
-            track.world_path.push(([piece.start.x, piece.start.z], s));
+            track.world_path.push(([piece.start_x as f32, piece.start_z as f32], s));
             s += piece.length;
         }
         if exact_pieces.len() > 1 {
             let p0 = [
-                (origin[0] + exact_pieces[0].start.x as f64) as f32,
-                (origin[1] + exact_pieces[0].start.z as f64) as f32,
+                (origin[0] + exact_pieces[0].start_x) as f32,
+                (origin[1] + exact_pieces[0].start_z) as f32,
             ];
             let p1 = [
-                (origin[0] + exact_pieces[1].start.x as f64) as f32,
-                (origin[1] + exact_pieces[1].start.z as f64) as f32,
+                (origin[0] + exact_pieces[1].start_x) as f32,
+                (origin[1] + exact_pieces[1].start_z) as f32,
             ];
             track.world_anchor = Some((p0, p1));
         }
@@ -667,4 +687,51 @@ pub fn load_route_track_with(folder: &Path, branches: &[String]) -> Result<Track
         total_m
     );
     Ok(track)
+}
+
+#[cfg(test)]
+mod smooth_path_tests {
+    use super::*;
+
+    fn row(section: usize, x: f64, y: f32, z: f64, ay: f32) -> crate::topology::TdbRow {
+        crate::topology::TdbRow {
+            section,
+            shape: 0,
+            uid: 0,
+            tile_x: 0,
+            tile_z: 0,
+            x,
+            y,
+            z,
+            ax: 0.0,
+            ay,
+            az: 0.0,
+        }
+    }
+
+    #[test]
+    fn exact_pieces_are_chained_so_tdb_row_gaps_do_not_jump() {
+        // Two 20 m straight rows. The second row start is stored 15 mm short
+        // and with a small heading step, like real `.tdb` rows.
+        let rows = vec![row(7, 1000.0, 10.0, 1000.0, 0.0), row(7, 1000.0, 10.0, 1019.985, 0.02)];
+        let sections = vec![(7usize, 20.0_f32, 0.0_f32, 0.0_f32)];
+        let (pieces, origin) =
+            build_exact_pieces(&rows, &[false, false], &sections).expect("pieces");
+        assert_eq!(pieces.len(), 2);
+        // Second piece starts exactly at the first piece's computed end,
+        // not at the raw row start (which was 15 mm short).
+        assert!((pieces[1].start_z - (pieces[0].start_z + 20.0)).abs() < 1e-9);
+        assert!((pieces[1].start_y - pieces[0].start_y).abs() < 1e-9);
+
+        let ron = "(name: \"x\", description: \"\", speed_limit_kmh: 100.0, segments: [\
+            (name: \"a\", length_m: 20.0, curve: Straight, grade_percent: 0.0),\
+            (name: \"b\", length_m: 20.0, curve: Straight, grade_percent: 0.0)])";
+        let mut track = TrackPath::from_ron(ron).unwrap();
+        track.bake_exact_path(&pieces, origin);
+        let before = track.sample(19.999).position;
+        let after = track.sample(20.001).position;
+        let gap = before.distance(after);
+        assert!(gap < 0.01, "joint gap {gap} m");
+        assert!((track.sample(19.0).position.z - 19.0).abs() < 0.01);
+    }
 }

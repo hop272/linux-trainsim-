@@ -132,25 +132,43 @@ fn fit_line(points: &[(f32, Vec3)]) -> Option<(Vec3, Vec3)> {
     if points.is_empty() {
         return None;
     }
+    // OpenRails does this regression in double precision
+    // (TrainCarPart.SumPos / SumPosZOffset are double).
     let mut sum_z = 0.0_f64;
     let mut sum_z2 = 0.0_f64;
-    let mut sum_p = Vec3::ZERO;
-    let mut sum_zp = Vec3::ZERO;
+    let mut sum_p = [0.0_f64; 3];
+    let mut sum_zp = [0.0_f64; 3];
     for (z, p) in points {
         let z = *z as f64;
+        let p = [p.x as f64, p.y as f64, p.z as f64];
         sum_z += z;
         sum_z2 += z * z;
-        sum_p += *p;
-        sum_zp += *p * z as f32;
+        for i in 0..3 {
+            sum_p[i] += p[i];
+            sum_zp[i] += p[i] * z;
+        }
     }
     let denom = n * sum_z2 - sum_z * sum_z;
-    let f = |s: f64, p: Vec3| p * s as f32;
     if denom.abs() > 1e-20 {
-        let pos = (f(sum_z2, sum_p) - f(sum_z, sum_zp)) / denom as f32;
-        let dir = (n as f32 * sum_zp - f(sum_z, sum_p)) / denom as f32;
-        Some((pos, dir))
+        let mut pos = [0.0_f64; 3];
+        let mut dir = [0.0_f64; 3];
+        for i in 0..3 {
+            pos[i] = (sum_z2 * sum_p[i] - sum_z * sum_zp[i]) / denom;
+            dir[i] = (n * sum_zp[i] - sum_z * sum_p[i]) / denom;
+        }
+        Some((
+            Vec3::new(pos[0] as f32, pos[1] as f32, pos[2] as f32),
+            Vec3::new(dir[0] as f32, dir[1] as f32, dir[2] as f32),
+        ))
     } else {
-        Some((sum_p / n as f32, Vec3::ZERO))
+        Some((
+            Vec3::new(
+                (sum_p[0] / n) as f32,
+                (sum_p[1] / n) as f32,
+                (sum_p[2] / n) as f32,
+            ),
+            Vec3::ZERO,
+        ))
     }
 }
 
@@ -246,24 +264,25 @@ pub fn place_car(
         });
     }
 
-    // Body centre line: weighted straight-line fit through the axle points.
-    let (mut position, mut direction) =
-        fit_line(&axle_points).unwrap_or((rail_reference(&track.sample(center_s_m)), Vec3::Z));
+    // Axle fit fallback: a straight line through the axle rail points.
+    let center_sample = track.sample(center_s_m);
+    let tangent = Vec3::new(center_sample.heading.sin(), 0.0, center_sample.heading.cos());
+    let (mut position, mut direction) = fit_line(&axle_points)
+        .unwrap_or((rail_reference(&center_sample), tangent));
     if direction.length_squared() < 1e-10 || !direction.is_finite() {
-        let sample = track.sample(center_s_m);
-        position = rail_reference(&sample);
-        direction = Vec3::new(sample.heading.sin(), 0.0, sample.heading.cos());
+        position = rail_reference(&center_sample);
+        direction = tangent;
     }
-    // The fit direction must point forward (+track direction).
-    if direction.z < 0.0 || (direction.z.abs() < 1e-6 && direction.x < 0.0) {
+    // The fit direction must point forward along increasing track distance.
+    // Never assume the route runs towards +Z: a route heading with a negative
+    // Z component would flip the car 180 degrees.
+    if direction.dot(tangent) < 0.0 {
         direction = -direction;
     }
-    let forward = direction.normalize_or_zero();
-    let forward = if forward == Vec3::ZERO {
-        Vec3::Z
-    } else {
-        forward
-    };
+    let mut forward = direction.normalize_or_zero();
+    if forward == Vec3::ZERO {
+        forward = tangent;
+    }
     let side_raw = Vec3::Y.cross(forward);
     let mut side = if side_raw.length_squared() > 1e-10 {
         side_raw.normalize()
@@ -271,25 +290,10 @@ pub fn place_car(
         Vec3::X
     };
     let mut up = forward.cross(side).normalize_or_zero();
-    let pitch_rad = forward.y.clamp(-1.0, 1.0).asin();
-    let yaw_rad = forward.x.atan2(forward.z);
     let cant_roll = if axles.is_empty() {
         cant_angle
     } else {
         axles.iter().map(|a| a.roll_rad).sum::<f32>() / axles.len() as f32
-    };
-    let roll_rad = cant_roll + tilt_rad;
-    // Superelevation and tilt roll the body about its forward axis.
-    let roll_q = bevy::prelude::Quat::from_axis_angle(forward, -roll_rad);
-    if roll_rad.abs() > 1e-9 {
-        side = roll_q * side;
-        up = roll_q * up;
-    }
-    let rise = forward.y;
-    let elevation_percent = if rise.abs() < 0.9999 {
-        100.0 * rise / (1.0 - rise * rise).sqrt()
-    } else {
-        0.0
     };
 
     // Bogie frames fitted through their own axles.
@@ -360,6 +364,47 @@ pub fn place_car(
             axle_indices: (0..axles.len()).collect(),
         });
     }
+
+    // Body centre line: OpenRails fits the body through the bogie parts
+    // (TrainCarPart.AddPartLocation with weight 1 per bogie, then
+    // FindCenterLine), not directly through every axle.
+    if bogies.len() >= 2 {
+        let points: Vec<(f32, Vec3)> = bogies
+            .iter()
+            .map(|b| (b.offset_m, b.position))
+            .collect();
+        if let Some((bpos, bdir)) = fit_line(&points) {
+            if bdir.length_squared() > 1e-10 && bdir.is_finite() {
+                let mut f = bdir.normalize();
+                if f.dot(tangent) < 0.0 {
+                    f = -f;
+                }
+                position = bpos;
+                forward = f;
+                let side_raw = Vec3::Y.cross(forward);
+                if side_raw.length_squared() > 1e-10 {
+                    side = side_raw.normalize();
+                }
+                up = forward.cross(side).normalize_or_zero();
+            }
+        }
+    }
+
+    let roll_rad = cant_roll + tilt_rad;
+    // Superelevation and tilt roll the body about its forward axis.
+    let roll_q = bevy::prelude::Quat::from_axis_angle(forward, -roll_rad);
+    if roll_rad.abs() > 1e-9 {
+        side = roll_q * side;
+        up = roll_q * up;
+    }
+    let pitch_rad = forward.y.clamp(-1.0, 1.0).asin();
+    let yaw_rad = forward.x.atan2(forward.z);
+    let rise = forward.y;
+    let elevation_percent = if rise.abs() < 0.9999 {
+        100.0 * rise / (1.0 - rise * rise).sqrt()
+    } else {
+        0.0
+    };
 
     CarFrame {
         center_s_m,

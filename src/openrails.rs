@@ -831,3 +831,7 @@ pub use world::{
 #[cfg(test)]
 #[path = "openrails_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "openrails_smooth_tests.rs"]
+mod smooth_tests;

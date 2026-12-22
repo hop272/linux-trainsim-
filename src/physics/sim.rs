@@ -509,7 +509,7 @@ impl TrainRuntime {
         // Re-place the cars with final positions so rendering and the next
         // frame see the updated track positions (tilt advance uses dt = 0).
         let speeds: Vec<f32> = self.cars.iter().map(|c| c.speed_mps).collect();
-        self.place_all(track, dt, direction, &speeds);
+        self.place_all(track, 0.0, direction, &speeds);
     }
 
     /// Brake the whole train to a stop (convenience for tests).
