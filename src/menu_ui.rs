@@ -41,6 +41,7 @@ fn styled_button(
                 LIST_BG
             }
         }
+        ButtonStyle::Backdrop => Color::srgba(0.0, 0.0, 0.0, 0.001),
         ButtonStyle::Button => BUTTON,
     };
     parent
@@ -197,13 +198,15 @@ pub(super) fn row_button(
     )
 }
 
-/// Field-style button (mimics a Windows combo box). Clicking cycles the value.
-fn combo_row(
+/// Shared field face in the Windows combo box look: current choice on the
+/// left and the arrow button on the right. `action` either opens the real
+/// drop-down list or cycles a plain field.
+fn field_face(
     parent: &mut ChildSpawnerCommands,
     caption: &str,
     label: MenuLabel,
     action: MenuAction,
-) {
+) -> Entity {
     parent
         .spawn(Node {
             width: px(340),
@@ -264,6 +267,138 @@ fn combo_row(
                         arrow.spawn((Text::new("▾"), text_font(9.0), TextColor(TEXT_MAIN)));
                     });
             });
+        })
+        .id()
+}
+
+/// Plain field that cycles its value on click (Time and Weather).
+fn cycle_row(
+    parent: &mut ChildSpawnerCommands,
+    caption: &str,
+    label: MenuLabel,
+    action: MenuAction,
+) {
+    field_face(parent, caption, label, action);
+}
+
+/// Real drop-down field: the field opens a list of every choice.
+fn combo_row(
+    parent: &mut ChildSpawnerCommands,
+    caption: &str,
+    field: combo::ComboField,
+    label: MenuLabel,
+    combos: &combo::ComboState,
+) {
+    parent
+        .spawn(Node {
+            width: px(340),
+            flex_direction: FlexDirection::Column,
+            row_gap: px(2),
+            flex_shrink: 0.0,
+            ..default()
+        })
+        .with_children(|row| {
+            row.spawn((Text::new(caption), text_font(12.0), TextColor(TEXT_MAIN)));
+            row.spawn((
+                Button,
+                ActivateOnPress,
+                MenuButton {
+                    action: MenuAction::OpenCombo(field),
+                    style: ButtonStyle::Field,
+                    selected: false,
+                },
+                Node {
+                    width: percent(100),
+                    height: px(24),
+                    align_items: AlignItems::Center,
+                    border: UiRect::all(px(1)),
+                    overflow: Overflow::clip(),
+                    ..default()
+                },
+                BackgroundColor(FIELD_BG),
+                BorderColor::all(Color::srgb(0.50, 0.62, 0.75)),
+            ))
+            .with_children(|field_node| {
+                field_node.spawn((
+                    Text::new(""),
+                    text_font(12.0),
+                    TextColor(TEXT_MAIN),
+                    label,
+                    Node {
+                        flex_grow: 1.0,
+                        margin: UiRect::left(px(5)),
+                        overflow: Overflow::clip(),
+                        ..default()
+                    },
+                ));
+                field_node
+                    .spawn((
+                        Node {
+                            width: px(19),
+                            height: percent(100),
+                            justify_content: JustifyContent::Center,
+                            align_items: AlignItems::Center,
+                            border: UiRect::left(px(1)),
+                            flex_shrink: 0.0,
+                            ..default()
+                        },
+                        BackgroundColor(BUTTON),
+                        BorderColor::all(BUTTON_BORDER),
+                    ))
+                    .with_children(|arrow| {
+                        arrow.spawn((Text::new("▾"), text_font(9.0), TextColor(TEXT_MAIN)));
+                    });
+            });
+
+            if combos.open == Some(field) {
+                let items = combos.items(field);
+                let len = items.len();
+                let start = combos.scroll.min(len.saturating_sub(1));
+                let end = (start + combo::COMBO_ROWS).min(len);
+                row.spawn((
+                    Node {
+                        position_type: PositionType::Absolute,
+                        left: px(0),
+                        top: px(43),
+                        width: percent(100),
+                        flex_direction: FlexDirection::Column,
+                        padding: UiRect::all(px(2)),
+                        border: UiRect::all(px(1)),
+                        overflow: Overflow::clip(),
+                        ..default()
+                    },
+                    BackgroundColor(LIST_BG),
+                    BorderColor::all(Color::srgb(0.50, 0.62, 0.75)),
+                    GlobalZIndex(20),
+                ))
+                .with_children(|list| {
+                    if items.is_empty() {
+                        list.spawn((
+                            Text::new("No choices"),
+                            text_font(12.0),
+                            TextColor(TEXT_DIM),
+                            Node {
+                                margin: UiRect::axes(px(6), px(3)),
+                                ..default()
+                            },
+                        ));
+                    }
+                    for index in start..end {
+                        let label = truncate(&items[index].label, 56);
+                        styled_button(
+                            list,
+                            &label,
+                            MenuAction::PickCombo(index),
+                            ButtonStyle::Row,
+                            index == combos.selected,
+                            0.0,
+                            24.0,
+                            12.5,
+                            false,
+                        );
+                    }
+                });
+            }
         });
 }
 
@@ -330,7 +465,31 @@ pub(super) fn build_main(
     _settings: &Settings,
     _routes: &RouteCatalog,
     _trains: &TrainCatalog,
+    combos: &combo::ComboState,
 ) {
+    // Full-screen click catcher: a click anywhere outside the open list
+    // closes it. It sits above the form but below the list.
+    if combos.open.is_some() {
+        root.spawn((
+            Button,
+            ActivateOnPress,
+            MenuButton {
+                action: MenuAction::DismissCombo,
+                style: ButtonStyle::Backdrop,
+                selected: false,
+            },
+            Node {
+                position_type: PositionType::Absolute,
+                left: px(0),
+                top: px(0),
+                width: percent(100),
+                height: percent(100),
+                ..default()
+            },
+            BackgroundColor(Color::srgba(0.0, 0.0, 0.0, 0.001)),
+            GlobalZIndex(5),
+        ));
+    }
     root.spawn(Node {
         width: percent(100),
         height: percent(100),
@@ -359,41 +518,40 @@ pub(super) fn build_main(
                 ..default()
             })
             .with_children(|left| {
-                combo_row(left, "Route:", MenuLabel::RouteName, MenuAction::CycleRoute(1));
+                combo_row(left, "Route:", combo::ComboField::Route, MenuLabel::RouteName, combos);
                 combo_row(
                     left,
                     "Activity:",
+                    combo::ComboField::Activity,
                     MenuLabel::ActivityName,
-                    MenuAction::CycleActivity(1),
+                    combos,
                 );
                 combo_row(
                     left,
                     "Locomotive / consist:",
+                    combo::ComboField::Train,
                     MenuLabel::TrainName,
-                    MenuAction::CycleTrain(1),
+                    combos,
                 );
                 combo_row(
                     left,
                     "Starting at:",
+                    combo::ComboField::Start,
                     MenuLabel::StartPoint,
-                    MenuAction::CycleStart(1),
+                    combos,
                 );
                 combo_row(
                     left,
                     "Heading to:",
+                    combo::ComboField::Heading,
                     MenuLabel::Direction,
-                    MenuAction::ToggleDirection,
+                    combos,
                 );
-                combo_row(left, "Time:", MenuLabel::TimeOfDay, MenuAction::TimeStep(1));
-                combo_row(
-                    left,
-                    "Weather:",
-                    MenuLabel::Weather,
-                    MenuAction::CycleWeather(1),
-                );
+                cycle_row(left, "Time:", MenuLabel::TimeOfDay, MenuAction::TimeStep(1));
+                cycle_row(left, "Weather:", MenuLabel::Weather, MenuAction::CycleWeather(1));
 
                 left.spawn((
-                    Text::new("Click a box to change it.  Left/Right: route.  Up/Down: locomotive.  M: activity.  [ / ]: start.  V: direction."),
+                    Text::new("Click a box to open its list.  Up/Down: move.  Enter: pick.  Esc: close.  Type a letter: jump.  Left/Right: route.  M: activity.  [ / ]: start.  V: direction."),
                     text_font(11.0),
                     TextColor(TEXT_DIM),
                     Node {

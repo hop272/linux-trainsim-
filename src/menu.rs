@@ -101,6 +101,10 @@ pub struct MenuCamera;
 enum MenuAction {
     CycleRoute(i32),
     SelectRoute(usize),
+    OpenCombo(combo::ComboField),
+    PickCombo(usize),
+    CloseCombo,
+    DismissCombo,
     CycleTrain(i32),
     SelectTrain(usize),
     CycleActivity(i32),
@@ -144,6 +148,8 @@ pub(super) enum ButtonStyle {
     Primary,
     Field,
     Row,
+    /// Invisible full-screen click catcher under an open drop-down.
+    Backdrop,
 }
 
 #[derive(Component)]
@@ -316,6 +322,7 @@ pub fn enter_menu(
     mut slot: ResMut<SaveSlotState>,
     mut report: ResMut<ReportPage>,
 ) {
+    commands.init_resource::<combo::ComboState>();
     slot.refresh();
     report.open = false;
     report.help_open = false;
@@ -589,11 +596,13 @@ pub fn refresh_menu(
     routes: Res<RouteCatalog>,
     trains: Res<TrainCatalog>,
     browser: Res<FolderBrowser>,
+    mut combos: ResMut<combo::ComboState>,
     roots: Query<Entity, With<MenuRoot>>,
 ) {
     if !dirty.0 {
         return;
     }
+    combos.sync(&settings, &routes, &trains);
     for entity in &roots {
         commands.entity(entity).despawn();
     }
@@ -617,7 +626,7 @@ pub fn refresh_menu(
             BackgroundColor(BG),
         ))
         .with_children(|root| match *screen {
-            MenuScreen::Main => build_main(root, &settings, &routes, &trains),
+            MenuScreen::Main => build_main(root, &settings, &routes, &trains, &combos),
             MenuScreen::Settings => build_settings(root),
             MenuScreen::Browser => build_browser(root, &browser),
             MenuScreen::Help => build_help(root),
@@ -632,6 +641,8 @@ impl MenuDirty {
 
 // --- Submodules -------------------------------------------------------------
 
+#[path = "menu_combo.rs"]
+pub(crate) mod combo;
 #[path = "menu_actions.rs"]
 pub(crate) mod actions;
 #[path = "menu_pause.rs"]
@@ -652,4 +663,5 @@ pub use actions::{
     SessionRefs, labels_visible, menu_keyboard, on_menu_activate, update_button_colors,
     update_menu_labels,
 };
+pub use combo::ComboState;
 pub use pause::{driving_keys, pause_keys, sync_pause_ui, toggle_pause, update_pause_button_colors};
