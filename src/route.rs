@@ -45,7 +45,7 @@ impl ActivityInfo {
     pub fn weather(&self) -> crate::settings::Weather {
         match self.weather_index {
             2 => crate::settings::Weather::Fog,
-            3 | 4 => crate::settings::Weather::Fog,
+            3 | 4 => crate::settings::Weather::Rain,
             _ => crate::settings::Weather::Clear,
         }
     }
