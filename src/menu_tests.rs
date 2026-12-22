@@ -1,5 +1,8 @@
 //! Menu unit tests (included as the `tests` child module of menu.rs).
 use super::actions::{apply_activity, cycle_activity, cycle_route, cycle_train};
+use super::combo::{
+    COMBO_ROWS, ComboField, ComboState, ComboValue, apply_combo_pick,
+};
 #[allow(unused_imports)]
 use super::*;
 use crate::{
@@ -99,7 +102,7 @@ fn activity_cycles_between_explore_and_route_activities() {
     routes.routes.push(RouteInfo {
         name: "Test route".to_string(),
         description: String::new(),
-        source: RouteSource::Builtin(""),
+        source: RouteSource::Builtin(crate::route::ROUTE_RON),
         activities: vec![ActivityInfo {
             name: "1. Test Run".to_string(),
             description: "Desc".to_string(),
@@ -122,6 +125,252 @@ fn activity_cycles_between_explore_and_route_activities() {
     settings.selected_activity = 9;
     apply_activity(&mut settings, &routes, &trains);
     assert_eq!(settings.selected_activity, 0);
+}
+
+#[test]
+fn combo_lists_every_choice_and_loading_state() {
+    let routes = RouteCatalog::builtin();
+    let trains = TrainCatalog::builtin();
+    let mut settings = Settings::default();
+    let mut combos = ComboState::default();
+    combos.sync(&settings, &routes, &trains);
+
+    assert_eq!(combos.items(ComboField::Route).len(), routes.routes.len());
+    assert_eq!(combos.items(ComboField::Activity)[0].label, "Explore Route");
+    assert_eq!(combos.items(ComboField::Train).len(), trains.trains.len());
+    let starts: Vec<&str> = combos
+        .items(ComboField::Start)
+        .iter()
+        .map(|c| c.label.as_str())
+        .collect();
+    assert!(starts.contains(&"Cedar Vale"), "starts: {starts:?}");
+    assert!(starts.contains(&"Cedar Terminus"));
+    // Heading to lists the stations that can be reached from the start.
+    assert!(!combos.items(ComboField::Heading).is_empty());
+    assert!(
+        combos
+            .items(ComboField::Heading)
+            .iter()
+            .any(|c| c.label == "Cedar Terminus")
+    );
+    let first_start = combos.items(ComboField::Start)[0].value.clone();
+    assert!(matches!(first_start, ComboValue::Start(_)));
+    // At the default start (start of line) the label is the plain fraction;
+    // after picking a station fraction the station name is shown.
+    if let ComboValue::Start(fraction) = first_start {
+        settings.explore_start = fraction;
+        assert_eq!(combos.start_label(&settings).as_deref(), Some("Cedar Vale"));
+        settings.explore_start = 0.0;
+    }
+
+    // While a route loads, dependent lists hold no items and show <loading>.
+    combos.begin_route_load();
+    assert!(combos.is_loading(ComboField::Activity));
+    assert!(combos.is_loading(ComboField::Start));
+    assert!(combos.items(ComboField::Activity).is_empty());
+    combos.open(ComboField::Activity, &settings);
+    assert_eq!(combos.open, None, "loading field cannot open");
+    combos.sync(&settings, &routes, &trains);
+    assert!(!combos.is_loading(ComboField::Activity));
+    assert!(!combos.items(ComboField::Activity).is_empty());
+}
+
+#[test]
+fn combo_opens_moves_picks_and_closes() {
+    let mut routes = RouteCatalog::builtin();
+    routes.routes.push(RouteInfo {
+        name: "Test route".to_string(),
+        description: String::new(),
+        source: RouteSource::Builtin(crate::route::ROUTE_RON),
+        activities: vec![ActivityInfo {
+            name: "1. Test Run".to_string(),
+            description: "Desc".to_string(),
+            start_hours: 6.5,
+            weather_index: 3,
+            consist_name: Some("InterCity 125 HST".to_string()),
+        }],
+    });
+    let trains = TrainCatalog::builtin();
+    let mut settings = Settings::default();
+    let mut combos = ComboState::default();
+    combos.sync(&settings, &routes, &trains);
+
+    // Open the train list, move down and pick.
+    combos.open(ComboField::Train, &settings);
+    assert_eq!(combos.open, Some(ComboField::Train));
+    assert_eq!(combos.focused, Some(ComboField::Train));
+    combos.move_selection(1);
+    assert_eq!(combos.selected, 1);
+    combos.move_selection(-100);
+    assert_eq!(combos.selected, 0);
+    combos.move_selection(100);
+    assert_eq!(combos.selected, trains.trains.len() - 1);
+    combos.move_selection(-1);
+    let picked = combos.selected;
+    assert!(apply_combo_pick(
+        &mut combos,
+        picked,
+        &mut settings,
+        &routes,
+        &trains
+    ));
+    assert_eq!(settings.selected_train, picked);
+    assert_eq!(combos.open, None);
+    assert_eq!(combos.focused, None);
+
+    // Escape closes the list and keeps focus on the field.
+    combos.open(ComboField::Start, &settings);
+    combos.close();
+    assert_eq!(combos.open, None);
+    assert_eq!(combos.focused, Some(ComboField::Start));
+
+    // Route pick resets the activity and reloads its activity list.
+    let route_index = routes.routes.len() - 1;
+    combos.open(ComboField::Route, &settings);
+    let route_row = combos
+        .items(ComboField::Route)
+        .iter()
+        .position(|c| c.value == ComboValue::Route(route_index))
+        .unwrap();
+    combos.selected = route_row;
+    assert!(apply_combo_pick(
+        &mut combos,
+        route_row,
+        &mut settings,
+        &routes,
+        &trains
+    ));
+    assert_eq!(settings.selected_route, route_index);
+    assert_eq!(settings.selected_activity, 0);
+    let activities: Vec<&str> = combos
+        .items(ComboField::Activity)
+        .iter()
+        .map(|c| c.label.as_str())
+        .collect();
+    assert_eq!(activities, vec!["Explore Route", "1. Test Run"]);
+
+    // Activity pick applies its time, weather and consist.
+    combos.open(ComboField::Activity, &settings);
+    let activity_row = combos
+        .items(ComboField::Activity)
+        .iter()
+        .position(|c| c.label == "1. Test Run")
+        .unwrap();
+    combos.selected = activity_row;
+    assert!(apply_combo_pick(
+        &mut combos,
+        activity_row,
+        &mut settings,
+        &routes,
+        &trains
+    ));
+    assert_eq!(settings.selected_activity, activity_row);
+    assert!((settings.time_of_day - 6.5).abs() < 0.01);
+    assert_eq!(settings.weather, Weather::Rain);
+    // The station lists are rebuilt for the new activity start point.
+    assert!(!combos.items(ComboField::Start).is_empty());
+    assert!(!combos.items(ComboField::Heading).is_empty());
+
+    // Start station pick sets the start fraction.
+    combos.open(ComboField::Start, &settings);
+    let start_row = combos
+        .items(ComboField::Start)
+        .iter()
+        .position(|c| c.label == "Mill Halt")
+        .unwrap();
+    combos.selected = start_row;
+    assert!(apply_combo_pick(
+        &mut combos,
+        start_row,
+        &mut settings,
+        &routes,
+        &trains
+    ));
+    assert!(settings.explore_start > 0.0 && settings.explore_start < 1.0);
+    assert_eq!(combos.start_label(&settings).as_deref(), Some("Mill Halt"));
+
+    // Heading station pick sets the direction for the destination.
+    combos.open(ComboField::Heading, &settings);
+    let (heading_row, reverse) = combos
+        .items(ComboField::Heading)
+        .iter()
+        .enumerate()
+        .find_map(|(index, c)| match c.value {
+            ComboValue::Heading { reverse, .. } => Some((index, reverse)),
+            _ => None,
+        })
+        .unwrap();
+    combos.selected = heading_row;
+    assert!(apply_combo_pick(
+        &mut combos,
+        heading_row,
+        &mut settings,
+        &routes,
+        &trains
+    ));
+    assert_eq!(settings.explore_reverse, reverse);
+    // Picking a row out of range does nothing.
+    combos.open(ComboField::Train, &settings);
+    assert!(!apply_combo_pick(
+        &mut combos,
+        9999,
+        &mut settings,
+        &routes,
+        &trains
+    ));
+}
+
+#[test]
+fn combo_scrolls_long_lists_and_type_search_jumps() {
+    let routes = RouteCatalog::builtin();
+    let trains = TrainCatalog::builtin();
+    let settings = Settings::default();
+    let mut combos = ComboState::default();
+    let labels: Vec<String> = (0..30).map(|i| format!("Consist {i:02}")).collect();
+    let refs: Vec<&str> = labels.iter().map(String::as_str).collect();
+    combos.set_test_items(ComboField::Train, &refs);
+    combos.sync(&settings, &routes, &trains);
+    // sync rebuilds Train from the catalog, so set the long list again.
+    combos.set_test_items(ComboField::Train, &refs);
+
+    combos.open(ComboField::Train, &settings);
+    assert_eq!(combos.selected, 0);
+    assert_eq!(combos.scroll, 0);
+
+    // Moving down scrolls the window so the highlight stays visible.
+    combos.move_selection(COMBO_ROWS as i32);
+    assert_eq!(combos.selected, COMBO_ROWS);
+    assert_eq!(combos.scroll, 1);
+    combos.move_selection(21);
+    assert_eq!(combos.selected, 29);
+    assert_eq!(combos.scroll, 30 - COMBO_ROWS);
+    // Moving back up scrolls the window back.
+    combos.move_selection(-29);
+    assert_eq!((combos.selected, combos.scroll), (0, 0));
+
+    // Wheel scroll changes only the offset and stays in range.
+    combos.scroll_by(5);
+    assert_eq!((combos.selected, combos.scroll), (0, 5));
+    combos.scroll_by(100);
+    assert_eq!(combos.scroll, 30 - COMBO_ROWS);
+    combos.scroll_by(-100);
+    assert_eq!(combos.scroll, 0);
+
+    // Typing jumps to the first matching entry and scrolls it into view.
+    combos.type_search("consist 25");
+    assert_eq!(combos.selected, 25);
+    assert_eq!(combos.scroll, 25 + 1 - COMBO_ROWS);
+    // Reopen to clear the type buffer, then type another entry.
+    combos.close();
+    combos.open(ComboField::Train, &settings);
+    combos.type_search("consist 03");
+    assert_eq!(combos.selected, 3);
+    assert_eq!(combos.scroll, 0);
+    // A string that matches nothing leaves the highlight where it was.
+    combos.type_search("zzz");
+    assert_eq!(combos.selected, 3);
+    combos.close();
+    assert_eq!(combos.open, None);
 }
 
 #[test]
