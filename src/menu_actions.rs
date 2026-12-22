@@ -35,6 +35,7 @@ pub fn update_menu_labels(
     slot: Res<SaveSlotState>,
     notice: Res<SaveNotice>,
     browser: Res<FolderBrowser>,
+    combos: Res<combo::ComboState>,
     mut report: ResMut<ReportPage>,
     mut labels: Query<(&mut Text, &mut TextColor, &MenuLabel)>,
 ) {
@@ -73,7 +74,9 @@ pub fn update_menu_labels(
     for (mut text, mut color, label) in &mut labels {
         match label {
             MenuLabel::RouteName => {
-                if let Some(route) = route {
+                if combos.is_loading(combo::ComboField::Route) {
+                    text.0 = "<loading>".to_string();
+                } else if let Some(route) = route {
                     text.0 = route.name.clone();
                 }
             }
@@ -98,9 +101,13 @@ pub fn update_menu_labels(
                 }
             }
             MenuLabel::ActivityName => {
-                text.0 = match activity {
-                    Some(activity) => activity.name.clone(),
-                    None => "Explore Route".to_string(),
+                text.0 = if combos.is_loading(combo::ComboField::Activity) {
+                    "<loading>".to_string()
+                } else {
+                    match activity {
+                        Some(activity) => activity.name.clone(),
+                        None => "Explore Route".to_string(),
+                    }
                 };
             }
             MenuLabel::DetailsRouteTitle => {
@@ -155,15 +162,17 @@ pub fn update_menu_labels(
                 };
             }
             MenuLabel::DetailsPath => {
-                text.0 = format!(
-                    "Starting at: {}\nHeading to: {}",
-                    drive::start_label(settings.explore_start),
+                let start = combos
+                    .start_label(&settings)
+                    .unwrap_or_else(|| drive::start_label(settings.explore_start));
+                let heading = combos.heading_label(&settings).unwrap_or_else(|| {
                     if settings.explore_reverse {
-                        "Reverse"
+                        "Reverse".to_string()
                     } else {
-                        "Forward"
+                        "Forward".to_string()
                     }
-                );
+                });
+                text.0 = format!("Starting at: {start}\nHeading to: {heading}");
             }
             MenuLabel::DetailsContent => {
                 text.0 = match route {
@@ -186,19 +195,29 @@ pub fn update_menu_labels(
                 };
             }
             MenuLabel::StartPoint => {
-                let pct = settings.explore_start * 100.0;
-                text.0 = format!(
-                    "{} ({:.0}%)",
-                    drive::start_label(settings.explore_start),
-                    pct
-                );
+                if combos.is_loading(combo::ComboField::Start) {
+                    text.0 = "<loading>".to_string();
+                } else if let Some(station) = combos.start_label(&settings) {
+                    text.0 = station;
+                } else {
+                    let pct = settings.explore_start * 100.0;
+                    text.0 = format!(
+                        "{} ({:.0}%)",
+                        drive::start_label(settings.explore_start),
+                        pct
+                    );
+                }
             }
             MenuLabel::Direction => {
-                text.0 = if settings.explore_reverse {
-                    "Reverse".to_string()
+                if combos.is_loading(combo::ComboField::Heading) {
+                    text.0 = "<loading>".to_string();
+                } else if let Some(station) = combos.heading_label(&settings) {
+                    text.0 = station;
+                } else if settings.explore_reverse {
+                    text.0 = "Reverse".to_string();
                 } else {
-                    "Forward".to_string()
-                };
+                    text.0 = "Forward".to_string();
+                }
             }
             MenuLabel::Quality => text.0 = settings.quality.label().to_string(),
             MenuLabel::Fsr => {
@@ -423,6 +442,7 @@ pub(super) struct ActionCtx<'a> {
     routes: &'a mut RouteCatalog,
     trains: &'a mut TrainCatalog,
     browser: &'a mut FolderBrowser,
+    combos: &'a mut combo::ComboState,
     report: &'a mut ReportPage,
     scan: &'a mut OpenRailsScan,
     screen: &'a mut MenuScreen,
@@ -560,6 +580,7 @@ pub(super) fn apply_action(action: MenuAction, ctx: &mut ActionCtx) {
     let routes = &mut *ctx.routes;
     let trains = &mut *ctx.trains;
     let browser = &mut *ctx.browser;
+    let combos = &mut *ctx.combos;
     let report = &mut *ctx.report;
     let scan = &mut *ctx.scan;
     let screen = &mut *ctx.screen;
@@ -571,6 +592,7 @@ pub(super) fn apply_action(action: MenuAction, ctx: &mut ActionCtx) {
             cycle_route(settings, routes, step);
             settings.selected_activity = 0;
             ensure_route_train(settings, routes, trains);
+            combos.begin_route_load();
         }
         MenuAction::SelectRoute(index) => {
             if index < routes.routes.len() {
@@ -578,6 +600,25 @@ pub(super) fn apply_action(action: MenuAction, ctx: &mut ActionCtx) {
             }
             settings.selected_activity = 0;
             ensure_route_train(settings, routes, trains);
+            combos.begin_route_load();
+        }
+        MenuAction::OpenCombo(field) => {
+            if combos.open == Some(field) {
+                combos.close();
+            } else {
+                combos.open(field, settings);
+            }
+        }
+        MenuAction::PickCombo(index) => {
+            combo::apply_combo_pick(combos, index, settings, routes, trains);
+        }
+        MenuAction::CloseCombo => {
+            // Escape closes the list but keeps keyboard focus on the field.
+            combos.close();
+        }
+        MenuAction::DismissCombo => {
+            combos.close();
+            combos.focused = None;
         }
         MenuAction::CycleTrain(step) => cycle_train(settings, trains, step),
         MenuAction::SelectTrain(index) => {
@@ -585,12 +626,21 @@ pub(super) fn apply_action(action: MenuAction, ctx: &mut ActionCtx) {
                 settings.selected_train = index;
             }
         }
-        MenuAction::CycleActivity(step) => cycle_activity(settings, routes, trains, step),
+        MenuAction::CycleActivity(step) => {
+            cycle_activity(settings, routes, trains, step);
+            combos.sync(settings, routes, trains);
+        }
         MenuAction::CycleMode(step) => {
             settings.drive_mode = settings.drive_mode.next(step);
         }
-        MenuAction::CycleStart(step) => drive::cycle_start(settings, step),
-        MenuAction::ToggleDirection => settings.explore_reverse = !settings.explore_reverse,
+        MenuAction::CycleStart(step) => {
+            drive::cycle_start(settings, step);
+            combos.sync(settings, routes, trains);
+        }
+        MenuAction::ToggleDirection => {
+            settings.explore_reverse = !settings.explore_reverse;
+            combos.sync(settings, routes, trains);
+        }
         MenuAction::Screen(target) => {
             if target == MenuScreen::Browser {
                 browser.open(&settings.openrails_folder);
@@ -758,6 +808,7 @@ pub fn update_button_colors(
                     LIST_BG
                 }
             }
+            ButtonStyle::Backdrop => Color::srgba(0.0, 0.0, 0.0, 0.001),
             ButtonStyle::Primary => {
                 if held {
                     PRIMARY_PRESSED
@@ -797,18 +848,33 @@ pub fn on_menu_activate(
     mut exit: MessageWriter<AppExit>,
     mut session: SessionRefs,
     mut browser: ResMut<FolderBrowser>,
+    mut combos: ResMut<combo::ComboState>,
     mut report: ResMut<ReportPage>,
     mut scan: ResMut<OpenRailsScan>,
 ) {
     let Ok(button) = buttons.get(activate.entity) else {
         return;
     };
+    // Clicking any other control closes an open list first.
+    if combos.open.is_some()
+        && !matches!(
+            button.action,
+            MenuAction::PickCombo(_)
+                | MenuAction::OpenCombo(_)
+                | MenuAction::CloseCombo
+                | MenuAction::DismissCombo
+        )
+    {
+        combos.close();
+        combos.focused = None;
+    }
     let session = &mut session;
     let mut ctx = ActionCtx {
         settings: &mut settings,
         routes: &mut routes,
         trains: &mut trains,
         browser: &mut browser,
+        combos: &mut combos,
         report: &mut report,
         scan: &mut scan,
         screen: &mut screen,
@@ -846,11 +912,29 @@ pub fn menu_keyboard(
     mut session: SessionRefs,
     mut key_events: MessageReader<KeyboardInput>,
     mut browser: ResMut<FolderBrowser>,
+    mut combos: ResMut<combo::ComboState>,
     mut report: ResMut<ReportPage>,
     mut wheel: MessageReader<MouseWheel>,
 ) {
-    // Swallow typed key events so they do not pile up.
-    for _ in key_events.read() {}
+    // Collect typed characters for combo jump-to-entry, then drain the queue
+    // so events do not pile up.
+    let mut typed: Vec<char> = Vec::new();
+    for event in key_events.read() {
+        if event.repeat {
+            continue;
+        }
+        match &event.logical_key {
+            bevy::input::keyboard::Key::Character(text) => {
+                for ch in text.chars() {
+                    if ch.is_ascii_alphanumeric() || ch == ' ' {
+                        typed.push(ch);
+                    }
+                }
+            }
+            bevy::input::keyboard::Key::Space => typed.push(' '),
+            _ => {}
+        }
+    }
     let session = &mut session;
     macro_rules! act {
         ($action:expr) => {{
@@ -859,6 +943,7 @@ pub fn menu_keyboard(
                 routes: &mut routes,
                 trains: &mut trains,
                 browser: &mut browser,
+                combos: &mut combos,
                 report: &mut report,
                 scan: &mut scan,
                 screen: &mut screen,
@@ -883,21 +968,86 @@ pub fn menu_keyboard(
     let mut changed = false;
     match *screen {
         MenuScreen::Main => {
+            // An open drop-down takes every key and the wheel.
+            if combos.open.is_some() {
+                let mut ui_changed = false;
+                for event in wheel.read() {
+                    if event.y > 0.0 {
+                        combos.scroll_by(-1);
+                        ui_changed = true;
+                    } else if event.y < 0.0 {
+                        combos.scroll_by(1);
+                        ui_changed = true;
+                    }
+                }
+                if keys.just_pressed(KeyCode::ArrowUp) {
+                    combos.move_selection(-1);
+                    ui_changed = true;
+                }
+                if keys.just_pressed(KeyCode::ArrowDown) {
+                    combos.move_selection(1);
+                    ui_changed = true;
+                }
+                if keys.just_pressed(KeyCode::PageUp) {
+                    combos.move_selection(-(combo::COMBO_ROWS as i32));
+                    ui_changed = true;
+                }
+                if keys.just_pressed(KeyCode::PageDown) {
+                    combos.move_selection(combo::COMBO_ROWS as i32);
+                    ui_changed = true;
+                }
+                if keys.just_pressed(KeyCode::Home) {
+                    combos.selected = 0;
+                    combos.scroll = 0;
+                    ui_changed = true;
+                }
+                if keys.just_pressed(KeyCode::End) {
+                    let len = combos
+                        .open
+                        .map(|field| combos.items(field).len())
+                        .unwrap_or(0);
+                    combos.move_selection(len as i32);
+                    ui_changed = true;
+                }
+                for ch in typed.drain(..) {
+                    combos.type_char(ch);
+                    ui_changed = true;
+                }
+                if keys.just_pressed(KeyCode::Enter) || keys.just_pressed(KeyCode::NumpadEnter) {
+                    let index = combos.selected;
+                    act!(MenuAction::PickCombo(index));
+                }
+                if keys.just_pressed(KeyCode::Escape) {
+                    act!(MenuAction::CloseCombo);
+                }
+                if ui_changed {
+                    dirty.changed();
+                }
+                return;
+            }
             for event in wheel.read() {
                 if event.y > 0.0 {
                     cycle_route(&mut settings, &routes, -1);
+                    combos.begin_route_load();
                     changed = true;
                 } else if event.y < 0.0 {
                     cycle_route(&mut settings, &routes, 1);
+                    combos.begin_route_load();
                     changed = true;
                 }
             }
             if keys.just_pressed(KeyCode::ArrowLeft) {
                 cycle_route(&mut settings, &routes, -1);
+                settings.selected_activity = 0;
+                ensure_route_train(&mut settings, &routes, &trains);
+                combos.begin_route_load();
                 changed = true;
             }
             if keys.just_pressed(KeyCode::ArrowRight) {
                 cycle_route(&mut settings, &routes, 1);
+                settings.selected_activity = 0;
+                ensure_route_train(&mut settings, &routes, &trains);
+                combos.begin_route_load();
                 changed = true;
             }
             if keys.just_pressed(KeyCode::ArrowUp) {
@@ -924,8 +1074,17 @@ pub fn menu_keyboard(
                 settings.explore_reverse = !settings.explore_reverse;
                 changed = true;
             }
+            if keys.just_pressed(KeyCode::Space) {
+                if let Some(field) = combos.focused {
+                    act!(MenuAction::OpenCombo(field));
+                }
+            }
             if keys.just_pressed(KeyCode::Enter) || keys.just_pressed(KeyCode::NumpadEnter) {
-                act!(MenuAction::Start);
+                if let Some(field) = combos.focused {
+                    act!(MenuAction::OpenCombo(field));
+                } else {
+                    act!(MenuAction::Start);
+                }
             }
             if keys.just_pressed(KeyCode::F9) {
                 act!(MenuAction::ResumeSaved);
