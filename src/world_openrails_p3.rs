@@ -581,9 +581,7 @@ pub(super) fn spawn_terrain_tile(
     // uses the route ground material, steep slopes use the rock material.
     let mut groups: HashMap<(usize, bool), Group> = HashMap::new();
     let height_at = |sx: isize, sz: isize| -> f32 {
-        let x = sx.clamp(0, n_raw as isize - 1) as usize;
-        let z = sz.clamp(0, n_raw as isize - 1) as usize;
-        tile.heights[z * n_raw + x]
+        tiles.tile_sample_height(tile, sx, sz)
     };
     for patch in &tile.patches {
         if !patch.drawable() {
@@ -611,11 +609,15 @@ pub(super) fn spawn_terrain_tile(
             for vx in 0..=cells {
                 let local_x = (vx * sample_step).min(patch_samples);
                 let local_z = (vz * sample_step).min(patch_samples);
-                let sx = (p0x + local_x).min(n_raw - 1);
-                let sz = (p0z + local_z).min(n_raw - 1);
+                // A patch reaches the next patch edge, and the last patch
+                // reaches sample `n_raw` = the first sample of the next tile.
+                // Do not clamp to `n_raw - 1`: that made every tile 2040 m
+                // wide and left an 8 m strip of sky between neighbours.
+                let sx = p0x + local_x;
+                let sz = p0z + local_z;
                 let real_x = tile.tile_x as f32 * 2048.0 - 1024.0 + sx as f32 * tile.sample_size;
                 let real_z = tile.tile_z as f32 * 2048.0 + 1024.0 - sz as f32 * tile.sample_size;
-                let h = tile.heights[sz * n_raw + sx];
+                let h = height_at(sx as isize, sz as isize);
                 let game = map_to_game(real_x, real_z);
                 grid_pos.push([game[0], h, game[1]]);
                 // Surface normal from the terrain sample grid, in real X/Z.

@@ -801,3 +801,121 @@ TrackNode ( 0 TrackSection ( 10 ) )\n\
     assert!((track.speed_limit_for(50.0, 20.0, true) - 80.4672).abs() < 0.05);
     let _ = fs::remove_dir_all(&dir);
 }
+
+
+#[test]
+fn terrain_edge_sample_wraps_to_neighbour_like_openrails() {
+    let mut tiles = TerrainTiles::default();
+    let make = |tx: i32, tz: i32, base: f32| {
+        let n = 4usize;
+        let mut heights = Vec::with_capacity(n * n);
+        for iz in 0..n {
+            for ix in 0..n {
+                heights.push(base + ix as f32 * 10.0 + iz as f32);
+            }
+        }
+        TerrainTile {
+            tile_x: tx,
+            tile_z: tz,
+            sample_size: 512.0,
+            sample_count: n,
+            heights,
+            shaders: Vec::new(),
+            patches: Vec::new(),
+            patch_count: 0,
+            texture: None,
+            water: None,
+        }
+    };
+    let a = make(0, 0, 100.0);
+    let east = make(1, 0, 500.0);
+    let north = make(0, -1, 900.0);
+    let north_east = make(1, -1, 1300.0);
+    // Without neighbours, index 4 repeats the edge sample (no cliff).
+    assert_eq!(tiles.tile_sample_height(&a, 4, 0), 100.0 + 3.0 * 10.0);
+    assert_eq!(tiles.tile_sample_height(&a, 0, 4), 100.0 + 3.0);
+    tiles.tiles.insert((0, 0), a.clone());
+    tiles.tiles.insert((1, 0), east.clone());
+    tiles.tiles.insert((0, -1), north.clone());
+    tiles.tiles.insert((1, -1), north_east);
+    // East edge sample 4 takes sample 0 of the tile to the east.
+    assert_eq!(tiles.tile_sample_height(&a, 4, 0), 500.0);
+    // The north-east corner takes the north-east tile's sample 0.
+    assert_eq!(tiles.tile_sample_height(&a, 4, 4), 1300.0);
+    // North edge sample 4 takes sample 0 of the tile to the north.
+    assert_eq!(tiles.tile_sample_height(&a, 0, 4), 900.0);
+    // West/south wrapping reads the last sample of the west/south tile.
+    let west = make(-1, 0, 700.0);
+    tiles.tiles.insert((-1, 0), west);
+    assert_eq!(tiles.tile_sample_height(&a, -1, 0), 700.0 + 3.0 * 10.0);
+}
+
+#[test]
+fn trackside_clearance_removes_plants_and_rocks_from_ballast() {
+    use crate::openrails::{align_scenery, SceneryItem};
+    use crate::route::TrackPath;
+    let mut track = TrackPath::from_ron(
+        "(name: \"Clear\", description: \"\", speed_limit_kmh: 100.0, segments: [(name: \"Line\", length_m: 1000.0, curve: Straight, grade_percent: 0.0)])",
+    )
+    .unwrap();
+    // A real route path uses local coords directly; avoid the sample-route
+    // recenter branch.
+    track.world_path = vec![([0.0, 0.0], 0.0), ([0.0, 1000.0], 1000.0)];
+    track.world_origin_precise = [0.0, 0.0];
+    let item = |kind: SceneryKind, shape: &str, x: f64, z: f64| SceneryItem {
+        kind,
+        position: [x as f32, 0.0, z as f32],
+        yaw: 0.0,
+        scale: 1.0,
+        shape: shape.to_string(),
+        s: 0.0,
+        lateral: 0.0,
+        world: [x as f32, z as f32],
+        precise: [x, z],
+    };
+    let mut near_tree = [item(SceneryKind::Tree, "ENRFir6.s", 4.5, 500.0)];
+    align_scenery(&track, &mut near_tree);
+    assert!(near_tree[0].s < -1.0e8, "tree on the ballast shoulder must be removed");
+    let mut clear_tree = [item(SceneryKind::Tree, "ENRFir6.s", 4.6, 500.0)];
+    align_scenery(&track, &mut clear_tree);
+    assert!((clear_tree[0].s - 500.0).abs() < 2.0);
+    assert!((clear_tree[0].lateral.abs() - 4.6).abs() < 0.1, "lateral {}", clear_tree[0].lateral);
+    for (kind, shape) in [
+        (SceneryKind::Bush, "ENRBushClump3.s"),
+        (SceneryKind::Box, "tall_grass.s"),
+        (SceneryKind::Box, "rockface.s"),
+    ] {
+        let mut one = [item(kind, shape, 1.0, 500.0)];
+        align_scenery(&track, &mut one);
+        assert!(one[0].s < -1.0e8, "{shape} on the track must be removed");
+    }
+    for (kind, shape) in [
+        (SceneryKind::Box, "trestle_wood_ns_long.s"),
+        (SceneryKind::Box, "stone_wall.s"),
+        (SceneryKind::Building, "StationBuilding.s"),
+    ] {
+        let mut one = [item(kind, shape, 1.0, 500.0)];
+        align_scenery(&track, &mut one);
+        assert!(one[0].s > 0.0, "{shape} is a structure and must stay");
+    }
+    // Fused real coordinates keep their true lateral offset in f64.
+    let ox = -26_250_660.0_f64;
+    let oz = 30_134_298.0_f64;
+    track.world_origin_precise = [ox, oz];
+    let mut exact = [item(SceneryKind::Box, "SK_1m_fence.s", ox + 5.0, oz + 500.0)];
+    exact[0].position = [ox as f32, 0.0, oz as f32];
+    align_scenery(&track, &mut exact);
+    assert!((exact[0].lateral.abs() - 5.0).abs() < 0.1, "lateral {}", exact[0].lateral);
+    assert_eq!(classify_shape("trestle_wood_ns_long.s"), SceneryKind::Box);
+}
+
+#[test]
+fn classifier_does_not_treat_timber_trestles_as_trees() {
+    assert_eq!(classify_shape("trestle_blk_woodns.s"), SceneryKind::Box);
+    assert_eq!(classify_shape("ENRFir6.s"), SceneryKind::Tree);
+    assert_eq!(classify_shape("ENRBushClump3.s"), SceneryKind::Bush);
+}
+
+
+
+

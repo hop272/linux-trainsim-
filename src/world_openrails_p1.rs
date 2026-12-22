@@ -131,7 +131,7 @@ pub(super) fn spawn_openrails_scenery(
         // real position, relative to the real rail height at the same place.
         let ground_y = if let Some(tiles) = terrain_tiles {
             tiles
-                .height_at_real(item.world[0], item.world[1])
+                .height_at_precise(item.precise[0], item.precise[1])
                 .unwrap_or(sample.position.y)
         } else {
             let y_extra = if anchored {

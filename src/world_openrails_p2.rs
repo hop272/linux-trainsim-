@@ -64,7 +64,11 @@ pub(super) fn spawn_route_terrain(
                 Quality::Low => 4usize,
                 Quality::Medium | Quality::High => 2usize,
             };
-            let n = (n_raw - 1) / step + 1;
+            // Include sample `n_raw` (the first sample of the next tile) so
+            // the mesh reaches the full 2048 m tile edge, as OpenRails
+            // `TileManager.GetElevation(Tile, ux, uz)` does. Clamping to
+            // `n_raw - 1` stopped at 2040 m and left an 8 m strip of sky.
+            let n = n_raw / step + 1;
             let mut positions: Vec<[f32; 3]> = Vec::with_capacity(n * n);
             let mut normals: Vec<[f32; 3]> = Vec::with_capacity(n * n);
             let mut uvs: Vec<[f32; 2]> = Vec::with_capacity(n * n);
@@ -72,11 +76,11 @@ pub(super) fn spawn_route_terrain(
             let spacing = tile.sample_size * step as f32;
             for iz in 0..n {
                 for ix in 0..n {
-                    let raw_x = (ix * step).min(n_raw - 1);
-                    let raw_z = (iz * step).min(n_raw - 1);
+                    let raw_x = (ix * step).min(n_raw);
+                    let raw_z = (iz * step).min(n_raw);
                     let real_x = tx as f32 * 2048.0 - 1024.0 + raw_x as f32 * tile.sample_size;
                     let real_z = tz as f32 * 2048.0 + 1024.0 - raw_z as f32 * tile.sample_size;
-                    let h = tile.heights[raw_z * n_raw + raw_x];
+                    let h = tiles.tile_sample_height(tile, raw_x as isize, raw_z as isize);
                     grid_h.push(h);
                     let game = map_to_game(real_x, real_z);
                     positions.push([game[0], h, game[1]]);

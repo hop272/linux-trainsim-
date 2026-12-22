@@ -955,9 +955,23 @@ pub fn stream_openrails_world(
         loaded_now += 1;
         let mut tile_state = StreamedTile::default();
         // Terrain tile: read `.t` + `_y.raw` only now, when the train nears it.
+        // Load the eight neighbours too: OpenRails samples the next tile's
+        // edge sample for the last vertex and normal of each tile, so both
+        // sides of a seam get the same height.
         if let Some(tiles) = terrain.0.as_mut() {
             if tiles.has_tile_file(key) {
                 tiles.load_tile(key);
+            }
+            for dz in -1..=1 {
+                for dx in -1..=1 {
+                    if dx == 0 && dz == 0 {
+                        continue;
+                    }
+                    let neighbour = (key.0 + dx, key.1 + dz);
+                    if tiles.has_tile_file(neighbour) {
+                        tiles.load_tile(neighbour);
+                    }
+                }
             }
         }
         if let Some(tiles) = terrain.0.as_ref() {
@@ -1042,6 +1056,7 @@ pub fn stream_openrails_world(
                 &mut materials,
                 &mut images,
                 &statics,
+                &track,
                 Some(folder_path),
                 &mut shape_cache.0,
                 terrain.0.as_ref(),

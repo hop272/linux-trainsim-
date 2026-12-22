@@ -4,6 +4,179 @@
 #[allow(clippy::too_many_arguments)]
 pub(crate) type ShapeParts = Vec<(Handle<Mesh>, Handle<StandardMaterial>, bool)>;
 
+/// Same clearance as `openrails_world::TRACK_CLEARANCE_M`: BNSF ballast is
+/// 5.0 m wide (2.5 m half-width), plus 2 m like the OpenRails forest clear
+/// distance. A shape is removed when any triangle comes inside this distance
+/// of the track centre line.
+const TRACK_FOOTPRINT_CLEARANCE_M: f32 = 4.5;
+
+/// True for trees, bushes, grass and rocks that must stay off the track.
+fn scenery_is_clearable(kind: crate::openrails::SceneryKind, shape: &str) -> bool {
+    use crate::openrails::SceneryKind;
+    if matches!(kind, SceneryKind::Tree | SceneryKind::Bush) {
+        return true;
+    }
+    if kind == SceneryKind::Building {
+        return false;
+    }
+    let name = shape.to_ascii_lowercase();
+    [
+        "grass", "weed", "brush", "shrub", "fern", "bush", "tree", "fir", "pine", "spruce",
+        "conifer", "rock", "boulder", "cliff",
+    ]
+    .iter()
+    .any(|key| name.contains(key))
+}
+
+struct ShapeFootprint {
+    points: Vec<[f32; 2]>,
+    triangles: Vec<[u32; 3]>,
+    radius: f32,
+}
+
+/// Read the horizontal shape footprint once per shape and route folder.
+fn shape_footprint(shape_name: &str, folder: &Path) -> Option<std::sync::Arc<ShapeFootprint>> {
+    use std::sync::{Arc, Mutex, OnceLock};
+    static CACHE: OnceLock<Mutex<HashMap<String, Option<Arc<ShapeFootprint>>>>> = OnceLock::new();
+    let key = format!("{}|{}", folder.display(), shape_name.to_ascii_lowercase());
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(map) = cache.lock() {
+        if let Some(hit) = map.get(&key) {
+            return hit.clone();
+        }
+    }
+    let loaded = shapes::load_shape(folder, shape_name)
+        .ok()
+        .and_then(|data| {
+            let points: Vec<[f32; 2]> = data
+                .positions
+                .iter()
+                .filter(|p| p[0].is_finite() && p[2].is_finite())
+                .map(|p| [p[0], p[2]])
+                .collect();
+            if points.len() != data.positions.len() || points.is_empty() {
+                return None;
+            }
+            let mut triangles = Vec::with_capacity(data.indices.len() / 3);
+            for tri in data.indices.chunks_exact(3) {
+                let (a, b, c) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
+                if a < points.len() && b < points.len() && c < points.len() {
+                    triangles.push([tri[0], tri[1], tri[2]]);
+                }
+            }
+            if triangles.is_empty() {
+                return None;
+            }
+            let radius = points
+                .iter()
+                .map(|p| (p[0] * p[0] + p[1] * p[1]).sqrt())
+                .fold(0.0_f32, f32::max);
+            Some(Arc::new(ShapeFootprint {
+                points,
+                triangles,
+                radius,
+            }))
+        });
+    if let Ok(mut map) = cache.lock() {
+        map.insert(key, loaded.clone());
+    }
+    loaded
+}
+
+fn point_triangle_distance_squared(p: [f32; 2], a: [f32; 2], b: [f32; 2], c: [f32; 2]) -> f32 {
+    let cross = |u: [f32; 2], v: [f32; 2]| u[0] * v[1] - u[1] * v[0];
+    let ab = [b[0] - a[0], b[1] - a[1]];
+    let bc = [c[0] - b[0], c[1] - b[1]];
+    let ca = [a[0] - c[0], a[1] - c[1]];
+    let ap = [p[0] - a[0], p[1] - a[1]];
+    let bp = [p[0] - b[0], p[1] - b[1]];
+    let cp = [p[0] - c[0], p[1] - c[1]];
+    let d1 = cross(ab, ap);
+    let d2 = cross(bc, bp);
+    let d3 = cross(ca, cp);
+    let has_neg = d1 < 0.0 || d2 < 0.0 || d3 < 0.0;
+    let has_pos = d1 > 0.0 || d2 > 0.0 || d3 > 0.0;
+    if !(has_neg && has_pos) {
+        return 0.0;
+    }
+    let segment = |s: [f32; 2], e: [f32; 2]| -> f32 {
+        let de = [e[0] - s[0], e[1] - s[1]];
+        let len2 = de[0] * de[0] + de[1] * de[1];
+        let t = if len2 > 0.0 {
+            (((p[0] - s[0]) * de[0] + (p[1] - s[1]) * de[1]) / len2).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let dx = p[0] - (s[0] + de[0] * t);
+        let dy = p[1] - (s[1] + de[1] * t);
+        dx * dx + dy * dy
+    };
+    segment(a, b).min(segment(b, c)).min(segment(c, a))
+}
+
+fn footprint_hits_track(
+    track: &crate::route::TrackPath,
+    item: &crate::openrails::SceneryItem,
+    footprint: &ShapeFootprint,
+    scale: f32,
+    yaw: f32,
+) -> bool {
+    let radius = footprint.radius * scale;
+    let clearance = TRACK_FOOTPRINT_CLEARANCE_M;
+    if !radius.is_finite() || radius <= 0.0 {
+        return false;
+    }
+    // Fast reject: the whole shape is a circle around the root point.
+    if item.lateral.abs() > radius + clearance + 2.0 {
+        return false;
+    }
+    let (sin, cos) = yaw.sin_cos();
+    let world: Vec<[f32; 2]> = footprint
+        .points
+        .iter()
+        .map(|p| {
+            let sx = p[0] * scale;
+            let sz = p[1] * scale;
+            [
+                item.position[0] + sx * cos + sz * sin,
+                item.position[2] - sx * sin + sz * cos,
+            ]
+        })
+        .collect();
+    let reach = radius + clearance + 2.0;
+    let s0 = (item.s - reach).max(0.0);
+    let s1 = (item.s + reach).min(track.length);
+    let step = 1.0_f32;
+    let clear2 = clearance * clearance;
+    let mut s = s0;
+    while s <= s1 + 0.001 {
+        let p = track.sample(s).position;
+        let point = [p.x, p.z];
+        for tri in &footprint.triangles {
+            let a = world[tri[0] as usize];
+            let b = world[tri[1] as usize];
+            let c = world[tri[2] as usize];
+            // Cheap bounding-box reject before the exact distance.
+            let min_x = a[0].min(b[0]).min(c[0]);
+            let max_x = a[0].max(b[0]).max(c[0]);
+            let min_z = a[1].min(b[1]).min(c[1]);
+            let max_z = a[1].max(b[1]).max(c[1]);
+            if point[0] < min_x - clearance
+                || point[0] > max_x + clearance
+                || point[1] < min_z - clearance
+                || point[1] > max_z + clearance
+            {
+                continue;
+            }
+            if point_triangle_distance_squared(point, a, b, c) <= clear2 {
+                return true;
+            }
+        }
+        s += step;
+    }
+    false
+}
+
 fn cached_shape_parts(
     shape_name: &str,
     folder: &Path,
@@ -81,6 +254,7 @@ pub(super) fn spawn_scenery_tile(
     materials: &mut Assets<StandardMaterial>,
     images: &mut Assets<Image>,
     items: &[openrails::SceneryItem],
+    track: &TrackPath,
     folder: Option<&Path>,
     shape_cache: &mut HashMap<String, Option<ShapeParts>>,
     terrain_tiles: Option<&openrails::TerrainTiles>,
@@ -115,23 +289,42 @@ pub(super) fn spawn_scenery_tile(
         }
         let ground_y = if let Some(tiles) = terrain_tiles {
             tiles
-                .height_at_real(item.world[0], item.world[1])
+                .height_at_precise(item.precise[0], item.precise[1])
                 .unwrap_or(item.position[1])
         } else {
             item.position[1]
         };
         // Plants get varied sizes and a small yaw change so a group of the
-        // same shape does not look cloned.
-        let scale = if plant {
+        // same shape does not look cloned. Keep the route's stored scale and
+        // yaw near the track: a large clump turned or enlarged by our scatter
+        // variation could reach over the rails. OpenRails draws statics with
+        // their stored transform, and only forest trees get clear-distance
+        // removal (`Forest.cs`).
+        let near_track = item.lateral.abs() <= 25.0;
+        let scale = if plant && !near_track {
             item.scale * (0.80 + 0.48 * frac)
         } else {
             item.scale
         };
-        let yaw = if plant {
+        let yaw = if plant && !near_track {
             item.yaw + ((((h >> 16) & 0xFF) as f32 / 255.0) - 0.5) * 0.9
         } else {
             item.yaw
         };
+        // Remove any tree, bush, grass or rock whose real shape geometry
+        // would reach the rails, sleepers or ballast shoulder. This uses the
+        // final world yaw and scale (including any scatter variation) and
+        // follows the OpenRails forest clear-distance idea, which tests the
+        // tree against the track centre line before placing it.
+        if scenery_is_clearable(item.kind, &item.shape) {
+            if let Some(folder) = folder {
+                if let Some(footprint) = shape_footprint(&item.shape, folder) {
+                    if footprint_hits_track(track, item, &footprint, scale, yaw) {
+                        continue;
+                    }
+                }
+            }
+        }
         let rotation = Quat::from_rotation_y(yaw);
         let root = commands
             .spawn((
@@ -463,5 +656,44 @@ mod tests {
         assert!((uvs[0][1] - 0.2).abs() < 1e-6);
         assert!((uvs[2][1] - 0.9).abs() < 1e-6);
         assert_eq!(mesh.indices().map(|i| i.len()), Some(3));
+    }
+
+    #[test]
+    fn shape_footprint_clearance_removes_tree_over_ballast() {
+        use crate::openrails::{SceneryItem, SceneryKind};
+        use crate::route::TrackPath;
+        let track = TrackPath::from_ron(
+            "(name: \"Footprint\", description: \"\", speed_limit_kmh: 100.0, segments: [(name: \"Line\", length_m: 1000.0, curve: Straight, grade_percent: 0.0)])",
+        )
+        .unwrap();
+        let footprint = ShapeFootprint {
+            points: vec![[-5.0, -5.0], [5.0, -5.0], [5.0, 5.0], [-5.0, 5.0]],
+            triangles: vec![[0, 1, 2], [0, 2, 3]],
+            radius: 7.071,
+        };
+        let mut item = SceneryItem {
+            kind: SceneryKind::Tree,
+            position: [8.0, 0.0, 500.0],
+            yaw: 0.0,
+            scale: 1.0,
+            shape: "ENRFir6.s".to_string(),
+            s: 500.0,
+            lateral: 8.0,
+            world: [0.0, 0.0],
+            precise: [0.0, 0.0],
+        };
+        // Shape reaches x = 3 m, inside the 4.5 m clearance.
+        assert!(footprint_hits_track(&track, &item, &footprint, 1.0, 0.0));
+        // Move the tree well away from the track: keep it.
+        item.position[0] = 30.0;
+        item.lateral = 30.0;
+        assert!(!footprint_hits_track(&track, &item, &footprint, 1.0, 0.0));
+        assert!(scenery_is_clearable(SceneryKind::Tree, "ENRFir6.s"));
+        assert!(scenery_is_clearable(SceneryKind::Bush, "ENRBushClump3.s"));
+        assert!(scenery_is_clearable(SceneryKind::Box, "rockface.s"));
+        assert!(scenery_is_clearable(SceneryKind::Box, "tall_grass.s"));
+        assert!(!scenery_is_clearable(SceneryKind::Box, "trestle_wood_ns_long.s"));
+        assert!(!scenery_is_clearable(SceneryKind::Box, "stone_wall.s"));
+        assert!(!scenery_is_clearable(SceneryKind::Building, "StationBuilding.s"));
     }
 }

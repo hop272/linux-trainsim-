@@ -32,6 +32,10 @@ pub struct SceneryItem {
     pub lateral: f32,
     /// Real world X/Z from the `.w` file, kept for the real terrain lookup.
     pub world: [f32; 2],
+    /// Real world X/Z in f64. World coordinates are about 26 million metres
+    /// on real routes, where f32 has 2 m steps; keep f64 until the route
+    /// origin has been subtracted, so objects keep their true lateral offset.
+    pub precise: [f64; 2],
 }
 
 /// Scenery objects for the route loaded from OpenRails world files.
@@ -43,9 +47,10 @@ pub struct SceneryItems(pub Vec<SceneryItem>);
 pub fn classify_shape(shape: &str) -> SceneryKind {
     let name = shape.to_ascii_lowercase();
     let has = |keys: &[&str]| keys.iter().any(|key| name.contains(key));
+    // Do not match "wood": it catches timber trestles and bridges, which
+    // are track structures, not trees.
     if has(&[
         "tree", "pine", "conifer", "fir", "spruce", "oak", "birch", "poplar", "willow", "forest",
-        "wood",
     ]) {
         SceneryKind::Tree
     } else if has(&["bush", "shrub", "hedge", "fern"]) {
@@ -60,13 +65,40 @@ pub fn classify_shape(shape: &str) -> SceneryKind {
     }
 }
 
-/// Tile offset in metres from a world file name like `w-012034+014582.w`.
-/// One MSTS world tile is 2048 m wide. Other names give no offset.
-fn tile_offset(path: &Path) -> (f32, f32) {
+/// Half-width of the BNSF main track ballast shoulder (the `.s` track shape
+/// is 5.0 m wide) plus the 2 m forest clearance recommended by the OpenRails
+/// manual (`ORTSUserPreferenceForestClearDistance`). OpenRails `Forest.cs`
+/// removes forest trees when `|lateral| <= ForestClearDistance + treeWidth/2`;
+/// route statics are drawn as stored, so apply the same rule to them here to
+/// keep vegetation and rocks off the rails, sleepers and ballast shoulder.
+const TRACK_CLEARANCE_M: f32 = 4.5;
+
+/// True for shapes that must not sit on the track: trees, bushes, grass and
+/// rocks. Buildings and track structures (bridges, trestles, signals, fences)
+/// keep their route positions.
+fn is_trackside_clearable(kind: SceneryKind, shape: &str) -> bool {
+    if matches!(kind, SceneryKind::Tree | SceneryKind::Bush) {
+        return true;
+    }
+    if kind == SceneryKind::Building {
+        return false;
+    }
+    let name = shape.to_ascii_lowercase();
+    [
+        "grass", "weed", "brush", "shrub", "fern", "bush", "tree", "fir", "pine", "spruce",
+        "conifer", "rock", "boulder", "cliff",
+    ]
+    .iter()
+    .any(|key| name.contains(key))
+}
+
+/// Tile index from a world file name like `w-012034+014582.w`. Other names
+/// give zero. One MSTS world tile is 2048 m wide.
+fn tile_indices(path: &Path) -> (i32, i32) {
     let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
     let lower = stem.to_ascii_lowercase();
     let Some(rest) = lower.strip_prefix('w') else {
-        return (0.0, 0.0);
+        return (0, 0);
     };
     let bytes = rest.as_bytes();
     // Skip the sign of the first number, then split at the second sign.
@@ -78,13 +110,20 @@ fn tile_offset(path: &Path) -> (f32, f32) {
         }
     }
     let Some(split) = split else {
-        return (0.0, 0.0);
+        return (0, 0);
     };
     let (x, z) = (&rest[..split], &rest[split..]);
     match (x.parse::<i32>(), z.parse::<i32>()) {
-        (Ok(x), Ok(z)) => (x as f32 * 2048.0, z as f32 * 2048.0),
-        _ => (0.0, 0.0),
+        (Ok(x), Ok(z)) => (x, z),
+        _ => (0, 0),
     }
+}
+
+/// Tile offset in metres from a world file name like `w-012034+014582.w`.
+/// One MSTS world tile is 2048 m wide. Other names give no offset.
+fn tile_offset(path: &Path) -> (f32, f32) {
+    let (x, z) = tile_indices(path);
+    (x as f32 * 2048.0, z as f32 * 2048.0)
 }
 
 /// Read every `.w` world file under `folder` and return the Static scenery
@@ -95,7 +134,9 @@ pub fn world_scenery(folder: &Path) -> Vec<SceneryItem> {
     files_recursive(folder, "w", &mut files, 0);
     let mut out = Vec::new();
     for file in files {
-        let (offset_x, offset_z) = tile_offset(&file);
+        let (ix, iz) = tile_indices(&file);
+        let offset_x = ix as f64 * 2048.0;
+        let offset_z = iz as f64 * 2048.0;
         if let Some(root) = read_binary_world(&file) {
             let mut statics = Vec::new();
             collect_bin(&root, 303, &mut statics);
@@ -158,15 +199,18 @@ pub fn world_scenery(folder: &Path) -> Vec<SceneryItem> {
                         }
                     })
                     .unwrap_or(1.0);
+                let px = x as f64 + offset_x;
+                let pz = z as f64 + offset_z;
                 out.push(SceneryItem {
                     kind: classify_shape(&shape),
-                    position: [x + offset_x, y, z + offset_z],
+                    position: [px as f32, y, pz as f32],
                     yaw,
                     scale,
                     shape,
                     s: 0.0,
                     lateral: 0.0,
-                    world: [x + offset_x, z + offset_z],
+                    world: [px as f32, pz as f32],
+                    precise: [px, pz],
                 });
             }
         }
@@ -421,9 +465,46 @@ impl TerrainTiles {
         ]
     }
 
+    /// Terrain height at a sample of `tile`, with OpenRails wrapping across
+    /// tile edges: index 256 takes sample 0 of the tile to the east, and
+    /// index -1 takes the last sample of the tile to the west. If the other
+    /// tile is not loaded, repeat the edge sample (no cliff).
+    pub fn tile_sample_height(&self, tile: &TerrainTile, ux: isize, uz: isize) -> f32 {
+        let n = tile.sample_count as isize;
+        if n < 1 || tile.heights.len() != (n * n) as usize {
+            return 0.0;
+        }
+        if ux >= 0 && ux < n && uz >= 0 && uz < n {
+            return tile.heights[(uz * n + ux) as usize];
+        }
+        // Same conversion as OpenRails TileManager.GetElevation(Tile, ux, uz)
+        // for a zoom-15 tile (Size = 1, 2048 m).
+        let x = ux as f32 * tile.sample_size;
+        let z = 2048.0 - uz as f32 * tile.sample_size;
+        let other_x = tile.tile_x + (x / 2048.0).floor() as i32;
+        let other_z = tile.tile_z + ((z - 1.0) / 2048.0).floor() as i32;
+        if let Some(other) = self.tiles.get(&(other_x, other_z)) {
+            let on = other.sample_count as isize;
+            let ox = ((x + 2048.0 * (tile.tile_x - other.tile_x) as f32) / other.sample_size)
+                .trunc() as isize;
+            let oz = -((z + 2048.0 * (tile.tile_z - other.tile_z - 1) as f32)
+                / other.sample_size)
+                .trunc() as isize;
+            let ox = ox.clamp(0, on - 1);
+            let oz = oz.clamp(0, on - 1);
+            if on >= 1 && other.heights.len() == (on * on) as usize {
+                return other.heights[(oz * on + ox) as usize];
+            }
+        }
+        let cx = ux.clamp(0, n - 1) as usize;
+        let cz = uz.clamp(0, n - 1) as usize;
+        tile.heights[cz * n as usize + cx]
+    }
+
     /// Real terrain height at a real world X/Z point, bilinear, from a
-    /// loaded tile.
-    pub fn height_at_real(&self, x: f32, z: f32) -> Option<f32> {
+    /// loaded tile. Real routes use coordinates around 26 million metres,
+    /// so the f64 form keeps the true sample position.
+    pub fn height_at_precise(&self, x: f64, z: f64) -> Option<f32> {
         let tile_x = ((x + 1024.0) / 2048.0).floor() as i32;
         let tile_z = ((z + 1024.0) / 2048.0).floor() as i32;
         let tile = self.tiles.get(&(tile_x, tile_z))?;
@@ -431,18 +512,24 @@ impl TerrainTiles {
         if n < 2 || tile.heights.len() != n * n {
             return None;
         }
-        let local_x = x - tile_x as f32 * 2048.0;
-        let local_z = z - tile_z as f32 * 2048.0;
-        let fx = ((local_x + 1024.0) / tile.sample_size).clamp(0.0, (n - 1) as f32);
-        let fz = ((1024.0 - local_z) / tile.sample_size).clamp(0.0, (n - 1) as f32);
-        let x0 = (fx.floor() as usize).min(n - 2);
-        let z0 = (fz.floor() as usize).min(n - 2);
+        let local_x = x - tile_x as f64 * 2048.0;
+        let local_z = z - tile_z as f64 * 2048.0;
+        let fx = ((local_x + 1024.0) / tile.sample_size as f64).clamp(0.0, (n - 1) as f64) as f32;
+        let fz = ((1024.0 - local_z) / tile.sample_size as f64).clamp(0.0, (n - 1) as f64) as f32;
+        let x0 = (fx.floor() as isize).min(n as isize - 2);
+        let z0 = (fz.floor() as isize).min(n as isize - 2);
         let tx = fx - x0 as f32;
         let tz = fz - z0 as f32;
-        let at = |ix: usize, iz: usize| tile.heights[iz * n + ix];
+        let at = |ix: isize, iz: isize| self.tile_sample_height(tile, ix, iz);
         let a = at(x0, z0) * (1.0 - tx) + at(x0 + 1, z0) * tx;
         let b = at(x0, z0 + 1) * (1.0 - tx) + at(x0 + 1, z0 + 1) * tx;
         Some(a * (1.0 - tz) + b * tz)
+    }
+
+    /// Real terrain height at a real world X/Z point, bilinear, from a
+    /// loaded tile.
+    pub fn height_at_real(&self, x: f32, z: f32) -> Option<f32> {
+        self.height_at_precise(x as f64, z as f64)
     }
 
     /// Terrain height in game coordinates, relative to the baked track base.
@@ -1038,7 +1125,7 @@ fn bin_floats(data: &[u8], count: usize) -> Option<Vec<f32>> {
 }
 
 /// Build a scenery item from one binary `Static` block.
-fn scenery_from_bin(block: &BinBlock, offset_x: f32, offset_z: f32) -> Option<SceneryItem> {
+fn scenery_from_bin(block: &BinBlock, offset_x: f64, offset_z: f64) -> Option<SceneryItem> {
     let file = bin_child(block, 395)?;
     let count = bin_u16(&file.data, 0)? as usize;
     let bytes = file.data.get(2..2 + count * 2)?;
@@ -1058,15 +1145,18 @@ fn scenery_from_bin(block: &BinBlock, offset_x: f32, offset_z: f32) -> Option<Sc
         .and_then(|s| bin_floats(&s.data, 2))
         .map(|s| ((s[0] + s[1]) * 0.5).clamp(0.5, 3.0))
         .unwrap_or(1.0);
+    let px = pos[0] as f64 + offset_x;
+    let pz = pos[2] as f64 + offset_z;
     Some(SceneryItem {
         kind: classify_shape(&shape),
-        position: [pos[0] + offset_x, pos[1], pos[2] + offset_z],
+        position: [px as f32, pos[1], pz as f32],
         yaw,
         scale,
         shape,
         s: 0.0,
         lateral: 0.0,
-        world: [pos[0] + offset_x, pos[2] + offset_z],
+        world: [px as f32, pz as f32],
+        precise: [px, pz],
     })
 }
 
@@ -1085,87 +1175,16 @@ pub fn align_scenery(track: &TrackPath, items: &mut [SceneryItem]) {
         return;
     }
     // Items are in real world X/Z; the track and world_path use local X/Z.
-    if track.world_origin != [0.0, 0.0] {
-        for item in items.iter_mut() {
-            item.position[0] -= track.world_origin[0];
-            item.position[2] -= track.world_origin[1];
-        }
+    // Subtract the origin in f64 first so the huge real route coordinates do
+    // not round to 2 m steps in f32.
+    for item in items.iter_mut() {
+        item.position[0] = (item.precise[0] - track.world_origin_precise[0]) as f32;
+        item.position[2] = (item.precise[1] - track.world_origin_precise[1]) as f32;
     }
     if track.world_path.len() >= 2 {
-        // Local alignment: every scenery object is placed beside the baked
-        // track at the same distance along the line as its real position.
-        const PATH_CELL_M: f32 = 100.0;
-        let path = &track.world_path;
-        let mut pgrid: HashMap<(i32, i32), Vec<usize>> = HashMap::new();
-        for (index, (p, _)) in path.iter().enumerate() {
-            pgrid
-                .entry((
-                    (p[0] / PATH_CELL_M).floor() as i32,
-                    (p[1] / PATH_CELL_M).floor() as i32,
-                ))
-                .or_default()
-                .push(index);
-        }
-        for item in items.iter_mut() {
-            let px = item.position[0];
-            let pz = item.position[2];
-            let cx = (px / PATH_CELL_M).floor() as i32;
-            let cz = (pz / PATH_CELL_M).floor() as i32;
-            let mut best = usize::MAX;
-            let mut best_d = f32::INFINITY;
-            for radius in [2, 6] {
-                for ox in -radius..=radius {
-                    for oz in -radius..=radius {
-                        if let Some(list) = pgrid.get(&(cx + ox, cz + oz)) {
-                            for index in list {
-                                let p = path[*index].0;
-                                let d = (p[0] - px).powi(2) + (p[1] - pz).powi(2);
-                                if d < best_d {
-                                    best_d = d;
-                                    best = *index;
-                                }
-                            }
-                        }
-                    }
-                }
-                if best != usize::MAX {
-                    break;
-                }
-            }
-            if best == usize::MAX {
-                // Far from the line: keep it out of every window.
-                item.s = -1.0e9;
-                item.lateral = 1.0e9;
-                continue;
-            }
-            let p_real = path[best].0;
-            let s0 = path[best].1;
-            let prev = path[best.saturating_sub(1)].0;
-            let next = path[(best + 1).min(path.len() - 1)].0;
-            let mut tangent = Vec2::new(next[0] - prev[0], next[1] - prev[1]);
-            if tangent.length_squared() < 1e-6 {
-                tangent = Vec2::new(0.0, 1.0);
-            } else {
-                tangent = tangent.normalize();
-            }
-            let right_real = Vec2::new(-tangent.y, tangent.x);
-            let dx = px - p_real[0];
-            let dz = pz - p_real[1];
-            let lateral = dx * right_real.x + dz * right_real.y;
-            let along = dx * tangent.x + dz * tangent.y;
-            let next_s = path
-                .get(best + 1)
-                .map(|(_, s)| *s)
-                .unwrap_or(track.length)
-                .max(s0);
-            let s = (s0 + along)
-                .clamp(s0, next_s.max(s0 + 1.0))
-                .clamp(0.0, track.length);
-            let sample = track.sample(s);
-            let right = sample.right();
-            item.position[0] = sample.position.x + right.x * lateral;
-            item.position[2] = sample.position.z + right.z * lateral;
-        }
+        // Exact `.tdb` path: the baked track and the drawn `TrackObj` pieces
+        // already use this same local real-world frame (real minus origin),
+        // so scenery needs no further rotation or shift.
     } else if let Some((p0, p1)) = track.world_anchor {
         let start = track.sample(0.0);
         let game = Vec2::new(start.heading.sin(), start.heading.cos());
@@ -1255,18 +1274,15 @@ pub fn align_scenery(track: &TrackPath, items: &mut [SceneryItem]) {
         }
         let sample = track.sample(best_s);
         let right = sample.right();
-        let mut lateral = (px - sample.position.x) * right.x + (pz - sample.position.z) * right.z;
-        // Keep trees, bushes and boxes clear of the rails, as OpenRails does.
-        if lateral.abs() < 3.0
-            && matches!(
-                item.kind,
-                SceneryKind::Tree | SceneryKind::Bush | SceneryKind::Box
-            )
+        let lateral = (px - sample.position.x) * right.x + (pz - sample.position.z) * right.z;
+        if lateral.abs() <= TRACK_CLEARANCE_M
+            && is_trackside_clearable(item.kind, &item.shape)
         {
-            let side = if lateral >= 0.0 { 1.0 } else { -1.0 };
-            lateral = side * 4.5;
-            item.position[0] = sample.position.x + right.x * lateral;
-            item.position[2] = sample.position.z + right.z * lateral;
+            // Keep it out of every scenery window: OpenRails Forest.cs drops
+            // trees that fall inside the clear distance from the centre line.
+            item.s = -1.0e9;
+            item.lateral = 1.0e9;
+            continue;
         }
         item.s = best_s;
         item.lateral = lateral;
@@ -1594,15 +1610,17 @@ pub fn load_world_tile(
     road_shapes: &HashMap<u32, String>,
     track_shapes: &HashMap<u32, String>,
 ) -> WorldTileData {
-    let (ox, oz) = tile_offset(path);
-    let ox_i = (ox / 2048.0).round() as i32;
-    let oz_i = (oz / 2048.0).round() as i32;
+    let (ox_i, oz_i) = tile_indices(path);
+    let ox = ox_i as f32 * 2048.0;
+    let oz = oz_i as f32 * 2048.0;
+    let ox_p = ox_i as f64 * 2048.0;
+    let oz_p = oz_i as f64 * 2048.0;
     let mut out = WorldTileData::default();
     if let Some(root) = read_binary_world(path) {
         let mut statics = Vec::new();
         collect_bin(&root, 303, &mut statics);
         for item in statics {
-            if let Some(scenery) = scenery_from_bin(item, ox, oz) {
+            if let Some(scenery) = scenery_from_bin(item, ox_p, oz_p) {
                 out.scenery.push(scenery);
             }
         }
@@ -1706,7 +1724,7 @@ pub fn load_world_tile(
         let mut found = Vec::new();
         node.collect("Static", &mut found);
         for item in found {
-            if let Some(scenery) = scenery_from_text(item, ox, oz) {
+            if let Some(scenery) = scenery_from_text(item, ox_p, oz_p) {
                 out.scenery.push(scenery);
             }
         }
@@ -1804,7 +1822,7 @@ pub fn load_world_tile(
     out
 }
 
-fn scenery_from_text(item: &Node, ox: f32, oz: f32) -> Option<SceneryItem> {
+fn scenery_from_text(item: &Node, ox: f64, oz: f64) -> Option<SceneryItem> {
     let shape = item.child("FileName")?.first_arg()?.to_string();
     let pos = text_position(item).unwrap_or([0.0, 0.0, 0.0]);
     let scale = item
@@ -1818,15 +1836,18 @@ fn scenery_from_text(item: &Node, ox: f32, oz: f32) -> Option<SceneryItem> {
             }
         })
         .unwrap_or(1.0);
+    let px = pos[0] as f64 + ox;
+    let pz = pos[2] as f64 + oz;
     Some(SceneryItem {
         kind: classify_shape(&shape),
-        position: [pos[0] + ox, pos[1], pos[2] + oz],
+        position: [px as f32, pos[1], pz as f32],
         yaw: text_yaw(item),
         scale,
         shape,
         s: 0.0,
         lateral: 0.0,
-        world: [pos[0] + ox, pos[2] + oz],
+        world: [px as f32, pz as f32],
+        precise: [px, pz],
     })
 }
 
