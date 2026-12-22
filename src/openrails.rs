@@ -381,6 +381,7 @@ pub fn add_openrails(catalog: &mut RouteCatalog, folder: &Path) -> usize {
                     name: info.name,
                     description: info.description,
                     source: RouteSource::OpenRails(path),
+                    activities: info.activities,
                 });
                 added += 1;
             }
@@ -445,6 +446,7 @@ pub fn load_folder(
                     name: info.name,
                     description: info.description,
                     source: RouteSource::OpenRails(path.clone()),
+                    activities: info.activities,
                 });
                 findings.added_routes += 1;
             }
@@ -515,6 +517,130 @@ pub struct OpenRailsRoute {
     pub name: String,
     pub description: String,
     pub folder: PathBuf,
+    pub activities: Vec<crate::route::ActivityInfo>,
+}
+
+/// Find a child folder with a case-insensitive name (ROUTES vs Routes,
+/// ACTIVITIES vs Activities).
+fn child_dir(parent: &Path, name: &str) -> Option<PathBuf> {
+    let entries = fs::read_dir(parent).ok()?;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir()
+            && path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.eq_ignore_ascii_case(name))
+        {
+            return Some(path);
+        }
+    }
+    None
+}
+
+/// Read the activity list of a route folder (its ACTIVITIES/*.act files).
+/// Activities that cannot be read are skipped. Bad files never stop a route
+/// from loading.
+pub fn load_activities(route_folder: &Path) -> Vec<crate::route::ActivityInfo> {
+    let Some(dir) = child_dir(route_folder, "activities") else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for path in files_with_extension(&dir, "act") {
+        let Ok(nodes) = parse_file(&path) else {
+            continue;
+        };
+        let root = Node {
+            name: String::new(),
+            args: Vec::new(),
+            children: nodes,
+        };
+        let pick = |names: &[&str]| -> Option<String> {
+            names.iter().find_map(|name| {
+                root.find(name)
+                    .and_then(|n| n.first_arg())
+                    .map(unescape_description)
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+            })
+        };
+        let name = pick(&["Name"]).unwrap_or_else(|| {
+            path.file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("Activity")
+                .to_string()
+        });
+        let description = pick(&["Description"]).unwrap_or_default();
+        let start = root
+            .find("StartTime")
+            .map(Node::numbers)
+            .unwrap_or_default();
+        let start_hours = (start.first().copied().unwrap_or(0.0)
+            + start.get(1).copied().unwrap_or(0.0) / 60.0
+            + start.get(2).copied().unwrap_or(0.0) / 3600.0)
+            .rem_euclid(24.0);
+        let weather_index = root
+            .find("Weather")
+            .map(Node::numbers)
+            .and_then(|n| n.first().copied())
+            .unwrap_or(0.0)
+            .clamp(0.0, 255.0) as u8;
+        let service_token = root
+            .find("Player_Service_Definition")
+            .and_then(|n| n.first_arg())
+            .map(|s| s.trim_matches('"').to_string())
+            .filter(|s| !s.is_empty());
+        let consist_name = service_token
+            .as_deref()
+            .and_then(|token| activity_consist(route_folder, token));
+        out.push(crate::route::ActivityInfo {
+            name,
+            description,
+            start_hours,
+            weather_index,
+            consist_name,
+        });
+    }
+    out
+}
+
+/// Find the consist name that an activity's player service uses. Services
+/// live in SERVICES/<service>.srv and have a Train_Config node.
+fn activity_consist(route_folder: &Path, service_token: &str) -> Option<String> {
+    let services = child_dir(route_folder, "services")?;
+    let files = files_with_extension(&services, "srv");
+    let direct = files.iter().find(|p| {
+        p.file_stem()
+            .and_then(|s| s.to_str())
+            .is_some_and(|s| s.eq_ignore_ascii_case(service_token))
+    });
+    let service_path = match direct {
+        Some(path) => path.clone(),
+        None => files.into_iter().find(|p| {
+            let Ok(nodes) = parse_file(p) else {
+                return false;
+            };
+            let root = Node {
+                name: String::new(),
+                args: Vec::new(),
+                children: nodes,
+            };
+            root.find("Name")
+                .and_then(|n| n.first_arg())
+                .is_some_and(|name| name.eq_ignore_ascii_case(service_token))
+        })?,
+    };
+    let nodes = parse_file(&service_path).ok()?;
+    let root = Node {
+        name: String::new(),
+        args: Vec::new(),
+        children: nodes,
+    };
+    root.find("Train_Config")
+        .and_then(|n| n.first_arg())
+        .map(unescape_description)
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
 }
 
 fn find_trk(folder: &Path) -> Option<PathBuf> {
@@ -609,10 +735,12 @@ pub fn route_info(folder: &Path) -> Result<OpenRailsRoute, String> {
     let name = pick(&["Name", "RouteName", "RouteID"]).unwrap_or(folder_name);
     let description = pick(&["Description", "RouteDescription"])
         .unwrap_or_else(|| "Loaded from an OpenRails route folder".to_string());
+    let activities = load_activities(folder);
     Ok(OpenRailsRoute {
         name,
         description,
         folder: folder.to_path_buf(),
+        activities,
     })
 }
 

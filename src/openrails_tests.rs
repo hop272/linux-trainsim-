@@ -11,6 +11,61 @@ fn sample_trains() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("assets/openrails/Trains/Sample")
 }
 
+fn utf16le(text: &str) -> Vec<u8> {
+    let mut out = vec![0xFF, 0xFE];
+    for unit in text.encode_utf16() {
+        out.extend_from_slice(&unit.to_le_bytes());
+    }
+    out
+}
+
+#[test]
+fn reads_activity_name_time_weather_and_consist() {
+    let dir = std::env::temp_dir().join(format!("lts_activity_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let route = dir.join("ROUTES/TestRoute");
+    std::fs::create_dir_all(route.join("ACTIVITIES")).unwrap();
+    std::fs::create_dir_all(route.join("SERVICES")).unwrap();
+    let act = "SIMISA@@@@@@@@@@JINX0a0t______\r\n\
+Tr_Activity (\r\n\
+\tTr_Activity_Header (\r\n\
+\t\tName ( \"Test Run\" )\r\n\
+\t\tDescription ( \"A short test activity.\" )\r\n\
+\t\tStartTime ( 6 30 0 )\r\n\
+\t\tSeason ( 1 )\r\n\
+\t\tWeather ( 3 )\r\n\
+\t\tPlayer_Service_Definition ( TestService\r\n\
+\t\t) )\r\n\
+\t) )\r\n";
+    std::fs::write(route.join("ACTIVITIES/test.act"), utf16le(act)).unwrap();
+    let srv = "SIMISA@@@@@@@@@@JINX0v0t______\r\n\
+Service_Definition (\r\n\
+\tName ( \"TestService\" )\r\n\
+\tTrain_Config ( \"Test Consist\" )\r\n\
+)\r\n";
+    std::fs::write(route.join("SERVICES/TestService.srv"), utf16le(srv)).unwrap();
+
+    let activities = load_activities(&route);
+    assert_eq!(activities.len(), 1);
+    let activity = &activities[0];
+    assert_eq!(activity.name, "Test Run");
+    assert_eq!(activity.description, "A short test activity.");
+    assert!((activity.start_hours - 6.5).abs() < 0.01);
+    assert_eq!(activity.weather_index, 3);
+    assert_eq!(activity.consist_name.as_deref(), Some("Test Consist"));
+    assert_eq!(activity.weather(), crate::settings::Weather::Rain);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn route_without_activities_folder_has_none() {
+    let dir = std::env::temp_dir().join(format!("lts_no_act_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    assert!(load_activities(&dir).is_empty());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn parses_blocks_args_and_children() {
     let nodes = parse_text(
