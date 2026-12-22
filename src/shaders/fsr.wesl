@@ -7,6 +7,14 @@
 // every Vulkan driver and with an sRGB source texture. RCAS needs the upscaled
 // 3x3 cross, so this single pass evaluates EASU at the centre and four
 // neighbours and then applies the RCAS sharpening.
+//
+// Uniform meanings:
+//   enabled  1.0 = run EASU (only when output is larger than input)
+//   sharpness  RCAS lobe amount 0.0..1.0 (0 = off, 1 = AMD maximum). This is
+//            the final lobe scale, the same role as con.x in AMD RCAS.
+// At native resolution (output == input, or enabled == 0) EASU is skipped:
+// the shader reads source texels directly at their centres. With sharpness 0
+// that is a clean pass-through with no filtering.
 
 import bevy_sprite_render::mesh2d::vertex_output::VertexOutput;
 
@@ -164,8 +172,14 @@ fn source_tap(texel: vec2<f32>, inputSize: vec2<f32>) -> vec3<f32> {
 }
 
 // EASU at one output pixel centre `op`, in display (sRGB) values.
+// `op` is in output pixel units (pixel index + 0.5). The upscale ratio is
+// outputSize / inputSize. FSR1 maps the output pixel centre to the input
+// texel grid as ((op / outputSize) * inputSize - 0.5), where integer indices
+// are source texel centres. `source_tap` then samples (texel + 0.5) /
+// inputSize, the exact texel centre. Both offsets are needed: a missing 0.5
+// shifts or blurs every edge.
 fn fsr_easu_srgb(op: vec2<f32>, inputSize: vec2<f32>, outputSize: vec2<f32>) -> vec3<f32> {
-    // Position of 'f' in source texels.
+    // Position of 'f' in source texel units (texel centres at integers).
     var pp: vec2<f32> = (op / outputSize) * inputSize - 0.5;
     let fp: vec2<f32> = floor(pp);
     pp = pp - fp;
@@ -258,20 +272,50 @@ fn fsr_easu_srgb(op: vec2<f32>, inputSize: vec2<f32>, outputSize: vec2<f32>) -> 
 fn fragment(in: VertexOutput) -> @location(0) vec4<f32> {
     let outputSize = vec2<f32>(params.output_width, params.output_height);
     let inputSize = vec2<f32>(params.input_width, params.input_height);
-    var color: vec3<f32>;
+    let upscaling = params.enabled >= 0.5
+        && (outputSize.x > inputSize.x + 0.5 || outputSize.y > inputSize.y + 0.5);
+    let amount = clamp(params.sharpness, 0.0, 1.0);
 
-    if (params.enabled < 0.5) {
-        color = to_srgb3(textureSample(source_tex, source_sampler, in.uv).rgb);
+    if (!upscaling && amount <= 0.0) {
+        // Native resolution with sharpening off: clean pass-through. No EASU,
+        // no RCAS, no sRGB round trip.
+        return textureSample(source_tex, source_sampler, in.uv);
+    }
+
+    let pixel = floor(in.uv * outputSize);
+    let pos = pixel + vec2<f32>(0.5);
+    var b: vec3<f32>;
+    var d: vec3<f32>;
+    var e: vec3<f32>;
+    var f: vec3<f32>;
+    var h: vec3<f32>;
+
+    if (upscaling) {
+        // EASU output at the centre and four direct neighbours for RCAS.
+        e = fsr_easu_srgb(pos, inputSize, outputSize);
+        if (amount > 0.0) {
+            b = fsr_easu_srgb(pos + vec2<f32>(0.0, -1.0), inputSize, outputSize);
+            d = fsr_easu_srgb(pos + vec2<f32>(-1.0, 0.0), inputSize, outputSize);
+            f = fsr_easu_srgb(pos + vec2<f32>(1.0, 0.0), inputSize, outputSize);
+            h = fsr_easu_srgb(pos + vec2<f32>(0.0, 1.0), inputSize, outputSize);
+        } else {
+            b = e;
+            d = e;
+            f = e;
+            h = e;
+        }
     } else {
-        // RCAS needs the upscaled 3x3 cross. Evaluate EASU at the centre
-        // and the four direct neighbours.
-        let pos = (floor(in.uv * outputSize) + 0.5);
-        let e = fsr_easu_srgb(pos, inputSize, outputSize);
-        let b = fsr_easu_srgb(pos + vec2<f32>(0.0, -1.0), inputSize, outputSize);
-        let d = fsr_easu_srgb(pos + vec2<f32>(-1.0, 0.0), inputSize, outputSize);
-        let f = fsr_easu_srgb(pos + vec2<f32>(1.0, 0.0), inputSize, outputSize);
-        let h = fsr_easu_srgb(pos + vec2<f32>(0.0, 1.0), inputSize, outputSize);
+        // Native resolution: EASU is the identity, so read the source texels
+        // directly at their centres. RCAS sharpens this clean image.
+        e = source_tap(pixel, inputSize);
+        b = source_tap(pixel + vec2<f32>(0.0, -1.0), inputSize);
+        d = source_tap(pixel + vec2<f32>(-1.0, 0.0), inputSize);
+        f = source_tap(pixel + vec2<f32>(1.0, 0.0), inputSize);
+        h = source_tap(pixel + vec2<f32>(0.0, 1.0), inputSize);
+    }
 
+    var color = e;
+    if (amount > 0.0) {
         let bL = b.b * 0.5 + (b.r * 0.5 + b.g);
         let dL = d.b * 0.5 + (d.r * 0.5 + d.g);
         let eL = e.b * 0.5 + (e.r * 0.5 + e.g);
@@ -300,7 +344,9 @@ fn fragment(in: VertexOutput) -> @location(0) vec4<f32> {
         let lobeG = max(-hitMinG, hitMaxG);
         let lobeB = max(-hitMinB, hitMaxB);
         const FSR_RCAS_LIMIT: f32 = 0.25 - (1.0 / 16.0);
-        var lobe = max(-FSR_RCAS_LIMIT, min(max3f(lobeR, lobeG, lobeB), 0.0)) * params.sharpness;
+        // RCAS lobe scale: the setting amount is con.x (0..1), so 1.0 is the
+        // full AMD RCAS strength and lower values reduce halos smoothly.
+        var lobe = max(-FSR_RCAS_LIMIT, min(max3f(lobeR, lobeG, lobeB), 0.0)) * amount;
         lobe = lobe * nz;
         let rcpL = 1.0 / (4.0 * lobe + 1.0);
         color = vec3<f32>(
