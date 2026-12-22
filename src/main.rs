@@ -17,6 +17,7 @@ mod graphics;
 mod hud;
 mod menu;
 mod openrails;
+mod openworld;
 mod physics;
 mod route;
 mod save;
@@ -350,6 +351,10 @@ fn main() {
     });
     let mut settings = Settings::load();
     content::clear_all();
+    content::info("Open World", openworld::OSM_CREDIT);
+    content::info("Open World", openworld::NOMINATIM_CREDIT);
+    content::info("Open World", openworld::NATURAL_EARTH_CREDIT);
+    content::info("Open World", openworld::DEM_CREDIT);
     content::info(
         "Session",
         format!(
@@ -439,6 +444,10 @@ fn main() {
         .init_resource::<world::WorldStream>()
         .init_resource::<PreloadedRouteSlot>()
         .init_resource::<LoadingTask>()
+        .init_resource::<openworld::SessionKind>()
+        .init_resource::<openworld::map::OpenWorldUi>()
+        .init_resource::<openworld::ui::MapBasemap>()
+        .insert_resource(openworld::fetch::NetClient::start())
         .init_resource::<save::SaveNotice>()
         .insert_resource(track)
         .insert_resource(state)
@@ -474,7 +483,9 @@ fn main() {
                 menu::pause_keys.run_if(in_state(AppState::Playing)),
                 menu::sync_pause_ui.run_if(in_state(AppState::Playing)),
                 menu::menu_keyboard.run_if(in_state(AppState::Menu)),
+                openworld::ui::ensure_map_resources.run_if(in_state(AppState::Menu)),
                 menu::refresh_menu.run_if(in_state(AppState::Menu)),
+                openworld::ui::update_map_labels.run_if(in_state(AppState::Menu)),
                 menu::update_menu_labels.run_if(menu::labels_visible),
             )
                 .chain(),
@@ -484,6 +495,11 @@ fn main() {
             menu::driving_keys.run_if(in_state(AppState::Playing)),
         )
         .add_observer(menu::on_menu_activate)
+        .add_observer(openworld::ui::on_map_activate)
+        .add_systems(
+            Update,
+            openworld::ui::map_frame.run_if(in_state(AppState::Menu)),
+        )
         // Session build. The loading screen stays up while the first world
         // tiles stream in one at a time.
         .add_systems(
@@ -904,7 +920,6 @@ fn drive_train(
         settings::Weather::Snow => physics::Weather::Snow,
     };
     state.runtime.weather = weather;
-    state.runtime.wagon_friction =
-        physics::wagon_friction_coefficient(state.speed_mps, weather);
+    state.runtime.wagon_friction = physics::wagon_friction_coefficient(state.speed_mps, weather);
     step_physics_on_track(&mut state, &track, dt);
 }

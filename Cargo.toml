@@ -31,6 +31,9 @@ bevy = { version = "=0.20.1", default-features = false, features = [
 bevy_ui = { version = "=0.20.1", features = ["bevy_picking"] }
 ron = "=0.12.3"
 serde = { version = "=1.0.230", features = ["derive"] }
+# Open World Mode: OpenStreetMap / Nominatim JSON and HTTPS fetch.
+serde_json = "=1.0.157"
+ureq = { version = "=2.12.1", default-features = false, features = ["tls"] }
 
 # Keep debug builds fast enough to run smoothly, with small binaries and short link times.
 [profile.dev]

@@ -1,0 +1,282 @@
+//! Shared map data types for Open World Mode. One set of types is used for
+//! the map rail overlay, the route preview and (later) the corridor build,
+//! whether the data came from the Overpass API or the local cache.
+
+use crate::openworld::LatLon;
+
+/// Bounding box in degrees.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Bbox {
+    pub south: f64,
+    pub west: f64,
+    pub north: f64,
+    pub east: f64,
+}
+
+impl Bbox {
+    pub fn new(south: f64, west: f64, north: f64, east: f64) -> Self {
+        Self {
+            south: south.min(north),
+            west: west.min(east),
+            north: south.max(north),
+            east: west.max(east),
+        }
+    }
+
+    pub fn around(a: LatLon, b: LatLon, margin_deg: f64) -> Self {
+        Self {
+            south: a.lat.min(b.lat) - margin_deg,
+            west: a.lon.min(b.lon) - margin_deg,
+            north: a.lat.max(b.lat) + margin_deg,
+            east: a.lon.max(b.lon) + margin_deg,
+        }
+    }
+
+    pub fn expand(self, margin_deg: f64) -> Self {
+        Self {
+            south: self.south - margin_deg,
+            west: self.west - margin_deg,
+            north: self.north + margin_deg,
+            east: self.east + margin_deg,
+        }
+    }
+
+    pub fn contains(&self, p: LatLon) -> bool {
+        p.lat >= self.south && p.lat <= self.north && p.lon >= self.west && p.lon <= self.east
+    }
+
+    pub fn contains_box(&self, other: &Bbox) -> bool {
+        other.south >= self.south
+            && other.north <= self.north
+            && other.west >= self.west
+            && other.east <= self.east
+    }
+
+    pub fn intersects(&self, other: &Bbox) -> bool {
+        !(other.south > self.north
+            || other.north < self.south
+            || other.west > self.east
+            || other.east < self.west)
+    }
+
+    /// Quantised key used for caching and requests: a 0.01 degree grid.
+    pub fn key(&self) -> (i64, i64, i64, i64) {
+        let q = |v: f64| (v * 100.0).round() as i64;
+        (q(self.south), q(self.west), q(self.north), q(self.east))
+    }
+}
+
+/// All fetched rail data (for one box or several merged boxes).
+#[derive(Debug, Clone, Default)]
+pub struct RailData {
+    pub ways: Vec<RailWay>,
+    pub stations: Vec<Station>,
+    /// The boxes this data covers, so a new box can be served from memory.
+    pub boxes: Vec<Bbox>,
+}
+
+impl RailData {
+    pub fn is_empty(&self) -> bool {
+        self.ways.is_empty() && self.stations.is_empty()
+    }
+
+    pub fn covers(&self, bbox: &Bbox) -> bool {
+        self.boxes.iter().any(|b| b.contains_box(bbox))
+    }
+
+    /// Add a new box of data. Ways already present (same OSM way id) are
+    /// replaced, stations are deduplicated by name and position.
+    pub fn merge(&mut self, other: RailData) {
+        for way in other.ways {
+            if let Some(existing) = self
+                .ways
+                .iter_mut()
+                .find(|w| w.tags.way_id == way.tags.way_id)
+            {
+                *existing = way;
+            } else {
+                self.ways.push(way);
+            }
+        }
+        for station in other.stations {
+            let dup = self.stations.iter().any(|s| {
+                s.name == station.name
+                    && (s.pos.lat - station.pos.lat).abs() < 1e-6
+                    && (s.pos.lon - station.pos.lon).abs() < 1e-6
+            });
+            if !dup {
+                self.stations.push(station);
+            }
+        }
+        for b in other.boxes {
+            self.boxes.push(b);
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct RailTags {
+    /// `rail`, `light_rail`, `disused`, `tram`, ...
+    pub railway: String,
+    pub name: String,
+    /// Gauge in millimetres when tagged and parseable.
+    pub gauge_mm: Option<f64>,
+    /// True when a gauge tag exists but is not a plain millimetre value.
+    pub gauge_odd: bool,
+    /// `contact_line`, `rail`, `yes`, `no`, or empty.
+    pub electrified: String,
+    pub tracks: Option<u32>,
+    /// Speed limit in km/h when tagged.
+    pub maxspeed_kmh: Option<f64>,
+    pub usage: String,
+    pub service: String,
+    pub bridge: bool,
+    pub tunnel: bool,
+    pub layer: i32,
+    pub way_id: i64,
+}
+
+impl RailTags {
+    /// A way that can be driven on in the standard gauge version.
+    pub fn is_drivable(&self) -> bool {
+        let kind_ok = matches!(self.railway.as_str(), "rail" | "light_rail");
+        let gauge_ok = !self.gauge_odd
+            && self
+                .gauge_mm
+                .map(|g| (g - 1435.0).abs() <= 15.0)
+                .unwrap_or(true);
+        kind_ok && gauge_ok
+    }
+
+    pub fn is_electrified(&self) -> bool {
+        !matches!(
+            self.electrified.as_str(),
+            "" | "no" | "none" | "false" | "0"
+        )
+    }
+
+    /// True when the gauge was not tagged at all, so 1435 mm was assumed.
+    pub fn gauge_assumed(&self) -> bool {
+        self.gauge_mm.is_none() && !self.gauge_odd
+    }
+
+    /// Route cost penalty for routing: main lines preferred, yards and
+    /// sidings last, light rail slightly worse than heavy rail.
+    pub fn cost_penalty(&self) -> f64 {
+        let service = match self.service.as_str() {
+            "" | "main" | "branch" | "passenger" | "freight" => 1.0,
+            "spur" | "siding" | "yard" | "crossover" => 4.0,
+            _ => 2.0,
+        };
+        let kind = if self.railway == "light_rail" {
+            1.3
+        } else {
+            1.0
+        };
+        service * kind
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct RailWay {
+    pub tags: RailTags,
+    pub points: Vec<LatLon>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Station {
+    pub name: String,
+    pub pos: LatLon,
+    /// `station` or `halt` when from a railway node, `platform` when from a
+    /// platform way.
+    pub kind: String,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct SearchResult {
+    pub name: String,
+    pub display_name: String,
+    pub pos: LatLon,
+    pub kind: String,
+}
+
+/// Parse a gauge tag into millimetres. Plain numbers and `1435 mm` work;
+/// feet-and-inches values are flagged as odd so they are not drivable.
+pub fn parse_gauge_mm(text: &str) -> (Option<f64>, bool) {
+    let t = text.trim().to_ascii_lowercase();
+    if t.is_empty() {
+        return (None, false);
+    }
+    if t.contains("ft") || t.contains('\'') || t.contains("in") && t.contains('"') {
+        return (None, true);
+    }
+    let cleaned = t.replace(',', "").replace("mm", " ");
+    let first = cleaned.split_whitespace().next().unwrap_or("");
+    match first.parse::<f64>() {
+        Ok(v) if v.is_finite() && v > 100.0 => (Some(v), false),
+        _ => (None, true),
+    }
+}
+
+/// Parse a maxspeed tag into km/h. `60 mph` becomes about 96.6; a bare
+/// number is km/h. Words like `signals` give `None`.
+pub fn parse_maxspeed_kmh(text: &str) -> Option<f64> {
+    let t = text.trim().to_ascii_lowercase();
+    if t.is_empty() {
+        return None;
+    }
+    let mph = t.contains("mph");
+    let number: String = t
+        .chars()
+        .take_while(|c| c.is_ascii_digit() || *c == '.')
+        .collect();
+    let v: f64 = number.parse().ok()?;
+    if !v.is_finite() || v <= 0.0 {
+        return None;
+    }
+    Some(if mph { v * 1.609344 } else { v })
+}
+
+/// Great-circle distance in metres.
+pub fn haversine_m(a: LatLon, b: LatLon) -> f64 {
+    let r = 6_371_008.8_f64;
+    let (p1, p2) = (a.lat.to_radians(), b.lat.to_radians());
+    let dp = p2 - p1;
+    let dl = (b.lon - a.lon).to_radians();
+    let h = (dp / 2.0).sin().powi(2) + p1.cos() * p2.cos() * (dl / 2.0).sin().powi(2);
+    2.0 * r * h.sqrt().asin()
+}
+
+/// Shortest distance in metres from a point to a polyline.
+pub fn distance_to_polyline_m(p: LatLon, line: &[LatLon]) -> f64 {
+    if line.is_empty() {
+        return f64::INFINITY;
+    }
+    if line.len() == 1 {
+        return haversine_m(p, line[0]);
+    }
+    let lat0 = p.lat.to_radians();
+    let mx = 111_320.0 * lat0.cos();
+    let my = 110_574.0;
+    let to_xy = |q: LatLon| ((q.lon - p.lon) * mx, (q.lat - p.lat) * my);
+    let mut best = f64::INFINITY;
+    for pair in line.windows(2) {
+        let (ax, ay) = to_xy(pair[0]);
+        let (bx, by) = to_xy(pair[1]);
+        let dx = bx - ax;
+        let dy = by - ay;
+        let den = dx * dx + dy * dy;
+        let t = if den <= 0.0 {
+            0.0
+        } else {
+            (-(ax * dx + ay * dy) / den).clamp(0.0, 1.0)
+        };
+        let cx = ax + t * dx;
+        let cy = ay + t * dy;
+        let d = (cx * cx + cy * cy).sqrt();
+        if d < best {
+            best = d;
+        }
+    }
+    best
+}
