@@ -320,43 +320,53 @@ fn cyl(
     ));
 }
 
-fn livery_colors(livery: Livery) -> (Color, Color, Color) {
+/// Main livery colours: body paint, stripe, accent and secondary band.
+fn livery_colors(livery: Livery) -> (Color, Color, Color, Color) {
     match livery {
-        // GBRf: orange body, blue lower band, yellow warning panel.
+        // GB Railfreight: bright orange upper body, deep blue lower band,
+        // yellow warning panel and warm white branding.
         Livery::Gbrf => (
-            Color::srgb(0.88, 0.34, 0.05),
-            Color::srgb(0.06, 0.13, 0.34),
-            Color::srgb(0.95, 0.78, 0.08),
+            Color::srgb(0.92, 0.34, 0.035),
+            Color::srgb(0.035, 0.115, 0.30),
+            Color::srgb(0.97, 0.78, 0.055),
+            Color::srgb(0.90, 0.90, 0.87),
         ),
-        // BR InterCity: dark slate body, red stripe, yellow nose.
+        // BR InterCity: graphite body, light grey window band, red stripe,
+        // yellow warning nose.
         Livery::Intercity => (
-            Color::srgb(0.12, 0.15, 0.19),
-            Color::srgb(0.78, 0.10, 0.08),
-            Color::srgb(0.95, 0.78, 0.08),
+            Color::srgb(0.11, 0.12, 0.135),
+            Color::srgb(0.76, 0.085, 0.065),
+            Color::srgb(0.96, 0.80, 0.055),
+            Color::srgb(0.80, 0.81, 0.78),
         ),
         // Northern: purple body, white band, teal accents.
         Livery::Northern => (
             Color::srgb(0.28, 0.11, 0.42),
             Color::srgb(0.92, 0.93, 0.95),
             Color::srgb(0.10, 0.62, 0.62),
+            Color::srgb(0.96, 0.96, 0.96),
         ),
-        // Pendolino: silver body, red doors and stripe, dark accents.
+        // Avanti West Coast Pendolino: silver-white body, black window
+        // band and roof, red doors and lower stripe, orange cab swoosh.
         Livery::Pendolino => (
-            Color::srgb(0.74, 0.76, 0.79),
-            Color::srgb(0.72, 0.09, 0.11),
-            Color::srgb(0.10, 0.11, 0.13),
+            Color::srgb(0.82, 0.835, 0.85),
+            Color::srgb(0.74, 0.095, 0.11),
+            Color::srgb(0.035, 0.04, 0.05),
+            Color::srgb(0.93, 0.35, 0.07),
         ),
         // BR green with a yellow warning panel.
         Livery::BrGreen => (
             Color::srgb(0.06, 0.22, 0.12),
             Color::srgb(0.88, 0.66, 0.08),
             Color::srgb(0.05, 0.06, 0.05),
+            Color::srgb(0.90, 0.77, 0.14),
         ),
         // Coal hopper: faded rust red.
         Livery::Coal => (
             Color::srgb(0.38, 0.17, 0.10),
             Color::srgb(0.20, 0.20, 0.21),
             Color::srgb(0.80, 0.72, 0.15),
+            Color::srgb(0.82, 0.74, 0.20),
         ),
     }
 }
@@ -500,6 +510,8 @@ fn window_band(
 mod build_a;
 #[path = "train_build_b.rs"]
 mod build_b;
+#[path = "train_parts.rs"]
+mod parts;
 #[path = "train_mesh.rs"]
 mod mesh;
 #[path = "train_shape.rs"]
