@@ -485,6 +485,7 @@ fn main() {
         .init_resource::<openworld::world::OwData>()
         .insert_resource(openworld::fetch::NetClient::start())
         .insert_resource(openworld::auto::AutoShots::from_env())
+        .add_plugins(openworld::rt::ow_rt_plugins)
         .init_resource::<save::SaveNotice>()
         .insert_resource(track)
         .insert_resource(state)

@@ -21,6 +21,7 @@ pub mod map_data;
 pub mod materials;
 pub mod mesh;
 pub mod route_build;
+pub mod rt;
 pub mod sky;
 pub mod textures;
 pub mod ui;
@@ -87,7 +88,7 @@ pub fn asset_file(rel: &str) -> Option<PathBuf> {
 }
 
 /// A latitude/longitude pair in degrees (WGS84).
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
 pub struct LatLon {
     pub lat: f64,
     pub lon: f64,

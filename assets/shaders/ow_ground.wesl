@@ -123,35 +123,37 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
     var albedo = vec3<f32>(0.0);
     var nrm = vec3<f32>(0.0);
     var rough = 0.0;
+    // Per-layer colour grade: the photo tiles are pale on their own; grass
+    // and meadow are pushed toward real greens, soil toward brown earth.
     if (w_grass > 0.002) {
-        albedo += layer_albedo(t_grass_a, s_grass_a, uv * 0.25, bias) * w_grass;
+        albedo += layer_albedo(t_grass_a, s_grass_a, uv * 0.25, bias) * vec3<f32>(0.46, 0.74, 0.28) * w_grass;
         nrm += layer_normal(t_grass_n, s_grass_n, uv * 0.25, bias, params.normal_strength) * w_grass;
         rough += 0.86 * w_grass;
     }
     if (w_meadow > 0.002) {
-        albedo += layer_albedo(t_meadow_a, s_meadow_a, uv * 0.22 + vec2<f32>(0.13, 0.71), bias) * w_meadow;
+        albedo += layer_albedo(t_meadow_a, s_meadow_a, uv * 0.22 + vec2<f32>(0.13, 0.71), bias) * vec3<f32>(0.62, 0.76, 0.30) * w_meadow;
         nrm += layer_normal(t_meadow_n, s_meadow_n, uv * 0.22 + vec2<f32>(0.13, 0.71), bias, params.normal_strength) * w_meadow;
         rough += 0.88 * w_meadow;
     }
     if (w_soil > 0.002) {
-        albedo += layer_albedo(t_soil_a, s_soil_a, uv * 0.33 + vec2<f32>(0.53, 0.27), bias) * w_soil;
+        albedo += layer_albedo(t_soil_a, s_soil_a, uv * 0.33 + vec2<f32>(0.53, 0.27), bias) * vec3<f32>(0.66, 0.52, 0.40) * w_soil;
         nrm += layer_normal(t_soil_n, s_soil_n, uv * 0.33 + vec2<f32>(0.53, 0.27), bias, params.normal_strength) * w_soil;
         rough += 0.92 * w_soil;
     }
     if (w_rock > 0.002) {
-        albedo += layer_albedo(t_rock_a, s_rock_a, uv * 0.20 + vec2<f32>(0.31, 0.83), bias) * w_rock;
+        albedo += layer_albedo(t_rock_a, s_rock_a, uv * 0.20 + vec2<f32>(0.31, 0.83), bias) * vec3<f32>(0.72, 0.72, 0.70) * w_rock;
         nrm += layer_normal(t_rock_n, s_rock_n, uv * 0.20 + vec2<f32>(0.31, 0.83), bias, params.normal_strength) * w_rock;
         rough += 0.74 * w_rock;
     }
     if (w_gravel > 0.002) {
-        albedo += layer_albedo(t_gravel_a, s_gravel_a, uv * 0.42 + vec2<f32>(0.77, 0.11), bias) * w_gravel;
+        albedo += layer_albedo(t_gravel_a, s_gravel_a, uv * 0.42 + vec2<f32>(0.77, 0.11), bias) * vec3<f32>(0.80, 0.78, 0.72) * w_gravel;
         nrm += layer_normal(t_gravel_n, s_gravel_n, uv * 0.42 + vec2<f32>(0.77, 0.11), bias, params.normal_strength) * w_gravel;
         rough += 0.82 * w_gravel;
     }
 
     // Large-scale colour variation: fields and verges are never one flat tone.
     let tint = 0.88 + m * 0.24;
-    albedo *= vec3<f32>(tint * 1.02, tint * 1.0, tint * 0.94);
+    albedo *= vec3<f32>(tint * 1.0, tint * 1.02, tint * 0.92);
 
     pbr_input.material.base_color = vec4<f32>(albedo, 1.0);
     pbr_input.material.perceptual_roughness = clamp(rough * params.rough_scale, 0.35, 1.0);

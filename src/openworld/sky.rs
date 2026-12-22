@@ -137,6 +137,18 @@ pub struct SkyLook {
     pub day: f32,
 }
 
+/// Horizontal unit vector pointing toward the sun (x = east, y = north)
+/// for the given sky state.
+pub fn sun_azimuth(state: &OwSkyState) -> Vec2 {
+    let look = sky_look(solar_position(
+        state.doy,
+        state.hour_utc,
+        state.lat,
+        state.lon,
+    ));
+    Vec2::new(look.sun_to.x, look.sun_to.z).normalize_or(Vec2::Y)
+}
+
 pub fn sky_look(pos: SolarPos) -> SkyLook {
     let sun_to = sun_direction(pos);
     let sin_alt = pos.altitude.sin();
@@ -383,7 +395,8 @@ pub fn setup_ow_sky(
 /// reflection fallback from the solar position.
 #[allow(clippy::too_many_arguments)]
 pub fn update_ow_sky(
-    state: Option<Res<OwSkyState>>,
+    state: Option<ResMut<OwSkyState>>,
+    data: Option<Res<super::world::OwData>>,
     time: Res<Time>,
     mut suns: Query<(&mut DirectionalLight, &mut Transform), With<SunLight>>,
     mut ambient: ResMut<GlobalAmbientLight>,
@@ -394,9 +407,22 @@ pub fn update_ow_sky(
     mut water_mats: ResMut<Assets<OwWaterMaterial>>,
     mut visuals: ResMut<crate::environment::EnvironmentVisuals>,
 ) {
-    let Some(state) = state else {
+    let Some(mut state) = state else {
         return;
     };
+    // The sun position follows the loaded corridor, so the sky is right
+    // anywhere in the world.
+    if let Some(origin) = data
+        .as_ref()
+        .and_then(|d| d.alignment.as_ref())
+        .map(|a| a.origin)
+    {
+        let (lat, lon) = (origin.lat as f32, origin.lon as f32);
+        if (state.lat - lat).abs() > 1e-4 || (state.lon - lon).abs() > 1e-4 {
+            state.lat = lat;
+            state.lon = lon;
+        }
+    }
     let look = sky_look(solar_position(
         state.doy,
         state.hour_utc,

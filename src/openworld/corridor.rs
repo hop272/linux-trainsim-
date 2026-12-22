@@ -37,6 +37,8 @@ pub struct CorridorData {
     pub areas: Vec<LandArea>,
     pub trees: Vec<Tree>,
     pub tree_rows: Vec<Vec<LatLon>>,
+    /// Hedgerows (`barrier=hedge`), as polylines.
+    pub hedges: Vec<Vec<LatLon>>,
 }
 
 impl CorridorData {
@@ -276,6 +278,7 @@ way[\"waterway\"]({b});\
 way[\"natural\"=\"water\"]({b});\
 way[\"landuse\"=\"reservoir\"]({b});\
 way[\"natural\"~\"^(wood|scrub|heath|grassland|wetland|tree_row)$\"]({b});\
+way[\"barrier\"=\"hedge\"]({b});\
 way[\"landuse\"~\"^(forest|grass|meadow|farmland|farmyard|residential|industrial|commercial|retail|recreation_ground|orchard|village_green|cemetery|quarry|brownfield|greenfield)$\"]({b});\
 way[\"leisure\"~\"^(park|garden|pitch|golf_course|nature_reserve)$\"]({b});\
 node[\"natural\"=\"tree\"]({b});\
@@ -719,6 +722,12 @@ pub fn parse_overpass_corridor(json: &str, bbox: Bbox) -> Result<CorridorData, S
         // Tree rows.
         if tag(tags, "natural") == Some("tree_row") {
             data.tree_rows.push(points);
+            continue;
+        }
+
+        // Hedgerows: planted as a dense line of bushes.
+        if tag(tags, "barrier") == Some("hedge") {
+            data.hedges.push(points);
             continue;
         }
 

@@ -55,6 +55,11 @@ pub struct OwWaterExt {
     #[texture(103)]
     #[sampler(104)]
     pub reflection_map: Handle<Image>,
+    /// Ray-traced refraction atlas: rgb = radiance under the surface,
+    /// a = depth / 32 m.
+    #[texture(105)]
+    #[sampler(106)]
+    pub refraction_map: Handle<Image>,
 }
 
 impl MaterialExtension for OwWaterExt {
@@ -65,10 +70,14 @@ impl MaterialExtension for OwWaterExt {
 
 pub fn default_water_params() -> WaterParams {
     WaterParams {
-        params: Vec4::new(0.35, 0.55, 0.55, 0.02),
-        look: Vec4::new(0.55, 0.0, 1.0, 0.1),
-        rt: Vec4::new(16.0, 16.0, 0.0, 1.0 / 1024.0),
-        tint: Vec4::new(0.035, 0.085, 0.085, 1.0),
+        // Ripple tiling, speed, strength, F0 (fresh water ~ 0.02).
+        params: Vec4::new(0.30, 0.50, 0.80, 0.02),
+        // Clarity, RT on, sun glow, micro roughness.
+        look: Vec4::new(0.60, 1.0, 1.6, 0.08),
+        // Atlas tile grid (cols, rows, tiles, texel size).
+        rt: Vec4::new(16.0, 16.0, 256.0, 1.0 / 1024.0),
+        // Deep water colour (linear-ish) and absorption strength in w.
+        tint: Vec4::new(0.018, 0.055, 0.062, 1.0),
         sky_horizon: Vec4::new(0.62, 0.72, 0.82, 0.5),
         sky_zenith: Vec4::new(0.16, 0.34, 0.66, 1.0),
         sun_dir: Vec4::new(0.0, 1.0, 0.0, 0.0),
@@ -79,6 +88,7 @@ pub fn default_water_params() -> WaterParams {
 pub fn make_water_material(
     normal_map: Handle<Image>,
     reflection_map: Handle<Image>,
+    refraction_map: Handle<Image>,
 ) -> OwWaterMaterial {
     ExtendedMaterial {
         base: StandardMaterial {
@@ -91,12 +101,49 @@ pub fn make_water_material(
             water: default_water_params(),
             normal_map,
             reflection_map,
+            refraction_map,
         },
     }
 }
 
-/// Tileable procedural ripple normal map (256 px, Rgba8). It is our own
-/// generated map; the photo PBR sets come from VasTexture.
+/// Glass parameters: a flat, clear pane with a high Fresnel term. The same
+/// material samples the ray-traced atlases as water (`tint.w` = 0 turns off
+/// water absorption, `params.z` = 0 turns off ripples).
+pub fn glass_params() -> WaterParams {
+    WaterParams {
+        params: Vec4::new(0.30, 0.0, 0.0, 0.045),
+        look: Vec4::new(1.0, 1.0, 0.6, 0.04),
+        rt: Vec4::new(16.0, 16.0, 256.0, 1.0 / 1024.0),
+        tint: Vec4::new(0.03, 0.045, 0.055, 0.0),
+        sky_horizon: Vec4::new(0.62, 0.72, 0.82, 0.5),
+        sky_zenith: Vec4::new(0.16, 0.34, 0.66, 1.0),
+        sun_dir: Vec4::new(0.0, 1.0, 0.0, 0.0),
+        sun_colour: Vec4::new(1.0, 0.95, 0.86, 1.0),
+    }
+}
+
+pub fn make_glass_material(
+    normal_map: Handle<Image>,
+    reflection_map: Handle<Image>,
+    refraction_map: Handle<Image>,
+) -> OwWaterMaterial {
+    ExtendedMaterial {
+        base: StandardMaterial {
+            base_color: Color::WHITE,
+            perceptual_roughness: 1.0,
+            metallic: 0.0,
+            cull_mode: None,
+            ..default()
+        },
+        extension: OwWaterExt {
+            water: glass_params(),
+            normal_map,
+            reflection_map,
+            refraction_map,
+        },
+    }
+}
+
 pub fn make_water_normal_image() -> Image {
     let n = 256u32;
     let mut data = vec![0u8; (n * n * 4) as usize];

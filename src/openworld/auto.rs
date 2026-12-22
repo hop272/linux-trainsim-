@@ -18,20 +18,47 @@ use crate::camera::{CameraMode, CameraRig};
 use crate::route::TrackPath;
 use crate::train::TrainState;
 
-const FROM: LatLon = LatLon {
+/// Default proof corridor: Stirling to Dunblane. Any corridor can be given
+/// with `OW_AUTO_FROM_LAT/LON`, `OW_AUTO_TO_LAT/LON` and optional
+/// `OW_AUTO_FROM_NAME` / `OW_AUTO_TO_NAME`.
+const DEFAULT_FROM: LatLon = LatLon {
     lat: 56.1195,
     lon: -3.9368,
 };
-const TO: LatLon = LatLon {
+const DEFAULT_TO: LatLon = LatLon {
     lat: 56.1882,
     lon: -3.9645,
 };
+
+fn env_lat_lon(prefix: &str, fallback: LatLon) -> LatLon {
+    let lat = std::env::var(format!("{prefix}_LAT"))
+        .ok()
+        .and_then(|v| v.trim().parse::<f64>().ok());
+    let lon = std::env::var(format!("{prefix}_LON"))
+        .ok()
+        .and_then(|v| v.trim().parse::<f64>().ok());
+    match (lat, lon) {
+        (Some(lat), Some(lon)) => LatLon { lat, lon },
+        _ => fallback,
+    }
+}
+
+fn env_name(key: &str, fallback: &str) -> String {
+    std::env::var(key)
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| fallback.to_string())
+}
 
 #[derive(Clone, Debug)]
 struct Shot {
     name: String,
     mode: ShotMode,
+    /// Absolute start position in metres (0 = use `frac` instead).
     s: f32,
+    /// Start position as a fraction of the route length (works on any line).
+    frac: f32,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -57,7 +84,21 @@ pub struct AutoShots {
     saved: u32,
     done_frames: u32,
     stall: u32,
+    from: LatLon,
+    to: LatLon,
+    from_name: String,
+    to_name: String,
+    // Frame-time measurement (logged every `TIME_EVERY` frames and at the end).
+    last_frame: Option<std::time::Instant>,
+    time_sum_ms: f64,
+    time_frames: u64,
+    time_last_log_ms: f64,
+    time_last_log_frames: u64,
+    /// Frames to wait after a pose change before the grab (OW_AUTO_SETTLE).
+    settle: u32,
 }
+
+const TIME_EVERY: u64 = 20;
 
 impl AutoShots {
     pub fn from_env() -> Self {
@@ -67,26 +108,44 @@ impl AutoShots {
         if dir.trim().is_empty() {
             return Self::default();
         }
+        let from = env_lat_lon("OW_AUTO_FROM", DEFAULT_FROM);
+        let to = env_lat_lon("OW_AUTO_TO", DEFAULT_TO);
+        let from_name = env_name("OW_AUTO_FROM_NAME", "Start");
+        let to_name = env_name("OW_AUTO_TO_NAME", "End");
+        // The tree-line and water views use route fractions so the same
+        // harness works on any corridor; absolute metres can be forced with
+        // `OW_AUTO_TREE_S` / `OW_AUTO_WATER_S`.
+        let env_s = |key: &str| -> Option<f32> {
+            std::env::var(key)
+                .ok()
+                .and_then(|v| v.trim().parse::<f32>().ok())
+        };
+        let tree = env_s("OW_AUTO_TREE_S");
+        let water = env_s("OW_AUTO_WATER_S");
         let mut shots = vec![
             Shot {
-                name: "01_chase_stirling".into(),
+                name: "01_chase".into(),
                 mode: ShotMode::Chase,
                 s: 40.0,
+                frac: 0.0,
             },
             Shot {
-                name: "02_driver_eye_stirling".into(),
+                name: "02_driver_eye".into(),
                 mode: ShotMode::Driver,
                 s: 20.0,
+                frac: 0.0,
             },
             Shot {
                 name: "03_tree_line".into(),
                 mode: ShotMode::TreeLine,
-                s: 5220.0,
+                s: tree.unwrap_or(0.0),
+                frac: if tree.is_some() { 0.0 } else { 0.62 },
             },
             Shot {
                 name: "04_water".into(),
                 mode: ShotMode::Water,
-                s: 3900.0,
+                s: water.unwrap_or(0.0),
+                frac: if water.is_some() { 0.0 } else { 0.62 },
             },
         ];
         // Optional `OW_AUTO_ONLY=03` keeps one shot by number prefix.
@@ -97,9 +156,19 @@ impl AutoShots {
             }
         }
         info!("Open World auto shots: {} view(s) into {dir}", shots.len());
+        let settle = std::env::var("OW_AUTO_SETTLE")
+            .ok()
+            .and_then(|v| v.trim().parse::<u32>().ok())
+            .filter(|v| *v >= 1)
+            .unwrap_or(12);
         Self {
             active: true,
             shots,
+            from,
+            to,
+            from_name,
+            to_name,
+            settle,
             ..default()
         }
     }
@@ -118,12 +187,20 @@ pub fn auto_start(
         return;
     }
     auto.started = true;
-    let pad = 0.08;
+    let from = auto.from;
+    let to = auto.to;
+    // Tight corridor box around both end points, with a margin that fits
+    // long and short lines in any country (a fixed pad would be far too big
+    // for a dense city and too small for a long rural line).
+    let dlat = (to.lat - from.lat).abs();
+    let dlon = (to.lon - from.lon).abs();
+    let pad_lat = (dlat * 0.25).max(0.015);
+    let pad_lon = (dlon * 0.25).max(0.020);
     let bbox = Bbox::new(
-        FROM.lat - pad,
-        FROM.lon - 0.12,
-        TO.lat + pad,
-        FROM.lon + 0.12,
+        from.lat.min(to.lat) - pad_lat,
+        from.lon.min(to.lon) - pad_lon,
+        from.lat.max(to.lat) + pad_lat,
+        from.lon.max(to.lon) + pad_lon,
     );
     let (rail, cached) = fetch::fetch_rail_for_auto(bbox, FetchPurpose::Preview);
     let rail = match rail {
@@ -137,12 +214,12 @@ pub fn auto_start(
         "Open World auto: rail data from {}",
         if cached { "cache" } else { "network" }
     );
-    let plan = match plan_route(&rail, FROM, TO, "Stirling", "Dunblane") {
+    let plan = match plan_route(&rail, from, to, &auto.from_name, &auto.to_name) {
         Ok(p) => p,
         Err(e) => {
             error!(
                 "Open World auto: plan failed: {}",
-                e.message("Stirling", "Dunblane")
+                e.message(&auto.from_name, &auto.to_name)
             );
             return;
         }
@@ -153,20 +230,34 @@ pub fn auto_start(
         plan.stations.len()
     );
     ui.start = Some(PlacePoint {
-        picked: FROM,
+        picked: from,
         snapped: plan.start,
-        name: "Stirling".into(),
+        name: auto.from_name.clone(),
         snap_m: plan.start_snap_m,
     });
     ui.end = Some(PlacePoint {
-        picked: TO,
+        picked: to,
         snapped: plan.end,
-        name: "Dunblane".into(),
+        name: auto.to_name.clone(),
         snap_m: plan.end_snap_m,
     });
     ui.preview = PreviewState::Ready(plan);
     *kind = SessionKind::OpenWorld;
     next.set(crate::AppState::Loading);
+}
+
+/// Point the free camera from `eye` at `look`. `CameraRig::free_pitch` is
+/// positive when looking down (see `camera::direction_from_angles`).
+fn aim_free(rig: &mut CameraRig, eye: Vec3, look: Vec3) {
+    let d = look - eye;
+    rig.mode = CameraMode::Free;
+    rig.free_pos = Some(eye);
+    rig.free_yaw = d.x.atan2(d.z);
+    rig.free_pitch = -(d.y).atan2(d.x.hypot(d.z));
+}
+
+fn from_track_length(smp: &crate::route::TrackSample, world: Vec2) -> f32 {
+    Vec2::new(smp.position.x, smp.position.z).distance(world)
 }
 
 fn dir_for(name: &str) -> std::path::PathBuf {
@@ -183,13 +274,38 @@ pub fn auto_shoot(
     track: Res<TrackPath>,
     mut state: ResMut<TrainState>,
     mut rig: ResMut<CameraRig>,
+    sky: Option<Res<super::sky::OwSkyState>>,
     mut exit: MessageWriter<AppExit>,
 ) {
+    if auto.active {
+        // Frame-time measurement: milliseconds between Update calls.
+        if let Some(t) = auto.last_frame {
+            let ms = t.elapsed().as_secs_f64() * 1000.0;
+            auto.time_sum_ms += ms;
+            auto.time_frames += 1;
+            if auto.time_frames % TIME_EVERY == 0 {
+                let avg = (auto.time_sum_ms - auto.time_last_log_ms)
+                    / (auto.time_frames - auto.time_last_log_frames).max(1) as f64;
+                info!(
+                    "Open World auto: frame avg {:.1} ms over last {} frames",
+                    avg,
+                    auto.time_frames - auto.time_last_log_frames
+                );
+                auto.time_last_log_ms = auto.time_sum_ms;
+                auto.time_last_log_frames = auto.time_frames;
+            }
+        }
+        auto.last_frame = Some(std::time::Instant::now());
+    }
     if !auto.active || auto.shots.is_empty() || auto.saved as usize >= auto.shots.len() {
         if auto.active && auto.saved as usize >= auto.shots.len() && !auto.shots.is_empty() {
             auto.done_frames += 1;
             if auto.done_frames == 25 {
-                info!("Open World auto: all shots saved");
+                let avg = auto.time_sum_ms / auto.time_frames.max(1) as f64;
+                info!(
+                    "Open World auto: all shots saved, frame avg {:.1} ms over {} frames",
+                    avg, auto.time_frames
+                );
                 exit.write(AppExit::Success);
             }
         }
@@ -208,21 +324,28 @@ pub fn auto_shoot(
     };
     let shot = auto.shots[auto.shot].clone();
     let s_max = (alignment.length_m - 5.0).max(1.0);
-    let s = shot.s.clamp(1.0, s_max);
+    let s_raw = if shot.frac > 0.0 {
+        shot.frac * alignment.length_m
+    } else {
+        shot.s
+    };
+    let s = s_raw.clamp(1.0, s_max);
     match shot.mode {
         ShotMode::Driver => {
-            // Driver sits left of the centre line, 3 m above rail level.
+            // Driver's eye view just ahead of the train front: 3 m above rail
+            // level, left of the centre line, looking along the line.
             state.s_front = s;
-            let smp = track.sample(s.clamp(0.0, alignment.length_m));
-            let eye = smp.position + Vec3::new(0.0, 3.0, 0.0) - smp.right() * 0.62
-                + Vec3::new(smp.heading.sin(), 0.0, smp.heading.cos()) * 0.4;
-            let smp2 = track.sample((s + 140.0).clamp(0.0, alignment.length_m));
-            let look = smp2.position + Vec3::new(0.0, 2.4, 0.0);
-            let d = look - eye;
-            rig.mode = CameraMode::Free;
-            rig.free_pos = Some(eye);
-            rig.free_yaw = d.x.atan2(d.z);
-            rig.free_pitch = (d.y / d.x.hypot(d.z)).atan();
+            let len = alignment.length_m;
+            let eye_s = (s + 30.0).clamp(0.0, len);
+            let smp = track.sample(eye_s);
+            let eye = smp.position + Vec3::new(0.0, 3.0, 0.0) - smp.right() * 0.62;
+            let smp2 = track.sample((eye_s + 140.0).clamp(0.0, len));
+            let look = smp2.position + Vec3::new(0.0, 2.6, 0.0);
+            info!(
+                "Open World auto: driver eye {:?} rail {:?} look {:?} s_front {}",
+                eye, smp.position, look, state.s_front
+            );
+            aim_free(&mut rig, eye, look);
         }
         ShotMode::Chase => {
             state.s_front = s;
@@ -232,54 +355,49 @@ pub fn auto_shoot(
             rig.chase_distance = 22.0;
         }
         ShotMode::TreeLine => {
-            // Move the train so the streamer loads the chunks around the tree.
+            // Move the train so the streamer loads the chunks around the wood.
             state.s_front = s;
-            // Pick a lineside tree inside the loaded window ahead of `s`.
             let len = alignment.length_m;
-            let mut best: Option<(f32, Vec2, f32)> = None;
-            for t in &data.features.trees {
-                let ts = t.s.clamp(0.0, len);
-                if ts < s - 5.0 || ts > s + 900.0 {
+            // Pick the largest wood, orchard or scrub area ahead of the train;
+            // the view is from above the track just before it, so the eye is
+            // always in open air and the trees are seen along the line.
+            let mut best: Option<(f32, f32)> = None;
+            for a in &data.features.areas {
+                if !matches!(
+                    a.kind,
+                    super::corridor::AreaKind::Wood
+                        | super::corridor::AreaKind::Orchard
+                        | super::corridor::AreaKind::Scrub
+                ) {
                     continue;
                 }
-                let smpt = track.sample(ts);
-                let world = t.pos + super::mesh::frame_shift(alignment, &track, ts);
-                let lateral = Vec2::new(smpt.position.x, smpt.position.z).distance(world);
-                if lateral > 120.0 {
+                let ts = a.s.clamp(0.0, len);
+                if ts < s + 180.0 || ts > s + 950.0 {
                     continue;
                 }
-                let score = (ts - s).abs() + lateral * 2.0;
-                if best.as_ref().is_none_or(|b| score < b.0) {
-                    best = Some((score, world, ts));
+                let score = a.radius - (ts - s) * 0.03;
+                if best.as_ref().is_none_or(|b| score > b.0) {
+                    best = Some((score, ts));
                 }
             }
-            let smp_here = track.sample(s.clamp(0.0, len));
-            let (world, ts) = best
-                .map(|(_, w, ts)| (w, ts))
-                .unwrap_or((Vec2::new(smp_here.position.x, smp_here.position.z), s));
-            let smpt = track.sample(ts.clamp(0.0, len));
-            let target = Vec3::new(world.x, smpt.position.y, world.y);
-            // Raised three-quarter view from the track side.
-            let to_track = Vec2::new(smpt.position.x - world.x, smpt.position.z - world.y);
-            let dir = to_track.normalize_or(Vec2::Y);
-            let eye = Vec3::new(
-                world.x + dir.x * 22.0,
-                smpt.position.y + 20.0,
-                world.y + dir.y * 22.0,
+            let ts = best.map(|b| b.1).unwrap_or((s + 300.0).clamp(0.0, len));
+            // Raised view above the line looking down toward the wood: high
+            // enough to clear cuttings, bridges and the train.
+            let eye_s = (ts - 100.0).clamp(0.0, len);
+            let eye = track.sample(eye_s).position + Vec3::Y * 42.0;
+            let look = track.sample(ts.clamp(0.0, len)).position + Vec3::Y * 2.0;
+            info!(
+                "Open World auto: tree view eye {:?} look {:?} area s {:.0}",
+                eye, look, ts
             );
-            let look = Vec3::new(world.x, smpt.position.y + 4.0, world.y);
-            let d = look - eye;
-            rig.mode = CameraMode::Free;
-            rig.free_pos = Some(eye);
-            rig.free_yaw = d.x.atan2(d.z);
-            rig.free_pitch = (d.y / d.x.hypot(d.z)).atan();
+            aim_free(&mut rig, eye, look);
         }
         ShotMode::Water => {
             // Move the train so the streamer loads the chunks around the water.
             state.s_front = s;
-            // Nearest water receiver to `s`.
+            // Largest water receiver near `s` (a lake or wide river).
             let smp_w = track.sample(s.clamp(0.0, alignment.length_m)).position;
-            let mut best: Option<(f32, Vec3, Vec3, Vec3, f32, f32)> = None;
+            let mut best: Option<(f32, Vec3, f32, f32)> = None;
             for recs in data.receivers.values() {
                 for r in recs {
                     if r.kind != 0 {
@@ -287,14 +405,19 @@ pub fn auto_shoot(
                     }
                     let c2 = Vec2::new(r.centre.x, r.centre.z);
                     let d = Vec2::new(smp_w.x, smp_w.z).distance(c2);
-                    if best.as_ref().is_none_or(|b| d < b.0) {
-                        best = Some((d, r.centre, r.right, r.up, r.half_w, r.half_h));
+                    if d > 2500.0 {
+                        continue;
+                    }
+                    let area = r.half_w * r.half_h;
+                    let score = area / (1.0 + d * 0.0005);
+                    if best.as_ref().is_none_or(|b| score > b.0) {
+                        best = Some((score, r.centre, r.half_w, r.half_h));
                     }
                 }
             }
             // Wait for the streamer to load the chunks around `s` before the
             // water receivers of that area exist.
-            let Some((dist, c, right, up, half_w, half_h)) = best.filter(|b| b.0 < 1500.0) else {
+            let Some((area, c, half_w, half_h)) = best else {
                 auto.stall += 1;
                 if auto.stall > 240 {
                     auto.shot += 1;
@@ -304,24 +427,31 @@ pub fn auto_shoot(
                 }
                 return;
             };
-            let _ = dist;
-            // Raised view from the track side over the receiver rectangle.
-            let _ = (right, up, half_w, half_h);
-            let toward_track = Vec2::new(smp_w.x - c.x, smp_w.z - c.z);
-            let dir = toward_track.normalize_or(Vec2::Y);
-            let eye = Vec3::new(c.x + dir.x * 38.0, c.y + 26.0, c.z + dir.y * 38.0);
-            let look = c;
-            let d = look - eye;
-            rig.mode = CameraMode::Free;
-            rig.free_pos = Some(eye);
-            rig.free_yaw = d.x.atan2(d.z);
-            rig.free_pitch = (d.y / d.x.hypot(d.z)).atan();
+            // Stand just above the water near one edge, looking across it
+            // toward the sun: this shows Fresnel reflection and the glitter.
+            let view_dir = sky
+                .as_ref()
+                .map(|s| super::sky::sun_azimuth(s))
+                .unwrap_or(Vec2::Y);
+            let extent = half_w.max(half_h);
+            let back = (extent * 0.30 + 8.0).min(140.0);
+            let eye = Vec3::new(c.x - view_dir.x * back, c.y + 2.2, c.z - view_dir.y * back);
+            let look = Vec3::new(
+                c.x + view_dir.x * back * 0.6,
+                c.y,
+                c.z + view_dir.y * back * 0.6,
+            );
+            info!(
+                "Open World auto: water view eye {:?} centre {:?} area {:.0} half {:.0}x{:.0}",
+                eye, c, area, half_w, half_h
+            );
+            aim_free(&mut rig, eye, look);
         }
     }
     auto.stall = 0;
     auto.frames_in_shot += 1;
     // The first frames after a pose change settle AA and shadows.
-    if auto.frames_in_shot < 12 {
+    if auto.frames_in_shot < auto.settle {
         return;
     }
     if !auto.requested {
@@ -337,7 +467,7 @@ pub fn auto_shoot(
         return;
     }
     // Wait for the capture, then go to the next shot.
-    if auto.frames_in_shot >= 18 {
+    if auto.frames_in_shot >= auto.settle + 4 {
         auto.saved += 1;
         auto.shot += 1;
         auto.frames_in_shot = 0;

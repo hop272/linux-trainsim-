@@ -26,6 +26,8 @@ struct WaterParams {
 @group(3) @binding(102) var normal_sampler: sampler;
 @group(3) @binding(103) var reflection_map: texture_2d<f32>;
 @group(3) @binding(104) var reflection_sampler: sampler;
+@group(3) @binding(105) var refraction_map: texture_2d<f32>;
+@group(3) @binding(106) var refraction_sampler: sampler;
 
 fn sky_radiance(dir: vec3<f32>) -> vec3<f32> {
     let up = clamp(dir.y, 0.0, 1.0);
@@ -73,9 +75,12 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
     let fresnel = f0 + (1.0 - f0) * pow(1.0 - NdotV, 5.0);
     let R = reflect(-V, pbr_input.N);
 
-    // Reflection radiance.
+    // Reflection and refraction radiance. The ray-traced atlases take over
+    // when the compute pass traced this screen tile (reflection alpha = 1);
+    // otherwise the analytic sky reflection is the fallback.
     var reflection = sky_radiance(R);
-    var refraction = w.tint.rgb * (0.35 + 0.65 * clamp(w.look.x, 0.0, 1.0));
+    var traced_refr = vec3<f32>(0.0);
+    var has_trace = false;
     if (w.look.y > 0.5 && w.rt.z > 0.5) {
         // Screen UV inside the internal render target, mapped into the RT atlas.
         let vp = max(view.viewport.zw, vec2<f32>(1.0));
@@ -88,23 +93,44 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
         let tile = min(tx + ty * cols, tiles - 1.0);
         let origin = vec2<f32>(tile % cols, floor(tile / cols)) / vec2<f32>(cols, rows);
         let local = fract(vec2<f32>(screen.x * cols, screen.y * rows));
-        let distort = (rip.xy * 0.035) * vec2<f32>(1.0, 0.6);
+        // Ripple normals shift the lookup inside the tile.
+        let distort = (rip.xy * 0.16) * vec2<f32>(1.0, 0.7);
         let rt_uv = origin + clamp(local + distort, vec2<f32>(0.004), vec2<f32>(0.996)) / vec2<f32>(cols, rows);
-        let rt = textureSampleBias(reflection_map, reflection_sampler, rt_uv, 0.0);
-        reflection = rt.rgb;
-        refraction = mix(refraction, rt.rgb, 0.0) + rt.rgb * 0.0;
-        // The RT atlas stores refraction in the alpha channel (scaled) only
-        // for water; below we rebuild it from the sky when it is missing.
+        let rt = textureSampleLevel(reflection_map, reflection_sampler, rt_uv, 0.0);
+        if (rt.a > 0.5) {
+            has_trace = true;
+            reflection = rt.rgb;
+            let r2 = textureSampleLevel(refraction_map, refraction_sampler, rt_uv, 0.0);
+            let depth = r2.a * 32.0;
+            // Water absorbs red first; glass (tint.w = 0) passes light clean.
+            let k = exp(-depth * vec3<f32>(0.32, 0.11, 0.085) * w.tint.w);
+            traced_refr = r2.rgb * k + w.tint.rgb * (1.0 - k) * w.tint.w;
+        }
     }
 
     let deep = w.tint.rgb * (0.45 + 0.55 * (1.0 - clamp(w.look.x, 0.0, 1.0)));
-    let body = mix(deep, refraction, clamp(w.look.x, 0.0, 1.0) * 0.55);
-    let surface = mix(body, reflection, clamp(fresnel, 0.0, 1.0));
+    var body = mix(deep, w.tint.rgb * (0.35 + 0.65 * clamp(w.look.x, 0.0, 1.0)), clamp(w.look.x, 0.0, 1.0) * 0.55);
+    if (has_trace) {
+        body = traced_refr;
+    }
+    // Grazing light reflects more: Schlick with a slight boost for sun glint.
+    var surface = mix(body, reflection, clamp(fresnel, 0.0, 1.0));
+    // Ripples tilt the surface everywhere: each slope catches a little more
+    // or less of the reflected sky, so the sheen follows the ripple pattern
+    // even at steep view angles where Fresnel alone is small.
+    let sheen = clamp(0.10 + 0.40 * length(rip.xy), 0.0, 0.65);
+    surface = mix(surface, reflection, sheen);
+    // Sun glitter: a tight highlight where the rippled normal mirrors the
+    // sun toward the eye. This stays visible with or without the RT atlas.
+    let sun_d = normalize(w.sun_dir.xyz);
+    let sun_dot = max(dot(normalize(R), sun_d), 0.0);
+    let sparkle = pow(sun_dot, 260.0) * 26.0 + pow(sun_dot, 36.0) * 0.9;
+    surface += w.sun_colour.rgb * sparkle * w.look.z * clamp(w.params.z, 0.0, 1.0);
 
     pbr_input.material.base_color = vec4<f32>(surface, 1.0);
     pbr_input.material.perceptual_roughness = clamp(w.look.w, 0.02, 1.0);
     pbr_input.material.metallic = 0.0;
-    pbr_input.material.reflectance = 0.02;
+    pbr_input.material.reflectance = vec3<f32>(0.5);
 
     var out: FragmentOutput;
     let lit = apply_pbr_lighting(pbr_input);

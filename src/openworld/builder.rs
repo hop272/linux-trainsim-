@@ -621,11 +621,25 @@ fn build_track(
             let contact = smp.position + Vec3::Y * CONTACT_WIRE_HEIGHT_M;
             let messenger = smp.position + Vec3::Y * MESSENGER_WIRE_HEIGHT_M;
             if let Some((pc, pm, ph, ps)) = prev_wire {
-                let across = smp.right() * 0.014;
-                let across_m = smp.right() * 0.016;
+                // Each wire is two crossed thin ribbons (a flat one and an
+                // upright one) so it stays a thin line from every angle.
+                let across = smp.right() * 0.008;
+                let across_m = smp.right() * 0.009;
+                let upright = Vec3::Y * 0.006;
+                let upright_m = Vec3::Y * 0.006;
                 let wire = chunk.solid(Surface::Wire);
                 wire.quad_two_sided(
                     [pc - across, pc + across, contact + across, contact - across],
+                    [Vec2::ZERO; 4],
+                    WHITE,
+                );
+                wire.quad_two_sided(
+                    [
+                        pc - upright,
+                        pc + upright,
+                        contact + upright,
+                        contact - upright,
+                    ],
                     [Vec2::ZERO; 4],
                     WHITE,
                 );
@@ -639,14 +653,24 @@ fn build_track(
                     [Vec2::ZERO; 4],
                     WHITE,
                 );
+                wire.quad_two_sided(
+                    [
+                        pm - upright_m,
+                        pm + upright_m,
+                        messenger + upright_m,
+                        messenger - upright_m,
+                    ],
+                    [Vec2::ZERO; 4],
+                    WHITE,
+                );
                 if k % 2 == 0 {
                     let m = (pm + messenger) * 0.5;
                     chunk.solid(Surface::Wire).box_yaw(
                         m,
                         Vec3::new(
-                            0.014,
+                            0.004,
                             (MESSENGER_WIRE_HEIGHT_M - CONTACT_WIRE_HEIGHT_M) * 0.5,
-                            0.014,
+                            0.004,
                         ),
                         (smp.heading + ph) * 0.5,
                         1.0,
@@ -666,9 +690,9 @@ fn build_track(
             chunk.solid(Surface::Wire).box_yaw(
                 m,
                 Vec3::new(
-                    0.012,
+                    0.004,
                     (MESSENGER_WIRE_HEIGHT_M - CONTACT_WIRE_HEIGHT_M) * 0.5,
-                    0.012,
+                    0.004,
                 ),
                 smp.heading,
                 1.0,
@@ -2195,8 +2219,9 @@ fn build_vegetation(
     quality: Quality,
 ) {
     let dens = veg_density(quality);
-    let mut tree_budget = (340.0 * dens) as usize;
-    let mut bush_budget = (150.0 * dens) as usize;
+    let mut tree_budget = (420.0 * dens) as usize;
+    let mut bush_budget = (520.0 * dens) as usize;
+    let mut hedge_budget = (900.0 * dens) as usize;
     let mut grass_budget = (420.0 * dens) as usize;
 
     // Mapped individual trees first.
@@ -2221,6 +2246,37 @@ fn build_vegetation(
             }
         }
         tree_budget -= 1;
+    }
+
+    // Hedgerows: a dense line of bushes along each mapped hedge.
+    for line in &features.hedges {
+        for pair in line.windows(2) {
+            if hedge_budget == 0 {
+                break;
+            }
+            let a = pair[0];
+            let b = pair[1];
+            let len = a.distance(b);
+            if len < 0.5 {
+                continue;
+            }
+            let dir = (b - a) / len;
+            let perp = Vec2::new(-dir.y, dir.x);
+            let n = (len / 1.35).ceil().max(1.0) as usize;
+            for k in 0..n {
+                if hedge_budget == 0 {
+                    break;
+                }
+                let f = k as f32 / n as f32;
+                let seed = (a.x * 53.0) as i32 + (a.y * 29.0) as i32 + k as i32 * 17;
+                let off = (hash01(seed, 1, 61) - 0.5) * 0.9;
+                let p = a.lerp(b, f) + perp * off;
+                let ground = terrain_height(alignment, dem, p);
+                let size = 1.25 + hash01(seed, 2, 61) * 0.85;
+                add_bush(chunk, Vec3::new(p.x, ground, p.y), size, seed);
+                hedge_budget -= 1;
+            }
+        }
     }
 
     // Scatter in land-cover polygons.

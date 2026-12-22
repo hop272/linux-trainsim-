@@ -160,6 +160,8 @@ pub struct OwFeatures {
     pub water_areas: Vec<OwWaterArea>,
     pub areas: Vec<OwArea>,
     pub trees: Vec<OwTree>,
+    /// Hedgerows as local polylines (planted as dense bush rows).
+    pub hedges: Vec<Vec<Vec2>>,
     pub platforms: Vec<OwPlatform>,
     pub masts: Vec<Vec2>,
     pub signals: Vec<Vec2>,
@@ -181,6 +183,8 @@ pub struct OwData {
     pub osm_timestamp: String,
     /// Ray-tracing receivers (water planes and window glass) per chunk.
     pub receivers: BTreeMap<i32, Vec<RtReceiver>>,
+    /// Ray-tracing triangles of the spawned chunks (BVH source).
+    pub rt_tris: BTreeMap<i32, Vec<super::rt::RtTri>>,
 }
 
 impl Default for OwData {
@@ -196,6 +200,7 @@ impl Default for OwData {
             summary: String::new(),
             osm_timestamp: String::new(),
             receivers: BTreeMap::new(),
+            rt_tris: BTreeMap::new(),
         }
     }
 }
@@ -734,6 +739,23 @@ pub fn project_features(
             }
         }
     }
+    // Hedges: keep the vertices near the route, as local polylines.
+    for row in &corridor.hedges {
+        let mut line: Vec<Vec2> = Vec::new();
+        for p in row {
+            let l = local(*p);
+            if dist_to_route(alignment, l) <= FEATURE_RANGE_M + 30.0 {
+                line.push(l);
+            } else if line.len() >= 2 {
+                out.hedges.push(std::mem::take(&mut line));
+            } else {
+                line.clear();
+            }
+        }
+        if line.len() >= 2 {
+            out.hedges.push(line);
+        }
+    }
     out
 }
 
@@ -906,9 +928,16 @@ fn spawn_chunk(
     let Some(dem) = data.dem.as_mut() else {
         return;
     };
-    let chunk = build_photo_chunk(alignment, &data.features, dem, track, s0, s1, quality);
+    let mut chunk = build_photo_chunk(alignment, &data.features, dem, track, s0, s1, quality);
+    // Triangles for the ray-tracing BVH (moved, not cloned, later).
+    let mut rt_tris = Vec::new();
+    super::rt::collect_chunk_tris(&chunk, &mut rt_tris);
+    if !rt_tris.is_empty() {
+        data.rt_tris.insert(idx, rt_tris);
+    }
     if !chunk.receivers.is_empty() {
-        data.receivers.insert(idx, chunk.receivers);
+        data.receivers
+            .insert(idx, std::mem::take(&mut chunk.receivers));
     }
     // Terrain: never a shadow caster.
     if let Some(mesh) = chunk.ground.into_mesh(false) {
@@ -924,10 +953,22 @@ fn spawn_chunk(
     // Solid surfaces: one draw per material.
     for (surface, buf) in chunk.solid {
         // Surfaces with a normal map get tangents for normal mapping.
-        let tangents = surface.spec().0.is_some();
+        let tangents = surface.spec().0.is_some() && surface != Surface::Glass;
         let Some(mesh) = buf.into_mesh(tangents) else {
             continue;
         };
+        // Glass uses the water-style material so it gets ray-traced
+        // reflection and refraction from the compute pass.
+        if surface == Surface::Glass {
+            commands.spawn((
+                Mesh3d(meshes.add(mesh)),
+                MeshMaterial3d(mats.glass.clone()),
+                Transform::IDENTITY,
+                OwChunk(idx),
+                SessionEntity,
+            ));
+            continue;
+        }
         let mut entity = commands.spawn((
             Mesh3d(meshes.add(mesh)),
             MeshMaterial3d(mats.surface(surface)),
@@ -1009,6 +1050,7 @@ pub fn stream_openworld(
         }
     }
     data.receivers.retain(|i, _| *i >= behind);
+    data.rt_tris.retain(|i, _| *i >= behind);
     build_chunks_around(
         &mut commands,
         &mut data,
@@ -1028,4 +1070,5 @@ pub fn cleanup_openworld(mut data: ResMut<OwData>) {
     data.corridors = None;
     data.chunks.clear();
     data.receivers.clear();
+    data.rt_tris.clear();
 }

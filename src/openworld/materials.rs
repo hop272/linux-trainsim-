@@ -99,6 +99,9 @@ fn foliage_material(
             perceptual_roughness: roughness,
             metallic: 0.0,
             reflectance: 0.32,
+            // A touch of self-light keeps shaded leaf cards from reading as
+            // black, especially when seen from above against the sky.
+            emissive: LinearRgba::rgb(tint[0] * 0.085, tint[1] * 0.125, tint[2] * 0.055),
             alpha_mode: AlphaMode::Mask(0.42),
             double_sided: true,
             cull_mode: None,
@@ -197,7 +200,7 @@ impl Surface {
             Surface::Sleeper => (Some("wood"), [0.44, 0.38, 0.33], 0.90, 0.0, 0.35),
             Surface::RailSteel => (None, [0.62, 0.63, 0.66], 0.28, 0.88, 0.55),
             Surface::MastSteel => (Some("metal"), [0.40, 0.42, 0.44], 0.58, 0.35, 0.5),
-            Surface::Wire => (None, [0.16, 0.16, 0.18], 0.45, 0.7, 0.5),
+            Surface::Wire => (None, [0.52, 0.53, 0.56], 0.50, 0.15, 0.5),
             Surface::Concrete => (Some("concrete"), [0.86, 0.85, 0.82], 0.90, 0.0, 0.4),
             Surface::PlatformTop => (Some("concrete"), [0.76, 0.74, 0.70], 0.88, 0.0, 0.4),
             Surface::PlatformEdge => (Some("concrete"), [0.95, 0.93, 0.88], 0.85, 0.0, 0.4),
@@ -214,9 +217,9 @@ impl Surface {
             Surface::RenderGrey => (Some("render"), [0.70, 0.73, 0.76], 0.90, 0.0, 0.35),
             Surface::MetalClad => (Some("metal"), [0.72, 0.76, 0.80], 0.52, 0.25, 0.5),
             Surface::RustClad => (Some("rust"), [0.82, 0.72, 0.66], 0.72, 0.1, 0.4),
-            Surface::SlateRoof => (Some("slate"), [0.68, 0.74, 0.86], 0.72, 0.0, 0.45),
+            Surface::SlateRoof => (Some("slate"), [1.30, 1.40, 1.55], 0.72, 0.0, 0.45),
             Surface::TileRoof => (Some("rooftile"), [0.82, 0.64, 0.54], 0.80, 0.0, 0.4),
-            Surface::FlatRoof => (Some("concrete"), [0.40, 0.41, 0.44], 0.95, 0.0, 0.35),
+            Surface::FlatRoof => (Some("concrete"), [0.62, 0.63, 0.66], 0.95, 0.0, 0.35),
             Surface::FrameWhite => (Some("render"), [0.98, 0.98, 0.96], 0.62, 0.0, 0.45),
             Surface::Door => (Some("wood"), [0.42, 0.30, 0.24], 0.70, 0.0, 0.4),
             Surface::DoorGreen => (Some("wood"), [0.26, 0.40, 0.32], 0.70, 0.0, 0.4),
@@ -239,6 +242,8 @@ pub struct OwMaterials {
     pub grass: Handle<OwFoliageMaterial>,
     pub surfaces: Vec<Handle<StandardMaterial>>,
     pub water: Handle<super::water::OwWaterMaterial>,
+    /// Reflective glass for building windows (ray-traced reflection).
+    pub glass: Handle<super::water::OwWaterMaterial>,
 }
 
 impl OwMaterials {
@@ -266,6 +271,8 @@ pub fn create_materials(
     water_mats: &mut Assets<super::water::OwWaterMaterial>,
     standard: &mut Assets<StandardMaterial>,
     reflection_map: Handle<Image>,
+    refraction_map: Handle<Image>,
+    rt_on: bool,
 ) -> OwMaterials {
     let mut out = OwMaterials::default();
 
@@ -287,7 +294,7 @@ pub fn create_materials(
         },
         extension: OwGroundExt {
             // 4.6 m photo tile, normal strength, macro variation, roughness scale.
-            params: Vec4::new(4.6, 1.0, 1.0, 1.0),
+            params: Vec4::new(5.5, 0.8, 1.0, 1.0),
             grass_a,
             grass_n,
             meadow_a,
@@ -305,20 +312,20 @@ pub fn create_materials(
     out.foliage_broad = foliage_mats.add(foliage_material(
         textures.foliage_broad.clone(),
         WIND_BROADLEAF,
-        [0.82, 0.95, 0.72],
-        0.80,
+        [1.0, 1.08, 0.72],
+        0.78,
     ));
     out.foliage_conifer = foliage_mats.add(foliage_material(
         textures.foliage_conifer.clone(),
         WIND_CONIFER,
-        [0.42, 0.62, 0.44],
-        0.82,
+        [0.60, 0.82, 0.56],
+        0.80,
     ));
     out.bush = foliage_mats.add(foliage_material(
         textures.foliage_broad.clone(),
         WIND_BUSH,
-        [0.74, 0.90, 0.66],
-        0.82,
+        [0.94, 1.06, 0.70],
+        0.80,
     ));
     out.grass = foliage_mats.add(foliage_material(
         textures.grass_card.clone(),
@@ -352,10 +359,23 @@ pub fn create_materials(
         out.surfaces.push(standard.add(material));
     }
 
-    out.water = water_mats.add(super::water::make_water_material(
+    let mut water = super::water::make_water_material(
         textures.water_normal.clone(),
-        reflection_map,
-    ));
+        reflection_map.clone(),
+        refraction_map.clone(),
+    );
+    let mut glass = super::water::make_glass_material(
+        textures.water_normal.clone(),
+        reflection_map.clone(),
+        refraction_map.clone(),
+    );
+    if !rt_on {
+        // Analytic sky reflection fallback only.
+        water.extension.water.look.y = 0.0;
+        glass.extension.water.look.y = 0.0;
+    }
+    out.water = water_mats.add(water);
+    out.glass = water_mats.add(glass);
     out
 }
 
@@ -416,14 +436,23 @@ pub fn create_ow_materials(
     let Some(textures) = textures else {
         return;
     };
-    let rt = images.add(super::water::placeholder_rt_image());
+    let cfg = super::rt::RtConfig::from_env();
+    let reflection = images.add(super::rt::atlas_image(&cfg));
+    let refraction = images.add(super::rt::atlas_image(&cfg));
+    commands.insert_resource(super::rt::OwRtAtlas {
+        reflection: reflection.clone(),
+        refraction: refraction.clone(),
+        config: cfg,
+    });
     let mats = create_materials(
         &textures,
         &mut ground_mats,
         &mut foliage_mats,
         &mut water_mats,
         &mut standard,
-        rt,
+        reflection,
+        refraction,
+        cfg.enabled,
     );
     commands.insert_resource(mats);
 }
