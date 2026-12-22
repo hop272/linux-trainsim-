@@ -4,9 +4,13 @@
 //! displays all show the same layout without cutting anything off.
 
 use bevy::prelude::*;
+pub use bevy::ui::BorderColor;
 use std::path::{Path, PathBuf};
 
-use crate::{route::RouteCatalog, save::SaveSlotState, settings::Settings, trains::TrainCatalog};
+use crate::{
+    route::RouteCatalog, save::SaveSlotState, settings::Settings, trains::TrainCatalog,
+    ui_theme::*,
+};
 
 #[derive(Resource, Default, Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MenuScreen {
@@ -15,6 +19,8 @@ pub enum MenuScreen {
     Settings,
     /// Filesystem folder browser for the OpenRails content folder.
     Browser,
+    /// Key Commands page.
+    Help,
 }
 
 #[derive(Resource, Default, Debug)]
@@ -73,6 +79,8 @@ impl Default for FolderBrowser {
 pub struct ReportPage {
     pub open: bool,
     pub start_line: usize,
+    /// Key Commands page shown from the pause menu.
+    pub help_open: bool,
 }
 
 const LIST_ROWS: usize = 5;
@@ -95,6 +103,7 @@ enum MenuAction {
     SelectRoute(usize),
     CycleTrain(i32),
     SelectTrain(usize),
+    CycleActivity(i32),
     CycleMode(i32),
     CycleStart(i32),
     ToggleDirection,
@@ -124,16 +133,29 @@ enum MenuAction {
     BackToMenu,
     Quit,
     ToggleReport,
+    ToggleHelp,
     ReportPage(i32),
     ReportClose,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum ButtonStyle {
+    Button,
+    Primary,
+    Field,
+    Row,
 }
 
 #[derive(Component)]
 pub struct MenuButton {
     action: MenuAction,
-    primary: bool,
+    style: ButtonStyle,
     selected: bool,
 }
+
+/// Button drawn in the black OpenRails pause window style.
+#[derive(Component)]
+pub struct PauseButton;
 
 #[derive(Component, Clone, Copy)]
 pub enum MenuLabel {
@@ -141,6 +163,16 @@ pub enum MenuLabel {
     RouteDesc,
     TrainName,
     TrainDesc,
+    ActivityName,
+    DetailsRouteTitle,
+    DetailsRouteDesc,
+    DetailsActivityTitle,
+    DetailsActivityDesc,
+    DetailsTrainTitle,
+    DetailsTrainDesc,
+    DetailsTrainSpecs,
+    DetailsPath,
+    DetailsContent,
     ModeName,
     ModeDesc,
     StartPoint,
@@ -163,50 +195,114 @@ pub enum MenuLabel {
     ReportStatus,
 }
 
-const BG: Color = Color::srgb(0.035, 0.055, 0.085);
-const PANEL: Color = Color::srgba(0.055, 0.095, 0.15, 0.96);
-const ROW_BG: Color = Color::srgba(0.09, 0.14, 0.22, 0.9);
-const LIST_BG: Color = Color::srgba(0.045, 0.075, 0.12, 0.95);
-const BUTTON: Color = Color::srgb(0.11, 0.17, 0.26);
-const BUTTON_HOVER: Color = Color::srgb(0.17, 0.26, 0.39);
-const BUTTON_PRESSED: Color = Color::srgb(0.24, 0.36, 0.52);
-const SELECTED: Color = Color::srgb(0.38, 0.27, 0.09);
-const SELECTED_HOVER: Color = Color::srgb(0.48, 0.34, 0.11);
-const SELECTED_PRESSED: Color = Color::srgb(0.58, 0.41, 0.13);
-const PRIMARY: Color = Color::srgb(0.74, 0.43, 0.07);
-const PRIMARY_HOVER: Color = Color::srgb(0.90, 0.56, 0.12);
-const PRIMARY_PRESSED: Color = Color::srgb(0.56, 0.31, 0.04);
-const TEXT_MAIN: Color = Color::srgb(0.95, 0.96, 0.98);
-const TEXT_DIM: Color = Color::srgb(0.68, 0.75, 0.84);
-const TEXT_ERROR: Color = Color::srgb(1.0, 0.55, 0.45);
-const ACCENT: Color = Color::srgb(0.96, 0.72, 0.24);
+// Colours come from the OpenRails reference: Windows Forms grey/white on the
+// start screen and Options, and OpenRails' own outlined text in the cab.
+// (BG, PANEL, ... are imported from `ui_theme`.)
 
-const CONTROLS_TEXT: &str = "\
+/// The real key bindings, used by the Help page and the Options screen.
+pub const CONTROLS_TEXT: &str = "\
 DRIVING
-W/S or Up/Down: throttle        A/D or Left/Right: brake
-R: reverser        Space: horn        X: cancel AWS
+  W / Up ................ Throttle up
+  S / Down .............. Throttle down
+  D / Right ............. Brake apply
+  A / Left .............. Brake release
+  R ..................... Reverser
+  Space ................. Horn
+  H ..................... Bell (hold)
+  O ..................... Mute sound
+  - / = ................. Sound volume down / up
+  F4 .................... Sound list
+  X ..................... Cancel AWS warning
+  G ..................... Next switch: normal / branch
+  F6 .................... Save session
+  F9 .................... Load saved session
+  F3 .................... FPS counter on / off
+  Z ..................... Electric supply override
+  F7 / F8 ............... Time back / forward (30 min)
+  Y ..................... Next weather
 
-CAMERAS 1-6
-1 cab · 2 chase · 3 side · 4 overhead · 5 trackside · 6 free
-C cab/chase · B snap behind · T next trackside spot
-Right mouse: look/orbit · Wheel: zoom
-Free: I/K along line · J/L strafe · Q/E down/up · Shift fast
-Free: N next station · M next speed sign
+VIEWS
+  1 ..................... Cab
+  2 ..................... Chase
+  3 ..................... Side
+  4 ..................... Overhead
+  5 ..................... Trackside
+  6 ..................... Free
+  C ..................... Switch cab / chase
+  B ..................... Snap chase camera behind train
+  T ..................... Next trackside spot
+  Right mouse ........... Look / orbit
+  Mouse wheel ........... Zoom / move free camera
+  Free camera:
+    I / K ............... Move along the line
+    J / L ............... Strafe left / right
+    Q / E ............... Lower / raise
+    Shift ............... Move faster
+    N ................... Next station
+    M ................... Next speed limit sign
 
-MENU
-Left/Right route · Up/Down train · M mode · Enter start
-[ / ] start point · V direction · F9 resume · F2 settings
+PAUSE MENU
+  Esc ................... Pause / continue playing
+  Enter ................. Continue playing
+  F6 .................... Save your game
+  F9 .................... Load saved session
+  F1 .................... Key Commands
+  F10 ................... Content report
+  Backspace ............. Restart
+  F12 ................... Hide / show the on-screen display
 
-SETTINGS
-B browse · G quality · -/= volume · ,/. sensitivity
-L limit assist · K AWS · F7/F8 time · Y weather · F5 reload
+MAIN MENU
+  Left / Right .......... Route
+  Up / Down ............. Locomotive / consist
+  M ..................... Activity
+  [ / ] ................. Start point
+  V ..................... Direction
+  Enter ................. Start
+  F9 .................... Resume/ Replay...
+  F2 or Tab ............. Options
+  F1 .................... Key Commands
+  Esc ................... Quit
 
-PAUSE
-Esc/Enter resume · F6 save · F10 content report
-Backspace restart
+OPTIONS
+  B ..................... Browse content folder
+  G ..................... Graphics quality
+  - / = ................. Sound volume
+  , / . ................. Mouse sensitivity
+  L ..................... Speed limit assist
+  K ..................... AWS signal warning
+  F7 / F8 ............... Time of day
+  Y ..................... Weather
+  F5 .................... Reload content folder
+  Esc or Backspace ...... Back
 
-Speed limits only warn; assist never stops the train.
-Settings > Browse... picks the folder with Routes and Trains.";
+CONTENT BROWSER
+  Up / Down ............. Pick folder
+  PageUp / PageDown ..... Page
+  Enter ................. Open folder
+  Space ................. Use this folder
+  Backspace ............. Up one folder
+  Esc ................... Cancel";
+
+/// Split the key list into two columns for the Help page: driving/views on
+/// the left, pause/menu/options/browser on the right.
+pub fn key_column_texts() -> (String, String) {
+    let mut left = String::new();
+    let mut right = String::new();
+    let mut in_right = false;
+    for line in CONTROLS_TEXT.lines() {
+        if line.starts_with("PAUSE MENU") {
+            in_right = true;
+        }
+        if in_right {
+            right.push_str(line);
+            right.push('\n');
+        } else {
+            left.push_str(line);
+            left.push('\n');
+        }
+    }
+    (left, right)
+}
 
 // --- Lifecycle --------------------------------------------------------------
 
@@ -222,6 +318,7 @@ pub fn enter_menu(
 ) {
     slot.refresh();
     report.open = false;
+    report.help_open = false;
     report.start_line = 0;
     settings.sanitize();
     if !routes.routes.is_empty() {
@@ -229,6 +326,14 @@ pub fn enter_menu(
     }
     if !trains.trains.is_empty() {
         settings.selected_train %= trains.trains.len();
+    }
+    let activity_count = routes
+        .routes
+        .get(settings.selected_route)
+        .map(|route| route.activities.len())
+        .unwrap_or(0);
+    if settings.selected_activity > activity_count {
+        settings.selected_activity = 0;
     }
     *screen = MenuScreen::Main;
     dirty.0 = true;
@@ -515,6 +620,7 @@ pub fn refresh_menu(
             MenuScreen::Main => build_main(root, &settings, &routes, &trains),
             MenuScreen::Settings => build_settings(root),
             MenuScreen::Browser => build_browser(root, &browser),
+            MenuScreen::Help => build_help(root),
         });
 }
 
@@ -538,7 +644,7 @@ mod tests;
 #[path = "menu_ui.rs"]
 mod ui;
 
-use self::settings_ui::{build_browser, build_settings};
+use self::settings_ui::{build_browser, build_help, build_settings};
 use self::ui::build_main;
 
 #[allow(unused_imports)]
@@ -546,4 +652,4 @@ pub use actions::{
     SessionRefs, labels_visible, menu_keyboard, on_menu_activate, update_button_colors,
     update_menu_labels,
 };
-pub use pause::{pause_keys, sync_pause_ui, toggle_pause};
+pub use pause::{driving_keys, pause_keys, sync_pause_ui, toggle_pause, update_pause_button_colors};

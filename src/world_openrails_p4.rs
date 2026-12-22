@@ -51,13 +51,13 @@ fn cached_shape_parts(
                             let mesh = meshes.add(shape_mesh_part(&data, &indices));
                             let material = shape_mats
                                 .get(material_index)
-                                .cloned()
-                                .unwrap_or_else(|| shape_mats[0].clone());
-                            let plant = data
-                                .images
+                                .map(|(handle, _)| handle.clone())
+                                .unwrap_or_else(|| shape_mats[0].0.clone());
+                            let no_shadow = shape_mats
                                 .get(material_index)
-                                .is_some_and(|name| is_plant_texture(name));
-                            (mesh, material, plant)
+                                .map(|(_, no_shadow)| *no_shadow)
+                                .unwrap_or(true);
+                            (mesh, material, no_shadow)
                         })
                         .collect();
                     Some(parts)
@@ -116,8 +116,7 @@ pub(super) fn spawn_scenery_tile(
         let ground_y = if let Some(tiles) = terrain_tiles {
             tiles
                 .height_at_real(item.world[0], item.world[1])
-                .map(|h| h - GROUND_DROP)
-                .unwrap_or(item.position[1] - GROUND_DROP)
+                .unwrap_or(item.position[1])
         } else {
             item.position[1]
         };
@@ -254,8 +253,11 @@ pub(super) fn spawn_road_tile(
         {
             if !parts.is_empty() {
                 commands.entity(root).with_children(|p| {
-                    for (mesh, material, part_plant) in parts {
-                        if part_plant {
+                    for (mesh, material, no_shadow) in parts {
+                        if no_shadow {
+                            // Alpha-cutout cards (rock faces, fences, signs)
+                            // and plants must not cast a solid rectangular
+                            // shadow slab onto the ground.
                             p.spawn((
                                 Mesh3d(mesh),
                                 MeshMaterial3d(material),
@@ -345,8 +347,11 @@ pub(super) fn spawn_signal_tile(
         ) {
             if !parts.is_empty() {
                 commands.entity(root).with_children(|p| {
-                    for (mesh, material, part_plant) in parts {
-                        if part_plant {
+                    for (mesh, material, no_shadow) in parts {
+                        if no_shadow {
+                            // Alpha-cutout cards (rock faces, fences, signs)
+                            // and plants must not cast a solid rectangular
+                            // shadow slab onto the ground.
                             p.spawn((
                                 Mesh3d(mesh),
                                 MeshMaterial3d(material),
@@ -444,6 +449,7 @@ mod tests {
             indices: vec![0, 1, 2],
             images: vec!["test.ace".to_string()],
             tri_material: vec![Some(0)],
+            ..Default::default()
         };
         let mesh = shape_mesh_part(&shape, &[0, 1, 2]);
         let Some(bevy::mesh::VertexAttributeValues::Float32x2(uvs)) =

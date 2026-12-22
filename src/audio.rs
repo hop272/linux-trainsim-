@@ -407,6 +407,9 @@ pub fn setup_audio(
     mut commands: Commands,
     mut sources: ResMut<Assets<AudioSource>>,
     settings: Res<Settings>,
+    state: Res<TrainState>,
+    track: Res<TrackPath>,
+    folder: Res<crate::world::RouteFolder>,
 ) {
     let ([idle, load, wind, squeal, horn, aws, clack, hum], from_files) = load_sounds();
     let bank = AudioBank {
@@ -447,9 +450,18 @@ pub fn setup_audio(
         ));
     }
 
+    let sms_audio = crate::sound_engine::setup_sms_audio(
+        &mut commands,
+        &mut sources,
+        &state,
+        &track,
+        folder.0.as_deref(),
+        &settings,
+    );
+
     let generated = 8 - from_files;
     info!(
-        "Audio ready: 8 sounds ({from_files} ready-made WAV files, {generated} generated fallback), master volume {:.0}%",
+        "Audio ready: 8 fallback sounds ({from_files} ready-made WAV files, {generated} generated), master volume {:.0}%",
         settings.master_volume * 100.0
     );
     crate::content::info(
@@ -461,6 +473,7 @@ pub fn setup_audio(
     );
     commands.insert_resource(bank);
     commands.insert_resource(ClackTracker::default());
+    commands.insert_resource(sms_audio);
 }
 
 /// Follow throttle, brake and speed with the loops, and play horn and rail
@@ -475,6 +488,7 @@ pub fn update_audio(
     settings: Res<Settings>,
     paused: Res<Paused>,
     bank: Option<Res<AudioBank>>,
+    sms: Option<Res<crate::sound_engine::SmsAudio>>,
     mut tracker: ResMut<ClackTracker>,
     mut loops: Query<(&LoopKind, &mut AudioSink)>,
     mut cameras: Query<&GlobalTransform, (With<MainCamera>, Without<LoopKind>)>,
@@ -490,6 +504,7 @@ pub fn update_audio(
     let Some(bank) = bank else {
         return;
     };
+    let sms_train_active = sms.as_ref().is_some_and(|sms| sms.train_sms_active);
     let master = if paused.0 {
         0.0
     } else {
@@ -529,12 +544,16 @@ pub fn update_audio(
     let squeal_speed = 0.88 + 0.28 * brake + 0.10 * (1.0 - (kmh / 38.0).clamp(0.0, 1.0));
 
     for (kind, mut sink) in &mut loops {
-        let (volume, pitch) = match kind {
-            LoopKind::EngineIdle => (idle_volume, engine_speed),
-            LoopKind::EngineLoad => (load_volume * (0.70 + 0.30 * engine_speed), engine_speed),
-            LoopKind::Wind => (wind_volume, wind_speed),
-            LoopKind::BrakeSqueal => (squeal_volume, squeal_speed),
-            LoopKind::ElectricHum => (if electric { hum_volume } else { 0.0 }, hum_speed),
+        let (volume, pitch) = if sms_train_active {
+            (0.0, 1.0)
+        } else {
+            match kind {
+                LoopKind::EngineIdle => (idle_volume, engine_speed),
+                LoopKind::EngineLoad => (load_volume * (0.70 + 0.30 * engine_speed), engine_speed),
+                LoopKind::Wind => (wind_volume, wind_speed),
+                LoopKind::BrakeSqueal => (squeal_volume, squeal_speed),
+                LoopKind::ElectricHum => (if electric { hum_volume } else { 0.0 }, hum_speed),
+            }
         };
         sink.set_volume(Volume::Linear((volume * master).clamp(0.0, 1.0)));
         sink.set_speed(pitch.clamp(0.5, 2.2));
@@ -546,7 +565,7 @@ pub fn update_audio(
         + Vec3::Y * 1.5;
 
     // Horn on Space: the ready-made five-chime recording, spatial at the loco.
-    if keys.just_pressed(KeyCode::Space) && master > 0.01 {
+    if keys.just_pressed(KeyCode::Space) && master > 0.01 && !sms_train_active {
         commands.spawn((
             SessionEntity,
             AudioPlayer(bank.horn.clone()),
@@ -571,7 +590,7 @@ pub fn update_audio(
         && ((s / joint).floor() - (tracker.last_s / joint).floor()).abs() >= 1.0
     {
         let level = (0.26 + 0.64 * (kmh / 105.0).min(1.0)) * master;
-        if level > 0.02 && kmh > 1.5 && !paused.0 {
+        if level > 0.02 && kmh > 1.5 && !paused.0 && !sms_train_active {
             commands.spawn((
                 SessionEntity,
                 AudioPlayer(bank.clack.clone()),

@@ -42,7 +42,8 @@ pub fn speed_limit_assist(
     mut over: ResMut<OverspeedState>,
 ) {
     let dt = time.delta_secs().clamp(0.0, 0.1);
-    let limit = track.speed_limit_at(state.s_front).limit_kmh;
+    let forward = state.reverser != Reverser::Reverse;
+    let limit = track.speed_limit_for(state.s_front, state.consist_length, forward);
     let excess = state.speed_kmh() - limit;
     if over.auto_brake && excess <= 1.0 {
         if state.brake > 0 {

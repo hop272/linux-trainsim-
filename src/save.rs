@@ -12,12 +12,12 @@ use std::path::PathBuf;
 use crate::{
     camera::{CameraMode, CameraRig},
     route::TrackPath,
-    settings::Settings,
+    settings::{Settings, Weather, format_time_of_day},
     train::{Reverser, TrainState},
 };
 
 /// Current save format version.
-pub const SAVE_VERSION: u32 = 1;
+pub const SAVE_VERSION: u32 = 2;
 
 /// Everything needed to put a session back exactly as it was.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -45,6 +45,33 @@ pub struct SaveData {
     pub drive_mode: String,
     /// Time spent driving in this session, in seconds.
     pub in_game_time_s: f64,
+    /// Per-car track position, m (save version 2 physics state).
+    #[serde(default)]
+    pub car_s_m: Vec<f32>,
+    /// Per-car signed speed, m/s.
+    #[serde(default)]
+    pub car_speed_mps: Vec<f32>,
+    /// Coupler slack per pair, m.
+    #[serde(default)]
+    pub coupler_slack_m: Vec<f32>,
+    /// Brake pipe pressure per car, psi.
+    #[serde(default)]
+    pub brake_pipe_psi: Vec<f32>,
+    /// Brake cylinder pressure per car, psi.
+    #[serde(default)]
+    pub brake_cylinder_psi: Vec<f32>,
+    /// Tilting angle per car, radians.
+    #[serde(default)]
+    pub tilt_rad: Vec<f32>,
+    /// Automatic brake command 0..1.
+    #[serde(default)]
+    pub brake_command: f32,
+    /// In-game clock time of day, in hours (0.0 to 24.0).
+    pub time_of_day: f32,
+    /// Driving weather.
+    pub weather: Weather,
+    /// Switches set to branch, so the route rebuild on resume matches.
+    pub branch_switches: Vec<String>,
 }
 
 /// Read the version number from the start of a save text, so old saves can
@@ -116,6 +143,16 @@ impl SaveData {
             free_pitch: rig.free_pitch,
             drive_mode: settings.drive_mode.key().to_string(),
             in_game_time_s: elapsed_s.max(0.0),
+            car_s_m: state.runtime.cars.iter().map(|c| c.s_m).collect(),
+            car_speed_mps: state.runtime.cars.iter().map(|c| c.speed_mps).collect(),
+            coupler_slack_m: state.runtime.couplers.iter().map(|c| c.slack_m).collect(),
+            brake_pipe_psi: state.runtime.air.pipe_psi.clone(),
+            brake_cylinder_psi: state.runtime.air.cylinder_psi.clone(),
+            tilt_rad: state.runtime.cars.iter().map(|c| c.tilt_state).collect(),
+            brake_command: state.runtime.brake_command,
+            time_of_day: settings.time_of_day.rem_euclid(24.0),
+            weather: settings.weather,
+            branch_switches: settings.branch_switches.clone(),
         }
     }
 
@@ -137,7 +174,49 @@ impl SaveData {
         rig.free_pos = self.free_pos.map(|p| Vec3::new(p[0], p[1], p[2]));
         rig.free_yaw = self.free_yaw;
         rig.free_pitch = self.free_pitch;
+        // Restore the per-car running gear state when it matches this train.
+        let same_cars = self.car_s_m.len() == state.runtime.cars.len()
+            && self.car_speed_mps.len() == state.runtime.cars.len();
+        if same_cars {
+            for (i, car) in state.runtime.cars.iter_mut().enumerate() {
+                car.s_m = self.car_s_m[i];
+                car.speed_mps = self.car_speed_mps[i];
+                if let Some(t) = self.tilt_rad.get(i) {
+                    car.tilt_state = *t;
+                }
+            }
+        }
+        if self.coupler_slack_m.len() == state.runtime.couplers.len() {
+            for (i, c) in state.runtime.couplers.iter_mut().enumerate() {
+                c.slack_m = self.coupler_slack_m[i];
+                c.force_n = 0.0;
+            }
+        }
+        if self.brake_pipe_psi.len() == state.runtime.air.pipe_psi.len() {
+            state.runtime.air.pipe_psi = self.brake_pipe_psi.clone();
+            state.runtime.air.pipe_at_command = self.brake_pipe_psi.clone();
+        }
+        if self.brake_cylinder_psi.len() == state.runtime.air.cylinder_psi.len() {
+            state.runtime.air.cylinder_psi = self.brake_cylinder_psi.clone();
+        }
+        state.runtime.brake_command = self.brake_command;
+        state.runtime.weather = match self.weather {
+            Weather::Rain => crate::physics::Weather::Rain,
+            Weather::Snow => crate::physics::Weather::Snow,
+            Weather::Fog => crate::physics::Weather::Fog,
+            Weather::Clear => crate::physics::Weather::Clear,
+        };
+        state.runtime.air.brake = self.brake_command;
         Ok(())
+    }
+
+    /// Put saved weather, clock time and switch settings back into the
+    /// running settings, so the resumed world matches the saved one.
+    pub fn apply_settings(&self, settings: &mut Settings) {
+        settings.time_of_day = self.time_of_day.rem_euclid(24.0);
+        settings.weather = self.weather;
+        settings.branch_switches = self.branch_switches.clone();
+        settings.drive_mode = crate::drive::DriveMode::from_key(&self.drive_mode);
     }
 
     /// Check every field. Returns a short reason on the first problem.
@@ -191,6 +270,36 @@ impl SaveData {
         if !self.in_game_time_s.is_finite() || self.in_game_time_s < 0.0 {
             return Err("Saved time is not valid.".to_string());
         }
+        if self.car_s_m.iter().chain(self.car_speed_mps.iter()).any(|v| !v.is_finite())
+            || self.car_speed_mps.iter().any(|v| v.abs() > 150.0)
+            || self.car_s_m.len() > 128
+            || self.car_speed_mps.len() > 128
+        {
+            return Err("Saved car positions or speeds are not valid.".to_string());
+        }
+        if self.coupler_slack_m.iter().any(|v| !v.is_finite() || v.abs() > 1.0) {
+            return Err("Saved coupler state is not valid.".to_string());
+        }
+        if self
+            .brake_pipe_psi
+            .iter()
+            .chain(self.brake_cylinder_psi.iter())
+            .any(|v| !v.is_finite() || *v < 0.0 || *v > 250.0)
+        {
+            return Err("Saved brake pressure is not valid.".to_string());
+        }
+        if self.tilt_rad.iter().any(|v| !v.is_finite() || v.abs() > 1.0) {
+            return Err("Saved tilt is not valid.".to_string());
+        }
+        if !self.brake_command.is_finite() || !(0.0..=1.0).contains(&self.brake_command) {
+            return Err("Saved brake command is not valid.".to_string());
+        }
+        if !self.time_of_day.is_finite() || !(0.0..24.0).contains(&self.time_of_day) {
+            return Err("Saved clock time is not valid.".to_string());
+        }
+        if self.branch_switches.iter().any(|name| name.len() > 200) {
+            return Err("Saved switch list is not valid.".to_string());
+        }
         Ok(())
     }
 
@@ -199,12 +308,13 @@ impl SaveData {
         let minutes = (self.in_game_time_s / 60.0).floor() as u64;
         let seconds = (self.in_game_time_s % 60.0).floor() as u64;
         format!(
-            "{} / {} / {:.1} km / {:02}:{:02}",
+            "{} / {} / {:.1} km / {:02}:{:02} / {}",
             self.route_name,
             self.train_name,
             self.s_front / 1000.0,
             minutes,
-            seconds
+            seconds,
+            format_time_of_day(self.time_of_day)
         )
     }
 }
@@ -309,11 +419,19 @@ impl SaveSlotState {
 #[derive(Resource, Default, Debug, Clone)]
 pub struct SaveNotice(pub String);
 
-/// Add playing time while the game runs.
-pub fn advance_clock(time: Res<Time>, mut clock: ResMut<SessionClock>) {
+/// Add playing time while the game runs, and move the in-game clock at the
+/// same rate (one real second = one in-game second). The clock system only
+/// runs while driving, so paused time does not count.
+pub fn advance_clock(
+    time: Res<Time>,
+    mut clock: ResMut<SessionClock>,
+    mut settings: ResMut<Settings>,
+) {
     let dt = time.delta_secs_f64();
     if dt.is_finite() && dt > 0.0 {
-        clock.elapsed_s += dt.min(0.5);
+        let step = dt.min(0.5);
+        clock.elapsed_s += step;
+        settings.time_of_day = (settings.time_of_day + (step / 3600.0) as f32).rem_euclid(24.0);
     }
 }
 
@@ -401,5 +519,30 @@ mod tests {
         let summary = save.summary();
         assert!(summary.contains("Cedar Valley Line"));
         assert!(summary.contains("01:23"));
+    }
+
+    #[test]
+    fn save_captures_weather_clock_and_switches() {
+        let track = TrackPath::load_default().unwrap();
+        let state = TrainState::new(track.length, TrainCatalog::builtin().trains[1].spec.clone());
+        let rig = CameraRig::default();
+        let mut settings = Settings::default();
+        settings.weather = Weather::Rain;
+        settings.time_of_day = 13.5;
+        settings.branch_switches = vec!["Loop".to_string()];
+        let save = SaveData::capture(&settings, &track, &state, &rig, 42.0);
+        let back = decode(&encode(&save).unwrap()).unwrap();
+        assert_eq!(back.weather, Weather::Rain);
+        assert!((back.time_of_day - 13.5).abs() < 1e-4);
+        assert_eq!(back.branch_switches, vec!["Loop".to_string()]);
+        let mut fresh = Settings::default();
+        back.apply_settings(&mut fresh);
+        assert_eq!(fresh.weather, Weather::Rain);
+        assert!((fresh.time_of_day - 13.5).abs() < 1e-4);
+        assert_eq!(fresh.branch_switches, vec!["Loop".to_string()]);
+        // A bad clock value is refused.
+        let mut bad = sample_save();
+        bad.time_of_day = 25.0;
+        assert!(encode(&bad).is_err());
     }
 }

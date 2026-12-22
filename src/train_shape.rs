@@ -2,6 +2,7 @@ use super::mesh::VehicleColors;
 use super::*;
 use crate::texture_util::mip_image;
 use std::path::PathBuf;
+use crate::shape_parts::animated_bogie_roots;
 
 /// Build a simple tangent-space normal map from the luminance of a colour
 /// texture, so rolling stock and containers catch light on ribs and seams.
@@ -79,16 +80,13 @@ pub fn spawn_train(
     let spec = &state.train;
     // Real OpenRails shapes are loaded once per shape and length, then shared
     // by every vehicle that uses the same shape.
-    let mut shape_cache: HashMap<
-        String,
-        Result<Vec<(Handle<Mesh>, Handle<StandardMaterial>)>, String>,
-    > = HashMap::new();
+    let mut shape_cache: HashMap<String, Result<Vec<ShapeMeshPart>, String>> = HashMap::new();
     for (index, vehicle) in spec.vehicles.iter().enumerate() {
         let center_offset = spec.vehicle_center_offset(index);
         let sample = track.sample(state.s_front - center_offset);
         let root = commands
             .spawn((
-                Vehicle { center_offset },
+                Vehicle { center_offset, car_index: index },
                 Transform::from_translation(sample.position)
                     .with_rotation(Quat::from_rotation_y(sample.heading)),
                 Visibility::default(),
@@ -126,13 +124,60 @@ pub fn spawn_train(
                 shape_cache.insert(key.clone(), built);
             }
             if let Some(Ok(parts)) = shape_cache.get(&key) {
+                let physics = spec.vehicle_physics(index);
+                // Match each shape bogie matrix to a fitted bogie. Shape +Z is
+                // forward, so bogie anchors sorted by Z follow the bogie
+                // offsets in `place_car` order.
+                let bogie_offsets = physics.bogie_offsets_m();
+                let mut roots: Vec<(usize, f32)> = parts
+                    .iter()
+                    .filter_map(|p| p.bogie_root.map(|r| (r, p.anchor.z)))
+                    .collect();
+                roots.sort_by(|a, b| a.1.total_cmp(&b.1));
+                roots.dedup_by_key(|(r, _)| *r);
+                let mut bogie_map: HashMap<usize, usize> = HashMap::new();
+                if roots.len() == bogie_offsets.len() {
+                    for (rank, (root_matrix, _)) in roots.iter().enumerate() {
+                        bogie_map.insert(*root_matrix, rank);
+                    }
+                } else {
+                    for (root_matrix, z) in &roots {
+                        let best = bogie_offsets
+                            .iter()
+                            .enumerate()
+                            .min_by(|(_, a), (_, b)| {
+                                (*a - *z).abs().total_cmp(&(*b - *z).abs())
+                            })
+                            .map(|(i, _)| i)
+                            .unwrap_or(0);
+                        bogie_map.insert(*root_matrix, best);
+                    }
+                }
                 commands.entity(root).with_children(|p| {
-                    for (mesh, material) in parts {
-                        p.spawn((
-                            Mesh3d(mesh.clone()),
-                            MeshMaterial3d(material.clone()),
-                            Transform::default(),
-                        ));
+                    for part in parts {
+                        if let Some(root_matrix) = part.bogie_root {
+                            let bogie = bogie_map.get(&root_matrix).copied().unwrap_or(0);
+                            p.spawn((
+                                Mesh3d(part.mesh.clone()),
+                                MeshMaterial3d(part.material.clone()),
+                                Transform::default(),
+                                RollingPart {
+                                    car_index: index,
+                                    bogie,
+                                    axle: None,
+                                    local_offset: Vec3::ZERO,
+                                    base_rot: Quat::IDENTITY,
+                                    root_pivot: Some(part.anchor),
+                                    rest_rot: part.rest_rot,
+                                },
+                            ));
+                        } else {
+                            p.spawn((
+                                Mesh3d(part.mesh.clone()),
+                                MeshMaterial3d(part.material.clone()),
+                                Transform::default(),
+                            ));
+                        }
                     }
                 });
                 continue;
@@ -145,7 +190,7 @@ pub fn spawn_train(
         let colors = VehicleColors::new(&mut materials, vehicle.livery);
 
         commands.entity(root).with_children(|p| {
-            mesh::build_vehicle_body(p, meshes.as_mut(), &colors, vehicle, l, dir);
+            mesh::build_vehicle_body(p, meshes.as_mut(), &colors, vehicle, l, dir, index);
         });
     }
 }
@@ -275,6 +320,25 @@ fn freight_anim_shapes(folder: &Path, label: &str) -> Vec<String> {
     out
 }
 
+/// One rendered mesh of a vehicle shape, with its OpenRails part binding.
+pub(super) struct ShapeMeshPart {
+    pub mesh: Handle<Mesh>,
+    pub material: Handle<StandardMaterial>,
+    /// Bogie root matrix index when this part moves with a bogie.
+    pub bogie_root: Option<usize>,
+    /// Bogie pivot in the fitted shape frame (relative to the vehicle root).
+    pub anchor: Vec3,
+    /// Rest orientation of the bogie matrix in the shape frame.
+    pub rest_rot: Quat,
+}
+
+/// Matrix bindings, fitted anchor points and rest rotations for one shape.
+struct PartMap {
+    bogie_roots: Vec<Option<usize>>,
+    anchors: Vec<[f32; 3]>,
+    rest_rots: Vec<Quat>,
+}
+
 /// Build the mesh and textured material for the triangles of one shape
 /// material group. Shared by the main vehicle shape and its freight load.
 #[allow(clippy::too_many_arguments)]
@@ -287,14 +351,43 @@ fn push_shape_parts(
     materials: &mut Assets<StandardMaterial>,
     images: &mut Assets<Image>,
     meshes: &mut Assets<Mesh>,
-    parts: &mut Vec<(Handle<Mesh>, Handle<StandardMaterial>)>,
+    parts: &mut Vec<ShapeMeshPart>,
     container_fix: bool,
+    part_map: Option<&PartMap>,
 ) -> Result<(), String> {
-    let groups = shapes::material_groups(shape);
+    let image_count = shape.images.len().max(1);
+    let mut groups: Vec<(usize, Option<usize>, Vec<u32>, Vec3, Quat)> = Vec::new();
+    for (tri_index, tri) in shape.indices.chunks_exact(3).enumerate() {
+        let material = shape
+            .tri_material
+            .get(tri_index)
+            .and_then(|m| *m)
+            .unwrap_or(0);
+        let material = if material < image_count { material } else { 0 };
+        let matrix = shape.tri_matrix.get(tri_index).copied().unwrap_or(0);
+        let bogie_root = part_map
+            .and_then(|pm| pm.bogie_roots.get(matrix).copied().flatten());
+        let anchor = bogie_root
+            .and_then(|root| part_map.and_then(|pm| pm.anchors.get(root)))
+            .map(|a| Vec3::from_array(*a))
+            .unwrap_or(Vec3::ZERO);
+        let rest_rot = bogie_root
+            .and_then(|root| part_map.and_then(|pm| pm.rest_rots.get(root)))
+            .copied()
+            .unwrap_or(Quat::IDENTITY);
+        if let Some((_, _, list, _, _)) = groups
+            .iter_mut()
+            .find(|(m, b, _, _, _)| *m == material && *b == bogie_root)
+        {
+            list.extend_from_slice(tri);
+        } else {
+            groups.push((material, bogie_root, tri.to_vec(), anchor, rest_rot));
+        }
+    }
     if groups.is_empty() {
         return Err("shape has no material groups".to_string());
     }
-    for (material_index, indices) in groups {
+    for (material_index, bogie_root, indices, anchor, rest_rot) in groups {
         let mesh = shape_group_mesh(shape, positions, normals, &indices, container_fix);
         let mesh_handle = meshes.add(mesh);
         let material = if let Some(texture) = shape.images.get(material_index) {
@@ -381,7 +474,13 @@ fn push_shape_parts(
                 ..default()
             })
         };
-        parts.push((mesh_handle, material));
+        parts.push(ShapeMeshPart {
+            mesh: mesh_handle,
+            material,
+            bogie_root,
+            anchor,
+            rest_rot,
+        });
     }
     Ok(())
 }
@@ -527,7 +626,7 @@ pub(super) fn build_vehicle_shape(
     materials: &mut Assets<StandardMaterial>,
     images: &mut Assets<Image>,
     meshes: &mut Assets<Mesh>,
-) -> Result<Vec<(Handle<Mesh>, Handle<StandardMaterial>)>, String> {
+) -> Result<Vec<ShapeMeshPart>, String> {
     let shape = match shapes::load_shape(folder, shape_name) {
         Ok(shape) if shape.triangle_count() > 0 => shape,
         Ok(_) => {
@@ -572,9 +671,31 @@ pub(super) fn build_vehicle_shape(
             ancestor = dir.parent();
         }
     }
+    let bogie_roots = animated_bogie_roots(&shape.matrix_names, &shape.matrix_parents);
+    let anchors: Vec<[f32; 3]> = shape
+        .matrix_translations
+        .iter()
+        .map(|t| {
+            [
+                (t[0] - fit_centre.x) * fit_scale,
+                (t[1] - fit_centre.y) * fit_scale,
+                (t[2] - fit_centre.z) * fit_scale,
+            ]
+        })
+        .collect();
+    let rest_rots: Vec<Quat> = shape
+        .matrix_rotations
+        .iter()
+        .map(|q| Quat::from_xyzw(q[0], q[1], q[2], q[3]))
+        .collect();
+    let part_map = PartMap {
+        bogie_roots,
+        anchors,
+        rest_rots,
+    };
     if let Err(reason) = push_shape_parts(
         &shape, &positions, &normals, shape_name, &roots, materials, images, meshes, &mut parts,
-        false,
+        false, Some(&part_map),
     ) {
         content::problem(
             "Trains",
@@ -644,6 +765,7 @@ pub(super) fn build_vehicle_shape(
                     meshes,
                     &mut parts,
                     container_fix,
+                    None,
                 ) {
                     Ok(()) => content::info(
                         "Trains",

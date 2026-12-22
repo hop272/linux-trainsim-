@@ -89,6 +89,9 @@ pub struct Settings {
     pub mouse_sensitivity: f32,
     pub selected_route: usize,
     pub selected_train: usize,
+    /// 0 is Explore Route (no activity). 1 and up pick an activity from the
+    /// selected route's activities list.
+    pub selected_activity: usize,
     /// Folder that holds OpenRails / MSTS content to load.
     pub openrails_folder: String,
     /// Explore Route or the Timetable stub.
@@ -108,7 +111,7 @@ pub struct Settings {
     pub branch_switches: Vec<String>,
     /// Time of day in hours, 0.0 to 24.0. 12.0 is noon.
     pub time_of_day: f32,
-    /// Weather: clear, overcast with rain, or fog.
+    /// Weather: clear, overcast with rain, fog, or snow.
     pub weather: Weather,
 }
 
@@ -118,6 +121,7 @@ pub enum Weather {
     Clear,
     Rain,
     Fog,
+    Snow,
 }
 
 impl Default for Weather {
@@ -132,6 +136,7 @@ impl Weather {
             Weather::Clear => "Clear",
             Weather::Rain => "Overcast, rain",
             Weather::Fog => "Fog",
+            Weather::Snow => "Snow",
         }
     }
 
@@ -140,13 +145,14 @@ impl Weather {
             Weather::Clear => "CLEAR",
             Weather::Rain => "RAIN",
             Weather::Fog => "FOG",
+            Weather::Snow => "SNOW",
         }
     }
 
     pub fn next(self, step: i32) -> Self {
-        let order = [Weather::Clear, Weather::Rain, Weather::Fog];
+        let order = [Weather::Clear, Weather::Rain, Weather::Fog, Weather::Snow];
         let current = order.iter().position(|w| *w == self).unwrap_or(0) as i32;
-        order[(current + step).rem_euclid(3) as usize]
+        order[(current + step).rem_euclid(4) as usize]
     }
 }
 
@@ -165,6 +171,7 @@ impl Default for Settings {
             mouse_sensitivity: 1.0,
             selected_route: 0,
             selected_train: 0,
+            selected_activity: 0,
             openrails_folder: String::new(),
             drive_mode: DriveMode::Explore,
             explore_start: 0.0,
@@ -262,6 +269,10 @@ impl Settings {
 /// True when the player is in a driving session and not in the pause menu.
 #[derive(Resource, Default, Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Paused(pub bool);
+
+/// True when the on-screen display is hidden (F12) for clean screenshots.
+#[derive(Resource, Default, Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UiHidden(pub bool);
 
 pub fn gameplay_active(state: Res<State<AppState>>, paused: Res<Paused>) -> bool {
     *state.get() == AppState::Playing && !paused.0

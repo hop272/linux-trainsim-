@@ -1,7 +1,7 @@
 // Real British trains and their real-world specs.
 // Mass, power, tractive effort and brake force are totals for the whole
-// consist shown. Sources: Wikipedia class pages / Railway Performance Society
-// (publicly published figures, rounded).
+// consist shown. Per-vehicle physics blocks split those totals exactly
+// across the cars for the OpenRails-compatible simulation.
 (
     trains: [
         (
@@ -15,15 +15,15 @@
             max_brake_kn: 380.0,
             max_speed_kmh: 120.0,
             vehicles: [
-                (kind: Loco, length_m: 20.1, livery: Gbrf, label: "66752"),
-                (kind: Wagon, length_m: 12.1, livery: Coal, label: "HOA 369012"),
-                (kind: Wagon, length_m: 12.1, livery: Coal, label: "HOA 369017"),
-                (kind: Wagon, length_m: 12.1, livery: Coal, label: "HOA 369031"),
-                (kind: Wagon, length_m: 12.1, livery: Coal, label: "HOA 369044"),
-                (kind: Wagon, length_m: 12.1, livery: Coal, label: "HOA 369052"),
-                (kind: Wagon, length_m: 12.1, livery: Coal, label: "HOA 369068"),
-                (kind: Wagon, length_m: 12.1, livery: Coal, label: "HOA 369073"),
-                (kind: Wagon, length_m: 12.1, livery: Coal, label: "HOA 369085"),
+                (kind: Loco, length_m: 20.1, livery: Gbrf, label: "66752", physics: (mass_t: Some(129.9),  power_kw: Some(2460.0),  max_tractive_kn: Some(409.0),  max_brake_kn: Some(180.0),  powered_axles: Some(6),  type_: Some("Engine"))),
+                (kind: Wagon, length_m: 12.1, livery: Coal, label: "HOA 369012", physics: (mass_t: Some(74.9625),  power_kw: Some(0.0),  max_tractive_kn: Some(0.0),  max_brake_kn: Some(25.0),  powered_axles: Some(0),  rigid_wheelbase_m: Some(1.6764),  type_: Some("Freight"))),
+                (kind: Wagon, length_m: 12.1, livery: Coal, label: "HOA 369017", physics: (mass_t: Some(74.9625),  power_kw: Some(0.0),  max_tractive_kn: Some(0.0),  max_brake_kn: Some(25.0),  powered_axles: Some(0),  rigid_wheelbase_m: Some(1.6764),  type_: Some("Freight"))),
+                (kind: Wagon, length_m: 12.1, livery: Coal, label: "HOA 369031", physics: (mass_t: Some(74.9625),  power_kw: Some(0.0),  max_tractive_kn: Some(0.0),  max_brake_kn: Some(25.0),  powered_axles: Some(0),  rigid_wheelbase_m: Some(1.6764),  type_: Some("Freight"))),
+                (kind: Wagon, length_m: 12.1, livery: Coal, label: "HOA 369044", physics: (mass_t: Some(74.9625),  power_kw: Some(0.0),  max_tractive_kn: Some(0.0),  max_brake_kn: Some(25.0),  powered_axles: Some(0),  rigid_wheelbase_m: Some(1.6764),  type_: Some("Freight"))),
+                (kind: Wagon, length_m: 12.1, livery: Coal, label: "HOA 369052", physics: (mass_t: Some(74.9625),  power_kw: Some(0.0),  max_tractive_kn: Some(0.0),  max_brake_kn: Some(25.0),  powered_axles: Some(0),  rigid_wheelbase_m: Some(1.6764),  type_: Some("Freight"))),
+                (kind: Wagon, length_m: 12.1, livery: Coal, label: "HOA 369068", physics: (mass_t: Some(74.9625),  power_kw: Some(0.0),  max_tractive_kn: Some(0.0),  max_brake_kn: Some(25.0),  powered_axles: Some(0),  rigid_wheelbase_m: Some(1.6764),  type_: Some("Freight"))),
+                (kind: Wagon, length_m: 12.1, livery: Coal, label: "HOA 369073", physics: (mass_t: Some(74.9625),  power_kw: Some(0.0),  max_tractive_kn: Some(0.0),  max_brake_kn: Some(25.0),  powered_axles: Some(0),  rigid_wheelbase_m: Some(1.6764),  type_: Some("Freight"))),
+                (kind: Wagon, length_m: 12.1, livery: Coal, label: "HOA 369085", physics: (mass_t: Some(74.9625),  power_kw: Some(0.0),  max_tractive_kn: Some(0.0),  max_brake_kn: Some(25.0),  powered_axles: Some(0),  rigid_wheelbase_m: Some(1.6764),  type_: Some("Freight"))),
             ],
         ),
         (
@@ -37,12 +37,12 @@
             max_brake_kn: 300.0,
             max_speed_kmh: 201.0,
             vehicles: [
-                (kind: PowerCar, length_m: 17.5, livery: Intercity, label: "43159"),
-                (kind: Coach, length_m: 23.0, livery: Intercity, label: "Mk3A 41205"),
-                (kind: Coach, length_m: 23.0, livery: Intercity, label: "Mk3A 42113"),
-                (kind: Coach, length_m: 23.0, livery: Intercity, label: "Mk3B 42231"),
-                (kind: Coach, length_m: 23.0, livery: Intercity, label: "Mk3B 42246"),
-                (kind: PowerCar, length_m: 17.5, livery: Intercity, label: "43160"),
+                (kind: PowerCar, length_m: 17.5, livery: Intercity, label: "43159", physics: (mass_t: Some(70.25),  power_kw: Some(2250.0),  max_tractive_kn: Some(179.0),  max_brake_kn: Some(100.0),  powered_axles: Some(4),  rigid_wheelbase_m: Some(2.4384),  type_: Some("Passenger"),  max_speed_kmh: Some(201.0))),
+                (kind: Coach, length_m: 23.0, livery: Intercity, label: "Mk3A 41205", physics: (mass_t: Some(40.25),  power_kw: Some(0.0),  max_tractive_kn: Some(0.0),  max_brake_kn: Some(25.0),  powered_axles: Some(0),  rigid_wheelbase_m: Some(2.4384),  type_: Some("Passenger"),  max_speed_kmh: Some(201.0))),
+                (kind: Coach, length_m: 23.0, livery: Intercity, label: "Mk3A 42113", physics: (mass_t: Some(40.25),  power_kw: Some(0.0),  max_tractive_kn: Some(0.0),  max_brake_kn: Some(25.0),  powered_axles: Some(0),  rigid_wheelbase_m: Some(2.4384),  type_: Some("Passenger"),  max_speed_kmh: Some(201.0))),
+                (kind: Coach, length_m: 23.0, livery: Intercity, label: "Mk3B 42231", physics: (mass_t: Some(40.25),  power_kw: Some(0.0),  max_tractive_kn: Some(0.0),  max_brake_kn: Some(25.0),  powered_axles: Some(0),  rigid_wheelbase_m: Some(2.4384),  type_: Some("Passenger"),  max_speed_kmh: Some(201.0))),
+                (kind: Coach, length_m: 23.0, livery: Intercity, label: "Mk3B 42246", physics: (mass_t: Some(40.25),  power_kw: Some(0.0),  max_tractive_kn: Some(0.0),  max_brake_kn: Some(25.0),  powered_axles: Some(0),  rigid_wheelbase_m: Some(2.4384),  type_: Some("Passenger"),  max_speed_kmh: Some(201.0))),
+                (kind: PowerCar, length_m: 17.5, livery: Intercity, label: "43160", physics: (mass_t: Some(70.25),  power_kw: Some(2250.0),  max_tractive_kn: Some(179.0),  max_brake_kn: Some(100.0),  powered_axles: Some(4),  rigid_wheelbase_m: Some(2.4384),  type_: Some("Passenger"),  max_speed_kmh: Some(201.0))),
             ],
         ),
         (
@@ -56,8 +56,8 @@
             max_brake_kn: 80.0,
             max_speed_kmh: 145.0,
             vehicles: [
-                (kind: DmuCar, length_m: 23.2, livery: Northern, label: "158 752"),
-                (kind: DmuCar, length_m: 23.2, livery: Northern, label: "158 851"),
+                (kind: DmuCar, length_m: 23.2, livery: Northern, label: "158 752", physics: (mass_t: Some(38.3),  power_kw: Some(213.0),  max_tractive_kn: Some(30.0),  max_brake_kn: Some(40.0),  powered_axles: Some(4),  rigid_wheelbase_m: Some(2.4384),  type_: Some("Passenger"),  max_speed_kmh: Some(145.0))),
+                (kind: DmuCar, length_m: 23.2, livery: Northern, label: "158 851", physics: (mass_t: Some(38.3),  power_kw: Some(213.0),  max_tractive_kn: Some(30.0),  max_brake_kn: Some(40.0),  powered_axles: Some(4),  rigid_wheelbase_m: Some(2.4384),  type_: Some("Passenger"),  max_speed_kmh: Some(145.0))),
             ],
         ),
         (
@@ -71,15 +71,15 @@
             max_brake_kn: 480.0,
             max_speed_kmh: 201.0,
             vehicles: [
-                (kind: Loco, length_m: 23.9, livery: Pendolino, label: "69141"),
-                (kind: Coach, length_m: 23.9, livery: Pendolino, label: "Coach A"),
-                (kind: Coach, length_m: 23.9, livery: Pendolino, label: "Coach B"),
-                (kind: Coach, length_m: 23.9, livery: Pendolino, label: "Coach C"),
-                (kind: Coach, length_m: 23.9, livery: Pendolino, label: "Shop"),
-                (kind: Coach, length_m: 23.9, livery: Pendolino, label: "Coach D"),
-                (kind: Coach, length_m: 23.9, livery: Pendolino, label: "Coach E"),
-                (kind: Coach, length_m: 23.9, livery: Pendolino, label: "Coach F"),
-                (kind: Loco, length_m: 23.9, livery: Pendolino, label: "69142"),
+                (kind: Loco, length_m: 23.9, livery: Pendolino, label: "69141", physics: (mass_t: Some(52.111111),  power_kw: Some(2800.0),  max_tractive_kn: Some(115.0),  powered_axles: Some(4),  max_brake_kn: Some(53.333333),  rigid_wheelbase_m: Some(2.4384),  type_: Some("Passenger"),  max_speed_kmh: Some(201.0),  tilting: Some(true),  electric: Some(true))),
+                (kind: Coach, length_m: 23.9, livery: Pendolino, label: "Coach A", physics: (mass_t: Some(52.111111),  power_kw: Some(0.0),  max_tractive_kn: Some(0.0),  powered_axles: Some(0),  max_brake_kn: Some(53.333333),  rigid_wheelbase_m: Some(2.4384),  type_: Some("Passenger"),  max_speed_kmh: Some(201.0),  tilting: Some(true),  electric: Some(true))),
+                (kind: Coach, length_m: 23.9, livery: Pendolino, label: "Coach B", physics: (mass_t: Some(52.111111),  power_kw: Some(0.0),  max_tractive_kn: Some(0.0),  powered_axles: Some(0),  max_brake_kn: Some(53.333333),  rigid_wheelbase_m: Some(2.4384),  type_: Some("Passenger"),  max_speed_kmh: Some(201.0),  tilting: Some(true),  electric: Some(true))),
+                (kind: Coach, length_m: 23.9, livery: Pendolino, label: "Coach C", physics: (mass_t: Some(52.111111),  power_kw: Some(0.0),  max_tractive_kn: Some(0.0),  powered_axles: Some(0),  max_brake_kn: Some(53.333333),  rigid_wheelbase_m: Some(2.4384),  type_: Some("Passenger"),  max_speed_kmh: Some(201.0),  tilting: Some(true),  electric: Some(true))),
+                (kind: Coach, length_m: 23.9, livery: Pendolino, label: "Shop", physics: (mass_t: Some(52.111111),  power_kw: Some(0.0),  max_tractive_kn: Some(0.0),  powered_axles: Some(0),  max_brake_kn: Some(53.333333),  rigid_wheelbase_m: Some(2.4384),  type_: Some("Passenger"),  max_speed_kmh: Some(201.0),  tilting: Some(true),  electric: Some(true))),
+                (kind: Coach, length_m: 23.9, livery: Pendolino, label: "Coach D", physics: (mass_t: Some(52.111111),  power_kw: Some(0.0),  max_tractive_kn: Some(0.0),  powered_axles: Some(0),  max_brake_kn: Some(53.333333),  rigid_wheelbase_m: Some(2.4384),  type_: Some("Passenger"),  max_speed_kmh: Some(201.0),  tilting: Some(true),  electric: Some(true))),
+                (kind: Coach, length_m: 23.9, livery: Pendolino, label: "Coach E", physics: (mass_t: Some(52.111111),  power_kw: Some(0.0),  max_tractive_kn: Some(0.0),  powered_axles: Some(0),  max_brake_kn: Some(53.333333),  rigid_wheelbase_m: Some(2.4384),  type_: Some("Passenger"),  max_speed_kmh: Some(201.0),  tilting: Some(true),  electric: Some(true))),
+                (kind: Coach, length_m: 23.9, livery: Pendolino, label: "Coach F", physics: (mass_t: Some(52.111111),  power_kw: Some(0.0),  max_tractive_kn: Some(0.0),  powered_axles: Some(0),  max_brake_kn: Some(53.333333),  rigid_wheelbase_m: Some(2.4384),  type_: Some("Passenger"),  max_speed_kmh: Some(201.0),  tilting: Some(true),  electric: Some(true))),
+                (kind: Loco, length_m: 23.9, livery: Pendolino, label: "69142", physics: (mass_t: Some(52.111112),  power_kw: Some(2800.0),  max_tractive_kn: Some(115.0),  powered_axles: Some(4),  max_brake_kn: Some(53.333336),  rigid_wheelbase_m: Some(2.4384),  type_: Some("Passenger"),  max_speed_kmh: Some(201.0),  tilting: Some(true),  electric: Some(true))),
             ],
         ),
         (
@@ -93,7 +93,7 @@
             max_brake_kn: 90.0,
             max_speed_kmh: 32.0,
             vehicles: [
-                (kind: Loco, length_m: 8.9, livery: BrGreen, label: "08 627"),
+                (kind: Loco, length_m: 8.9, livery: BrGreen, label: "08 627", physics: (mass_t: Some(49.6),  power_kw: Some(261.0),  max_tractive_kn: Some(156.0),  max_brake_kn: Some(90.0),  powered_axles: Some(3),  bogie_count: Some(1),  axle_offsets_m: Some([-1.7526, 0.0, 1.7526]),  rigid_wheelbase_m: Some(3.5052),  type_: Some("Engine"),  max_speed_kmh: Some(32.0),  electric: Some(false),  tilting: Some(false))),
             ],
         ),
     ],

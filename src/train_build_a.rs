@@ -8,6 +8,7 @@ pub(super) fn build_loco(
     colors: &VehicleColors,
     l: f32,
     dir: f32,
+    car_index: usize,
 ) {
     let VehicleColors {
         body,
@@ -32,6 +33,7 @@ pub(super) fn build_loco(
         l,
         3.25,
         &[-1.05, 0.0, 1.05],
+        car_index,
     );
     buffers(p, meshes, &dark, &steel, l);
     cub(p, meshes, &dark, [2.78, 0.42, l - 0.3], [0.0, 1.22, 0.0]); // underframe
@@ -210,6 +212,7 @@ pub(super) fn build_power_car(
     colors: &VehicleColors,
     l: f32,
     dir: f32,
+    car_index: usize,
 ) {
     let VehicleColors {
         body,
@@ -225,7 +228,7 @@ pub(super) fn build_power_car(
         tail,
     } = colors.clone();
     // Class 43: slab body, sloped nose, cab windows, roof fans and exhausts.
-    wheels(p, meshes, &dark, &wheel, &steel, l, 2.65, &[-1.0, 1.0]);
+    wheels(p, meshes, &dark, &wheel, &steel, l, 2.65, &[-1.0, 1.0], car_index);
     buffers(p, meshes, &dark, &steel, l);
     cub(p, meshes, &dark, [2.7, 0.38, l - 0.2], [0.0, 1.18, 0.0]);
     cub(p, meshes, &body, [2.78, 2.05, l - 0.25], [0.0, 2.42, -0.05]);

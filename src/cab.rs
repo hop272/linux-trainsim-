@@ -324,6 +324,7 @@ pub fn update_cab(
     track: Res<TrackPath>,
     state: Res<TrainState>,
     rig: Res<CameraRig>,
+    openrails_cab: Option<Res<crate::cabview::OpenRailsCab>>,
     scene: Option<Res<CabScene>>,
     mut roots: Query<(&mut Transform, &mut Visibility), With<CabRoot>>,
 ) {
@@ -336,7 +337,8 @@ pub fn update_cab(
     let sample = track.sample((state.s_front - 0.30).max(0.0));
     transform.translation = sample.position + Vec3::Y * 2.92;
     transform.rotation = Quat::from_rotation_y(sample.heading);
-    *visibility = if rig.mode == CameraMode::Cab {
+    let real_cab = openrails_cab.as_ref().is_some_and(|c| c.real_cab());
+    *visibility = if rig.mode == CameraMode::Cab && !real_cab {
         Visibility::Visible
     } else {
         Visibility::Hidden
