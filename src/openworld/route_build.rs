@@ -164,7 +164,16 @@ pub fn build_alignment(
     corridor: &CorridorData,
     mut ground_height: impl FnMut(LatLon) -> Result<f32, String>,
 ) -> Result<Alignment, String> {
-    let (points, _, total) = resample_polyline(&plan.points, ALIGN_STEP_M)?;
+    // Automatic junction detection on the corridor rail ways, then turnout
+    // geometry on the driven route. Without rail ways (tests) the plan is
+    // used as-is.
+    let route_points: Vec<LatLon> = if corridor.rail.ways.is_empty() {
+        plan.points.clone()
+    } else {
+        let detection = super::junction::detect(&corridor.rail.ways);
+        super::turnout::apply_detection_to_route(&plan.points, &detection)
+    };
+    let (points, _, total) = resample_polyline(&route_points, ALIGN_STEP_M)?;
     let step = total / (points.len() - 1) as f64;
     let n = points.len();
 

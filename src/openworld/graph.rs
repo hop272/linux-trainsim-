@@ -207,6 +207,41 @@ impl Graph {
         best
     }
 
+    fn path_cost(&self, path: &[usize]) -> f64 {
+        path.iter()
+            .map(|&ei| self.edges[ei].length_m * self.edge_penalty(ei))
+            .sum()
+    }
+
+    /// Nearest distinct graph vertices to `target`, best first.
+    fn nearest_vertices(
+        &self,
+        target: LatLon,
+        limit_m: f64,
+        max_count: usize,
+    ) -> Vec<(VertexKey, LatLon, f64)> {
+        let mut all: Vec<(VertexKey, LatLon, f64)> = Vec::new();
+        for e in &self.edges {
+            for q in &e.points {
+                let d = haversine_m(target, *q);
+                if d <= limit_m {
+                    let key = vertex_key(*q);
+                    if let Some(existing) = all.iter_mut().find(|v| v.0 == key) {
+                        if d < existing.2 {
+                            existing.1 = *q;
+                            existing.2 = d;
+                        }
+                    } else {
+                        all.push((key, *q, d));
+                    }
+                }
+            }
+        }
+        all.sort_by(|a, b| a.2.total_cmp(&b.2));
+        all.truncate(max_count);
+        all
+    }
+
     /// Shortest path (distance times way penalty) between two vertices.
     fn shortest_path(&self, from: VertexKey, to: VertexKey) -> Option<Vec<usize>> {
         #[derive(PartialEq)]
@@ -370,55 +405,88 @@ pub fn plan_route(
             }
         });
     }
-    // Snap: nearest station first, then nearest rail vertex to that station
-    // (or to the picked point when no station is near).
-    let snap_to = |p: LatLon, is_start: bool| -> Result<(VertexKey, LatLon, f64), RouteError> {
-        if let Some((station_pos, _sd, _name)) = nearest_station(&data.stations, p, 1000.0) {
-            if let Some((key, snapped, snap_d)) = dry.nearest_vertex(station_pos) {
-                if snap_d <= 400.0 {
-                    return Ok((key, snapped, haversine_m(p, snapped)));
+    // Snap: nearest station first, then a small set of nearest rail vertices
+    // around that station (or around the picked point when no station is
+    // near). We try the candidate pairs and keep the shortest path, so a
+    // platform stub does not force a long detour when the running line is
+    // only a few metres further away.
+    let snap_candidates =
+        |p: LatLon, is_start: bool| -> Result<Vec<(VertexKey, LatLon, f64)>, RouteError> {
+            if let Some((station_pos, _sd, _name)) = nearest_station(&data.stations, p, 1000.0) {
+                let list = dry.nearest_vertices(station_pos, 400.0, 6);
+                if !list.is_empty() {
+                    return Ok(list);
                 }
             }
+            let list = dry.nearest_vertices(p, 5000.0, 6);
+            if list.is_empty() {
+                return Err(if is_start {
+                    RouteError::NoRailNearStart {
+                        nearest_m: f64::INFINITY,
+                        nonstandard_only: false,
+                    }
+                } else {
+                    RouteError::NoRailNearEnd {
+                        nearest_m: f64::INFINITY,
+                        nonstandard_only: false,
+                    }
+                });
+            }
+            // Report the distance to the nearest vertex when it is too far to
+            // start driving from.
+            if list[0].2 > 80.0 && nearest_station(&data.stations, p, 1000.0).is_none() {
+                // Preview snaps up to 5 km; the drive gate later uses
+                // `start_snap_m` / `end_snap_m`.
+            }
+            Ok(list)
+        };
+    let start_candidates = snap_candidates(start, true)?;
+    let end_candidates = snap_candidates(end, false)?;
+    let mut extra: Vec<VertexKey> = Vec::new();
+    for c in start_candidates.iter().chain(end_candidates.iter()) {
+        if !extra.contains(&c.0) {
+            extra.push(c.0);
         }
-        match dry.nearest_vertex(p) {
-            Some((key, snapped, d)) if d <= 5000.0 => Ok((key, snapped, d)),
-            Some((_, _, d)) => Err(if is_start {
-                RouteError::NoRailNearStart {
-                    nearest_m: d,
-                    nonstandard_only: false,
-                }
-            } else {
-                RouteError::NoRailNearEnd {
-                    nearest_m: d,
-                    nonstandard_only: false,
-                }
-            }),
-            None => Err(if is_start {
-                RouteError::NoRailNearStart {
-                    nearest_m: f64::INFINITY,
-                    nonstandard_only: false,
-                }
-            } else {
-                RouteError::NoRailNearEnd {
-                    nearest_m: f64::INFINITY,
-                    nonstandard_only: false,
-                }
-            }),
+    }
+    // Rebuild the graph with every candidate vertex marked as a junction,
+    // so a click in the middle of a long way can be an end point.
+    let graph = Graph::build(&drivable, &extra);
+    let mut chosen: Option<(
+        f64,
+        VertexKey,
+        LatLon,
+        f64,
+        VertexKey,
+        LatLon,
+        f64,
+        Vec<usize>,
+    )> = None;
+    for (sk, sp, sd) in &start_candidates {
+        for (ek, ep, ed) in &end_candidates {
+            if sk == ek {
+                continue;
+            }
+            let Some(path) = graph.shortest_path(*sk, *ek) else {
+                continue;
+            };
+            let cost = graph.path_cost(&path);
+            if chosen.as_ref().map(|c| cost < c.0).unwrap_or(true) {
+                chosen = Some((cost, *sk, *sp, *sd, *ek, *ep, *ed, path));
+            }
         }
+    }
+    let Some((_cost, key_a, snap_a, _dist_a_station, key_b, snap_b, _dist_b_station, path)) =
+        chosen
+    else {
+        return Err(RouteError::NoPath {
+            components: graph.components(),
+        });
     };
-    let (key_a, snap_a, dist_a) = snap_to(start, true)?;
-    let (key_b, snap_b, dist_b) = snap_to(end, false)?;
+    let dist_a = haversine_m(start, snap_a);
+    let dist_b = haversine_m(end, snap_b);
     if key_a == key_b {
         return Err(RouteError::TooClose);
     }
-    // Rebuild the graph with the snapped vertices marked as junctions, so a
-    // click in the middle of a long way can be an end point.
-    let graph = Graph::build(&drivable, &[key_a, key_b]);
-    let path = graph
-        .shortest_path(key_a, key_b)
-        .ok_or(RouteError::NoPath {
-            components: graph.components(),
-        })?;
     let mut points: Vec<LatLon> = Vec::new();
     for (i, &ei) in path.iter().enumerate() {
         let e = &graph.edges[ei];

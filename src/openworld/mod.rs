@@ -14,10 +14,12 @@ pub mod corridor;
 pub mod dem;
 pub mod fetch;
 pub mod graph;
+pub mod junction;
 pub mod map;
 pub mod map_data;
 pub mod mesh;
 pub mod route_build;
+pub mod turnout;
 pub mod ui;
 pub mod world;
 
