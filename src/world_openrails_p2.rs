@@ -79,7 +79,7 @@ pub(super) fn spawn_route_terrain(
                     let h = tile.heights[raw_z * n_raw + raw_x];
                     grid_h.push(h);
                     let game = map_to_game(real_x, real_z);
-                    positions.push([game[0], h - GROUND_DROP, game[1]]);
+                    positions.push([game[0], h, game[1]]);
                     // Real TERRTEX ground textures tile every 32 m, in the
                     // same way route terrain textures repeat in OpenRails.
                     uvs.push([real_x / 32.0, real_z / 32.0]);
@@ -399,109 +399,122 @@ pub(super) fn shape_materials(
         .iter()
         .enumerate()
         .map(|(index, texture)| {
-            // Key on folder and image name only: the same route texture
-            // appears at different image slots in many shapes and should be
-            // decoded and uploaded once.
-            let cache_key = format!("{}|{}", folder.display(), texture.to_ascii_lowercase());
-            if let Ok(map) = shared_shape_materials().lock() {
-                if let Some(entry) = map.get(&cache_key) {
-                    return entry.clone();
-                }
-            }
-            let mut no_shadow = is_plant_texture(texture)
-                || shape_name.to_ascii_lowercase().contains("road");
-            let handled = match shapes::load_route_texture(folder, texture) {
-                Ok(Some((width, height, pixels))) => {
-                    let is_plant = is_plant_texture(texture);
-                    let clear = pixels.chunks_exact(4).filter(|p| p[3] < 128).count();
-                    let has_alpha_cutout = clear > 0;
-                    // Mip maps are essential for alpha tested foliage and
-                    // fine shape textures: without them minified leaf cards
-                    // alias into solid dark blobs and masonry shimmers.
-                    let image = crate::texture_util::mip_image(
-                        width,
-                        height,
-                        pixels,
-                        true,
-                        4,
-                        true,
-                    );
-                    let handle = images.add(image);
-                    info!(
-                        "OpenRails shape {shape_name}: texture {texture} ({}x{})",
-                        width, height
-                    );
-                    crate::content::info(
-                        "Textures",
-                        format!("{shape_name}: {texture} loaded ({width}x{height})"),
-                    );
-                    let material = materials.add(StandardMaterial {
-                        // Msts foliage textures are stored very dark (about
-                        // 50/255 green) for a gamma space renderer. OpenRails
-                        // lights vegetation with a flat ambient colour instead
-                        // of sun shading; the emissive texture reproduces that
-                        // and the environment system scales it by day and night.
-                        base_color: if is_plant {
-                            Color::srgb(0.5, 0.56, 0.45)
-                        } else {
-                            Color::WHITE
-                        },
-                        emissive: if is_plant {
-                            LinearRgba::new(4.0, 4.3, 3.6, 1.0)
-                        } else {
-                            LinearRgba::BLACK
-                        },
-                        emissive_texture: if is_plant { Some(handle.clone()) } else { None },
-                        base_color_texture: Some(handle),
-                        perceptual_roughness: if is_plant { 0.82 } else { 0.76 },
-                        metallic: 0.0,
-                        cull_mode: None,
-                        // Alpha test threshold; soft edges with mips keep leaf
-                        // cards from breaking into solid dark cores at range.
-                        alpha_mode: if has_alpha_cutout {
-                            AlphaMode::Mask(0.35)
-                        } else {
-                            AlphaMode::Opaque
-                        },
-                        double_sided: false,
-                        ..default()
-                    });
-                    if is_plant {
-                        if let Ok(mut plants) = shared_plant_materials().lock() {
-                            plants.push(material.clone());
-                        }
-                    }
-                    no_shadow = no_shadow || has_alpha_cutout;
-                    material
-                }
-                Ok(None) => {
-                    info!(
-                        "OpenRails shape {shape_name}: no texture file for {texture}, using the placeholder pattern"
-                    );
-                    crate::content::problem(
-                        "Textures",
-                        format!("{shape_name}: no texture file found for {texture}; using the placeholder pattern"),
-                    );
-                    placeholder_shape_material(materials, images, texture, index)
-                }
-                Err(reason) => {
-                    warn!(
-                        "OpenRails shape {shape_name}: texture {texture} not used ({reason}), using the placeholder pattern"
-                    );
-                    crate::content::problem(
-                        "Textures",
-                        format!("{shape_name}: {texture} could not be read ({reason}); using the placeholder pattern"),
-                    );
-                    placeholder_shape_material(materials, images, texture, index)
-                }
-            };
-            let entry = (handled, no_shadow);
-            if let Ok(mut map) = shared_shape_materials().lock() {
-                map.insert(cache_key, entry.clone());
-            }
-            entry
+            shape_material_for_texture(materials, images, folder, shape_name, texture, index)
         })
         .collect()
+}
+
+/// One material for one route texture, shared by every shape (and dynamic
+/// track piece) that names the same texture in the same route folder.
+pub(super) fn shape_material_for_texture(
+    materials: &mut Assets<StandardMaterial>,
+    images: &mut Assets<Image>,
+    folder: &Path,
+    shape_name: &str,
+    texture: &str,
+    index: usize,
+) -> SharedShapeMaterial {
+    // Key on folder and image name only: the same route texture
+    // appears at different image slots in many shapes and should be
+    // decoded and uploaded once.
+    let cache_key = format!("{}|{}", folder.display(), texture.to_ascii_lowercase());
+    if let Ok(map) = shared_shape_materials().lock() {
+        if let Some(entry) = map.get(&cache_key) {
+            return entry.clone();
+        }
+    }
+    let mut no_shadow = is_plant_texture(texture)
+        || shape_name.to_ascii_lowercase().contains("road");
+    let handled = match shapes::load_route_texture(folder, texture) {
+        Ok(Some((width, height, pixels))) => {
+            let is_plant = is_plant_texture(texture);
+            let clear = pixels.chunks_exact(4).filter(|p| p[3] < 128).count();
+            let has_alpha_cutout = clear > 0;
+            no_shadow = no_shadow || has_alpha_cutout;
+            // Mip maps are essential for alpha tested foliage and
+            // fine shape textures: without them minified leaf cards
+            // alias into solid dark blobs and masonry shimmers.
+            let image = crate::texture_util::mip_image(
+                width,
+                height,
+                pixels,
+                true,
+                4,
+                true,
+            );
+            let handle = images.add(image);
+            info!(
+                "OpenRails shape {shape_name}: texture {texture} ({}x{})",
+                width, height
+            );
+            crate::content::info(
+                "Textures",
+                format!("{shape_name}: {texture} loaded ({width}x{height})"),
+            );
+            let material = materials.add(StandardMaterial {
+                // Msts foliage textures are stored very dark (about
+                // 50/255 green) for a gamma space renderer. OpenRails
+                // lights vegetation with a flat ambient colour instead
+                // of sun shading; the emissive texture reproduces that
+                // and the environment system scales it by day and night.
+                base_color: if is_plant {
+                    Color::srgb(0.5, 0.56, 0.45)
+                } else {
+                    Color::WHITE
+                },
+                emissive: if is_plant {
+                    LinearRgba::new(4.0, 4.3, 3.6, 1.0)
+                } else {
+                    LinearRgba::BLACK
+                },
+                emissive_texture: if is_plant { Some(handle.clone()) } else { None },
+                base_color_texture: Some(handle),
+                perceptual_roughness: if is_plant { 0.82 } else { 0.76 },
+                metallic: 0.0,
+                cull_mode: None,
+                // Alpha test threshold; soft edges with mips keep leaf
+                // cards from breaking into solid dark cores at range.
+                alpha_mode: if has_alpha_cutout {
+                    AlphaMode::Mask(0.35)
+                } else {
+                    AlphaMode::Opaque
+                },
+                double_sided: false,
+                ..default()
+            });
+            if is_plant {
+                if let Ok(mut plants) = shared_plant_materials().lock() {
+                    plants.push(material.clone());
+                }
+            }
+            material
+        }
+        Ok(None) => {
+            info!(
+                "OpenRails shape {shape_name}: no texture file for {texture}, using the placeholder pattern"
+            );
+            crate::content::problem(
+                "Textures",
+                format!("{shape_name}: no texture file found for {texture}; using the placeholder pattern"),
+            );
+            placeholder_shape_material(materials, images, texture, index)
+        }
+        Err(reason) => {
+            warn!(
+                "OpenRails shape {shape_name}: texture {texture} not used ({reason}), using the placeholder pattern"
+            );
+            crate::content::problem(
+                "Textures",
+                format!("{shape_name}: {texture} could not be read ({reason}); using the placeholder pattern"),
+            );
+            placeholder_shape_material(materials, images, texture, index)
+        }
+    };
+    let entry = (handled, no_shadow);
+    if let Ok(mut map) = shared_shape_materials().lock() {
+        map.insert(cache_key, entry.clone());
+    }
+    entry
 }
 
 /// Visible check pattern used when a shape texture is missing or unreadable,

@@ -216,6 +216,8 @@ pub struct TerrainMaterialCache {
     pub fallback: Option<Handle<crate::terrain_overlay::TerrainMaterial>>,
     /// Shared OpenRails `microtex` detail overlay for every terrain shader.
     pub overlay_image: Option<Handle<Image>>,
+    /// Shared water materials: one per `world_water_layer` of the route `.env`.
+    pub water_layers: Vec<(f32, Handle<StandardMaterial>)>,
     /// Shared snow microtexture from the route TERRTEX/SNOW folder.
     pub overlay_snow_image: Option<Handle<Image>>,
     /// Route TERRTEX/SNOW texture files by lower-case file name.
@@ -329,6 +331,7 @@ pub fn setup_world(
     mat_cache.generation = 0;
     mat_cache.fallback = None;
     mat_cache.overlay_image = None;
+    mat_cache.water_layers.clear();
     mat_cache.overlay_snow_image = None;
     mat_cache.snow_base_images.clear();
     mat_cache.snow_fallback_image = None;
@@ -771,6 +774,7 @@ pub struct StreamRefs<'w> {
     terrain: ResMut<'w, RouteTerrain>,
     world_index: Res<'w, RouteWorldIndex>,
     stream: ResMut<'w, WorldStream>,
+    route_sky: Option<Res<'w, crate::route_sky::RouteSkyState>>,
 }
 
 /// Load terrain and scenery tiles ahead of the train in the direction of
@@ -791,7 +795,13 @@ pub fn stream_openrails_world(
         mut terrain,
         world_index,
         mut stream,
+        route_sky,
     } = refs;
+    let water_layers: Vec<crate::route_sky::RouteWaterLayer> = route_sky
+        .as_ref()
+        .and_then(|sky| sky.environment.as_ref())
+        .map(|env| env.water_layers.clone())
+        .unwrap_or_default();
     let StreamAssets {
         mut meshes,
         mut materials,
@@ -995,6 +1005,8 @@ pub fn stream_openrails_world(
                     tiles,
                     quality,
                     fallback,
+                    folder.0.as_deref(),
+                    &water_layers,
                     textures.0.water.1.clone(),
                 );
                 spawned_terrain += 1;
@@ -1044,6 +1056,7 @@ pub fn stream_openrails_world(
                 &mut images,
                 &track,
                 &data.tracks,
+                &data.dyntracks,
                 folder_path,
                 &mut shape_cache.0,
             );

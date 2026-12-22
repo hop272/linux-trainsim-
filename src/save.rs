@@ -45,6 +45,27 @@ pub struct SaveData {
     pub drive_mode: String,
     /// Time spent driving in this session, in seconds.
     pub in_game_time_s: f64,
+    /// Per-car track position, m (save version 2 physics state).
+    #[serde(default)]
+    pub car_s_m: Vec<f32>,
+    /// Per-car signed speed, m/s.
+    #[serde(default)]
+    pub car_speed_mps: Vec<f32>,
+    /// Coupler slack per pair, m.
+    #[serde(default)]
+    pub coupler_slack_m: Vec<f32>,
+    /// Brake pipe pressure per car, psi.
+    #[serde(default)]
+    pub brake_pipe_psi: Vec<f32>,
+    /// Brake cylinder pressure per car, psi.
+    #[serde(default)]
+    pub brake_cylinder_psi: Vec<f32>,
+    /// Tilting angle per car, radians.
+    #[serde(default)]
+    pub tilt_rad: Vec<f32>,
+    /// Automatic brake command 0..1.
+    #[serde(default)]
+    pub brake_command: f32,
     /// In-game clock time of day, in hours (0.0 to 24.0).
     pub time_of_day: f32,
     /// Driving weather.
@@ -122,6 +143,13 @@ impl SaveData {
             free_pitch: rig.free_pitch,
             drive_mode: settings.drive_mode.key().to_string(),
             in_game_time_s: elapsed_s.max(0.0),
+            car_s_m: state.runtime.cars.iter().map(|c| c.s_m).collect(),
+            car_speed_mps: state.runtime.cars.iter().map(|c| c.speed_mps).collect(),
+            coupler_slack_m: state.runtime.couplers.iter().map(|c| c.slack_m).collect(),
+            brake_pipe_psi: state.runtime.air.pipe_psi.clone(),
+            brake_cylinder_psi: state.runtime.air.cylinder_psi.clone(),
+            tilt_rad: state.runtime.cars.iter().map(|c| c.tilt_state).collect(),
+            brake_command: state.runtime.brake_command,
             time_of_day: settings.time_of_day.rem_euclid(24.0),
             weather: settings.weather,
             branch_switches: settings.branch_switches.clone(),
@@ -146,6 +174,39 @@ impl SaveData {
         rig.free_pos = self.free_pos.map(|p| Vec3::new(p[0], p[1], p[2]));
         rig.free_yaw = self.free_yaw;
         rig.free_pitch = self.free_pitch;
+        // Restore the per-car running gear state when it matches this train.
+        let same_cars = self.car_s_m.len() == state.runtime.cars.len()
+            && self.car_speed_mps.len() == state.runtime.cars.len();
+        if same_cars {
+            for (i, car) in state.runtime.cars.iter_mut().enumerate() {
+                car.s_m = self.car_s_m[i];
+                car.speed_mps = self.car_speed_mps[i];
+                if let Some(t) = self.tilt_rad.get(i) {
+                    car.tilt_state = *t;
+                }
+            }
+        }
+        if self.coupler_slack_m.len() == state.runtime.couplers.len() {
+            for (i, c) in state.runtime.couplers.iter_mut().enumerate() {
+                c.slack_m = self.coupler_slack_m[i];
+                c.force_n = 0.0;
+            }
+        }
+        if self.brake_pipe_psi.len() == state.runtime.air.pipe_psi.len() {
+            state.runtime.air.pipe_psi = self.brake_pipe_psi.clone();
+            state.runtime.air.pipe_at_command = self.brake_pipe_psi.clone();
+        }
+        if self.brake_cylinder_psi.len() == state.runtime.air.cylinder_psi.len() {
+            state.runtime.air.cylinder_psi = self.brake_cylinder_psi.clone();
+        }
+        state.runtime.brake_command = self.brake_command;
+        state.runtime.weather = match self.weather {
+            Weather::Rain => crate::physics::Weather::Rain,
+            Weather::Snow => crate::physics::Weather::Snow,
+            Weather::Fog => crate::physics::Weather::Rain,
+            Weather::Clear => crate::physics::Weather::Clear,
+        };
+        state.runtime.air.brake = self.brake_command;
         Ok(())
     }
 
@@ -208,6 +269,30 @@ impl SaveData {
         }
         if !self.in_game_time_s.is_finite() || self.in_game_time_s < 0.0 {
             return Err("Saved time is not valid.".to_string());
+        }
+        if self.car_s_m.iter().chain(self.car_speed_mps.iter()).any(|v| !v.is_finite())
+            || self.car_speed_mps.iter().any(|v| v.abs() > 150.0)
+            || self.car_s_m.len() > 128
+            || self.car_speed_mps.len() > 128
+        {
+            return Err("Saved car positions or speeds are not valid.".to_string());
+        }
+        if self.coupler_slack_m.iter().any(|v| !v.is_finite() || v.abs() > 1.0) {
+            return Err("Saved coupler state is not valid.".to_string());
+        }
+        if self
+            .brake_pipe_psi
+            .iter()
+            .chain(self.brake_cylinder_psi.iter())
+            .any(|v| !v.is_finite() || *v < 0.0 || *v > 250.0)
+        {
+            return Err("Saved brake pressure is not valid.".to_string());
+        }
+        if self.tilt_rad.iter().any(|v| !v.is_finite() || v.abs() > 1.0) {
+            return Err("Saved tilt is not valid.".to_string());
+        }
+        if !self.brake_command.is_finite() || !(0.0..=1.0).contains(&self.brake_command) {
+            return Err("Saved brake command is not valid.".to_string());
         }
         if !self.time_of_day.is_finite() || !(0.0..24.0).contains(&self.time_of_day) {
             return Err("Saved clock time is not valid.".to_string());

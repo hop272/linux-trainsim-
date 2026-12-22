@@ -11,6 +11,61 @@ fn sample_trains() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("assets/openrails/Trains/Sample")
 }
 
+fn utf16le(text: &str) -> Vec<u8> {
+    let mut out = vec![0xFF, 0xFE];
+    for unit in text.encode_utf16() {
+        out.extend_from_slice(&unit.to_le_bytes());
+    }
+    out
+}
+
+#[test]
+fn reads_activity_name_time_weather_and_consist() {
+    let dir = std::env::temp_dir().join(format!("lts_activity_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let route = dir.join("ROUTES/TestRoute");
+    std::fs::create_dir_all(route.join("ACTIVITIES")).unwrap();
+    std::fs::create_dir_all(route.join("SERVICES")).unwrap();
+    let act = "SIMISA@@@@@@@@@@JINX0a0t______\r\n\
+Tr_Activity (\r\n\
+\tTr_Activity_Header (\r\n\
+\t\tName ( \"Test Run\" )\r\n\
+\t\tDescription ( \"A short test activity.\" )\r\n\
+\t\tStartTime ( 6 30 0 )\r\n\
+\t\tSeason ( 1 )\r\n\
+\t\tWeather ( 3 )\r\n\
+\t\tPlayer_Service_Definition ( TestService\r\n\
+\t\t) )\r\n\
+\t) )\r\n";
+    std::fs::write(route.join("ACTIVITIES/test.act"), utf16le(act)).unwrap();
+    let srv = "SIMISA@@@@@@@@@@JINX0v0t______\r\n\
+Service_Definition (\r\n\
+\tName ( \"TestService\" )\r\n\
+\tTrain_Config ( \"Test Consist\" )\r\n\
+)\r\n";
+    std::fs::write(route.join("SERVICES/TestService.srv"), utf16le(srv)).unwrap();
+
+    let activities = load_activities(&route);
+    assert_eq!(activities.len(), 1);
+    let activity = &activities[0];
+    assert_eq!(activity.name, "Test Run");
+    assert_eq!(activity.description, "A short test activity.");
+    assert!((activity.start_hours - 6.5).abs() < 0.01);
+    assert_eq!(activity.weather_index, 3);
+    assert_eq!(activity.consist_name.as_deref(), Some("Test Consist"));
+    assert_eq!(activity.weather(), crate::settings::Weather::Rain);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn route_without_activities_folder_has_none() {
+    let dir = std::env::temp_dir().join(format!("lts_no_act_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    assert!(load_activities(&dir).is_empty());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn parses_blocks_args_and_children() {
     let nodes = parse_text(
@@ -202,6 +257,53 @@ fn bundled_sample_train_loads() {
     assert!(spec.vehicles[0].shape.is_none());
     assert!((spec.vehicles[0].length_m - 18.0).abs() < 0.01);
     assert!((spec.vehicles[1].length_m - 12.1).abs() < 0.01);
+}
+
+#[test]
+fn coupler_face_length_spaces_cars_from_vehicle_data() {
+    use crate::trains::{
+        Livery, TrainKind, TrainSpec, VehicleKind, VehiclePhysicsSpec, VehicleSpec,
+    };
+    let car = |length: f32, face: f32, body: f32| VehicleSpec {
+        kind: VehicleKind::Coach,
+        length_m: length,
+        livery: Livery::Intercity,
+        label: "Coach".to_string(),
+        shape: Some("coach.s".to_string()),
+        shape_folder: None,
+        physics: VehiclePhysicsSpec {
+            length_coupler_face_m: Some(face),
+            length_carbody_m: Some(body),
+            r0_x_m: Some(0.2),
+            ..Default::default()
+        },
+        sound_sms: Vec::new(),
+        cab: None,
+    };
+    let spec = TrainSpec {
+        name: "Test".to_string(),
+        number: "1".to_string(),
+        description: String::new(),
+        kind: TrainKind::Hst,
+        mass_kg: 200_000.0,
+        power_kw: 3000.0,
+        max_tractive_kn: 200.0,
+        max_brake_kn: 200.0,
+        max_speed_kmh: 200.0,
+        vehicles: vec![car(20.0, 21.0, 20.2), car(20.0, 21.5, 20.7)],
+    };
+    assert!((spec.vehicle_coupler_face_length_m(0) - 21.0).abs() < 1e-4);
+    assert!((spec.vehicle_coupler_face_length_m(1) - 21.5).abs() < 1e-4);
+    let spacing = spec.vehicle_center_offset(1) - spec.vehicle_center_offset(0);
+    let expected = (21.0 + 21.5) * 0.5 + 0.2;
+    assert!((spacing - expected).abs() < 1e-4, "spacing {spacing}");
+    assert!((spec.consist_length_m() - (21.0 + 21.5 + 0.2)).abs() < 1e-4);
+    let physics = spec.vehicle_physics(0);
+    assert!((physics.coupler_face_length_m - 21.0).abs() < 1e-4);
+    assert!((physics.car_body_length_m - 20.2).abs() < 1e-4);
+    let runtime = crate::physics::TrainRuntime::new(spec.vehicle_physics_list());
+    let gap = runtime.cars[1].s_m - runtime.cars[0].s_m;
+    assert!((gap - expected).abs() < 1e-4, "runtime gap {gap}");
 }
 
 #[test]

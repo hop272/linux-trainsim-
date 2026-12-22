@@ -108,7 +108,8 @@ pub(super) fn spawn_track_tile(
             "Dyntrack",
             "ACleanTrack2.ace",
             0,
-        );
+        )
+        .0;
         let ballast_material = shape_material_for_texture(
             materials,
             images,
@@ -116,7 +117,8 @@ pub(super) fn spawn_track_tile(
             "Dyntrack",
             "ACleanTrack1.ace",
             1,
-        );
+        )
+        .0;
         let rail_mesh = !rails.positions.is_empty();
         let ballast_mesh = !ballast.positions.is_empty();
         let rail_handle = rail_mesh.then(|| meshes.add(rails.into_mesh()));
