@@ -210,6 +210,7 @@ pub(super) fn terrain_mesh(
     drawn_w: f32,
     drawn_d: f32,
     cells: usize,
+    corridor: Option<(&TrackPath, Vec3)>,
 ) -> Mesh {
     let n = cells + 1;
     let mut positions: Vec<[f32; 3]> = Vec::with_capacity(n * n);
@@ -219,7 +220,33 @@ pub(super) fn terrain_mesh(
             let x = -drawn_w * 0.5 + drawn_w * ix as f32 / cells as f32;
             let z = -drawn_d * 0.5 + drawn_d * iz as f32 / cells as f32;
             let h = grid.height_at(x / grid.width_m + 0.5, z / grid.depth_m + 0.5);
-            positions.push([x, h, z]);
+            // Cut a corridor along the track so the heightfield never buries
+            // the line or the train. The hill and valley shape stays, but the
+            // ground under the rails follows the track grade and blends into
+            // the route terrain further away.
+            let mut y = h;
+            if let Some((track, mid)) = corridor {
+                let wx = mid.x + x;
+                let wz = mid.z + z;
+                let samples = 96;
+                let mut best_d2 = f32::MAX;
+                let mut best_track_y = mid.y;
+                for k in 0..=samples {
+                    let s = track.length * k as f32 / samples as f32;
+                    let p = track.sample(s).position;
+                    let d2 = (p.x - wx).powi(2) + (p.z - wz).powi(2);
+                    if d2 < best_d2 {
+                        best_d2 = d2;
+                        best_track_y = p.y;
+                    }
+                }
+                let dist = best_d2.sqrt();
+                let t = ((dist - 30.0) / 90.0).clamp(0.0, 1.0);
+                let blend = t * t * (3.0 - 2.0 * t);
+                let ground_local = best_track_y - mid.y;
+                y = ground_local + (h - ground_local) * blend;
+            }
+            positions.push([x, y, z]);
             uvs.push([x / TEXTURE_METRES, z / TEXTURE_METRES]);
         }
     }
@@ -304,10 +331,11 @@ pub(super) fn shape_mesh_part(shape: &ShapeData, indices: &[u32]) -> Mesh {
 /// Shared material cache keyed by folder and texture name. Thousands of
 /// route shapes reuse the same texture files; loading one image and one
 /// material per texture instead of per shape saves several GB of memory.
-static SHARED_SHAPE_MATERIALS: OnceLock<Mutex<HashMap<String, Handle<StandardMaterial>>>> =
+type SharedShapeMaterial = (Handle<StandardMaterial>, bool);
+static SHARED_SHAPE_MATERIALS: OnceLock<Mutex<HashMap<String, SharedShapeMaterial>>> =
     OnceLock::new();
 
-fn shared_shape_materials() -> &'static Mutex<HashMap<String, Handle<StandardMaterial>>> {
+fn shared_shape_materials() -> &'static Mutex<HashMap<String, SharedShapeMaterial>> {
     SHARED_SHAPE_MATERIALS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
@@ -359,7 +387,9 @@ pub(super) fn shape_materials(
     folder: &Path,
     shape: &ShapeData,
     shape_name: &str,
-) -> Vec<Handle<StandardMaterial>> {
+) -> Vec<(Handle<StandardMaterial>, bool)> {
+    // The bool is true when the material must not cast a solid shadow: alpha
+    // cutout cards (rock faces, fences, signs) and plants.
     let names: Vec<String> = if shape.images.is_empty() {
         vec![shape_name.to_string()]
     } else {
@@ -374,10 +404,12 @@ pub(super) fn shape_materials(
             // decoded and uploaded once.
             let cache_key = format!("{}|{}", folder.display(), texture.to_ascii_lowercase());
             if let Ok(map) = shared_shape_materials().lock() {
-                if let Some(handle) = map.get(&cache_key) {
-                    return handle.clone();
+                if let Some(entry) = map.get(&cache_key) {
+                    return entry.clone();
                 }
             }
+            let mut no_shadow = is_plant_texture(texture)
+                || shape_name.to_ascii_lowercase().contains("road");
             let handled = match shapes::load_route_texture(folder, texture) {
                 Ok(Some((width, height, pixels))) => {
                     let is_plant = is_plant_texture(texture);
@@ -439,6 +471,7 @@ pub(super) fn shape_materials(
                             plants.push(material.clone());
                         }
                     }
+                    no_shadow = no_shadow || has_alpha_cutout;
                     material
                 }
                 Ok(None) => {
@@ -462,10 +495,11 @@ pub(super) fn shape_materials(
                     placeholder_shape_material(materials, images, texture, index)
                 }
             };
+            let entry = (handled, no_shadow);
             if let Ok(mut map) = shared_shape_materials().lock() {
-                map.insert(cache_key, handled.clone());
+                map.insert(cache_key, entry.clone());
             }
-            handled
+            entry
         })
         .collect()
 }
@@ -546,6 +580,44 @@ pub(super) fn build_texture_index(folder: &Path) -> HashMap<String, std::path::P
     }
     for root in roots {
         collect_texture_files(&root, &mut out, 0);
+    }
+    out
+}
+
+/// Index the route's `TERRTEX/SNOW` textures by lower-case file name. Used
+/// for snow base maps and the snow microtexture, like OpenRails
+/// `Helpers.GetTerrainTextureFile` with `TextureFlags.Snow`.
+pub(super) fn build_snow_texture_index(folder: &Path) -> HashMap<String, std::path::PathBuf> {
+    let mut out = HashMap::new();
+    let mut terrtex_dirs: Vec<PathBuf> = Vec::new();
+    if let Ok(entries) = fs::read_dir(folder) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir()
+                && path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.eq_ignore_ascii_case("terrtex"))
+            {
+                terrtex_dirs.push(path);
+            }
+        }
+    }
+    for terrtex in terrtex_dirs {
+        if let Ok(entries) = fs::read_dir(&terrtex) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir()
+                    && path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| n.eq_ignore_ascii_case("snow"))
+                {
+                    // Top-level SNOW files (microtex, terrain, ORTSDefaultSnow).
+                    collect_texture_files(&path, &mut out, 2);
+                }
+            }
+        }
     }
     out
 }

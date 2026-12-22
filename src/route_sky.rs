@@ -426,9 +426,14 @@ fn choose_env_file(folder: &Path, weather: Weather) -> Option<PathBuf> {
     let weather_key = match weather {
         Weather::Clear | Weather::Fog => "Clear",
         Weather::Rain => "Rain",
+        Weather::Snow => "Snow",
     };
-    let seasons = if weather == Weather::Rain {
-        ["Summer", "Spring", "Autumn", "Winter"]
+    // Snow prefers the winter environment (OpenRails IsSnow is true in
+    // winter, and WinterSnow.env is the full snow look), then the other
+    // snow seasons. Clear and rain use the open seasons first and never pick
+    // a *Snow.env file.
+    let seasons: [&str; 4] = if weather == Weather::Snow {
+        ["Winter", "Autumn", "Spring", "Summer"]
     } else {
         ["Summer", "Spring", "Autumn", "Winter"]
     };
@@ -439,9 +444,15 @@ fn choose_env_file(folder: &Path, weather: Weather) -> Option<PathBuf> {
                 .and_then(|s| s.to_str())
                 .unwrap_or("")
                 .to_ascii_lowercase();
+            let snow_file = stem.contains("snow");
+            let snow_ok = if weather == Weather::Snow {
+                snow_file
+            } else {
+                !snow_file
+            };
             if stem.contains(&season.to_ascii_lowercase())
                 && stem.contains(&weather_key.to_ascii_lowercase())
-                && !stem.contains("snow")
+                && snow_ok
             {
                 return Some(file.clone());
             }
@@ -453,18 +464,31 @@ fn choose_env_file(folder: &Path, weather: Weather) -> Option<PathBuf> {
         .iter()
         .find(|file| {
             file.file_stem().and_then(|s| s.to_str()).is_some_and(|s| {
-                s.to_ascii_lowercase()
-                    .contains(&weather_key.to_ascii_lowercase())
+                let stem = s.to_ascii_lowercase();
+                stem.contains(&weather_key.to_ascii_lowercase())
+                    && (weather == Weather::Snow) == stem.contains("snow")
             })
         })
         .or_else(|| {
+            if weather == Weather::Snow {
+                return None;
+            }
             files.iter().find(|file| {
                 file.file_stem()
                     .and_then(|s| s.to_str())
-                    .is_some_and(|s| s.to_ascii_lowercase().contains("clear"))
+                    .is_some_and(|s| {
+                        let stem = s.to_ascii_lowercase();
+                        stem.contains("clear") && !stem.contains("snow")
+                    })
             })
         })
-        .or_else(|| files.first())
+        .or_else(|| {
+            if weather == Weather::Snow {
+                None
+            } else {
+                files.first()
+            }
+        })
         .cloned()
 }
 
@@ -763,6 +787,12 @@ pub fn setup_route_sky(
         ..default()
     };
 
+    // Sky layers sit far beyond all loaded terrain (the camera far plane is
+    // 12 km). A 2300 m dome used to cut off distant mountain terrain and
+    // showed a wedge of sky where the scenery should be.
+    const SKY_RADIUS: f32 = 10_000.0;
+    const NIGHT_RADIUS: f32 = 9_900.0;
+    const CLOUD_RADIUS: f32 = 9_800.0;
     // Day sky dome: opaque, unlit, no fog, follows the camera.
     let base_mat = sky_layer_material(
         materials,
@@ -776,7 +806,7 @@ pub fn setup_route_sky(
     commands.spawn((
         SkyDome,
         RouteSkyLayer,
-        Mesh3d(sphere_mesh(meshes, 2300.0)),
+        Mesh3d(sphere_mesh(meshes, SKY_RADIUS)),
         MeshMaterial3d(base_mat),
         Transform::default(),
         Visibility::default(),
@@ -800,7 +830,7 @@ pub fn setup_route_sky(
                 SkyDome,
                 RouteSkyLayer,
                 RouteSkyNight,
-                Mesh3d(sphere_mesh(meshes, 2310.0)),
+                Mesh3d(sphere_mesh(meshes, NIGHT_RADIUS)),
                 MeshMaterial3d(mat),
                 Transform::default(),
                 Visibility::Hidden,
@@ -830,7 +860,8 @@ pub fn setup_route_sky(
         state
             .cloud_materials
             .push((mat.clone(), layer.scroll, layer.tiles));
-        let radius = 2320.0 - index as f32 * 6.0;
+        // Clouds sit just inside the day dome so they are in front of it.
+        let radius = CLOUD_RADIUS - index as f32 * 20.0;
         commands.spawn((
             SkyDome,
             RouteSkyLayer,
@@ -857,10 +888,12 @@ pub fn setup_route_sky(
             });
             state.sun_texture = Some(texture);
             state.sun_material = Some(mat.clone());
+            // Small sun disc in the sky, not a dome-sized sphere.
+            let sun_size = 95.0 * (sun.high_scale / 100.0).clamp(0.6, 2.2);
             commands.spawn((
                 RouteSkyLayer,
                 RouteSkySun,
-                Mesh3d(sphere_mesh(meshes, 2335.0)),
+                Mesh3d(sphere_mesh(meshes, sun_size)),
                 MeshMaterial3d(mat),
                 Transform::default(),
                 Visibility::Hidden,
@@ -881,10 +914,11 @@ pub fn setup_route_sky(
             });
             state.moon_texture = Some(texture);
             state.moon_material = Some(mat.clone());
+            let moon_size = 65.0 * (moon.high_scale / 100.0).clamp(0.6, 2.2);
             commands.spawn((
                 RouteSkyLayer,
                 RouteSkyMoon,
-                Mesh3d(sphere_mesh(meshes, 2340.0)),
+                Mesh3d(sphere_mesh(meshes, moon_size)),
                 MeshMaterial3d(mat),
                 Transform::default(),
                 Visibility::Hidden,
@@ -987,6 +1021,7 @@ pub fn update_route_sky_visuals(
         Weather::Clear => (0.68_f32, 1.0_f32),
         Weather::Rain => (0.96, 0.48),
         Weather::Fog => (0.45, 0.75),
+        Weather::Snow => (0.86, 0.72),
     };
     for (handle, scroll, tiles) in &route.cloud_materials {
         if let Some(mut material) = materials.get_mut(handle) {
@@ -1004,8 +1039,8 @@ pub fn update_route_sky_visuals(
     }
 
     // Sun and moon sit at a fixed distance along their direction from the
-    // camera. The sky dome is 2300 m; they stay just inside it.
-    let sky_distance = 2120.0;
+    // camera, inside the cloud and day sky shells.
+    let sky_distance = 9_500.0;
     for (mut transform, mut visibility) in &mut suns {
         let direction = look.sun_to.normalize_or_zero();
         let visible = direction.y > -0.04 && look.night < 0.82;

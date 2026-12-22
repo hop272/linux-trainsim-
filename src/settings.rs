@@ -108,7 +108,7 @@ pub struct Settings {
     pub branch_switches: Vec<String>,
     /// Time of day in hours, 0.0 to 24.0. 12.0 is noon.
     pub time_of_day: f32,
-    /// Weather: clear, overcast with rain, or fog.
+    /// Weather: clear, overcast with rain, fog, or snow.
     pub weather: Weather,
 }
 
@@ -118,6 +118,7 @@ pub enum Weather {
     Clear,
     Rain,
     Fog,
+    Snow,
 }
 
 impl Default for Weather {
@@ -132,6 +133,7 @@ impl Weather {
             Weather::Clear => "Clear",
             Weather::Rain => "Overcast, rain",
             Weather::Fog => "Fog",
+            Weather::Snow => "Snow",
         }
     }
 
@@ -140,13 +142,14 @@ impl Weather {
             Weather::Clear => "CLEAR",
             Weather::Rain => "RAIN",
             Weather::Fog => "FOG",
+            Weather::Snow => "SNOW",
         }
     }
 
     pub fn next(self, step: i32) -> Self {
-        let order = [Weather::Clear, Weather::Rain, Weather::Fog];
+        let order = [Weather::Clear, Weather::Rain, Weather::Fog, Weather::Snow];
         let current = order.iter().position(|w| *w == self).unwrap_or(0) as i32;
-        order[(current + step).rem_euclid(3) as usize]
+        order[(current + step).rem_euclid(4) as usize]
     }
 }
 

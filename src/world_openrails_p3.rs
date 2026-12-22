@@ -70,10 +70,177 @@ fn terrain_macro_tint(x: f32, z: f32) -> [f32; 4] {
     [tone, tone, tone, 1.0]
 }
 
+fn add_procedural_image(
+    images: &mut Assets<Image>,
+    width: u32,
+    height: u32,
+    pixels: Vec<u8>,
+) -> Handle<Image> {
+    images.add(crate::texture_util::mip_image(
+        width, height, pixels, true, 4, true,
+    ))
+}
+
 /// Shared `microtex` detail texture for the terrain overlay shader. It comes
 /// from the route TERRTEX folder when present (OpenRails uses the same file);
 /// otherwise a flat neutral grey keeps the base texture unchanged.
+/// Periodic value noise for seamless procedural ground textures.
+fn tile_noise(u: f32, v: f32, period: i32, seed: u32) -> f32 {
+    let x = u * period as f32;
+    let y = v * period as f32;
+    let x0 = x.floor() as i32;
+    let y0 = y.floor() as i32;
+    let fx = x - x.floor();
+    let fy = y - y.floor();
+    let sx = fx * fx * (3.0 - 2.0 * fx);
+    let sy = fy * fy * (3.0 - 2.0 * fy);
+    let hash = |ix: i32, iy: i32| -> f32 {
+        let wx = ix.rem_euclid(period) as u32;
+        let wy = iy.rem_euclid(period) as u32;
+        let mut h = wx
+            .wrapping_mul(0x9E37_79B1)
+            .wrapping_add(wy.wrapping_mul(0x85EB_CA6B))
+            .wrapping_add(seed.wrapping_mul(0xC2B2_AE35));
+        h ^= h >> 15;
+        h = h.wrapping_mul(0x2C1B_3C6D);
+        h ^= h >> 12;
+        (h & 0xFFFF) as f32 / 65_535.0
+    };
+    let a = hash(x0, y0);
+    let b = hash(x0 + 1, y0);
+    let c = hash(x0, y0 + 1);
+    let d = hash(x0 + 1, y0 + 1);
+    (a + (b - a) * sx) * (1.0 - sy) + (c + (d - c) * sx) * sy
+}
+
+fn tile_fbm(u: f32, v: f32, seed: u32) -> f32 {
+    0.50 * tile_noise(u, v, 3, seed)
+        + 0.28 * tile_noise(u, v, 7, seed + 3)
+        + 0.15 * tile_noise(u, v, 17, seed + 11)
+        + 0.07 * tile_noise(u, v, 43, seed + 23)
+}
+
+fn tile_fbm_large(u: f32, v: f32, seed: u32) -> f32 {
+    0.55 * tile_noise(u, v, 1, seed + 101)
+        + 0.30 * tile_noise(u, v, 2, seed + 103)
+        + 0.15 * tile_noise(u, v, 4, seed + 107)
+}
+
+fn srgb_image(width: u32, height: u32, pixels: Vec<u8>) -> Image {
+    Image::new(
+        Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        },
+        TextureDimension::D2,
+        pixels,
+        TextureFormat::Rgba8UnormSrgb,
+        RenderAssetUsages::RENDER_WORLD | RenderAssetUsages::MAIN_WORLD,
+    )
+}
+
+/// Procedural `microtex` for routes without a TERRTEX/microtex file. Like the
+/// OpenRails microtex it is mid grey with broad patches and fine noise; the
+/// terrain shader multiplies the ground by it at a high tiling frequency.
+fn procedural_microtexture(snow: bool, seed: u32) -> Image {
+    let (w, h) = (256_u32, 256_u32);
+    let mut pixels = Vec::with_capacity((w * h * 4) as usize);
+    for y in 0..h {
+        let v = y as f32 / h as f32;
+        for x in 0..w {
+            let u = x as f32 / w as f32;
+            // Fine isotropic grain, like the OpenRails microtex detail map.
+            // No large blobs here: the microtex repeats many times over the
+            // ground, so only grain survives without showing a tile pattern.
+            let g1 = tile_noise(u, v, 29, seed + 5);
+            let g2 = tile_noise(u, v, 67, seed + 9);
+            let g3 = tile_noise(u, v, 131, seed + 13);
+            let patch = ((g1 * 0.55 + g2 * 0.30 + g3 * 0.15) - 0.5) * 0.34;
+            let value = (0.5 + patch).clamp(0.25, 0.75);
+            let (r, g, b) = if snow {
+                (value * 0.97, value * 0.99, value * 1.02)
+            } else {
+                let drift = (tile_noise(u, v, 17, seed + 31) - 0.5) * 0.05;
+                (value + drift, value, value - drift)
+            };
+            pixels.extend_from_slice(&[
+                (r.clamp(0.0, 1.0) * 255.0) as u8,
+                (g.clamp(0.0, 1.0) * 255.0) as u8,
+                (b.clamp(0.0, 1.0) * 255.0) as u8,
+                255,
+            ]);
+        }
+    }
+    srgb_image(w, h, pixels)
+}
+
+/// Procedural fallback ground for routes with a `terrain.ron` heightfield but
+/// no real TERRTEX ground map. Multi-scale grass, dry and dark patches plus
+/// grain give the same broad mottled look as an OpenRails terrain texture.
+fn procedural_ground_base(snow: bool, seed: u32) -> Image {
+    let (w, h) = (512_u32, 512_u32);
+    let mut pixels = Vec::with_capacity((w * h * 4) as usize);
+    let mix = |a: [f32; 3], b: [f32; 3], t: f32| -> [f32; 3] {
+        [
+            a[0] + (b[0] - a[0]) * t,
+            a[1] + (b[1] - a[1]) * t,
+            a[2] + (b[2] - a[2]) * t,
+        ]
+    };
+    for y in 0..h {
+        let v = y as f32 / h as f32;
+        for x in 0..w {
+            let u = x as f32 / w as f32;
+            let large = tile_fbm_large(u, v, seed);
+            let broad = tile_fbm(u, v, seed);
+            let mid = tile_fbm(u, v, seed + 17);
+            let fine = tile_noise(u, v, 97, seed + 41);
+            let mut c = if snow {
+                let drift = tile_fbm_large(u, v, seed + 7);
+                let shadow = mix([0.70, 0.76, 0.86], [0.91, 0.93, 0.96], broad);
+                mix(shadow, [0.97, 0.98, 1.00], (drift * 1.2 - 0.1).clamp(0.0, 1.0))
+            } else {
+                let dark = [0.15, 0.23, 0.10];
+                let grass = [0.31, 0.43, 0.18];
+                let dry = [0.52, 0.47, 0.26];
+                let mut c = mix(dark, grass, (broad * 1.8 - 0.15).clamp(0.0, 1.0));
+                // Broad 7 m scale light and dry patches give hillsides the
+                // mottled look of a real OpenRails terrain texture instead
+                // of a flat green sheet.
+                let dry_t = ((large - 0.45) * 2.2 + (mid - 0.5) * 0.8).clamp(0.0, 1.0) * 0.75;
+                c = mix(c, dry, dry_t);
+                let dark_t = ((0.42 - large) * 2.0).clamp(0.0, 1.0) * 0.45;
+                c = mix(c, dark, dark_t);
+                c
+            };
+            let shade = 0.88 + 0.22 * fine;
+            for value in &mut c {
+                *value = (*value * shade).clamp(0.0, 1.0);
+            }
+            pixels.extend_from_slice(&[
+                (c[0] * 255.0) as u8,
+                (c[1] * 255.0) as u8,
+                (c[2] * 255.0) as u8,
+                255,
+            ]);
+        }
+    }
+    srgb_image(w, h, pixels)
+}
+
+/// Shared `microtex` detail texture for the terrain overlay shader.
 pub(super) fn terrain_overlay_texture(
+    cache: &mut TerrainMaterialCache,
+    images: &mut Assets<Image>,
+    tex_index: &HashMap<String, PathBuf>,
+) -> Handle<Image> {
+    day_overlay_handle(cache, images, tex_index)
+}
+
+/// Get the shared day microtex texture. The route index is checked for
+/// `microtex`; if there is none, a procedural patch and grain texture is used.
+fn day_overlay_handle(
     cache: &mut TerrainMaterialCache,
     images: &mut Assets<Image>,
     tex_index: &HashMap<String, PathBuf>,
@@ -86,39 +253,109 @@ pub(super) fn terrain_overlay_texture(
             width, height, pixels, true, 4, true,
         )),
         None => {
-            let image = Image::new(
-                Extent3d {
-                    width: 4,
-                    height: 4,
-                    depth_or_array_layers: 1,
-                },
-                TextureDimension::D2,
-                vec![134, 134, 134, 255].repeat(16),
-                TextureFormat::Rgba8UnormSrgb,
-                RenderAssetUsages::RENDER_WORLD,
-            );
-            images.add(image)
+            let image = procedural_microtexture(false, 11);
+            add_procedural_image(images, 256, 256, image.data.unwrap())
         }
     };
     cache.overlay_image = Some(handle.clone());
     handle
 }
 
+/// Shared snow microtexture from TERRTEX/SNOW, or a procedural snow detail.
+pub(super) fn terrain_snow_overlay_texture(
+    cache: &mut TerrainMaterialCache,
+    images: &mut Assets<Image>,
+) -> Handle<Image> {
+    if let Some(handle) = cache.overlay_snow_image.clone() {
+        return handle;
+    }
+    let handle = match load_indexed_image(&cache.snow_index, "microtex") {
+        Some((width, height, pixels)) => images.add(crate::texture_util::mip_image(
+            width, height, pixels, true, 4, true,
+        )),
+        None => {
+            let image = procedural_microtexture(true, 71);
+            add_procedural_image(images, 256, 256, image.data.unwrap())
+        }
+    };
+    cache.overlay_snow_image = Some(handle.clone());
+    handle
+}
+
+/// Snow base texture for a terrain shader: TERRTEX/SNOW/<same name>, then the
+/// OpenRails default snow textures, then a procedural snow ground.
+fn terrain_snow_base_image(
+    cache: &mut TerrainMaterialCache,
+    images: &mut Assets<Image>,
+    base_name: &str,
+) -> Handle<Image> {
+    let key = base_name.to_ascii_lowercase();
+    if let Some(handle) = cache.snow_base_images.get(&key) {
+        return handle.clone();
+    }
+    let loaded = load_indexed_image(&cache.snow_index, base_name)
+        .or_else(|| load_indexed_image(&cache.snow_index, "ortsdefaultsnow"))
+        .or_else(|| load_indexed_image(&cache.snow_index, "ortsdefaultdmsnow"));
+    let snow = match loaded {
+        Some((width, height, pixels)) => images.add(crate::texture_util::mip_image(
+            width, height, pixels, true, 4, true,
+        )),
+        None => terrain_snow_fallback_texture(cache, images),
+    };
+    cache.snow_base_images.insert(key, snow.clone());
+    snow
+}
+
+/// Shared procedural snow ground for routes with no SNOW base texture.
+pub(super) fn terrain_snow_fallback_texture(
+    cache: &mut TerrainMaterialCache,
+    images: &mut Assets<Image>,
+) -> Handle<Image> {
+    if let Some(handle) = cache.snow_fallback_image.clone() {
+        return handle;
+    }
+    let loaded = load_indexed_image(&cache.snow_index, "ortsdefaultsnow")
+        .or_else(|| load_indexed_image(&cache.snow_index, "terrain"))
+        .or_else(|| load_indexed_image(&cache.snow_index, "ortsdefaultdmsnow"));
+    let handle = match loaded {
+        Some((width, height, pixels)) => images.add(crate::texture_util::mip_image(
+            width, height, pixels, true, 4, true,
+        )),
+        None => {
+            let image = procedural_ground_base(true, 53);
+            add_procedural_image(images, 512, 512, image.data.unwrap())
+        }
+    };
+    cache.snow_fallback_image = Some(handle.clone());
+    handle
+}
+
 /// Material cache key for one terrain shader. OpenRails draws the route's own
-/// TERRTEX texture for each shader, so one material per base texture is shared
-/// by every tile and patch that uses it.
-pub(super) fn terrain_material_key(shader: &openrails::TerrainShader, _quality: Quality) -> String {
-    shader
+/// TERRTEX texture for each shader, with its own second texture and overlay
+/// scale, so the key includes all of them. Without this, DetailTerrain (scale
+/// 9/12) and AlphaTerrain (scale 32) shared one material and one scale.
+pub(super) fn terrain_material_key(shader: &openrails::TerrainShader, quality: Quality) -> String {
+    let base = shader
         .textures
         .first()
         .cloned()
         .unwrap_or_default()
-        .to_ascii_lowercase()
+        .to_ascii_lowercase();
+    let overlay = shader
+        .textures
+        .get(1)
+        .cloned()
+        .unwrap_or_else(|| "microtex".to_string())
+        .to_ascii_lowercase();
+    format!(
+        "{base}|{overlay}|{:.3}|{quality:?}",
+        shader.overlay_scale
+    )
 }
 
 /// Get or build the material for a terrain shader from the route TERRTEX
 /// texture at its own resolution, with a full mip chain and anisotropy. The
-/// machine keeps one texture per shader name instead of a separate large
+/// machine keeps one texture per shader key instead of a separate large
 /// composite map for every shader, which keeps memory low on routes with
 /// thousands of TERRTEX images.
 pub(super) fn terrain_material_for_shader(
@@ -140,20 +377,42 @@ pub(super) fn terrain_material_for_shader(
     let image_handle = images.add(crate::texture_util::mip_image(
         width, height, pixels, true, aniso, true,
     ));
-    // OpenRails multiplies the TERRTEX colour by the tiled microtex overlay
-    // (SceneryShader.fx: Overlay UV = TexCoords.xy * OverlayScale).
-    let overlay = terrain_overlay_texture(cache, images, tex_index);
+    // OpenRails uses the second shader texture when there is one, else the
+    // route microtex. The overlay repeats at OverlayScale times the base UV.
+    let overlay_name = shader.textures.get(1).cloned();
+    let overlay = match overlay_name.as_deref() {
+        Some(name) if !name.eq_ignore_ascii_case("microtex") => {
+            load_indexed_image(tex_index, name)
+                .map(|(w, h, p)| {
+                    images.add(crate::texture_util::mip_image(w, h, p, true, aniso, true))
+                })
+                .unwrap_or_else(|| day_overlay_handle(cache, images, tex_index))
+        }
+        _ => day_overlay_handle(cache, images, tex_index),
+    };
+    let snow_overlay = terrain_snow_overlay_texture(cache, images);
+    let snow_image = terrain_snow_base_image(cache, images, base_name);
+    let snow_amount = if cache.snow_active {
+        1.0
+    } else {
+        0.0
+    };
     let material = terrain_materials.add(crate::terrain_overlay::TerrainOverlay::material(
         image_handle.clone(),
         Color::WHITE,
         overlay,
+        snow_image.clone(),
+        snow_overlay,
         shader.overlay_scale,
+        snow_amount,
     ));
+    cache.snow_mats.push(material.clone());
     cache.entries.insert(
         key,
         TerrainMatEntry {
             mat: material.clone(),
             image: image_handle,
+            snow_image,
             last_used: cache.generation,
         },
     );
@@ -174,6 +433,66 @@ fn terrain_rock_material_for_shader(
     terrain_material_for_shader(cache, terrain_materials, images, tex_index, shader, quality)
 }
 
+/// Terrain material for a fallback heightfield (`terrain.ron` route without
+/// real `.t` tiles). It uses route TERRTEX textures when present, otherwise
+/// procedural grass ground with the microtex patch/grain overlay, plus the
+/// snow texture set so the weather preset covers it too.
+pub(super) fn terrain_ron_material(
+    cache: &mut TerrainMaterialCache,
+    terrain_materials: &mut Assets<crate::terrain_overlay::TerrainMaterial>,
+    images: &mut Assets<Image>,
+    tex_index: &HashMap<String, PathBuf>,
+) -> Handle<crate::terrain_overlay::TerrainMaterial> {
+    // A real route TERRTEX ground map keeps its 7 m tile. The procedural
+    // fallback is stretched to 56 m per repeat so its dry and dark patches
+    // read as broad landscape variation instead of a 7 m checker pattern;
+    // the tiled microtexture still supplies close-up detail.
+    let mut procedural_fallback = false;
+    let day_base = if let Some(handle) = cache.fallback_day_image.clone() {
+        handle
+    } else {
+        let loaded = load_indexed_image(tex_index, "terrain")
+            .or_else(|| load_indexed_image(tex_index, "grass"))
+            .map(|(w, h, p)| {
+                images.add(crate::texture_util::mip_image(w, h, p, true, 4, true))
+            });
+        procedural_fallback = loaded.is_none();
+        let handle = loaded.unwrap_or_else(|| {
+            let image = procedural_ground_base(false, 29);
+            add_procedural_image(images, 512, 512, image.data.unwrap())
+        });
+        cache.fallback_day_image = Some(handle.clone());
+        handle
+    };
+    // The fallback image may be reused by another route in the same process,
+    // so check which case it is from the texture index again.
+    let has_route_ground = load_indexed_image(tex_index, "terrain").is_some()
+        || load_indexed_image(tex_index, "grass").is_some();
+    let procedural_fallback = procedural_fallback || !has_route_ground;
+    let overlay = day_overlay_handle(cache, images, tex_index);
+    let snow_overlay = terrain_snow_overlay_texture(cache, images);
+    let snow_base = terrain_snow_base_image(cache, images, "terrain");
+    let snow_amount = if cache.snow_active { 1.0 } else { 0.0 };
+    let (overlay_scale, base_scale) = if procedural_fallback {
+        (8.0, 0.125)
+    } else {
+        (32.0, 1.0)
+    };
+    let mut mat = crate::terrain_overlay::TerrainOverlay::material(
+        day_base,
+        Color::WHITE,
+        overlay,
+        snow_base,
+        snow_overlay,
+        overlay_scale,
+        snow_amount,
+    );
+    mat.base.uv_transform = bevy::math::Affine2::from_scale(bevy::math::Vec2::splat(base_scale));
+    let mat = terrain_materials.add(mat);
+    cache.snow_mats.push(mat.clone());
+    mat
+}
+
 /// Free cached terrain materials that no loaded tile uses any more.
 pub(super) fn retain_terrain_materials(
     cache: &mut TerrainMaterialCache,
@@ -189,11 +508,16 @@ pub(super) fn retain_terrain_materials(
         .collect();
     for key in stale {
         if let Some(entry) = cache.entries.remove(&key) {
+            cache.snow_mats.retain(|handle| handle != &entry.mat);
             terrain_materials.remove(&entry.mat);
             images.remove(&entry.image);
+            if !cache.snow_base_images.values().any(|h| h == &entry.snow_image) {
+                images.remove(&entry.snow_image);
+            }
         }
     }
 }
+
 
 /// Build the terrain meshes of one `.t` tile. Patches are grouped by their
 /// terrain shader, so one tile uses several blended shader materials just as
@@ -510,4 +834,5 @@ pub(super) fn spawn_terrain_tile(
     }
     (entities, keys, triangles)
 }
+
 
