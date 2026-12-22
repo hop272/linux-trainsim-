@@ -171,6 +171,7 @@ impl SaveData {
         rig.chase_distance = self.chase_distance;
         rig.cab_yaw = self.cab_yaw;
         rig.cab_pitch = self.cab_pitch;
+        rig.cab_look_restored = true;
         rig.free_pos = self.free_pos.map(|p| Vec3::new(p[0], p[1], p[2]));
         rig.free_yaw = self.free_yaw;
         rig.free_pitch = self.free_pitch;

@@ -85,6 +85,9 @@ pub struct CameraRig {
     /// Driver's head angle in cab view. Zero looks straight down the track.
     pub cab_yaw: f32,
     pub cab_pitch: f32,
+    /// True after a save file restored the cab look angles. The cab setup
+    /// must then keep them instead of seeding the CVF start direction.
+    pub cab_look_restored: bool,
     /// Free camera position and look angles. `None` until first used.
     pub free_pos: Option<Vec3>,
     pub free_yaw: f32,
@@ -100,6 +103,7 @@ impl Default for CameraRig {
             chase_distance: 27.0,
             cab_yaw: 0.0,
             cab_pitch: -0.02,
+            cab_look_restored: false,
             free_pos: None,
             free_yaw: 0.0,
             free_pitch: 0.0,
@@ -132,6 +136,23 @@ impl CameraRig {
         self.chase_yaw = 0.0;
         self.chase_pitch = 0.30;
         self.chase_distance = 27.0;
+    }
+
+    /// Clamp the cab look angles to the limits that OpenRails uses.
+    /// A real CVF cab keeps the CVF start direction as its centre.
+    pub fn clamp_cab_look(&mut self, openrails_cab: Option<&crate::cabview::OpenRailsCab>) {
+        if let Some(cab) = openrails_cab.filter(|c| c.real_cab()) {
+            self.cab_yaw = self
+                .cab_yaw
+                .clamp(cab.base_yaw - cab.yaw_limit, cab.base_yaw + cab.yaw_limit);
+            self.cab_pitch = self
+                .cab_pitch
+                .clamp(cab.base_pitch - cab.pitch_limit, cab.base_pitch + cab.pitch_limit);
+        } else {
+            self.cab_yaw = self.cab_yaw.clamp(-BUILTIN_CAB_YAW_LIMIT, BUILTIN_CAB_YAW_LIMIT);
+            self.cab_pitch =
+                self.cab_pitch.clamp(-BUILTIN_CAB_PITCH_LIMIT, BUILTIN_CAB_PITCH_LIMIT);
+        }
     }
 
     /// Jump to the next fixed trackside spot.
@@ -212,6 +233,20 @@ fn lead_pose(track: &TrackPath, state: &TrainState) -> (Vec3, Vec3, Vec3) {
     )
 }
 
+/// Eye height of the built-in fallback cab above the locomotive centre.
+pub const CAB_EYE_HEIGHT: f32 = 2.92;
+/// Look limits for the built-in cab, in radians.
+pub const BUILTIN_CAB_YAW_LIMIT: f32 = 2.6;
+pub const BUILTIN_CAB_PITCH_LIMIT: f32 = 1.0;
+
+/// Position and heading of the leading locomotive body. The cab root and the
+/// driver eye point both use this pose, so the cab stays fixed to the loco.
+pub fn loco_pose(track: &TrackPath, state: &TrainState) -> (Vec3, Quat) {
+    let (center, forward, _right) = lead_pose(track, state);
+    let heading = forward.x.atan2(forward.z);
+    (center, Quat::from_rotation_y(heading))
+}
+
 /// Unit look direction from yaw (zero looks along +Z) and pitch.
 fn direction_from_angles(yaw: f32, pitch: f32) -> Vec3 {
     let horizontal = pitch.cos();
@@ -259,16 +294,23 @@ pub fn camera_pose_with_cab(
             (eye, target, 52.0_f32.to_radians())
         }
         CameraMode::Cab => {
+            // The camera sits at the driver eye point and only its look
+            // direction changes. The cab root stays fixed to the locomotive.
+            let (loco_center, root_rot) = loco_pose(track, state);
+            let loco_forward = root_rot * Vec3::Z;
+            // Local +X is the driver's right in the mirrored view.
+            let loco_right = root_rot * Vec3::X;
             if let Some(cab) = openrails_cab.filter(|c| c.real_cab()) {
-                // The leading locomotive root is at the centre of the loco.
-                let root_rot = Quat::from_rotation_y(forward.x.atan2(forward.z));
-                let eye = center + root_rot * cab.eye_local;
-                let forward = root_rot * Vec3::Z;
-                // Local +X is the driver's right in the mirrored view.
-                let right = root_rot * Vec3::X;
-                let dir = forward * rig.cab_yaw.cos() * rig.cab_pitch.cos()
-                    + right * rig.cab_yaw.sin() * rig.cab_pitch.cos()
-                    + Vec3::Y * rig.cab_pitch.sin();
+                let eye = loco_center + root_rot * cab.eye_local;
+                let yaw = rig
+                    .cab_yaw
+                    .clamp(cab.base_yaw - cab.yaw_limit, cab.base_yaw + cab.yaw_limit);
+                let pitch = rig
+                    .cab_pitch
+                    .clamp(cab.base_pitch - cab.pitch_limit, cab.base_pitch + cab.pitch_limit);
+                let dir = loco_forward * yaw.cos() * pitch.cos()
+                    + loco_right * yaw.sin() * pitch.cos()
+                    + Vec3::Y * pitch.sin();
                 let fov = if cab.is_3d_cab() {
                     60.0_f32.to_radians()
                 } else {
@@ -276,11 +318,17 @@ pub fn camera_pose_with_cab(
                 };
                 return (eye, eye + dir * 30.0, fov);
             }
-            let eye = center + Vec3::Y * 2.92;
+            let eye = loco_center + Vec3::Y * CAB_EYE_HEIGHT;
+            let yaw = rig
+                .cab_yaw
+                .clamp(-BUILTIN_CAB_YAW_LIMIT, BUILTIN_CAB_YAW_LIMIT);
+            let pitch = rig
+                .cab_pitch
+                .clamp(-BUILTIN_CAB_PITCH_LIMIT, BUILTIN_CAB_PITCH_LIMIT);
             // Positive cab yaw looks left; positive cab pitch looks up.
-            let dir = forward * rig.cab_yaw.cos() * rig.cab_pitch.cos()
-                - right * rig.cab_yaw.sin() * rig.cab_pitch.cos()
-                + Vec3::Y * rig.cab_pitch.sin();
+            let dir = loco_forward * yaw.cos() * pitch.cos()
+                - right * yaw.sin() * pitch.cos()
+                + Vec3::Y * pitch.sin();
             (eye, eye + dir * 30.0, 68.0_f32.to_radians())
         }
         CameraMode::Side => {
@@ -410,21 +458,9 @@ pub fn camera_input(
         CameraMode::Cab => {
             if looking {
                 // Moving the mouse right turns the driver's head right.
-                let yaw = rig.cab_yaw - look_x * sens;
-                let pitch = rig.cab_pitch - delta.y * sens;
-                if let Some(cab) = openrails_cab.as_ref().filter(|c| c.real_cab()) {
-                    rig.cab_yaw = yaw.clamp(
-                        cab.base_yaw - cab.yaw_limit,
-                        cab.base_yaw + cab.yaw_limit,
-                    );
-                    rig.cab_pitch = pitch.clamp(
-                        cab.base_pitch - cab.pitch_limit,
-                        cab.base_pitch + cab.pitch_limit,
-                    );
-                } else {
-                    rig.cab_yaw = yaw.clamp(-2.6, 2.6);
-                    rig.cab_pitch = pitch.clamp(-1.0, 1.0);
-                }
+                rig.cab_yaw -= look_x * sens;
+                rig.cab_pitch -= delta.y * sens;
+                rig.clamp_cab_look(openrails_cab.as_deref());
             }
         }
         CameraMode::Chase => {
@@ -608,5 +644,99 @@ mod tests {
         assert_eq!(CameraMode::Chase.toggled(), CameraMode::Cab);
         assert_eq!(CameraMode::Side.toggled(), CameraMode::Cab);
         assert_eq!(CameraMode::Trackside.label(), "Trackside");
+    }
+
+    fn assert_same_rotation(a: Quat, b: Quat) {
+        assert!((a.x - b.x).abs() < 1e-6, "{a:?} != {b:?}");
+        assert!((a.y - b.y).abs() < 1e-6, "{a:?} != {b:?}");
+        assert!((a.z - b.z).abs() < 1e-6, "{a:?} != {b:?}");
+        assert!((a.w - b.w).abs() < 1e-6, "{a:?} != {b:?}");
+    }
+
+    #[test]
+    fn cab_look_moves_only_the_camera_direction() {
+        let track = TrackPath::load_default().unwrap();
+        let catalog = crate::trains::TrainCatalog::builtin();
+        let spec = catalog.trains[0].spec.clone();
+        let mut state = TrainState::new(track.length, spec);
+        state.s_front = 600.0;
+        let root_before = crate::cab::cab_root_transform(&track, &state);
+        let mut rig = CameraRig::default();
+        rig.mode = CameraMode::Cab;
+        let start_pitch = rig.cab_pitch;
+        let (eye_centre, target_centre, _) = camera_pose(&rig, &state, &track);
+        // The built-in driver eye is at the cab root.
+        assert!(eye_centre.distance(root_before.translation) < 1e-4);
+        let centre_dir = (target_centre - eye_centre).normalize();
+
+        for (yaw, pitch) in [(0.9, 0.0), (-1.1, 0.0), (0.0, 0.45), (0.0, -0.5)] {
+            rig.cab_yaw = yaw;
+            rig.cab_pitch = pitch;
+            let root_look = crate::cab::cab_root_transform(&track, &state);
+            // Look angles must not touch the cab root transform.
+            assert!(root_look.translation.distance(root_before.translation) < 1e-6);
+            assert_same_rotation(root_look.rotation, root_before.rotation);
+            let (eye, target, _) = camera_pose(&rig, &state, &track);
+            // The eye point is fixed; only the direction changes.
+            assert!(eye.distance(eye_centre) < 1e-5);
+            let dir = (target - eye).normalize();
+            assert!(centre_dir.distance(dir) > 0.05, "look {yaw} {pitch} did not turn the view");
+        }
+
+        // Returning the look to centre puts the view back where it started.
+        rig.cab_yaw = 0.0;
+        rig.cab_pitch = start_pitch;
+        let (eye_back, target_back, _) = camera_pose(&rig, &state, &track);
+        assert!(eye_back.distance(eye_centre) < 1e-5);
+        assert!(target_back.distance(target_centre) < 1e-4);
+
+        // Switching to chase and back to cab keeps the saved look angles,
+        // the eye point and the cab root.
+        rig.cab_yaw = 0.7;
+        rig.cab_pitch = 0.2;
+        let (eye_look, target_look, _) = camera_pose(&rig, &state, &track);
+        rig.set_mode(CameraMode::Chase, &track, &state);
+        rig.set_mode(CameraMode::Cab, &track, &state);
+        let (eye_again, target_again, _) = camera_pose(&rig, &state, &track);
+        assert!(eye_again.distance(eye_look) < 1e-5);
+        assert!(target_again.distance(target_look) < 1e-4);
+        let root_after = crate::cab::cab_root_transform(&track, &state);
+        assert!(root_after.translation.distance(root_before.translation) < 1e-6);
+        assert_same_rotation(root_after.rotation, root_before.rotation);
+    }
+
+    #[test]
+    fn cab_look_angles_clamp_like_openrails() {
+        let mut rig = CameraRig::default();
+        rig.cab_yaw = 9.0;
+        rig.cab_pitch = -9.0;
+        rig.clamp_cab_look(None);
+        assert!((rig.cab_yaw - BUILTIN_CAB_YAW_LIMIT).abs() < 1e-6);
+        assert!((rig.cab_pitch + BUILTIN_CAB_PITCH_LIMIT).abs() < 1e-6);
+    }
+
+    #[test]
+    fn saved_cab_look_changes_the_view_only() {
+        let track = TrackPath::load_default().unwrap();
+        let catalog = crate::trains::TrainCatalog::builtin();
+        let mut state = TrainState::new(track.length, catalog.trains[0].spec.clone());
+        state.s_front = 600.0;
+        let mut rig = CameraRig::default();
+        rig.mode = CameraMode::Cab;
+        rig.cab_yaw = 0.4;
+        rig.cab_pitch = 0.1;
+        rig.cab_look_restored = true;
+        let root = crate::cab::cab_root_transform(&track, &state);
+        let (eye, target, _) = camera_pose(&rig, &state, &track);
+        assert!(eye.distance(root.translation) < 1e-4);
+        let dir = (target - eye).normalize();
+        let forward = rig_forward(&state, &track);
+        assert!(dir.distance(forward) > 0.05);
+        assert!(dir.x.abs() > 0.05 || dir.y.abs() > 0.05);
+    }
+
+    fn rig_forward(state: &TrainState, track: &TrackPath) -> Vec3 {
+        let (_, rotation) = loco_pose(track, state);
+        rotation * Vec3::Z
     }
 }

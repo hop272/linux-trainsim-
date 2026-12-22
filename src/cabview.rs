@@ -693,12 +693,7 @@ pub fn setup_cab_view(
         crate::content::problem("Trains", format!("Cab view for {train_title}: {reason}"));
     }
 
-    if status != CabStatus::Missing {
-        rig.cab_yaw = base_yaw;
-        rig.cab_pitch = base_pitch;
-    }
-
-    commands.insert_resource(OpenRailsCab {
+    let cab = OpenRailsCab {
         status,
         title,
         reason,
@@ -717,7 +712,14 @@ pub fn setup_cab_view(
         elapsed_s: 0.0,
         last_speed_mps: state.speed_mps,
         accel_mps2: 0.0,
-    });
+    };
+    if cab.real_cab() && !rig.cab_look_restored {
+        rig.cab_yaw = base_yaw;
+        rig.cab_pitch = base_pitch;
+    }
+    rig.cab_look_restored = true;
+    rig.clamp_cab_look(Some(&cab));
+    commands.insert_resource(cab);
 }
 
 fn pan_limits(yaw_limit: &mut f32, pitch_limit: &mut f32) {
@@ -904,12 +906,13 @@ pub fn update_cab_view(
     let w = window.width().max(1.0);
     let h = window.height().max(1.0);
 
-    // Sync the 3D cab root with the leading locomotive.
+    // Sync the 3D cab root with the leading locomotive. The cab root never
+    // takes the look angles; only the camera direction changes.
     if let Some(root3d) = cab.cab3d {
         if let Ok(mut transform) = cab3d_roots.get_mut(root3d) {
-            let sample = track.sample((state.s_front - state.loco_center_offset).max(0.0));
-            transform.translation = sample.position;
-            transform.rotation = Quat::from_rotation_y(sample.heading);
+            let (center, rotation) = crate::camera::loco_pose(&track, &state);
+            transform.translation = center;
+            transform.rotation = rotation;
         }
         if let Ok(mut visibility) = cab3d_vis.get_mut(root3d) {
             *visibility = if cab_active && real && cab.is_3d {
@@ -933,48 +936,29 @@ pub fn update_cab_view(
         };
     }
 
-    // Window layout and panning.
+    // Window layout. The 2D cab artwork stays fixed on screen; looking
+    // around turns only the camera, so the cab does not slide with the view.
     // Ratio is height / width (a 640x480 CVF is 0.75), matching cab_layout.
     let ratio = if cab.bg_size.0 > 0 {
         cab.bg_size.1 as f32 / cab.bg_size.0 as f32
     } else {
         h / w
     };
-    let (mut lay, yaw_off, pitch_off) = if cab.is_3d {
-        (
-            CabLayout {
-                cab_w: w,
-                cab_h: h,
-                xr: w / 640.0,
-                yr: h / 480.0,
-                off_x: 0.0,
-                off_y: 0.0,
-                ex_x: 0.0,
-                ex_y: 0.0,
-            },
-            rig.cab_yaw - cab.base_yaw,
-            rig.cab_pitch - cab.base_pitch,
-        )
-    } else {
-        let mut lay = cab_layout(w, h, ratio);
-        let yaw_off = rig.cab_yaw - cab.base_yaw;
-        let pitch_off = rig.cab_pitch - cab.base_pitch;
-        // Looking up reveals the top of the cab artwork, looking right moves
-        // the view toward the right side, within the cropped overflow.
-        if lay.ex_y > 0.0 {
-            lay.off_y = (lay.off_y + pitch_off * lay.cab_h * 0.65).clamp(-lay.ex_y, 0.0);
-        }
-        if lay.ex_x > 0.0 {
-            lay.off_x = (lay.off_x - yaw_off * lay.cab_w * 0.65).clamp(0.0, lay.ex_x);
-        }
-        (lay, yaw_off, pitch_off)
-    };
-    let _ = (yaw_off, pitch_off);
-    if cab.is_3d {
+    let lay = if cab.is_3d {
         // 3D controls overlay is placed in a 640x480 virtual screen.
-        lay.off_x = 0.0;
-        lay.off_y = 0.0;
-    }
+        CabLayout {
+            cab_w: w,
+            cab_h: h,
+            xr: w / 640.0,
+            yr: h / 480.0,
+            off_x: 0.0,
+            off_y: 0.0,
+            ex_x: 0.0,
+            ex_y: 0.0,
+        }
+    } else {
+        cab_layout(w, h, ratio)
+    };
 
     // Click handling on the main controls and on the drawn handle displays.
     if show

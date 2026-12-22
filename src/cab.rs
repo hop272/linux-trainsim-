@@ -318,6 +318,14 @@ pub fn update_cab_light(
     }
 }
 
+/// Transform of the cab interior fixed to the leading locomotive body.
+/// It follows the loco pose only, never the driver's look direction.
+pub fn cab_root_transform(track: &TrackPath, state: &TrainState) -> Transform {
+    let (center, rotation) = crate::camera::loco_pose(track, state);
+    Transform::from_translation(center + Vec3::Y * crate::camera::CAB_EYE_HEIGHT)
+        .with_rotation(rotation)
+}
+
 /// Move the cab root with the locomotive and show it only in Cab view.
 #[allow(clippy::too_many_arguments)]
 pub fn update_cab(
@@ -334,9 +342,7 @@ pub fn update_cab(
     let Ok((mut transform, mut visibility)) = roots.get_mut(scene.root) else {
         return;
     };
-    let sample = track.sample((state.s_front - 0.30).max(0.0));
-    transform.translation = sample.position + Vec3::Y * 2.92;
-    transform.rotation = Quat::from_rotation_y(sample.heading);
+    *transform = cab_root_transform(&track, &state);
     let real_cab = openrails_cab.as_ref().is_some_and(|c| c.real_cab());
     *visibility = if rig.mode == CameraMode::Cab && !real_cab {
         Visibility::Visible
