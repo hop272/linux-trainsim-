@@ -702,10 +702,11 @@ pub(super) fn spawn_terrain_tile(
     let mut water_uvs: Vec<[f32; 2]> = Vec::new();
     let mut water_indices: Vec<u32> = Vec::new();
     if let Some([sw, se, ne, nw]) = tile.water {
-        let n = (n_raw - 1).max(1) as f32;
         let water_y = |sx: usize, sz: usize| -> f32 {
-            let a = sx as f32 / n;
-            let b = sz as f32 / n;
+            // Tile corner fractions from the real 2048 m extent, as in
+            // OpenRails WaterPrimitive.LoadGeometry.
+            let a = (sx as f32 * tile.sample_size / 2048.0).clamp(0.0, 1.0);
+            let b = (sz as f32 * tile.sample_size / 2048.0).clamp(0.0, 1.0);
             let north = nw + (ne - nw) * a;
             let south = sw + (se - sw) * a;
             north + (south - north) * b
@@ -899,5 +900,3 @@ pub(super) fn spawn_terrain_tile(
     }
     (entities, keys, triangles)
 }
-
-
