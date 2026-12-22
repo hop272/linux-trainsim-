@@ -80,3 +80,30 @@ read as a format and behaviour reference, for example `SBR.cs`, `TokenID.cs`,
 Microsoft Train Simulator, OpenRails and railway company names and logos are
 the property of their owners. They are used here only as factual references
 (class names, numbers and specifications).
+
+## Open World Mode data and sources
+
+Open World Mode fetches its world data live on the player's machine. No
+OpenStreetMap, elevation, model or texture data is stored in this repository.
+
+- **OpenStreetMap** (https://www.openstreetmap.org): railway lines, stations,
+  platforms, buildings, roads, paths, water, land use, woodland and trees,
+  fetched on demand from the Overpass API and cached under the user's data
+  folder. Data © OpenStreetMap contributors, available under the Open
+  Database License (ODbL) 1.0, https://opendatacommons.org/licenses/odbl/.
+  Derived caches keep the ODbL notice and the OSM data date.
+- **Nominatim** (https://nominatim.openstreetmap.org): place and station
+  search, on explicit search only. Search by OpenStreetMap Nominatim. Data ©
+  OpenStreetMap contributors, ODbL 1.0.
+- **Natural Earth** (https://www.naturalearthdata.com): the map background
+  (land, lakes, country borders). Public domain.
+  `assets/openworld/basemap.bin` is built from the Natural Earth 1:50m
+  Cultural and Physical vectors by `tools/openworld/build_basemap.py`.
+- **Copernicus DEM GLO-30** (https://doi.org/10.5270/ESA-c5d3d65): ground
+  height for the terrain and the rail profile. © DLR e.V. 2010-2014 and ©
+  Airbus Defence and Space GmbH 2014-2018, provided under COPERNICUS by the
+  European Union and ESA; all rights reserved.
+- **CC0 textures and models** (when added for the Open World renderer):
+  licence-cleared CC0 sources such as Poly Haven (https://polyhaven.com).
+  CC0 1.0 Universal, https://creativecommons.org/publicdomain/zero/1.0/.
+  textures.com content is not used.
