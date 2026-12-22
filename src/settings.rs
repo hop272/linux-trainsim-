@@ -55,14 +55,23 @@ impl Quality {
         order[(current + step).rem_euclid(3) as usize]
     }
 
-    /// Internal render scale when FSR is on. Low targets weak GPUs
-    /// (Performance, 50%), Medium is Balanced (59%), High is Quality (67%).
+    /// Resolution reduction factor when FSR is on. Also the upscale ratio:
+    /// Low renders at 1/2.0 of each axis (50%), Medium at 1/1.7 (59%),
+    /// High at 1/1.5 (67%). The internal render target is `output / scale`
+    /// and the upscale ratio is `output / internal = scale = 1 / fraction`.
     pub fn fsr_render_scale(self) -> f32 {
         match self {
             Quality::Low => 2.0,
             Quality::Medium => 1.7,
             Quality::High => 1.5,
         }
+    }
+
+    /// Fraction of the output resolution used for the 3D render target.
+    /// This is the usual meaning of "render scale": Low 0.5, Medium 0.588,
+    /// High 0.667. The upscale ratio is `1 / render_fraction`.
+    pub fn render_fraction(self) -> f32 {
+        1.0 / self.fsr_render_scale()
     }
 
     /// Ray-traced screen-space effects: 0 = contact shadows only,
@@ -76,6 +85,12 @@ impl Quality {
     }
 }
 
+/// Default RCAS sharpening amount (0 = off, 1 = AMD maximum).
+pub const SHARPEN_AMOUNT_DEFAULT: f32 = 0.5;
+/// Allowed range for the RCAS sharpening amount.
+pub const SHARPEN_AMOUNT_MIN: f32 = 0.0;
+pub const SHARPEN_AMOUNT_MAX: f32 = 1.0;
+
 /// Player settings. Saved as RON under the user's config directory.
 #[derive(Resource, Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -83,6 +98,10 @@ pub struct Settings {
     pub quality: Quality,
     /// FSR upscaling on/off. Off renders at native window resolution.
     pub fsr: bool,
+    /// RCAS sharpening on/off. On by default; works at native resolution too.
+    pub sharpen: bool,
+    /// RCAS sharpening amount, 0.0 (off) to 1.0 (maximum, AMD RCAS limit).
+    pub sharpen_amount: f32,
     /// Master volume, 0.0 to 1.0.
     pub master_volume: f32,
     /// Mouse look multiplier, 0.2 to 4.0.
@@ -167,6 +186,8 @@ impl Default for Settings {
         Self {
             quality: Quality::Medium,
             fsr: true,
+            sharpen: true,
+            sharpen_amount: SHARPEN_AMOUNT_DEFAULT,
             master_volume: 0.8,
             mouse_sensitivity: 1.0,
             selected_route: 0,
@@ -253,6 +274,12 @@ impl Settings {
         } else {
             1.0
         };
+        self.sharpen_amount = if self.sharpen_amount.is_finite() {
+            self.sharpen_amount
+                .clamp(SHARPEN_AMOUNT_MIN, SHARPEN_AMOUNT_MAX)
+        } else {
+            SHARPEN_AMOUNT_DEFAULT
+        };
         self.explore_start = if self.explore_start.is_finite() {
             self.explore_start.clamp(0.0, 1.0)
         } else {
@@ -298,10 +325,50 @@ mod tests {
         assert_eq!(Quality::High.ray_tracing_level(), 2);
         let mut s = Settings::default();
         assert!(s.fsr);
+        assert!(s.sharpen);
         s.fsr = false;
         let text = ron::ser::to_string_pretty(&s, ron::ser::PrettyConfig::default()).unwrap();
         let back: Settings = ron::from_str(&text).unwrap();
         assert!(!back.fsr);
+        assert!(back.sharpen);
+        assert!((back.sharpen_amount - SHARPEN_AMOUNT_DEFAULT).abs() < 1e-6);
+    }
+
+    #[test]
+    fn render_fraction_and_upscale_ratio_are_reciprocal() {
+        for (quality, ratio) in [
+            (Quality::Low, 2.0_f32),
+            (Quality::Medium, 1.7),
+            (Quality::High, 1.5),
+        ] {
+            assert!((quality.fsr_render_scale() - ratio).abs() < 1e-6);
+            assert!((quality.render_fraction() * ratio - 1.0).abs() < 1e-6);
+            assert!(quality.render_fraction() > 0.0 && quality.render_fraction() <= 1.0);
+        }
+    }
+
+    #[test]
+    fn sharpness_amount_is_clamped_to_bounds() {
+        let mut s = Settings::default();
+        s.sharpen_amount = -1.0;
+        s.sanitize();
+        assert_eq!(s.sharpen_amount, SHARPEN_AMOUNT_MIN);
+        s.sharpen_amount = 9.0;
+        s.sanitize();
+        assert_eq!(s.sharpen_amount, SHARPEN_AMOUNT_MAX);
+        s.sharpen_amount = f32::INFINITY;
+        s.sanitize();
+        assert_eq!(s.sharpen_amount, SHARPEN_AMOUNT_DEFAULT);
+    }
+
+    #[test]
+    fn old_settings_files_without_sharpen_fields_use_defaults() {
+        let old = "(quality: High, fsr: false)";
+        let parsed: Settings = ron::from_str(old).unwrap();
+        assert_eq!(parsed.quality, Quality::High);
+        assert!(!parsed.fsr);
+        assert!(parsed.sharpen);
+        assert_eq!(parsed.sharpen_amount, SHARPEN_AMOUNT_DEFAULT);
     }
 
     #[test]
