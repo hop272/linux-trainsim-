@@ -119,13 +119,7 @@ pub fn solve_coupler_forces(
             CouplerSpec::default()
         }
     };
-    let slack_at = |i: usize| -> f32 {
-        if i < slacks_m.len() {
-            slacks_m[i]
-        } else {
-            0.0
-        }
-    };
+    let slack_at = |i: usize| -> f32 { if i < slacks_m.len() { slacks_m[i] } else { 0.0 } };
 
     // OpenRails static left-hand side and right-hand side.
     for i in 0..pairs {
@@ -202,11 +196,7 @@ pub fn solve_coupler_forces(
 /// Positive displacement = tension, returns negative (OpenRails) force.
 pub fn solve_advanced_coupler_force(displacement_m: f32, spec: &CouplerSpec) -> f32 {
     if !spec.advanced {
-        return solve_simple_coupler_force(
-            displacement_m,
-            spec.slack_1_m(),
-            spec.stiffness_np_m(),
-        );
+        return solve_simple_coupler_force(displacement_m, spec.slack_1_m(), spec.stiffness_np_m());
     }
     if displacement_m >= 0.0 {
         let (z1, z2, _z3) = spec.tension_limits_m();
@@ -254,7 +244,10 @@ mod tests {
         let slack = 0.03_f32;
         assert_eq!(solve_simple_coupler_force(0.02, slack, stiffness), 0.0);
         let stretch = solve_simple_coupler_force(0.04, slack, stiffness);
-        assert!((stretch.abs() / 1000.0 - 200.0).abs() < 0.1, "stretch {stretch}");
+        assert!(
+            (stretch.abs() / 1000.0 - 200.0).abs() < 0.1,
+            "stretch {stretch}"
+        );
         assert!(stretch < 0.0, "tension is negative in OpenRails");
         // 0.01 m stretch from the coupled rest length (slack 0).
         let rest = solve_simple_coupler_force(0.01, 0.0, stiffness);
@@ -358,7 +351,10 @@ mod tests {
         let z3 = solve_advanced_coupler_force(inch_to_m(3.0), &c);
         let expected = lbf_in_to_np_m(50_000.0) * inch_to_m(2.75)
             + lbf_in_to_np_m(511_000.0) * inch_to_m(0.25);
-        assert!((z3.abs() - expected).abs() / expected < 0.01, "z3 {z3} vs {expected}");
+        assert!(
+            (z3.abs() - expected).abs() / expected < 0.01,
+            "z3 {z3} vs {expected}"
+        );
         // Compression free zone up to 1 inch, separate from tension.
         assert_eq!(solve_advanced_coupler_force(-inch_to_m(0.5), &c), 0.0);
         assert_eq!(solve_advanced_coupler_force(-inch_to_m(1.0), &c), 0.0);

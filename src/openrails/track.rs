@@ -339,16 +339,13 @@ fn build_exact_pieces(
         chain_z = end_z;
     }
     // Guard against unreadable geometry: every piece must be finite.
-    if pieces
-        .iter()
-        .any(|p| {
-            !p.length.is_finite()
-                || !p.curvature.is_finite()
-                || !p.start_x.is_finite()
-                || !p.start_y.is_finite()
-                || !p.start_z.is_finite()
-        })
-    {
+    if pieces.iter().any(|p| {
+        !p.length.is_finite()
+            || !p.curvature.is_finite()
+            || !p.start_x.is_finite()
+            || !p.start_y.is_finite()
+            || !p.start_z.is_finite()
+    }) {
         return None;
     }
     Some((pieces, origin))
@@ -428,11 +425,7 @@ pub(super) fn parse_speed_posts(
                 continue;
             }
             let is_mph = flags & (1 << 8) != 0;
-            if is_mph {
-                value * 1.609_344
-            } else {
-                value
-            }
+            if is_mph { value * 1.609_344 } else { value }
         };
         let Some(pos) = item.child("TrItemRData") else {
             continue;
@@ -470,7 +463,13 @@ pub(super) fn parse_speed_posts(
         let label = if is_resume {
             "Resume".to_string()
         } else if flags & (1 << 8) != 0 {
-            format!("Speed post {:.0} mph", data.args.get(1).and_then(|a| a.parse::<f32>().ok()).unwrap_or(0.0))
+            format!(
+                "Speed post {:.0} mph",
+                data.args
+                    .get(1)
+                    .and_then(|a| a.parse::<f32>().ok())
+                    .unwrap_or(0.0)
+            )
         } else {
             format!("Speed post {:.0} km/h", limit_kmh)
         };
@@ -515,7 +514,11 @@ pub fn load_route_track_with(folder: &Path, branches: &[String]) -> Result<Track
     let mut plan_rows: Vec<crate::openrails::topology::TdbRow> = Vec::new();
     if let Some(tdb_path) = tdb.as_deref() {
         let main_routes = track_shape_main_routes(folder);
-        match crate::openrails::topology::tdb_plan_with_main_routes(tdb_path, branches, &main_routes) {
+        match crate::openrails::topology::tdb_plan_with_main_routes(
+            tdb_path,
+            branches,
+            &main_routes,
+        ) {
             Ok(plan) => {
                 order = plan.sections;
                 reversals = plan.reversals;
@@ -574,7 +577,12 @@ pub fn load_route_track_with(folder: &Path, branches: &[String]) -> Result<Track
     let trk_speed_mps = root
         .find("SpeedLimit")
         .and_then(|n| n.first_arg())
-        .and_then(|a| a.trim().trim_end_matches(|c: char| c.is_ascii_alphabetic() || c == '/' || c == '_').parse::<f32>().ok())
+        .and_then(|a| {
+            a.trim()
+                .trim_end_matches(|c: char| c.is_ascii_alphabetic() || c == '/' || c == '_')
+                .parse::<f32>()
+                .ok()
+        })
         .filter(|v| v.is_finite() && *v > 0.0);
     let max_line_kmh = if let Some(mps) = trk_speed_mps {
         mps * 3.6
@@ -592,7 +600,12 @@ pub fn load_route_track_with(folder: &Path, branches: &[String]) -> Result<Track
     let max_line_voltage = root
         .find("MaxLineVoltage")
         .and_then(|n| n.first_arg())
-        .and_then(|a| a.trim().trim_end_matches(|c: char| c.is_ascii_alphabetic()).parse::<f32>().ok())
+        .and_then(|a| {
+            a.trim()
+                .trim_end_matches(|c: char| c.is_ascii_alphabetic())
+                .parse::<f32>()
+                .ok()
+        })
         .filter(|v| v.is_finite() && *v > 0.0)
         .unwrap_or(0.0);
     let electrified = electrified_flag > 0.0 || max_line_voltage > 0.0;
@@ -634,7 +647,9 @@ pub fn load_route_track_with(folder: &Path, branches: &[String]) -> Result<Track
     if let Some((exact_pieces, origin)) = exact {
         let mut s = 0.0_f32;
         for piece in &exact_pieces {
-            track.world_path.push(([piece.start_x as f32, piece.start_z as f32], s));
+            track
+                .world_path
+                .push(([piece.start_x as f32, piece.start_z as f32], s));
             s += piece.length;
         }
         if exact_pieces.len() > 1 {
@@ -678,7 +693,14 @@ pub fn load_route_track_with(folder: &Path, branches: &[String]) -> Result<Track
     track.set_openrails_speed_limits(max_line_kmh, speedposts, electrified, max_line_voltage);
     bevy::log::info!(
         "OpenRails route {}: line limit {:.1} km/h, {} speed post(s) ({} forward, {} reverse; next forward: {}), electrified {} ({} V)",
-        info.name, max_line_kmh, post_count, forward_posts, reverse_posts, next_text.join("; "), electrified, max_line_voltage
+        info.name,
+        max_line_kmh,
+        post_count,
+        forward_posts,
+        reverse_posts,
+        next_text.join("; "),
+        electrified,
+        max_line_voltage
     );
     bevy::log::info!(
         "OpenRails route {}: {} sections, {:.0} m, {junction_count} junction(s)",
@@ -713,7 +735,10 @@ mod smooth_path_tests {
     fn exact_pieces_are_chained_so_tdb_row_gaps_do_not_jump() {
         // Two 20 m straight rows. The second row start is stored 15 mm short
         // and with a small heading step, like real `.tdb` rows.
-        let rows = vec![row(7, 1000.0, 10.0, 1000.0, 0.0), row(7, 1000.0, 10.0, 1019.985, 0.02)];
+        let rows = vec![
+            row(7, 1000.0, 10.0, 1000.0, 0.0),
+            row(7, 1000.0, 10.0, 1019.985, 0.02),
+        ];
         let sections = vec![(7usize, 20.0_f32, 0.0_f32, 0.0_f32)];
         let (pieces, origin) =
             build_exact_pieces(&rows, &[false, false], &sections).expect("pieces");

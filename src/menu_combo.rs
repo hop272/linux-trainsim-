@@ -347,12 +347,11 @@ impl ComboState {
         self.type_buffer.push(ch.to_ascii_lowercase());
         let needle = self.type_buffer.clone();
         let items = self.items(field);
-        if let Some((index, _)) = items.iter().enumerate().find(|(_, choice)| {
-            choice
-                .label
-                .to_ascii_lowercase()
-                .starts_with(&needle)
-        }) {
+        if let Some((index, _)) = items
+            .iter()
+            .enumerate()
+            .find(|(_, choice)| choice.label.to_ascii_lowercase().starts_with(&needle))
+        {
             self.selected = index;
             self.keep_visible();
         }

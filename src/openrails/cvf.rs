@@ -171,8 +171,11 @@ fn color_field(block: &Node, name: &str, default: [u8; 4]) -> [u8; 4] {
     let Some(node) = child(block, name) else {
         return default;
     };
-    let colour = child(node, "ControlColour")
-        .or_else(|| node.children.iter().find(|c| c.name.eq_ignore_ascii_case("ControlColour")));
+    let colour = child(node, "ControlColour").or_else(|| {
+        node.children
+            .iter()
+            .find(|c| c.name.eq_ignore_ascii_case("ControlColour"))
+    });
     if let Some(colour) = colour {
         let nums = colour.numbers();
         if nums.len() >= 3 {
@@ -425,14 +428,7 @@ fn parse_control(node: &Node) -> CabControl {
             control.positions = (0..control.positions.len() as i32).collect();
         }
         if control.frames_count <= 0 {
-            control.frames_count = control
-                .positions
-                .iter()
-                .copied()
-                .max()
-                .unwrap_or(0)
-                .max(0)
-                + 1;
+            control.frames_count = control.positions.iter().copied().max().unwrap_or(0).max(0) + 1;
         }
     }
     if control.frames_x <= 0 || control.frames_y <= 0 {
@@ -633,9 +629,7 @@ pub fn format_digital(control: &CabControl, value: f32) -> (String, [u8; 4]) {
     if control.min < control.max {
         value = value.clamp(control.min, control.max);
     }
-    let decimals = if control.accuracy_switch > 0.0
-        && value.abs() < control.accuracy_switch
-    {
+    let decimals = if control.accuracy_switch > 0.0 && value.abs() < control.accuracy_switch {
         (control.accuracy as usize) + 1
     } else {
         control.accuracy as usize
@@ -705,7 +699,11 @@ pub fn value_for_control(
             _ => accel_mps2,
         },
         "LOAD_METER" | "AMMETER" | "AMMETER_ABS" => {
-            let max_current = if control.max > 1.0 { control.max } else { 1800.0 };
+            let max_current = if control.max > 1.0 {
+                control.max
+            } else {
+                1800.0
+            };
             let amps = traction_fraction * max_current;
             if control.is_type("AMMETER_ABS") {
                 amps.abs()
@@ -719,15 +717,21 @@ pub fn value_for_control(
         "MAIN_RES" | "MAIN_RES_PIPE" => pressure(control, 135.0 - 4.0 * brake_fraction),
         "THROTTLE" | "THROTTLE_DISPLAY" => throttle_fraction,
         "CPH_DISPLAY" | "CP_HANDLE" => 0.5 * (1.0 - throttle_fraction),
-        "TRAIN_BRAKE" | "ENGINE_BRAKE" | "BRAKEMAN_BRAKE" | "FRICTION_BRAKE"
-        | "DYNAMIC_BRAKE" | "DYNAMIC_BRAKE_DISPLAY" => brake_fraction,
+        "TRAIN_BRAKE"
+        | "ENGINE_BRAKE"
+        | "BRAKEMAN_BRAKE"
+        | "FRICTION_BRAKE"
+        | "DYNAMIC_BRAKE"
+        | "DYNAMIC_BRAKE_DISPLAY" => brake_fraction,
         "DIRECTION" | "DIRECTION_DISPLAY" => match reverser {
             crate::train::Reverser::Forward => 2.0,
             crate::train::Reverser::Neutral => 1.0,
             crate::train::Reverser::Reverse => 0.0,
         },
         "CLOCK" | "ORTS_HOURDIAL" => time_s,
-        "RPM" | "RPM_2" => 315.0 + 735.0 * (0.35 * throttle_fraction + 0.65 * (speed_abs / 35.0).clamp(0.0, 1.0)),
+        "RPM" | "RPM_2" => {
+            315.0 + 735.0 * (0.35 * throttle_fraction + 0.65 * (speed_abs / 35.0).clamp(0.0, 1.0))
+        }
         "FUEL_GAUGE" => control.max * 0.85,
         _ => 0.0,
     }
@@ -824,10 +828,7 @@ Tr_CabViewFile (
 "#;
 
     fn sample(name: &str) -> CabDefinition {
-        let dir = std::env::temp_dir().join(format!(
-            "lts-cvf-test-{}-{name}",
-            std::process::id()
-        ));
+        let dir = std::env::temp_dir().join(format!("lts-cvf-test-{}-{name}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("sample.cvf");
         std::fs::write(&path, SAMPLE).unwrap();

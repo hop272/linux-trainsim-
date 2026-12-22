@@ -212,9 +212,7 @@ fn parse_i32_arg(text: &str) -> Option<i32> {
 /// matrices, hierarchy, vtx_states, prim_states and sub_objects and apply the
 /// matrix chain to every primitive, as OpenRails `ShapeFile` does.
 fn parse_text_structured_shape(root: &Node, name: &str) -> Result<ShapeData, String> {
-    let positions = first_block(root, "points")
-        .map(triples)
-        .unwrap_or_default();
+    let positions = first_block(root, "points").map(triples).unwrap_or_default();
     if positions.is_empty() {
         return Err("no points block with vertex positions".to_string());
     }
@@ -241,20 +239,18 @@ fn parse_text_structured_shape(root: &Node, name: &str) -> Result<ShapeData, Str
             v.copy_from_slice(&nums[..12]);
             matrices.push(Mat4::from_msts(&v));
             let label = child.name.trim();
-            matrix_names.push(if label.is_empty() || label.eq_ignore_ascii_case("matrix") {
-                None
-            } else {
-                Some(label.to_string())
-            });
+            matrix_names.push(
+                if label.is_empty() || label.eq_ignore_ascii_case("matrix") {
+                    None
+                } else {
+                    Some(label.to_string())
+                },
+            );
         }
     }
     let mut hierarchy: Vec<i32> = Vec::new();
     if let Some(block) = first_block(root, "hierarchy") {
-        let mut nums: Vec<i32> = block
-            .args
-            .iter()
-            .filter_map(|a| parse_i32_arg(a))
-            .collect();
+        let mut nums: Vec<i32> = block.args.iter().filter_map(|a| parse_i32_arg(a)).collect();
         if !nums.is_empty() && nums[0] >= 0 && nums[0] as usize == nums.len() - 1 {
             nums.remove(0);
         }
@@ -292,8 +288,7 @@ fn parse_text_structured_shape(root: &Node, name: &str) -> Result<ShapeData, Str
     let mut tex_to_image: Vec<usize> = Vec::new();
     for textures in all_blocks(root, "textures") {
         for texture in textures.children.iter().filter(|c| {
-            c.name.eq_ignore_ascii_case("texture")
-                || c.name.eq_ignore_ascii_case("texture_node")
+            c.name.eq_ignore_ascii_case("texture") || c.name.eq_ignore_ascii_case("texture_node")
         }) {
             let mut image = texture
                 .args
@@ -457,11 +452,7 @@ fn parse_text_structured_shape(root: &Node, name: &str) -> Result<ShapeData, Str
                 let state = prim_states.get(state_index).copied();
                 let material = state.and_then(|s| s.0).or(list_material);
                 let ivtx = state.map(|s| s.1).unwrap_or(0);
-                let matrix_index = vtx_matrices
-                    .get(ivtx)
-                    .copied()
-                    .unwrap_or(0)
-                    .max(0) as usize;
+                let matrix_index = vtx_matrices.get(ivtx).copied().unwrap_or(0).max(0) as usize;
                 let world = worlds
                     .get(matrix_index)
                     .copied()

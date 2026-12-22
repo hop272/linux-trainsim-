@@ -176,18 +176,12 @@ fn build_canonical(
     car_index: usize,
 ) {
     match (vehicle.livery, vehicle.kind) {
-        (Livery::Gbrf, VehicleKind::Loco) => {
-            build_class66(p, meshes, colors, l, dir, car_index)
-        }
-        (Livery::BrGreen, VehicleKind::Loco) => {
-            build_shunter(p, meshes, colors, l, dir, car_index)
-        }
+        (Livery::Gbrf, VehicleKind::Loco) => build_class66(p, meshes, colors, l, dir, car_index),
+        (Livery::BrGreen, VehicleKind::Loco) => build_shunter(p, meshes, colors, l, dir, car_index),
         (Livery::Intercity, VehicleKind::PowerCar) => {
             build_power_car(p, meshes, colors, l, dir, car_index)
         }
-        (Livery::Intercity, VehicleKind::Coach) => {
-            build_mk3(p, meshes, colors, l, dir, car_index)
-        }
+        (Livery::Intercity, VehicleKind::Coach) => build_mk3(p, meshes, colors, l, dir, car_index),
         (Livery::Pendolino, VehicleKind::Loco | VehicleKind::Coach | VehicleKind::DmuCar) => {
             build_pendolino(
                 p,

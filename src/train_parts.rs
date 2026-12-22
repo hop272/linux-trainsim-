@@ -181,13 +181,7 @@ pub(super) fn sphere(
 
 /// Rounded vehicle body cross-section, clockwise as seen from the front.
 /// The side is vertical up to the shoulder, then rolls into a cambered roof.
-pub(super) fn body_section(
-    w: f32,
-    y0: f32,
-    y1: f32,
-    shoulder: f32,
-    arch: f32,
-) -> Vec<(f32, f32)> {
+pub(super) fn body_section(w: f32, y0: f32, y1: f32, shoulder: f32, arch: f32) -> Vec<(f32, f32)> {
     let mid = y0 + (y1 - y0) * 0.45;
     let sh = shoulder.min((y1 - y0) * 0.48);
     vec![
@@ -244,11 +238,7 @@ pub(super) fn body_loft(
     positions.push([0.0, (fy0 + fy1) * 0.5, fz]);
     for i in 0..n {
         let j = (i + 1) % n;
-        indices.extend_from_slice(&[
-            f_centre,
-            (front_base + j) as u32,
-            (front_base + i) as u32,
-        ]);
+        indices.extend_from_slice(&[f_centre, (front_base + j) as u32, (front_base + i) as u32]);
     }
     let (rz, rw, ry0, ry1, _, _) = stations[0];
     let r_centre = positions.len() as u32;
@@ -282,7 +272,16 @@ pub(super) fn roof_cap(
 ) {
     let raised: Vec<_> = stations
         .iter()
-        .map(|&(z, w, _y0, y1, shoulder, arch)| (z, w + 0.008, y1 - shoulder * 0.35, y1 + 0.012, shoulder, arch + 0.012))
+        .map(|&(z, w, _y0, y1, shoulder, arch)| {
+            (
+                z,
+                w + 0.008,
+                y1 - shoulder * 0.35,
+                y1 + 0.012,
+                shoulder,
+                arch + 0.012,
+            )
+        })
         .collect();
     body_loft(p, meshes, material, &raised);
 }
@@ -302,7 +301,16 @@ pub(super) fn wheel(
     let rot = side_rot();
     // Tyre and flange.
     let pos = [side * x, radius, z];
-    rcyl(p, meshes, &c.wheel, radius, 0.13, pos, rot, part_for(pos, rot));
+    rcyl(
+        p,
+        meshes,
+        &c.wheel,
+        radius,
+        0.13,
+        pos,
+        rot,
+        part_for(pos, rot),
+    );
     let pos = [side * (x - 0.075), radius, z];
     rcyl(
         p,
@@ -377,10 +385,7 @@ pub(super) fn bogie(
     let frame_part = |pos: [f32; 3], rot: Quat| {
         rolling_part_at(car_index, bogie_index, None, group_rot, pos, rot, z0)
     };
-    let outer = axles
-        .iter()
-        .map(|a| a.abs())
-        .fold(0.0_f32, f32::max);
+    let outer = axles.iter().map(|a| a.abs()).fold(0.0_f32, f32::max);
     let frame_len = outer * 2.0 + 1.0;
     // Main bolster and transverse members.
     let pos = [0.0, wheel_r + 0.24, z0];
@@ -792,7 +797,11 @@ pub(super) fn buffer_beam(
                 &c.steel,
                 0.035,
                 0.075,
-                Vec3::new(0.0, 0.67 - k as f32 * 0.10, z0 + sign * (0.76 + k as f32 * 0.03)),
+                Vec3::new(
+                    0.0,
+                    0.67 - k as f32 * 0.10,
+                    z0 + sign * (0.76 + k as f32 * 0.03),
+                ),
                 Quat::from_rotation_x(std::f32::consts::FRAC_PI_2),
             );
         }
@@ -875,13 +884,7 @@ pub(super) fn gangway(
     sign: f32,
 ) {
     let face = sign * (l * 0.5 + 0.03);
-    cub(
-        p,
-        meshes,
-        &c.rubber,
-        [1.28, 1.86, 0.22],
-        [0.0, 2.46, face],
-    );
+    cub(p, meshes, &c.rubber, [1.28, 1.86, 0.22], [0.0, 2.46, face]);
     for k in 0..4 {
         cub(
             p,
@@ -974,13 +977,7 @@ pub(super) fn side_grille(
     slats: usize,
 ) {
     let px = side * (x + 0.018);
-    cub(
-        p,
-        meshes,
-        &c.dark,
-        [0.045, height_y, len_z],
-        [px, y, z],
-    );
+    cub(p, meshes, &c.dark, [0.045, height_y, len_z], [px, y, z]);
     for sy in [-0.5_f32, 0.5] {
         cub(
             p,
@@ -1170,7 +1167,13 @@ pub(super) fn pantograph(
     }
     let base = roof_y + 0.20;
     cub(p, meshes, &c.dark, [1.18, 0.055, 1.0], [0.0, base, z]);
-    cub(p, meshes, &c.steel, [0.90, 0.05, 0.10], [0.0, base + 0.06, z - 0.40]);
+    cub(
+        p,
+        meshes,
+        &c.steel,
+        [0.90, 0.05, 0.10],
+        [0.0, base + 0.06, z - 0.40],
+    );
     // Lower arms run up and forward, upper arms fold back to the collector.
     for side in [-1.0_f32, 1.0] {
         let elbow = Vec3::new(side * 0.27, base + 0.72, z + 0.36);

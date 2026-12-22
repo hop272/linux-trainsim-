@@ -121,7 +121,7 @@ fn pose_is_smooth_over_a_run_on_straight_curve_grade_and_joints() {
 
 #[test]
 fn camera_eye_does_not_jump_at_a_tdb_heading_step() {
-    use crate::camera::{camera_pose, CameraRig};
+    use crate::camera::{CameraRig, camera_pose};
     use crate::route::ExactPiece;
     // Two long straight pieces meeting at s = 1000 m. The second row has a
     // 0.02 rad heading step (as real `.tdb` rows can). Position is chained.

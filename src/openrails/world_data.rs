@@ -491,8 +491,7 @@ impl TerrainTiles {
             let on = other.sample_count as isize;
             let ox = ((x + 2048.0 * (tile.tile_x - other.tile_x) as f32) / other.sample_size)
                 .trunc() as isize;
-            let oz = -((z + 2048.0 * (tile.tile_z - other.tile_z - 1) as f32)
-                / other.sample_size)
+            let oz = -((z + 2048.0 * (tile.tile_z - other.tile_z - 1) as f32) / other.sample_size)
                 .trunc() as isize;
             let ox = ox.clamp(0, on - 1);
             let oz = oz.clamp(0, on - 1);
@@ -1315,9 +1314,7 @@ pub fn align_scenery(track: &TrackPath, items: &mut [SceneryItem]) {
         let sample = track.sample(best_s);
         let right = sample.right();
         let lateral = (px - sample.position.x) * right.x + (pz - sample.position.z) * right.z;
-        if lateral.abs() <= TRACK_CLEARANCE_M
-            && is_trackside_clearable(item.kind, &item.shape)
-        {
+        if lateral.abs() <= TRACK_CLEARANCE_M && is_trackside_clearable(item.kind, &item.shape) {
             // Keep it out of every scenery window: OpenRails Forest.cs drops
             // trees that fall inside the clear distance from the centre line.
             item.s = -1.0e9;

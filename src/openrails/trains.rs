@@ -80,12 +80,9 @@ fn wagon_length(root: &Node) -> Option<f32> {
     }
 }
 
-
 // --- Per-vehicle physics from .eng / .wag (Job 1) ---------------------------
 
-use crate::physics::{
-    self, BearingType, CouplerSpec, TractionCurve, VehiclePhysics, WagonType,
-};
+use crate::physics::{self, BearingType, CouplerSpec, TractionCurve, VehiclePhysics, WagonType};
 use crate::trains::VehiclePhysicsSpec;
 
 /// Parse the leading number of a token, ignoring a unit suffix.
@@ -190,12 +187,27 @@ fn parse_legacy_friction(root: &Node) -> Option<(f32, f32, f32, f32)> {
 }
 
 fn parse_curtius_kniffler(root: &Node) -> Option<(f32, f32, f32)> {
-    let node = root
-        .find("ORTSCurtius_Kniffler")
-        .or_else(|| root.find("ORTSAdhesion").and_then(|n| n.find("ORTSCurtius_Kniffler")))?;
-    let a = node.args.first().and_then(|s| leading_number(s)).filter(|v| *v > 0.0)?;
-    let b = node.args.get(1).and_then(|s| leading_number(s)).filter(|v| *v > 0.0).unwrap_or(44.0);
-    let c = node.args.get(2).and_then(|s| leading_number(s)).filter(|v| *v > 0.0).unwrap_or(0.161);
+    let node = root.find("ORTSCurtius_Kniffler").or_else(|| {
+        root.find("ORTSAdhesion")
+            .and_then(|n| n.find("ORTSCurtius_Kniffler"))
+    })?;
+    let a = node
+        .args
+        .first()
+        .and_then(|s| leading_number(s))
+        .filter(|v| *v > 0.0)?;
+    let b = node
+        .args
+        .get(1)
+        .and_then(|s| leading_number(s))
+        .filter(|v| *v > 0.0)
+        .unwrap_or(44.0);
+    let c = node
+        .args
+        .get(2)
+        .and_then(|s| leading_number(s))
+        .filter(|v| *v > 0.0)
+        .unwrap_or(0.161);
     Some((a, b, c))
 }
 
@@ -371,10 +383,7 @@ fn parse_traction_curve_from_root(root: &Node) -> Option<TractionCurve> {
         let nums: Vec<f32> = node.args.iter().filter_map(|a| leading_number(a)).collect();
         if nums.len() >= 5 {
             let throttle = nums[0].clamp(0.0, 1.0);
-            let pts: Vec<(f32, f32)> = nums[1..]
-                .chunks_exact(2)
-                .map(|p| (p[0], p[1]))
-                .collect();
+            let pts: Vec<(f32, f32)> = nums[1..].chunks_exact(2).map(|p| (p[0], p[1])).collect();
             rows.push((throttle, pts));
         }
     }
@@ -404,13 +413,12 @@ pub fn vehicle_physics_from_root(
 
     let power_kw = node_quantity(root, "MaxPower", quantity_kw);
     p.power_w = power_kw.unwrap_or(if is_engine { 2200.0 } else { 0.0 }) * 1000.0;
-    let traction_kn = node_quantity(root, "MaxTractiveEffort", quantity_kn)
-        .or_else(|| {
-            root.find("MaxForce")
-                .and_then(|n| n.first_arg())
-                .and_then(force_n)
-                .map(|n| n / 1000.0)
-        });
+    let traction_kn = node_quantity(root, "MaxTractiveEffort", quantity_kn).or_else(|| {
+        root.find("MaxForce")
+            .and_then(|n| n.first_arg())
+            .and_then(force_n)
+            .map(|n| n / 1000.0)
+    });
     p.max_tractive_force_n = traction_kn.unwrap_or(if is_engine { 350.0 } else { 0.0 }) * 1000.0;
     let brake_kn = node_quantity(root, "MaxBrakingForce", quantity_kn)
         .or_else(|| node_quantity(root, "MaxBrakeForce", quantity_kn));
@@ -477,8 +485,7 @@ pub fn vehicle_physics_from_root(
     } else {
         physics::RIGID_WHEELBASE_FREIGHT_M
     };
-    p.rigid_wheelbase_m =
-        first_distance(root, "ORTSRigidWheelBase").unwrap_or(rigid_default);
+    p.rigid_wheelbase_m = first_distance(root, "ORTSRigidWheelBase").unwrap_or(rigid_default);
     p.bogie_count = 2;
     p.axle_offsets_m = physics::default_axle_offsets(
         p.bogie_centre_length_m,
@@ -519,7 +526,10 @@ pub fn vehicle_physics_from_root(
     }
 
     // Brake pressures and friction.
-    if let Some(n) = root.find("BrakeCylinderPressurePSI").or_else(|| root.find("MaxBrakeCylinderPressurePSI")) {
+    if let Some(n) = root
+        .find("BrakeCylinderPressurePSI")
+        .or_else(|| root.find("MaxBrakeCylinderPressurePSI"))
+    {
         if let Some(v) = n.first_arg().and_then(leading_number) {
             p.max_cylinder_pressure_psi = v.max(1.0);
         }
@@ -594,18 +604,24 @@ pub fn physics_to_spec(p: &VehiclePhysics) -> VehiclePhysicsSpec {
         rigid_wheelbase_m: Some(p.rigid_wheelbase_m),
         tilting: Some(p.tilting),
         electric: Some(p.electric),
-        type_: Some(match p.wagon_type {
-            WagonType::Engine => "Engine",
-            WagonType::Passenger => "Passenger",
-            WagonType::Freight => "Freight",
-            WagonType::Tender => "Tender",
-        }.to_string()),
-        bearing_type: Some(match p.bearing_type {
-            BearingType::Friction => "Friction",
-            BearingType::Roller => "Roller",
-            BearingType::Low => "Low",
-            BearingType::Grease => "Grease",
-        }.to_string()),
+        type_: Some(
+            match p.wagon_type {
+                WagonType::Engine => "Engine",
+                WagonType::Passenger => "Passenger",
+                WagonType::Freight => "Freight",
+                WagonType::Tender => "Tender",
+            }
+            .to_string(),
+        ),
+        bearing_type: Some(
+            match p.bearing_type {
+                BearingType::Friction => "Friction",
+                BearingType::Roller => "Roller",
+                BearingType::Low => "Low",
+                BearingType::Grease => "Grease",
+            }
+            .to_string(),
+        ),
         davis_a_n: Some(p.davis_a_n),
         davis_b_n_per_ms: Some(p.davis_b_n_per_ms),
         davis_c_n_per_ms2: Some(p.davis_c_n_per_ms2),
@@ -754,7 +770,8 @@ fn parse_engine_spec(path: &Path, wagons: &[WagonSpec]) -> Result<TrainInfo, Str
         .max(10.0);
 
     let loco_length = wagon_length(&root).unwrap_or(18.0);
-    let loco_physics = vehicle_physics_from_root(&root, VehicleKind::Loco, loco_mass_t, loco_length);
+    let loco_physics =
+        vehicle_physics_from_root(&root, VehicleKind::Loco, loco_mass_t, loco_length);
     let mut vehicles = vec![VehicleSpec {
         kind: VehicleKind::Loco,
         length_m: loco_length,
@@ -1175,12 +1192,7 @@ pub fn load_trains(folder: &Path) -> Vec<TrainInfo> {
                     .unwrap_or(40.0)
                     .max(1.0);
                 let length_m = wagon_length(&root).unwrap_or(12.1);
-                let phys = vehicle_physics_from_root(
-                    &root,
-                    VehicleKind::Wagon,
-                    mass_t,
-                    length_m,
-                );
+                let phys = vehicle_physics_from_root(&root, VehicleKind::Wagon, mass_t, length_m);
                 Some(WagonSpec {
                     name,
                     mass_t,

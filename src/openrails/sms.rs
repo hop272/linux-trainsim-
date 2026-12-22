@@ -229,7 +229,9 @@ impl SmsStream {
                     _ => continue,
                 };
                 for file in files {
-                    if !file.is_empty() && !out.iter().any(|f: &String| f.eq_ignore_ascii_case(file)) {
+                    if !file.is_empty()
+                        && !out.iter().any(|f: &String| f.eq_ignore_ascii_case(file))
+                    {
                         out.push(file.clone());
                     }
                 }
@@ -277,7 +279,9 @@ fn is_skip(node: &Node) -> bool {
 }
 
 fn first_number(node: &Node) -> Option<f32> {
-    node.args.iter().find_map(|arg| arg.trim().parse::<f32>().ok())
+    node.args
+        .iter()
+        .find_map(|arg| arg.trim().parse::<f32>().ok())
 }
 
 fn parse_activation(node: &Node, default: Activation) -> Activation {
@@ -441,7 +445,11 @@ fn parse_trigger(node: &Node) -> Option<Trigger> {
                 })
                 .unwrap_or_default();
             let delay_min = delay_nums.first().copied().unwrap_or(0.0).max(0.0);
-            let delay_max = delay_nums.get(1).copied().unwrap_or(delay_min).max(delay_min);
+            let delay_max = delay_nums
+                .get(1)
+                .copied()
+                .unwrap_or(delay_min)
+                .max(delay_min);
             let volume_min = volume_nums.first().copied().unwrap_or(1.0);
             let volume_max = volume_nums
                 .get(1)
@@ -840,9 +848,15 @@ Tr_SMS (
             Variable::Variable2
         );
         assert_eq!(Variable::from_name("Variable3"), Variable::Variable3);
-        assert_eq!(Variable::from_name("BrakeCylControlled"), Variable::BrakeCyl);
+        assert_eq!(
+            Variable::from_name("BrakeCylControlled"),
+            Variable::BrakeCyl
+        );
         assert_eq!(Variable::from_name("CurveForce"), Variable::CurveForce);
-        assert_eq!(Variable::from_name("DistanceControlled"), Variable::Distance);
+        assert_eq!(
+            Variable::from_name("DistanceControlled"),
+            Variable::Distance
+        );
         assert_eq!(Variable::from_name("TractiveEffort"), Variable::Other);
     }
 

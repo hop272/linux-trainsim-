@@ -57,10 +57,24 @@ pub(super) fn build_class66(
         [0.0, 1.18, 0.0],
     );
     // Centre fuel tank with straps and filler.
-    cub(p, meshes, &c.underframe, [1.72, 0.86, 4.9], [0.0, 0.80, 0.0]);
+    cub(
+        p,
+        meshes,
+        &c.underframe,
+        [1.72, 0.86, 4.9],
+        [0.0, 0.80, 0.0],
+    );
     cub(p, meshes, &c.dark, [1.80, 0.08, 0.16], [0.0, 0.82, -1.7]);
     cub(p, meshes, &c.dark, [1.80, 0.08, 0.16], [0.0, 0.82, 1.7]);
-    cyl(p, meshes, &c.steel, 0.06, 0.10, [0.55, 1.25, 1.1], Quat::IDENTITY);
+    cyl(
+        p,
+        meshes,
+        &c.steel,
+        0.06,
+        0.10,
+        [0.55, 1.25, 1.1],
+        Quat::IDENTITY,
+    );
     // Air reservoirs, battery boxes and equipment along the frame.
     for side in [-1.0_f32, 1.0] {
         cyl(
@@ -101,13 +115,7 @@ pub(super) fn build_class66(
         }
     }
     for z in [-5.6_f32, 5.9] {
-        cub(
-            p,
-            meshes,
-            &c.underframe,
-            [1.95, 0.62, 1.25],
-            [0.0, 0.85, z],
-        );
+        cub(p, meshes, &c.underframe, [1.95, 0.62, 1.25], [0.0, 0.85, z]);
         cub(
             p,
             meshes,
@@ -168,7 +176,10 @@ pub(super) fn build_class66(
             [side * (half_w + 0.008), 1.975, 0.0],
         );
         // Stylised white GB Railfreight lettering blocks on the blue band.
-        for (i, z) in [-2.7_f32, -2.25, -1.75, -1.15, -0.65, -0.15, 0.35].iter().enumerate() {
+        for (i, z) in [-2.7_f32, -2.25, -1.75, -1.15, -0.65, -0.15, 0.35]
+            .iter()
+            .enumerate()
+        {
             let w = if i % 3 == 0 { 0.34 } else { 0.26 };
             cub(
                 p,
@@ -557,13 +568,7 @@ pub(super) fn build_class66(
     roof_fan(p, meshes, c, 0.0, 3.84, -1.35, 0.44);
     // Roof hatches, grilles and lifting points.
     for z in [-5.6_f32, 4.15, 6.65] {
-        cub(
-            p,
-            meshes,
-            &c.steel,
-            [1.28, 0.055, 1.20],
-            [0.0, 3.85, z],
-        );
+        cub(p, meshes, &c.steel, [1.28, 0.055, 1.20], [0.0, 3.85, z]);
         cub(
             p,
             meshes,
@@ -581,13 +586,7 @@ pub(super) fn build_class66(
     }
     for sx in [-0.72_f32, 0.72] {
         for z in [-6.8_f32, -4.4, 0.0, 3.4, 5.8] {
-            cub(
-                p,
-                meshes,
-                &c.dark,
-                [0.10, 0.07, 0.18],
-                [sx, 3.88, z],
-            );
+            cub(p, meshes, &c.dark, [0.10, 0.07, 0.18], [sx, 3.88, z]);
         }
     }
     // Cab roof antenna and small vent on each end.
@@ -670,13 +669,7 @@ pub(super) fn build_power_car(
         [0.0, 0.80, -0.8],
     );
     for z in [-2.4_f32, -0.8, 0.8, 2.0] {
-        cub(
-            p,
-            meshes,
-            &c.dark,
-            [1.72, 0.07, 0.10],
-            [0.0, 0.82, z],
-        );
+        cub(p, meshes, &c.dark, [1.72, 0.07, 0.10], [0.0, 0.82, z]);
     }
     for side in [-1.0_f32, 1.0] {
         cyl(
@@ -1052,22 +1045,10 @@ pub(super) fn build_power_car(
             [0.48, 0.16, 0.72],
             [sx, 3.87, -5.85],
         );
-        cub(
-            p,
-            meshes,
-            &c.dark,
-            [0.36, 0.10, 0.58],
-            [sx, 3.97, -5.85],
-        );
+        cub(p, meshes, &c.dark, [0.36, 0.10, 0.58], [sx, 3.97, -5.85]);
     }
     for z in [-7.3_f32, -1.55, 1.2, 2.5] {
-        cub(
-            p,
-            meshes,
-            &c.steel,
-            [1.25, 0.05, 0.86],
-            [0.0, 3.82, z],
-        );
+        cub(p, meshes, &c.steel, [1.25, 0.05, 0.86], [0.0, 3.82, z]);
         cub(
             p,
             meshes,
@@ -1226,16 +1207,7 @@ pub(super) fn build_shunter(
             );
         }
         for sx in [-0.92_f32, 0.92] {
-            handrail(
-                p,
-                meshes,
-                c,
-                sx,
-                1.42,
-                3.28,
-                end * (half - 0.01),
-                0.05,
-            );
+            handrail(p, meshes, c, sx, 1.42, 3.28, end * (half - 0.01), 0.05);
         }
         buffer_beam(p, meshes, c, l, end, true, true, true, false);
         for sx in [-0.55_f32, 0.55] {
@@ -1269,16 +1241,7 @@ pub(super) fn build_shunter(
             Some(2.86),
         );
         for z in [-half + 1.4, half - 2.5] {
-            handrail(
-                p,
-                meshes,
-                c,
-                side * (half_w + 0.055),
-                1.55,
-                3.02,
-                z,
-                0.045,
-            );
+            handrail(p, meshes, c, side * (half_w + 0.055), 1.55, 3.02, z, 0.045);
         }
         // Bonnet side louvres.
         for z in [-2.8_f32, -1.7, -0.6, 0.5] {

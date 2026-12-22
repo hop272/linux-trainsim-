@@ -599,7 +599,8 @@ fn train_path_matches_renderer_piece_placement_on_sample_track() {
     assert_eq!(pieces.len(), 10, "renderer must place every sample piece");
 
     let tdb = folder.join("sample.tdb");
-    let plan = crate::openrails::topology::tdb_plan_with_main_routes(&tdb, &[], &HashMap::new()).unwrap();
+    let plan =
+        crate::openrails::topology::tdb_plan_with_main_routes(&tdb, &[], &HashMap::new()).unwrap();
     assert_eq!(plan.rows.len(), 10);
     assert!(plan.reversals.iter().all(|r| !*r));
 
@@ -760,8 +761,14 @@ fn speed_posts_use_route_units_direction_and_limits() {
     let reverse: Vec<_> = limits.iter().filter(|p| p.direction == -1).collect();
     assert_eq!(forward.len(), 3, "forward signs: {posts:?}");
     assert_eq!(reverse.len(), 1, "reverse signs: {posts:?}");
-    let first = forward.iter().find(|p| (p.at_m - 300.0).abs() < 5.0).unwrap();
-    assert!((first.limit_kmh - 30.0 * 1.609_344).abs() < 0.1, "30 mph in km/h");
+    let first = forward
+        .iter()
+        .find(|p| (p.at_m - 300.0).abs() < 5.0)
+        .unwrap();
+    assert!(
+        (first.limit_kmh - 30.0 * 1.609_344).abs() < 0.1,
+        "30 mph in km/h"
+    );
     assert!((reverse[0].at_m - 600.0).abs() < 5.0);
     assert!((reverse[0].limit_kmh - 25.0 * 1.609_344).abs() < 0.1);
 }
@@ -795,14 +802,16 @@ TrackNode ( 0 TrackSection ( 10 ) )\n\
 )\n";
     fs::write(dir.join("Elec.tdb"), tdb).unwrap();
     let track = load_route_track(&dir).unwrap();
-    assert!(track.electrified, "Electrified ( 1 ) must mean overhead supply");
+    assert!(
+        track.electrified,
+        "Electrified ( 1 ) must mean overhead supply"
+    );
     assert!((track.max_line_voltage - 15000.0).abs() < 0.1);
     // .trk SpeedLimit is in m/s: 22.352 m/s = 80.47 km/h.
     assert!((track.default_limit_kmh - 80.4672).abs() < 0.05);
     assert!((track.speed_limit_for(50.0, 20.0, true) - 80.4672).abs() < 0.05);
     let _ = fs::remove_dir_all(&dir);
 }
-
 
 #[test]
 fn terrain_edge_sample_wraps_to_neighbour_like_openrails() {
@@ -853,7 +862,7 @@ fn terrain_edge_sample_wraps_to_neighbour_like_openrails() {
 
 #[test]
 fn trackside_clearance_removes_plants_and_rocks_from_ballast() {
-    use crate::openrails::{align_scenery, SceneryItem};
+    use crate::openrails::{SceneryItem, align_scenery};
     use crate::route::TrackPath;
     let mut track = TrackPath::from_ron(
         "(name: \"Clear\", description: \"\", speed_limit_kmh: 100.0, segments: [(name: \"Line\", length_m: 1000.0, curve: Straight, grade_percent: 0.0)])",
@@ -877,11 +886,18 @@ fn trackside_clearance_removes_plants_and_rocks_from_ballast() {
     };
     let mut near_tree = [item(SceneryKind::Tree, "ENRFir6.s", 4.5, 500.0)];
     align_scenery(&track, &mut near_tree);
-    assert!(near_tree[0].s < -1.0e8, "tree on the ballast shoulder must be removed");
+    assert!(
+        near_tree[0].s < -1.0e8,
+        "tree on the ballast shoulder must be removed"
+    );
     let mut clear_tree = [item(SceneryKind::Tree, "ENRFir6.s", 4.6, 500.0)];
     align_scenery(&track, &mut clear_tree);
     assert!((clear_tree[0].s - 500.0).abs() < 2.0);
-    assert!((clear_tree[0].lateral.abs() - 4.6).abs() < 0.1, "lateral {}", clear_tree[0].lateral);
+    assert!(
+        (clear_tree[0].lateral.abs() - 4.6).abs() < 0.1,
+        "lateral {}",
+        clear_tree[0].lateral
+    );
     for (kind, shape) in [
         (SceneryKind::Bush, "ENRBushClump3.s"),
         (SceneryKind::Box, "tall_grass.s"),
@@ -904,10 +920,19 @@ fn trackside_clearance_removes_plants_and_rocks_from_ballast() {
     let ox = -26_250_660.0_f64;
     let oz = 30_134_298.0_f64;
     track.world_origin_precise = [ox, oz];
-    let mut exact = [item(SceneryKind::Box, "SK_1m_fence.s", ox + 5.0, oz + 500.0)];
+    let mut exact = [item(
+        SceneryKind::Box,
+        "SK_1m_fence.s",
+        ox + 5.0,
+        oz + 500.0,
+    )];
     exact[0].position = [ox as f32, 0.0, oz as f32];
     align_scenery(&track, &mut exact);
-    assert!((exact[0].lateral.abs() - 5.0).abs() < 0.1, "lateral {}", exact[0].lateral);
+    assert!(
+        (exact[0].lateral.abs() - 5.0).abs() < 0.1,
+        "lateral {}",
+        exact[0].lateral
+    );
     assert_eq!(classify_shape("trestle_wood_ns_long.s"), SceneryKind::Box);
 }
 
@@ -936,7 +961,10 @@ World (\n\
     let data = load_world_tile(&path, &HashMap::new(), &HashMap::new());
     assert_eq!(data.scenery.len(), 1);
     let deck = &data.scenery[0];
-    assert!((deck.position[1] - 199.5).abs() < 1e-6, "stored height kept");
+    assert!(
+        (deck.position[1] - 199.5).abs() < 1e-6,
+        "stored height kept"
+    );
     assert_eq!(deck.quat, [-0.001, 0.9835, 0.0051, 0.181]);
     let rotation = world_rotation(deck.quat);
     // Our raw-frame rotation matches track piece rotation for the same

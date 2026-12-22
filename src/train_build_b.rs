@@ -70,20 +70,8 @@ pub(super) fn build_pendolino(
         [0.0, 0.78, 0.0],
     );
     for z in [-4.9_f32, 4.5] {
-        cub(
-            p,
-            meshes,
-            &c.underframe,
-            [1.80, 0.56, 1.5],
-            [0.0, 0.80, z],
-        );
-        cub(
-            p,
-            meshes,
-            &c.dark,
-            [1.86, 0.06, 0.10],
-            [0.0, 1.04, z + 0.5],
-        );
+        cub(p, meshes, &c.underframe, [1.80, 0.56, 1.5], [0.0, 0.80, z]);
+        cub(p, meshes, &c.dark, [1.86, 0.06, 0.10], [0.0, 1.04, z + 0.5]);
     }
     for side in [-1.0_f32, 1.0] {
         cyl(
@@ -162,7 +150,11 @@ pub(super) fn build_pendolino(
 
     // Continuous black window band on the bodysides.
     let band_z0 = body_rear + 0.15;
-    let band_z1 = if driving { body_front - 0.15 } else { body_front - 0.15 };
+    let band_z1 = if driving {
+        body_front - 0.15
+    } else {
+        body_front - 0.15
+    };
     let band_len = band_z1 - band_z0;
     let band_zc = (band_z0 + band_z1) * 0.5;
     for side in [-1.0_f32, 1.0] {
@@ -209,7 +201,11 @@ pub(super) fn build_pendolino(
             );
         }
         // Doors: one near the inner end, one behind the cab on driving cars.
-        let door_z = if driving { vec![-7.95, 6.75] } else { vec![-7.95, 7.95] };
+        let door_z = if driving {
+            vec![-7.95, 6.75]
+        } else {
+            vec![-7.95, 7.95]
+        };
         for z in door_z {
             side_door(
                 p,
@@ -377,12 +373,7 @@ pub(super) fn build_pendolino(
         }
         // Lower nose headlight clusters, red tail lamps and centre cover.
         for side in [-1.0_f32, 1.0] {
-            let rot = Quat::from_euler(
-                bevy::math::EulerRot::YXZ,
-                side * 0.26,
-                -0.58,
-                0.0,
-            );
+            let rot = Quat::from_euler(bevy::math::EulerRot::YXZ, side * 0.26, -0.58, 0.0);
             let centre = Vec3::new(side * 0.72, 1.67, 10.78);
             let normal = rot * Vec3::Z;
             cub_rot(
@@ -399,7 +390,11 @@ pub(super) fn build_pendolino(
                     p,
                     meshes,
                     if k == 0 { &c.lamp } else { &c.lamp },
-                    if k == 2 { [0.075, 0.085, 0.04] } else { [0.10, 0.10, 0.04] },
+                    if k == 2 {
+                        [0.075, 0.085, 0.04]
+                    } else {
+                        [0.10, 0.10, 0.04]
+                    },
                     [lamp.x, lamp.y, lamp.z],
                     rot,
                 );
@@ -545,7 +540,11 @@ pub(super) fn build_pendolino(
     }
     // Small bodyside steps below the doors.
     for side in [-1.0_f32, 1.0] {
-        let door_z = if driving { vec![-7.95, 6.75] } else { vec![-7.95, 7.95] };
+        let door_z = if driving {
+            vec![-7.95, 6.75]
+        } else {
+            vec![-7.95, 7.95]
+        };
         for z in door_z {
             cub(
                 p,
@@ -623,13 +622,7 @@ pub(super) fn build_mk3(
         [0.0, 0.82, 0.0],
     );
     for z in [-4.4_f32, 4.2] {
-        cub(
-            p,
-            meshes,
-            &c.underframe,
-            [1.80, 0.54, 1.65],
-            [0.0, 0.84, z],
-        );
+        cub(p, meshes, &c.underframe, [1.80, 0.54, 1.65], [0.0, 0.84, z]);
         cub(
             p,
             meshes,
@@ -781,13 +774,7 @@ pub(super) fn build_mk3(
 
     // Roof vents and air-conditioning banks.
     for z in [-8.2_f32, -4.9, -1.5, 1.9, 5.1, 8.2] {
-        cub(
-            p,
-            meshes,
-            &c.roof,
-            [1.20, 0.13, 1.05],
-            [0.0, 3.77, z],
-        );
+        cub(p, meshes, &c.roof, [1.20, 0.13, 1.05], [0.0, 3.77, z]);
         cub(
             p,
             meshes,
@@ -798,13 +785,7 @@ pub(super) fn build_mk3(
     }
     for sx in [-0.58_f32, 0.58] {
         for z in [-6.7_f32, -3.2, 0.2, 3.6, 6.9] {
-            cub(
-                p,
-                meshes,
-                &c.dark,
-                [0.30, 0.045, 0.72],
-                [sx, 3.765, z],
-            );
+            cub(p, meshes, &c.dark, [0.30, 0.045, 0.72], [sx, 3.765, z]);
         }
     }
     for z in [-8.7_f32, -6.2, 6.2, 8.7] {
@@ -870,7 +851,13 @@ pub(super) fn build_dmu_car(
         [2.36, 0.34, l - 1.0],
         [0.0, 1.06, 0.0],
     );
-    cub(p, meshes, &c.underframe, [1.8, 0.66, 4.2], [0.0, 0.78, -2.3]);
+    cub(
+        p,
+        meshes,
+        &c.underframe,
+        [1.8, 0.66, 4.2],
+        [0.0, 0.78, -2.3],
+    );
     cub(p, meshes, &c.underframe, [1.6, 0.58, 1.8], [0.0, 0.82, 3.5]);
 
     body_loft(
@@ -1160,21 +1147,9 @@ pub(super) fn build_wagon(
         }
     }
     // Coal load heaped above the tub.
-    cub(
-        p,
-        meshes,
-        &c.coal,
-        [2.25, 0.26, l - 1.35],
-        [0.0, 2.94, 0.0],
-    );
+    cub(p, meshes, &c.coal, [2.25, 0.26, l - 1.35], [0.0, 2.94, 0.0]);
     for z in [-3.9_f32, -1.3, 1.3, 3.9] {
-        cub(
-            p,
-            meshes,
-            &c.coal,
-            [1.55, 0.22, 1.05],
-            [0.0, 3.12, z],
-        );
+        cub(p, meshes, &c.coal, [1.55, 0.22, 1.05], [0.0, 3.12, z]);
         cub(
             p,
             meshes,
@@ -1202,16 +1177,7 @@ pub(super) fn build_wagon(
             [0.0, 3.00, end * (half - 0.19)],
         );
         for sx in [-0.52_f32, 0.52] {
-            handrail(
-                p,
-                meshes,
-                c,
-                sx,
-                1.55,
-                3.10,
-                end * (half - 0.10),
-                0.05,
-            );
+            handrail(p, meshes, c, sx, 1.55, 3.10, end * (half - 0.10), 0.05);
         }
     }
     // Brake wheel at one end.

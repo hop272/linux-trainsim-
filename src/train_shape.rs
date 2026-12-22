@@ -1,8 +1,8 @@
 use super::mesh::VehicleColors;
 use super::*;
+use crate::shape_parts::animated_bogie_roots;
 use crate::texture_util::mip_image;
 use std::path::PathBuf;
-use crate::shape_parts::animated_bogie_roots;
 
 /// Build a simple tangent-space normal map from the luminance of a colour
 /// texture, so rolling stock and containers catch light on ribs and seams.
@@ -86,7 +86,10 @@ pub fn spawn_train(
         let sample = track.sample(state.s_front - center_offset);
         let root = commands
             .spawn((
-                Vehicle { center_offset, car_index: index },
+                Vehicle {
+                    center_offset,
+                    car_index: index,
+                },
                 Transform::from_translation(sample.position)
                     .with_rotation(Quat::from_rotation_y(sample.heading)),
                 Visibility::default(),
@@ -148,9 +151,7 @@ pub fn spawn_train(
                         let best = bogie_offsets
                             .iter()
                             .enumerate()
-                            .min_by(|(_, a), (_, b)| {
-                                (*a - *z).abs().total_cmp(&(*b - *z).abs())
-                            })
+                            .min_by(|(_, a), (_, b)| (*a - *z).abs().total_cmp(&(*b - *z).abs()))
                             .map(|(i, _)| i)
                             .unwrap_or(0);
                         bogie_map.insert(*root_matrix, best);
@@ -369,8 +370,7 @@ fn push_shape_parts(
             .unwrap_or(0);
         let material = if material < image_count { material } else { 0 };
         let matrix = shape.tri_matrix.get(tri_index).copied().unwrap_or(0);
-        let bogie_root = part_map
-            .and_then(|pm| pm.bogie_roots.get(matrix).copied().flatten());
+        let bogie_root = part_map.and_then(|pm| pm.bogie_roots.get(matrix).copied().flatten());
         let anchor = bogie_root
             .and_then(|root| part_map.and_then(|pm| pm.anchors.get(root)))
             .map(|a| Vec3::from_array(*a))
@@ -698,8 +698,17 @@ pub(super) fn build_vehicle_shape(
         rest_rots,
     };
     if let Err(reason) = push_shape_parts(
-        &shape, &positions, &normals, shape_name, &roots, materials, images, meshes, &mut parts,
-        false, Some(&part_map),
+        &shape,
+        &positions,
+        &normals,
+        shape_name,
+        &roots,
+        materials,
+        images,
+        meshes,
+        &mut parts,
+        false,
+        Some(&part_map),
     ) {
         content::problem(
             "Trains",

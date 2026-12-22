@@ -202,7 +202,11 @@ fn join_ci(base: &Path, relative: &str) -> Option<PathBuf> {
                 let entries = fs::read_dir(&current).ok()?;
                 let mut found = None;
                 for entry in entries.flatten() {
-                    if entry.file_name().to_string_lossy().eq_ignore_ascii_case(name) {
+                    if entry
+                        .file_name()
+                        .to_string_lossy()
+                        .eq_ignore_ascii_case(name)
+                    {
                         found = Some(entry.path());
                         break;
                     }
@@ -361,12 +365,7 @@ impl<'a> Loader<'a> {
 }
 
 fn make_source(asset: Arc<SmsAsset>, placement: Placement, label: String) -> SmsSource {
-    let streams = asset
-        .streams
-        .iter()
-        .cloned()
-        .map(StreamRt::new)
-        .collect();
+    let streams = asset.streams.iter().cloned().map(StreamRt::new).collect();
     SmsSource {
         label,
         placement,
@@ -418,8 +417,8 @@ pub fn setup_sms_audio(
         let Some(vehicle_folder) = vehicle.shape_folder.as_ref() else {
             continue;
         };
-        let sound_dir = find_dir_ci(vehicle_folder, "SOUND")
-            .unwrap_or_else(|| vehicle_folder.join("SOUND"));
+        let sound_dir =
+            find_dir_ci(vehicle_folder, "SOUND").unwrap_or_else(|| vehicle_folder.join("SOUND"));
         let center_offset = state.train.vehicle_center_offset(vehicle_index);
         for sms_ref in &vehicle.sound_sms {
             let Some(sms_path) = join_ci(&sound_dir, sms_ref) else {
@@ -481,7 +480,11 @@ pub fn setup_sms_audio(
                             ),
                         );
                     } else {
-                        sources.push(make_source(asset, Placement::Unspatial, "route ingame.sms".into()));
+                        sources.push(make_source(
+                            asset,
+                            Placement::Unspatial,
+                            "route ingame.sms".into(),
+                        ));
                     }
                 }
                 Err(error) => {
@@ -499,8 +502,8 @@ pub fn setup_sms_audio(
                 }
             }
         }
-        if let Some(path) = find_dir_ci(route_folder, "WORLD")
-            .or_else(|| Some(route_folder.join("WORLD")))
+        if let Some(path) =
+            find_dir_ci(route_folder, "WORLD").or_else(|| Some(route_folder.join("WORLD")))
         {
             let mut ws_files = Vec::new();
             collect_files(&path, "ws", &mut ws_files, 0);
@@ -516,8 +519,9 @@ pub fn setup_sms_audio(
             for sound in &world_sounds {
                 let key = sound.file_name.to_ascii_lowercase();
                 if !world_assets.contains_key(&key) {
-                    let asset = resolve_in_dirs(std::slice::from_ref(&route_sound_dir), &sound.file_name)
-                        .and_then(|sms_path| loader.load_asset(&sms_path, &extra_dirs).ok());
+                    let asset =
+                        resolve_in_dirs(std::slice::from_ref(&route_sound_dir), &sound.file_name)
+                            .and_then(|sms_path| loader.load_asset(&sms_path, &extra_dirs).ok());
                     if asset.is_none() {
                         crate::content::problem(
                             "Audio",
@@ -554,7 +558,11 @@ pub fn setup_sms_audio(
     for asset in &assets_sorted {
         let line = format!(
             "{}: group {} ({} streams), {}/{} WAV present",
-            asset.display, asset.group_index, asset.streams.len(), asset.present, asset.referenced
+            asset.display,
+            asset.group_index,
+            asset.streams.len(),
+            asset.present,
+            asset.referenced
         );
         loaded_sms.push(line);
     }
@@ -573,7 +581,11 @@ pub fn setup_sms_audio(
         }
         sms_info.push_str(&format!(
             "{} group {} ({} streams, {}/{} WAV)",
-            asset.display, asset.group_index, asset.streams.len(), asset.present, asset.referenced
+            asset.display,
+            asset.group_index,
+            asset.streams.len(),
+            asset.present,
+            asset.referenced
         ));
     }
     crate::content::info(
@@ -1081,7 +1093,10 @@ pub fn update_sms_audio(
     mut panel_texts: Query<&mut Text, With<SoundInfoText>>,
 ) {
     let dt = time.delta_secs().min(0.1);
-    let camera_transform = camera.single().copied().unwrap_or(GlobalTransform::IDENTITY);
+    let camera_transform = camera
+        .single()
+        .copied()
+        .unwrap_or(GlobalTransform::IDENTITY);
     let camera_position = camera_transform.translation();
     let camera_mode = rig.mode;
 
@@ -1250,8 +1265,10 @@ pub fn update_sms_audio(
             env.distance_sq = distance * distance;
             env.curve_force_n = mass_per_vehicle * base_env.speed_mps.powi(2) * curvature;
 
-            let is_3d = matches!(source.placement, Placement::Vehicle { .. } | Placement::World { .. })
-                && asset.activation.external
+            let is_3d = matches!(
+                source.placement,
+                Placement::Vehicle { .. } | Placement::World { .. }
+            ) && asset.activation.external
                 && !asset.ignore_3d
                 && !asset.stereo;
             let distance_gain = if is_3d {
@@ -1338,16 +1355,9 @@ pub fn update_sms_audio(
                         let prev = stream.prev.get_mut(trigger_index);
                         let timer = stream.random_timer.get_mut(trigger_index);
                         match (prev, timer) {
-                            (Some(prev), Some(timer)) => trigger_fire(
-                                trigger,
-                                enabled,
-                                prev,
-                                timer,
-                                &env,
-                                events,
-                                dt,
-                                rng,
-                            ),
+                            (Some(prev), Some(timer)) => {
+                                trigger_fire(trigger, enabled, prev, timer, &env, events, dt, rng)
+                            }
                             _ => None,
                         }
                     };
@@ -1489,11 +1499,47 @@ mod tests {
             speed_mps: 3.0,
             ..default()
         };
-        assert!(trigger_fire(&trigger, true, &mut prev, &mut timer, &env, &[], 0.1, &mut rng).is_none());
+        assert!(
+            trigger_fire(
+                &trigger,
+                true,
+                &mut prev,
+                &mut timer,
+                &env,
+                &[],
+                0.1,
+                &mut rng
+            )
+            .is_none()
+        );
         env.speed_mps = 5.0;
-        assert!(trigger_fire(&trigger, true, &mut prev, &mut timer, &env, &[], 0.1, &mut rng).is_some());
+        assert!(
+            trigger_fire(
+                &trigger,
+                true,
+                &mut prev,
+                &mut timer,
+                &env,
+                &[],
+                0.1,
+                &mut rng
+            )
+            .is_some()
+        );
         env.speed_mps = 6.0;
-        assert!(trigger_fire(&trigger, true, &mut prev, &mut timer, &env, &[], 0.1, &mut rng).is_none());
+        assert!(
+            trigger_fire(
+                &trigger,
+                true,
+                &mut prev,
+                &mut timer,
+                &env,
+                &[],
+                0.1,
+                &mut rng
+            )
+            .is_none()
+        );
 
         let random = Trigger::Random {
             delay_min: 1.0,
@@ -1506,9 +1552,16 @@ mod tests {
         let mut timer = None;
         let mut fired = false;
         for _ in 0..100 {
-            if let Some((_, _, volume)) =
-                trigger_fire(&random, true, &mut prev, &mut timer, &env, &[], 0.1, &mut rng)
-            {
+            if let Some((_, _, volume)) = trigger_fire(
+                &random,
+                true,
+                &mut prev,
+                &mut timer,
+                &env,
+                &[],
+                0.1,
+                &mut rng,
+            ) {
                 let volume = volume.unwrap();
                 assert!((0.4..=0.8).contains(&volume));
                 fired = true;

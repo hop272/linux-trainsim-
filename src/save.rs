@@ -270,14 +270,22 @@ impl SaveData {
         if !self.in_game_time_s.is_finite() || self.in_game_time_s < 0.0 {
             return Err("Saved time is not valid.".to_string());
         }
-        if self.car_s_m.iter().chain(self.car_speed_mps.iter()).any(|v| !v.is_finite())
+        if self
+            .car_s_m
+            .iter()
+            .chain(self.car_speed_mps.iter())
+            .any(|v| !v.is_finite())
             || self.car_speed_mps.iter().any(|v| v.abs() > 150.0)
             || self.car_s_m.len() > 128
             || self.car_speed_mps.len() > 128
         {
             return Err("Saved car positions or speeds are not valid.".to_string());
         }
-        if self.coupler_slack_m.iter().any(|v| !v.is_finite() || v.abs() > 1.0) {
+        if self
+            .coupler_slack_m
+            .iter()
+            .any(|v| !v.is_finite() || v.abs() > 1.0)
+        {
             return Err("Saved coupler state is not valid.".to_string());
         }
         if self
@@ -288,7 +296,11 @@ impl SaveData {
         {
             return Err("Saved brake pressure is not valid.".to_string());
         }
-        if self.tilt_rad.iter().any(|v| !v.is_finite() || v.abs() > 1.0) {
+        if self
+            .tilt_rad
+            .iter()
+            .any(|v| !v.is_finite() || v.abs() > 1.0)
+        {
             return Err("Saved tilt is not valid.".to_string());
         }
         if !self.brake_command.is_finite() || !(0.0..=1.0).contains(&self.brake_command) {

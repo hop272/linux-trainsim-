@@ -14,7 +14,7 @@ use bevy::{
     mesh::{Indices, PrimitiveTopology},
     prelude::*,
     render::render_resource::{Extent3d, TextureDimension, TextureFormat},
-    ui::{widget::NodeImageMode, UiTransform},
+    ui::{UiTransform, widget::NodeImageMode},
     window::PrimaryWindow,
 };
 use std::{
@@ -26,11 +26,11 @@ use crate::{
     camera::CameraMode,
     camera::CameraRig,
     openrails::cvf::{self, CabControl, CabDefinition, ControlKind},
+    openrails::shapes::{self, ShapeData},
     route::TrackPath,
     settings::SessionEntity,
-    openrails::shapes::{self, ShapeData},
     texture_util::mip_image,
-    train::{Reverser, TrainState, Vehicle, MAX_BRAKE, MAX_THROTTLE},
+    train::{MAX_BRAKE, MAX_THROTTLE, Reverser, TrainState, Vehicle},
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -205,7 +205,11 @@ struct CabLayout {
 /// Fit the CVF background (normally 640x480 = 4:3) into the window with the
 /// same excess-height crop OpenRails uses (`AdjustCabHeight`).
 fn cab_layout(window_w: f32, window_h: f32, ratio: f32) -> CabLayout {
-    let ratio = if ratio.is_finite() && ratio > 0.1 { ratio } else { 0.75 };
+    let ratio = if ratio.is_finite() && ratio > 0.1 {
+        ratio
+    } else {
+        0.75
+    };
     let current = window_h / window_w.max(1.0);
     let mut cab_w = window_w;
     let mut cab_h = window_h;
@@ -303,11 +307,7 @@ fn spawn_warning(commands: &mut Commands, title: &str, reason: &str) -> Entity {
     root
 }
 
-fn spawn_2d_background(
-    commands: &mut Commands,
-    parent: Entity,
-    handle: Handle<Image>,
-) -> Entity {
+fn spawn_2d_background(commands: &mut Commands, parent: Entity, handle: Handle<Image>) -> Entity {
     let bg = commands
         .spawn((
             SessionEntity,
@@ -397,14 +397,19 @@ fn load_3d_cab(
         .file_name()
         .and_then(|n| n.to_str())
         .ok_or_else(|| "3D cab shape has no file name".to_string())?;
-    let shape = shapes::load_shape_in(&roots, shape_file)
-        .map_err(|e| format!("{shape_file}: {e}"))?;
+    let shape =
+        shapes::load_shape_in(&roots, shape_file).map_err(|e| format!("{shape_file}: {e}"))?;
     let groups = shapes::material_groups(&shape);
     if groups.is_empty() {
         return Err(format!("{shape_file}: no material groups"));
     }
     let root = commands
-        .spawn((SessionEntity, Cab3DRoot, Transform::default(), Visibility::Hidden))
+        .spawn((
+            SessionEntity,
+            Cab3DRoot,
+            Transform::default(),
+            Visibility::Hidden,
+        ))
         .id();
     let mut parts: Vec<(Handle<Mesh>, Handle<StandardMaterial>)> = Vec::new();
     for (material_index, indices) in groups {
@@ -415,8 +420,7 @@ fn load_3d_cab(
                     let texels = (w as usize).saturating_mul(h as usize).max(1);
                     let clear = pixels.chunks_exact(4).filter(|p| p[3] < 16).count();
                     let has_alpha = clear * 200 > texels;
-                    let handle =
-                        images.add(mip_image(w, h, pixels, true, 4, false));
+                    let handle = images.add(mip_image(w, h, pixels, true, 4, false));
                     materials.add(StandardMaterial {
                         base_color: Color::WHITE,
                         base_color_texture: Some(handle),
@@ -451,11 +455,7 @@ fn load_3d_cab(
     }
     commands.entity(root).with_children(|parent| {
         for (mesh, material) in parts {
-            parent.spawn((
-                Mesh3d(mesh),
-                MeshMaterial3d(material),
-                Transform::default(),
-            ));
+            parent.spawn((Mesh3d(mesh), MeshMaterial3d(material), Transform::default()));
         }
     });
     Ok((root, shape_dir, shape_path))
@@ -471,8 +471,14 @@ pub fn setup_cab_view(
     mut rig: ResMut<CameraRig>,
     windows: Query<&Window, With<PrimaryWindow>>,
 ) {
-    let win_w = windows.single().map(|w| w.width().max(1.0)).unwrap_or(1280.0);
-    let win_h = windows.single().map(|w| w.height().max(1.0)).unwrap_or(720.0);
+    let win_w = windows
+        .single()
+        .map(|w| w.width().max(1.0))
+        .unwrap_or(1280.0);
+    let win_h = windows
+        .single()
+        .map(|w| w.height().max(1.0))
+        .unwrap_or(720.0);
     let vehicle = state.train.vehicles.first();
     let cab_spec = vehicle.and_then(|v| v.cab.clone());
     let train_title = vehicle
@@ -529,9 +535,7 @@ pub fn setup_cab_view(
         }
 
         // Try the 3D cab first when the content names one.
-        if let (Some(shape_rel), Some(head_pos)) =
-            (spec.shape_3d.as_deref(), spec.head_pos)
-        {
+        if let (Some(shape_rel), Some(head_pos)) = (spec.shape_3d.as_deref(), spec.head_pos) {
             match load_3d_cab(
                 &mut commands,
                 &mut meshes,
@@ -559,14 +563,21 @@ pub fn setup_cab_view(
                         .unwrap_or("");
                     let same_stem = format!("{stem}.cvf");
                     let cvf_path = find_file_ci(&shape_dir, &same_stem)
-                        .or_else(|| spec.cabview.as_deref().and_then(|rel| resolve_cab_file(&folder, "CABVIEW", rel)))
+                        .or_else(|| {
+                            spec.cabview
+                                .as_deref()
+                                .and_then(|rel| resolve_cab_file(&folder, "CABVIEW", rel))
+                        })
                         .or_else(|| resolve_cab_file(&shape_dir, "CABVIEW", &same_stem));
                     if let Some(cvf_path) = cvf_path {
                         match cvf::load(&cvf_path) {
                             Ok(loaded) => {
                                 title = format!(
                                     "{train_title} 3D cab ({})",
-                                    cvf_path.file_name().and_then(|s| s.to_str()).unwrap_or("cvf")
+                                    cvf_path
+                                        .file_name()
+                                        .and_then(|s| s.to_str())
+                                        .unwrap_or("cvf")
                                 );
                                 def = loaded;
                             }
@@ -621,7 +632,10 @@ pub fn setup_cab_view(
                             let roots = vec![
                                 view_dir.clone(),
                                 folder.clone(),
-                                folder.parent().map(Path::to_path_buf).unwrap_or_else(|| folder.clone()),
+                                folder
+                                    .parent()
+                                    .map(Path::to_path_buf)
+                                    .unwrap_or_else(|| folder.clone()),
                             ];
                             let mut cache: HashMap<String, Option<(Handle<Image>, u32, u32)>> =
                                 HashMap::new();
@@ -641,7 +655,8 @@ pub fn setup_cab_view(
 
                                     spawn_2d_background(&mut commands, root_ui, handle);
                                     let ratio = bg_size.1 as f32 / bg_size.0.max(1) as f32;
-                                    let ui_scale = (cab_layout(win_w, win_h, ratio).cab_h / 480.0).max(0.4);
+                                    let ui_scale =
+                                        (cab_layout(win_w, win_h, ratio).cab_h / 480.0).max(0.4);
                                     spawn_controls(
                                         &mut commands,
                                         &mut images,
@@ -674,7 +689,10 @@ pub fn setup_cab_view(
                             }
                         }
                         Err(e) => {
-                            reason = format!("Cab view file {} could not be read: {e}", cvf_path.display());
+                            reason = format!(
+                                "Cab view file {} could not be read: {e}",
+                                cvf_path.display()
+                            );
                         }
                     },
                 }
@@ -924,8 +942,7 @@ pub fn update_cab_view(
     // while a real cab view is shown.
     let show = cab_active && real;
     for (vehicle, mut visibility) in &mut vehicle_vis {
-        let is_leading =
-            (vehicle.center_offset - state.loco_center_offset).abs() < 0.05;
+        let is_leading = (vehicle.center_offset - state.loco_center_offset).abs() < 0.05;
         *visibility = if show && is_leading {
             Visibility::Hidden
         } else {
@@ -1006,8 +1023,8 @@ pub fn update_cab_view(
                         state.throttle = (state.throttle - 1).max(0);
                     }
                 }
-                "TRAIN_BRAKE" | "ENGINE_BRAKE" | "BRAKEMAN_BRAKE" | "BRAKE_PIPE"
-                | "BRAKE_CYL" | "EQ_RES" | "MAIN_RES" | "DYNAMIC_BRAKE" => {
+                "TRAIN_BRAKE" | "ENGINE_BRAKE" | "BRAKEMAN_BRAKE" | "BRAKE_PIPE" | "BRAKE_CYL"
+                | "EQ_RES" | "MAIN_RES" | "DYNAMIC_BRAKE" => {
                     if left {
                         state.brake = (state.brake + 1).min(MAX_BRAKE);
                     } else {

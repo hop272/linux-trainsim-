@@ -22,8 +22,8 @@ use bevy::{
 use std::path::{Path, PathBuf};
 
 use crate::{
-    openrails::{self, Node},
     openrails::shapes,
+    openrails::{self, Node},
     settings::{Quality, Settings, Weather},
     world::{MainCamera, SkyDome},
 };
@@ -519,10 +519,7 @@ pub fn route_env_choice(folder: &Path, weather: Weather) -> Option<RouteEnvChoic
     }
     let table = openrails::route_environment_files(folder).unwrap_or_default();
     let find_key = |key: &str| -> Option<(PathBuf, String)> {
-        if let Some((_, name)) = table
-            .iter()
-            .find(|(k, _)| k.eq_ignore_ascii_case(key))
-        {
+        if let Some((_, name)) = table.iter().find(|(k, _)| k.eq_ignore_ascii_case(key)) {
             let path = env_dir.join(name);
             if path.is_file() {
                 return Some((path, name.clone()));
@@ -1455,7 +1452,10 @@ world
     fn route_env_choice_falls_back_to_nearest_and_logs_reason() {
         let dir = temp_route(
             "fallback",
-            &[("SummerClear", "SummerClear.env"), ("WinterClear", "WinterClear.env")],
+            &[
+                ("SummerClear", "SummerClear.env"),
+                ("WinterClear", "WinterClear.env"),
+            ],
         );
         let snow = route_env_choice(&dir, Weather::Snow).unwrap();
         assert!(!snow.exact);

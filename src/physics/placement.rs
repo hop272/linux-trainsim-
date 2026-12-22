@@ -120,7 +120,14 @@ pub fn update_tilt(
         *tilt_state = 0.0;
         return 0.0;
     }
-    let demand = tilt_demand_rad(phys, speed_mps, radius_m, cant_angle_rad, curve_sign, direction);
+    let demand = tilt_demand_rad(
+        phys,
+        speed_mps,
+        radius_m,
+        cant_angle_rad,
+        curve_sign,
+        direction,
+    );
     *tilt_state += (demand - *tilt_state) * dt.clamp(0.0, 0.1);
     *tilt_state
 }
@@ -266,9 +273,13 @@ pub fn place_car(
 
     // Axle fit fallback: a straight line through the axle rail points.
     let center_sample = track.sample(center_s_m);
-    let tangent = Vec3::new(center_sample.heading.sin(), 0.0, center_sample.heading.cos());
-    let (mut position, mut direction) = fit_line(&axle_points)
-        .unwrap_or((rail_reference(&center_sample), tangent));
+    let tangent = Vec3::new(
+        center_sample.heading.sin(),
+        0.0,
+        center_sample.heading.cos(),
+    );
+    let (mut position, mut direction) =
+        fit_line(&axle_points).unwrap_or((rail_reference(&center_sample), tangent));
     if direction.length_squared() < 1e-10 || !direction.is_finite() {
         position = rail_reference(&center_sample);
         direction = tangent;
@@ -316,11 +327,7 @@ pub fn place_car(
             forward
         } else {
             let n = bdir.normalize();
-            if n.dot(forward) < 0.0 {
-                -n
-            } else {
-                n
-            }
+            if n.dot(forward) < 0.0 { -n } else { n }
         };
         let bside_raw = Vec3::Y.cross(bfwd);
         let mut bside = if bside_raw.length_squared() > 1e-10 {
@@ -369,10 +376,7 @@ pub fn place_car(
     // (TrainCarPart.AddPartLocation with weight 1 per bogie, then
     // FindCenterLine), not directly through every axle.
     if bogies.len() >= 2 {
-        let points: Vec<(f32, Vec3)> = bogies
-            .iter()
-            .map(|b| (b.offset_m, b.position))
-            .collect();
+        let points: Vec<(f32, Vec3)> = bogies.iter().map(|b| (b.offset_m, b.position)).collect();
         if let Some((bpos, bdir)) = fit_line(&points) {
             if bdir.length_squared() > 1e-10 && bdir.is_finite() {
                 let mut f = bdir.normalize();
@@ -595,7 +599,16 @@ mod tests {
         // Smoothing over 1 s in 60 steps.
         let mut state = 0.0;
         for _ in 0..60 {
-            update_tilt(&tilting, &mut state, 100.0 / 3.6, 480.0, 0.0, 1.0, 1.0, 1.0 / 60.0);
+            update_tilt(
+                &tilting,
+                &mut state,
+                100.0 / 3.6,
+                480.0,
+                0.0,
+                1.0,
+                1.0,
+                1.0 / 60.0,
+            );
         }
         let expected = 8.0 * (1.0 - (-1.0_f32).exp());
         assert!(

@@ -413,10 +413,8 @@ pub fn camera_input(
                 let yaw = rig.cab_yaw - look_x * sens;
                 let pitch = rig.cab_pitch - delta.y * sens;
                 if let Some(cab) = openrails_cab.as_ref().filter(|c| c.real_cab()) {
-                    rig.cab_yaw = yaw.clamp(
-                        cab.base_yaw - cab.yaw_limit,
-                        cab.base_yaw + cab.yaw_limit,
-                    );
+                    rig.cab_yaw =
+                        yaw.clamp(cab.base_yaw - cab.yaw_limit, cab.base_yaw + cab.yaw_limit);
                     rig.cab_pitch = pitch.clamp(
                         cab.base_pitch - cab.pitch_limit,
                         cab.base_pitch + cab.pitch_limit,
@@ -524,8 +522,7 @@ pub fn update_camera(
     let Ok((mut transform, mut projection)) = cameras.single_mut() else {
         return;
     };
-    let (eye, target, fov) =
-        camera_pose_with_cab(&rig, &state, &track, openrails_cab.as_deref());
+    let (eye, target, fov) = camera_pose_with_cab(&rig, &state, &track, openrails_cab.as_deref());
     *transform = Transform::from_translation(eye).looking_at(target, Vec3::Y);
     match &mut *projection {
         Projection::Perspective(perspective) => perspective.fov = fov,

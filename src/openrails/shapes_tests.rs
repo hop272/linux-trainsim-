@@ -72,12 +72,23 @@ shape ( \"Test loco\"\n\
     assert_eq!(shape.images, vec!["loco.ace".to_string()]);
     assert_eq!(shape.triangle_count(), 2);
     assert_eq!(shape.tri_matrix, vec![0, 1]);
-    assert_eq!(shape.matrix_names, vec![Some("BODY".to_string()), Some("BOGIE1".to_string()), Some("BOGIE11".to_string())]);
+    assert_eq!(
+        shape.matrix_names,
+        vec![
+            Some("BODY".to_string()),
+            Some("BOGIE1".to_string()),
+            Some("BOGIE11".to_string())
+        ]
+    );
     assert_eq!(shape.matrix_parents, vec![-1, 0, 1]);
     assert!((shape.matrix_translations[1][2] - 2.0).abs() < 1e-6);
     // The BOGIE11 child inherits BOGIE1's translation, keeps its own rotation.
     assert!((shape.matrix_translations[2][2] - 2.0).abs() < 1e-6);
-    assert!((shape.positions[5][2] - 3.0).abs() < 1e-6, "{:?}", shape.positions[5]);
+    assert!(
+        (shape.positions[5][2] - 3.0).abs() < 1e-6,
+        "{:?}",
+        shape.positions[5]
+    );
     assert!((shape.matrix_rotations[1][3] - 1.0).abs() < 1e-4);
     assert!((shape.matrix_rotations[2][3].abs() - std::f32::consts::FRAC_1_SQRT_2).abs() < 1e-3);
 }
@@ -265,7 +276,10 @@ fn png_texture_decodes() {
     let raw = [0u8, 255, 0, 0, 255, 0, 255, 0, 255];
     let mut png = Vec::from(*b"\x89PNG\r\n\x1a\n");
     png.extend_from_slice(&chunk(b"IHDR", &ihdr));
-    png.extend_from_slice(&chunk(b"IDAT", &crate::openrails::simisa::zlib_stored(&raw)));
+    png.extend_from_slice(&chunk(
+        b"IDAT",
+        &crate::openrails::simisa::zlib_stored(&raw),
+    ));
     png.extend_from_slice(&chunk(b"IEND", &[]));
     let (w, h, pixels) = parse_png(&png).unwrap();
     assert_eq!((w, h), (2, 1));

@@ -134,8 +134,12 @@ pub fn openrails_legacy_friction(
     if !(friction_v2_mps >= 0.0 && friction_v2_mps <= 4.4407) {
         return None;
     }
-    if friction_c1 <= 0.0 || !friction_c1.is_finite() || !friction_e1.is_finite()
-        || friction_c2 < 0.0 || !friction_c2.is_finite() || !friction_e2.is_finite()
+    if friction_c1 <= 0.0
+        || !friction_c1.is_finite()
+        || !friction_e1.is_finite()
+        || friction_c2 < 0.0
+        || !friction_c2.is_finite()
+        || !friction_e2.is_finite()
     {
         return None;
     }
@@ -191,7 +195,11 @@ pub fn openrails_legacy_friction(
     if friction_e1 < 0.0 {
         standstill *= (0.0025_f32 * 0.44704).powf(friction_e1);
     }
-    if !standstill.is_finite() || !davis_a.is_finite() || !davis_b.is_finite() || !davis_c.is_finite() {
+    if !standstill.is_finite()
+        || !davis_a.is_finite()
+        || !davis_b.is_finite()
+        || !davis_c.is_finite()
+    {
         return None;
     }
     Some((standstill, davis_a, davis_b, davis_c))
@@ -272,10 +280,7 @@ pub fn curve_resistance_n(
     }
     let r = radius_m.abs();
     let v = speed_mps.abs();
-    let base = GRAVITY
-        * phys.mass_kg
-        * wagon_friction
-        * (TRACK_GAUGE_M + phys.rigid_wheelbase_m)
+    let base = GRAVITY * phys.mass_kg * wagon_friction * (TRACK_GAUGE_M + phys.rigid_wheelbase_m)
         / (2.0 * r);
     let speed_constant = 1.5_f32;
     let rspeed_kg_per_tonne =
