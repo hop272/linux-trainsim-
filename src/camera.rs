@@ -179,7 +179,37 @@ fn front_engine_s(state: &TrainState) -> f32 {
 }
 
 fn train_center(track: &TrackPath, state: &TrainState) -> Vec3 {
-    track.sample(front_engine_s(state)).position
+    lead_pose(track, state).0
+}
+
+/// Centre and horizontal forward/right axes of the leading locomotive.
+/// Follows the fitted car frame when physics has placed the train, so the
+/// camera uses the same smooth body pose as the locomotive instead of the
+/// raw track heading (which can step by a few milliradians at a `.tdb`
+/// section joint).
+fn lead_pose(track: &TrackPath, state: &TrainState) -> (Vec3, Vec3, Vec3) {
+    if let Some(frame) = state
+        .runtime
+        .cars
+        .first()
+        .and_then(|car| car.frame.as_ref())
+    {
+        let flat = Vec3::new(frame.forward.x, 0.0, frame.forward.z);
+        if flat.length_squared() > 1e-8 {
+            let forward = flat.normalize();
+            return (
+                frame.position,
+                forward,
+                Vec3::new(-forward.z, 0.0, forward.x),
+            );
+        }
+    }
+    let sample = track.sample(front_engine_s(state));
+    (
+        sample.position,
+        Vec3::new(sample.heading.sin(), 0.0, sample.heading.cos()),
+        sample.right(),
+    )
 }
 
 /// Unit look direction from yaw (zero looks along +Z) and pitch.
@@ -209,11 +239,7 @@ pub fn camera_pose_with_cab(
     track: &TrackPath,
     openrails_cab: Option<&crate::cabview::OpenRailsCab>,
 ) -> (Vec3, Vec3, f32) {
-    let front = state.s_front;
-    let loco_center = track.sample(front_engine_s(state));
-    let forward = Vec3::new(loco_center.heading.sin(), 0.0, loco_center.heading.cos());
-    let right = loco_center.right();
-    let center = train_center(track, state);
+    let (center, forward, right) = lead_pose(track, state);
 
     match rig.mode {
         CameraMode::Chase => {
@@ -235,9 +261,8 @@ pub fn camera_pose_with_cab(
         CameraMode::Cab => {
             if let Some(cab) = openrails_cab.filter(|c| c.real_cab()) {
                 // The leading locomotive root is at the centre of the loco.
-                let loco = track.sample((front - state.loco_center_offset).max(0.0));
-                let root_rot = Quat::from_rotation_y(loco.heading);
-                let eye = loco.position + root_rot * cab.eye_local;
+                let root_rot = Quat::from_rotation_y(forward.x.atan2(forward.z));
+                let eye = center + root_rot * cab.eye_local;
                 let forward = root_rot * Vec3::Z;
                 // Local +X is the driver's right in the mirrored view.
                 let right = root_rot * Vec3::X;
@@ -251,13 +276,10 @@ pub fn camera_pose_with_cab(
                 };
                 return (eye, eye + dir * 30.0, fov);
             }
-            let eye_sample = track.sample((front - 0.30).max(0.0));
-            let eye = eye_sample.position + Vec3::Y * 2.92;
-            let cab_forward = Vec3::new(eye_sample.heading.sin(), 0.0, eye_sample.heading.cos());
-            let cab_right = eye_sample.right();
+            let eye = center + Vec3::Y * 2.92;
             // Positive cab yaw looks left; positive cab pitch looks up.
-            let dir = cab_forward * rig.cab_yaw.cos() * rig.cab_pitch.cos()
-                - cab_right * rig.cab_yaw.sin() * rig.cab_pitch.cos()
+            let dir = forward * rig.cab_yaw.cos() * rig.cab_pitch.cos()
+                - right * rig.cab_yaw.sin() * rig.cab_pitch.cos()
                 + Vec3::Y * rig.cab_pitch.sin();
             (eye, eye + dir * 30.0, 68.0_f32.to_radians())
         }
