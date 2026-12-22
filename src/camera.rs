@@ -109,14 +109,13 @@ impl Default for CameraRig {
 
 impl CameraRig {
     /// Select a view. Entering a view starts it from a useful default.
+    /// Cab look angles are kept so switching away and back does not jump;
+    /// the OpenRails cab setup seeds them from the CVF eye direction.
     pub fn set_mode(&mut self, mode: CameraMode, track: &TrackPath, state: &TrainState) {
         self.mode = mode;
         match mode {
             CameraMode::Chase => self.snap_behind(),
-            CameraMode::Cab => {
-                self.cab_yaw = 0.0;
-                self.cab_pitch = -0.02;
-            }
+            CameraMode::Cab => {}
             CameraMode::Free => {
                 let (eye, target) = free_start(track, state);
                 let (yaw, pitch) = look_angles(eye, target);
@@ -196,6 +195,17 @@ fn look_angles(from: Vec3, to: Vec3) -> (f32, f32) {
 
 /// Eye position, look-at target and field of view for the selected camera.
 pub fn camera_pose(rig: &CameraRig, state: &TrainState, track: &TrackPath) -> (Vec3, Vec3, f32) {
+    camera_pose_with_cab(rig, state, track, None)
+}
+
+/// Camera pose with the OpenRails cab eye point and start direction when the
+/// content provided a real cab.
+pub fn camera_pose_with_cab(
+    rig: &CameraRig,
+    state: &TrainState,
+    track: &TrackPath,
+    openrails_cab: Option<&crate::cabview::OpenRailsCab>,
+) -> (Vec3, Vec3, f32) {
     let front = state.s_front;
     let loco_center = track.sample((front - 6.0).max(0.0));
     let forward = Vec3::new(loco_center.heading.sin(), 0.0, loco_center.heading.cos());
@@ -220,6 +230,24 @@ pub fn camera_pose(rig: &CameraRig, state: &TrainState, track: &TrackPath) -> (V
             (eye, target + forward * 5.0, 52.0_f32.to_radians())
         }
         CameraMode::Cab => {
+            if let Some(cab) = openrails_cab.filter(|c| c.real_cab()) {
+                // The leading locomotive root is at the centre of the loco.
+                let loco = track.sample((front - state.loco_center_offset).max(0.0));
+                let root_rot = Quat::from_rotation_y(loco.heading);
+                let eye = loco.position + root_rot * cab.eye_local;
+                let forward = root_rot * Vec3::Z;
+                // Local +X is the driver's right in the mirrored view.
+                let right = root_rot * Vec3::X;
+                let dir = forward * rig.cab_yaw.cos() * rig.cab_pitch.cos()
+                    + right * rig.cab_yaw.sin() * rig.cab_pitch.cos()
+                    + Vec3::Y * rig.cab_pitch.sin();
+                let fov = if cab.is_3d_cab() {
+                    60.0_f32.to_radians()
+                } else {
+                    58.0_f32.to_radians()
+                };
+                return (eye, eye + dir * 30.0, fov);
+            }
             let eye_sample = track.sample((front - 0.30).max(0.0));
             let eye = eye_sample.position + Vec3::Y * 2.92;
             let cab_forward = Vec3::new(eye_sample.heading.sin(), 0.0, eye_sample.heading.cos());
@@ -302,6 +330,7 @@ pub fn camera_input(
     state: Res<TrainState>,
     mut rig: ResMut<CameraRig>,
     settings: Res<Settings>,
+    openrails_cab: Option<Res<crate::cabview::OpenRailsCab>>,
 ) {
     let sens = BASE_MOUSE_SENSITIVITY * settings.mouse_sensitivity.clamp(0.2, 4.0);
 
@@ -356,8 +385,21 @@ pub fn camera_input(
         CameraMode::Cab => {
             if looking {
                 // Moving the mouse right turns the driver's head right.
-                rig.cab_yaw = (rig.cab_yaw - look_x * sens).clamp(-2.6, 2.6);
-                rig.cab_pitch = (rig.cab_pitch - delta.y * sens).clamp(-1.0, 1.0);
+                let yaw = rig.cab_yaw - look_x * sens;
+                let pitch = rig.cab_pitch - delta.y * sens;
+                if let Some(cab) = openrails_cab.as_ref().filter(|c| c.real_cab()) {
+                    rig.cab_yaw = yaw.clamp(
+                        cab.base_yaw - cab.yaw_limit,
+                        cab.base_yaw + cab.yaw_limit,
+                    );
+                    rig.cab_pitch = pitch.clamp(
+                        cab.base_pitch - cab.pitch_limit,
+                        cab.base_pitch + cab.pitch_limit,
+                    );
+                } else {
+                    rig.cab_yaw = yaw.clamp(-2.6, 2.6);
+                    rig.cab_pitch = pitch.clamp(-1.0, 1.0);
+                }
             }
         }
         CameraMode::Chase => {
@@ -451,12 +493,14 @@ pub fn update_camera(
     track: Res<TrackPath>,
     state: Res<TrainState>,
     rig: Res<CameraRig>,
+    openrails_cab: Option<Res<crate::cabview::OpenRailsCab>>,
     mut cameras: Query<(&mut Transform, &mut Projection), With<MainCamera>>,
 ) {
     let Ok((mut transform, mut projection)) = cameras.single_mut() else {
         return;
     };
-    let (eye, target, fov) = camera_pose(&rig, &state, &track);
+    let (eye, target, fov) =
+        camera_pose_with_cab(&rig, &state, &track, openrails_cab.as_deref());
     *transform = Transform::from_translation(eye).looking_at(target, Vec3::Y);
     match &mut *projection {
         Projection::Perspective(perspective) => perspective.fov = fov,
