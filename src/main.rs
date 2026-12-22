@@ -540,6 +540,7 @@ fn main() {
                 )
                     .chain(),
                 (
+                    route_sky::refresh_route_sky_weather,
                     environment::update_environment,
                     world::update_terrain_snow,
                     environment::apply_exposure,
@@ -901,14 +902,16 @@ fn drive_train(
     if dt <= 0.0 {
         return;
     }
-    // Weather affects wheel/rail adhesion and curve resistance.
-    let (weather, friction) = match settings.weather {
-        settings::Weather::Clear => (physics::Weather::Clear, 0.35),
-        settings::Weather::Rain => (physics::Weather::Rain, 0.25),
-        settings::Weather::Fog => (physics::Weather::Rain, 0.28),
-        settings::Weather::Snow => (physics::Weather::Snow, 0.20),
+    // Weather affects wheel/rail adhesion and curve resistance with the
+    // OpenRails Curtius-Kniffler and weather-factor formula.
+    let weather = match settings.weather {
+        settings::Weather::Clear => physics::Weather::Clear,
+        settings::Weather::Rain => physics::Weather::Rain,
+        settings::Weather::Fog => physics::Weather::Fog,
+        settings::Weather::Snow => physics::Weather::Snow,
     };
     state.runtime.weather = weather;
-    state.runtime.wagon_friction = friction;
+    state.runtime.wagon_friction =
+        physics::wagon_friction_coefficient(state.speed_mps, weather);
     step_physics_on_track(&mut state, &track, dt);
 }

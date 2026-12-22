@@ -524,6 +524,34 @@ pub struct OpenRailsRoute {
     pub activities: Vec<crate::route::ActivityInfo>,
 }
 
+/// Read the route `.trk` `Environment` table: the OpenRails key (such as
+/// `SummerClear`) and its `.env` file name. OpenRails `TRKEnvironment` reads
+/// exactly these 12 season/weather pairs and looks up
+/// `<Season><Weather>` in this table.
+pub fn route_environment_files(folder: &Path) -> Option<Vec<(String, String)>> {
+    let trk = find_trk(folder)?;
+    let nodes = parse_file(&trk).ok()?;
+    let root = Node {
+        name: String::new(),
+        args: Vec::new(),
+        children: nodes,
+    };
+    let env = root.find("environment")?;
+    let mut out = Vec::new();
+    for child in &env.children {
+        if child.name.is_empty() {
+            continue;
+        }
+        if let Some(file) = child.first_arg() {
+            let file = file.trim().trim_matches('"');
+            if !file.is_empty() {
+                out.push((child.name.clone(), file.to_string()));
+            }
+        }
+    }
+    (!out.is_empty()).then_some(out)
+}
+
 /// Find a child folder with a case-insensitive name (ROUTES vs Routes,
 /// ACTIVITIES vs Activities).
 fn child_dir(parent: &Path, name: &str) -> Option<PathBuf> {

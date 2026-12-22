@@ -95,6 +95,9 @@ pub struct VehiclePhysicsSpec {
     pub brake_pipe_pressure_psi: Option<f32>,
     pub skid_friction: Option<f32>,
     pub adhesion_multiplier: Option<f32>,
+    pub curtius_kniffler_a: Option<f32>,
+    pub curtius_kniffler_b: Option<f32>,
+    pub curtius_kniffler_c: Option<f32>,
     pub max_continuous_force_n: Option<f32>,
     pub unloading_speed_mps: Option<f32>,
     pub r0_x_m: Option<f32>,
@@ -408,6 +411,9 @@ impl TrainSpec {
         p.brake_pipe_pressure_psi = o.brake_pipe_pressure_psi.unwrap_or(90.0);
         p.skid_friction = o.skid_friction.unwrap_or(SKID_FRICTION_DEFAULT);
         p.adhesion_multiplier = o.adhesion_multiplier.unwrap_or(1.3);
+        p.curtius_kniffler_a = o.curtius_kniffler_a.unwrap_or(7.5);
+        p.curtius_kniffler_b = o.curtius_kniffler_b.unwrap_or(44.0);
+        p.curtius_kniffler_c = o.curtius_kniffler_c.unwrap_or(0.161);
 
         let mut coupler = CouplerSpec::default();
         if let Some(v) = o.r0_x_m {

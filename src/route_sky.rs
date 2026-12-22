@@ -444,9 +444,63 @@ pub fn parse_environment_text(text: &str) -> Option<RouteEnvironment> {
     })
 }
 
-/// Pick the route `.env` file for the current season and weather. OpenRails
-/// uses names such as `SummerClear.env`, `SummerRain.env`, `SpringClear.env`.
-fn choose_env_file(folder: &Path, weather: Weather) -> Option<PathBuf> {
+/// The route `.env` picked for a weather state, with the OpenRails key that
+/// was asked for and whether a fallback was needed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RouteEnvChoice {
+    pub path: PathBuf,
+    /// OpenRails key, such as `SummerClear`, `SummerRain`, `WinterSnow`.
+    pub requested_key: String,
+    /// True when the requested key was found.
+    pub exact: bool,
+    /// Short reason for the log when `exact` is false.
+    pub note: String,
+}
+
+/// OpenRails uses `<Season><Weather>` keys in the route `.trk` Environment
+/// table (`TRKEnvironment.ENVFileName`). Our app has no season control: clear
+/// and rain use Summer, snow uses Winter. OpenRails WeatherType has Clear,
+/// Rain and Snow only, so our Fog state has no key and uses Clear as its
+/// nearest OpenRails environment.
+fn weather_env_keys(weather: Weather) -> (&'static str, &'static str, bool) {
+    match weather {
+        Weather::Clear => ("Summer", "Clear", true),
+        Weather::Rain => ("Summer", "Rain", true),
+        Weather::Snow => ("Winter", "Snow", true),
+        Weather::Fog => ("Summer", "Clear", false),
+    }
+}
+
+fn fallback_keys(weather: Weather) -> Vec<String> {
+    let (season, weather_key, _) = weather_env_keys(weather);
+    let others: Vec<&str> = ["Winter", "Spring", "Summer", "Autumn"]
+        .into_iter()
+        .filter(|s| *s != season)
+        .collect();
+    let mut keys = Vec::new();
+    if weather != Weather::Fog {
+        // First keep the weather look in another season.
+        for other in &others {
+            keys.push(format!("{other}{weather_key}"));
+        }
+    }
+    // Then use a clear environment in the requested season, then the other
+    // seasons, so a route with no rain/snow file still gets a close sky.
+    keys.push(format!("{season}Clear"));
+    if weather != Weather::Fog {
+        keys.push(format!("{season}Rain"));
+    }
+    for other in &others {
+        keys.push(format!("{other}Clear"));
+    }
+    keys
+}
+
+/// Pick the route `.env` file for a weather state, following OpenRails:
+/// read the `.trk` `Environment` table and look up `<Season><Weather>` first.
+/// If that file is absent or missing on disk, use the nearest environment and
+/// report the fallback in `RouteEnvChoice::note`.
+pub fn route_env_choice(folder: &Path, weather: Weather) -> Option<RouteEnvChoice> {
     let env_dir = find_child_dir(folder, "envfiles")?;
     let mut files: Vec<PathBuf> = std::fs::read_dir(&env_dir)
         .ok()?
@@ -463,73 +517,93 @@ fn choose_env_file(folder: &Path, weather: Weather) -> Option<PathBuf> {
     if files.is_empty() {
         return None;
     }
-    let weather_key = match weather {
-        Weather::Clear | Weather::Fog => "Clear",
-        Weather::Rain => "Rain",
-        Weather::Snow => "Snow",
-    };
-    // Snow prefers the winter environment (OpenRails IsSnow is true in
-    // winter, and WinterSnow.env is the full snow look), then the other
-    // snow seasons. Clear and rain use the open seasons first and never pick
-    // a *Snow.env file.
-    let seasons: [&str; 4] = if weather == Weather::Snow {
-        ["Winter", "Autumn", "Spring", "Summer"]
-    } else {
-        ["Summer", "Spring", "Autumn", "Winter"]
-    };
-    for season in seasons {
-        for file in &files {
-            let stem = file
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .unwrap_or("")
-                .to_ascii_lowercase();
-            let snow_file = stem.contains("snow");
-            let snow_ok = if weather == Weather::Snow {
-                snow_file
-            } else {
-                !snow_file
-            };
-            if stem.contains(&season.to_ascii_lowercase())
-                && stem.contains(&weather_key.to_ascii_lowercase())
-                && snow_ok
-            {
-                return Some(file.clone());
+    let table = openrails::route_environment_files(folder).unwrap_or_default();
+    let find_key = |key: &str| -> Option<(PathBuf, String)> {
+        if let Some((_, name)) = table
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(key))
+        {
+            let path = env_dir.join(name);
+            if path.is_file() {
+                return Some((path, name.clone()));
             }
         }
-    }
-    // Any file with the matching weather word, then any clear file, then the
-    // first `.env` file in the folder.
-    files
-        .iter()
-        .find(|file| {
-            file.file_stem().and_then(|s| s.to_str()).is_some_and(|s| {
-                let stem = s.to_ascii_lowercase();
-                stem.contains(&weather_key.to_ascii_lowercase())
-                    && (weather == Weather::Snow) == stem.contains("snow")
-            })
-        })
-        .or_else(|| {
-            if weather == Weather::Snow {
-                return None;
-            }
-            files.iter().find(|file| {
-                file.file_stem()
+        // Routes without a readable Environment table fall back to the
+        // conventional `<Season><Weather>.env` file name.
+        files
+            .iter()
+            .find(|p| {
+                p.file_stem()
                     .and_then(|s| s.to_str())
-                    .is_some_and(|s| {
-                        let stem = s.to_ascii_lowercase();
-                        stem.contains("clear") && !stem.contains("snow")
-                    })
+                    .is_some_and(|s| s.eq_ignore_ascii_case(key))
             })
+            .map(|p| {
+                (
+                    p.clone(),
+                    p.file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("?")
+                        .to_string(),
+                )
+            })
+    };
+    let (season, weather_key, fog_note) = weather_env_keys(weather);
+    let requested_key = format!("{season}{weather_key}");
+    if let Some((path, _)) = find_key(&requested_key) {
+        let exact = fog_note;
+        let note = if exact {
+            String::new()
+        } else {
+            format!(
+                "OpenRails has no Fog weather key; using {requested_key}.env (nearest Clear environment)"
+            )
+        };
+        return Some(RouteEnvChoice {
+            path,
+            requested_key,
+            exact,
+            note,
+        });
+    }
+    for key in fallback_keys(weather) {
+        if let Some((path, name)) = find_key(&key) {
+            return Some(RouteEnvChoice {
+                path,
+                note: format!(
+                    "no {requested_key} environment for {}; using nearest {key} ({name})",
+                    weather.label()
+                ),
+                requested_key,
+                exact: false,
+            });
+        }
+    }
+    // Last resort: any non-editor .env file. A route with only editor.env
+    // still gets a sky rather than the procedural fallback.
+    let path = files
+        .iter()
+        .find(|p| {
+            p.file_stem()
+                .and_then(|s| s.to_str())
+                .is_some_and(|s| !s.eq_ignore_ascii_case("editor"))
         })
-        .or_else(|| {
-            if weather == Weather::Snow {
-                None
-            } else {
-                files.first()
-            }
-        })
-        .cloned()
+        .or_else(|| files.first())?
+        .clone();
+    let name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("?")
+        .to_string();
+    Some(RouteEnvChoice {
+        path,
+        note: format!(
+            "no {} environment for {}; using first available {name}",
+            requested_key,
+            weather.label()
+        ),
+        requested_key,
+        exact: false,
+    })
 }
 
 fn find_child_dir(folder: &Path, name: &str) -> Option<PathBuf> {
@@ -593,9 +667,20 @@ pub fn load_route_environment(folder: &Path) -> Option<RouteEnvironment> {
     load_route_environment_weather(folder, Weather::Clear)
 }
 
-/// Load and parse the route `.env` file selected for `weather`.
+/// Load and parse the route `.env` file selected for `weather`. Logs a
+/// warning when the exact OpenRails environment is missing and a nearest
+/// fallback is used.
 pub fn load_route_environment_weather(folder: &Path, weather: Weather) -> Option<RouteEnvironment> {
-    let path = choose_env_file(folder, weather)?;
+    let choice = route_env_choice(folder, weather)?;
+    if !choice.exact {
+        warn!(
+            "Route sky: {} (requested {}); {}",
+            weather.label(),
+            choice.requested_key,
+            choice.note
+        );
+    }
+    let path = choice.path;
     let text = openrails::read_text(&path).ok()?;
     let mut env = parse_environment_text(&text)?;
     env.source = path;
@@ -617,6 +702,10 @@ pub fn load_route_environment_weather(folder: &Path, weather: Weather) -> Option
 /// Resource installed by `setup_route_sky` when a route `.env` was used.
 #[derive(Resource, Default, Clone)]
 pub struct RouteSkyState {
+    /// Weather that was used to build this sky (for reload on `Y`).
+    pub weather: Weather,
+    /// Route folder that owns this sky.
+    pub folder: PathBuf,
     pub environment: Option<RouteEnvironment>,
     pub base_texture: Option<Handle<Image>>,
     pub cloud_textures: Vec<Handle<Image>>,
@@ -803,18 +892,32 @@ pub fn setup_route_sky(
     weather: Weather,
     quality: Quality,
 ) -> bool {
-    let Some(folder) = folder else {
+    let Some(state) = build_route_sky(
+        commands, meshes, materials, images, folder, weather, quality,
+    ) else {
         return false;
     };
-    let Some(env) = load_route_environment_weather(folder, weather) else {
-        return false;
-    };
-    let Some(day) = env.day_layer().cloned() else {
-        return false;
-    };
-    let Some(mut base_texture) = load_env_image(images, folder, &day.texture, true) else {
-        return false;
-    };
+    commands.insert_resource(state);
+    true
+}
+
+/// Build the route `.env` sky entities and return the state that owns their
+/// handles. `setup_route_sky` calls this once at world build; weather changes
+/// call it again through `refresh_route_sky_weather`.
+#[allow(clippy::too_many_arguments)]
+fn build_route_sky(
+    commands: &mut Commands,
+    meshes: &mut Assets<Mesh>,
+    materials: &mut Assets<StandardMaterial>,
+    images: &mut Assets<Image>,
+    folder: Option<&Path>,
+    weather: Weather,
+    quality: Quality,
+) -> Option<RouteSkyState> {
+    let folder = folder?;
+    let env = load_route_environment_weather(folder, weather)?;
+    let day = env.day_layer().cloned()?;
+    let mut base_texture = load_env_image(images, folder, &day.texture, true)?;
     // Some routes ship a plain grey sky texture and rely on colours; replace
     // it with a real blue gradient so the sky does not look washed out grey.
     if images.get(&base_texture).is_some_and(is_flat_grey_sky) {
@@ -822,6 +925,8 @@ pub fn setup_route_sky(
     }
 
     let mut state = RouteSkyState {
+        weather,
+        folder: folder.to_path_buf(),
         environment: Some(env.clone()),
         base_texture: Some(base_texture.clone()),
         ..default()
@@ -990,8 +1095,62 @@ pub fn setup_route_sky(
             day.texture
         ),
     );
-    commands.insert_resource(state);
-    true
+    Some(state)
+}
+
+/// Reload the route `.env` sky when the weather changes (the `Y` key or a
+/// menu weather choice). The new sky, sun position, fog and light all come
+/// from the matching environment file in the same frame.
+pub fn refresh_route_sky_weather(
+    mut commands: Commands,
+    settings: Res<Settings>,
+    folder: Res<crate::world::RouteFolder>,
+    mut meshes: ResMut<Assets<Mesh>>,
+    mut materials: ResMut<Assets<StandardMaterial>>,
+    mut images: ResMut<Assets<Image>>,
+    state: Option<ResMut<RouteSkyState>>,
+    old_sky: Query<Entity, With<RouteSkyLayer>>,
+) {
+    let Some(mut state) = state else {
+        return;
+    };
+    if state.weather == settings.weather {
+        return;
+    }
+    let previous = state.weather;
+    let Some(new_state) = build_route_sky(
+        &mut commands,
+        &mut meshes,
+        &mut materials,
+        &mut images,
+        folder.0.as_deref(),
+        settings.weather,
+        settings.quality,
+    ) else {
+        warn!(
+            "Route sky: could not load an environment for {}; keeping the previous sky",
+            settings.weather.label()
+        );
+        state.weather = settings.weather;
+        return;
+    };
+    let source = new_state
+        .environment
+        .as_ref()
+        .and_then(|env| env.source.file_name())
+        .and_then(|name| name.to_str())
+        .unwrap_or("?")
+        .to_string();
+    for entity in &old_sky {
+        commands.entity(entity).despawn();
+    }
+    *state = new_state;
+    info!(
+        "Route sky reloaded: {} -> {} from {}",
+        previous.label(),
+        settings.weather.label(),
+        source
+    );
 }
 
 /// Animate route clouds, stars, sun and moon. Call this once in Update.
@@ -1241,5 +1400,72 @@ world
         assert_eq!(parse_colour("00ff"), None);
         assert!((parse_clock("06:30:00").unwrap() - 6.5).abs() < 1e-6);
         assert!((parse_clock("22:15:30").unwrap() - 22.258_333).abs() < 1e-3);
+    }
+
+    fn temp_route(name: &str, env_keys: &[(&str, &str)]) -> PathBuf {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "lts-route-sky-{}-{}-{}",
+            name,
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let env_dir = dir.join("ENVFILES");
+        std::fs::create_dir_all(&env_dir).unwrap();
+        let mut trk = String::from("Tr_RouteFile (\nEnvironment (\n");
+        for (key, file) in env_keys {
+            trk.push_str(&format!("{key} ( {file} )\n"));
+            std::fs::write(env_dir.join(file), "").unwrap();
+        }
+        trk.push_str(")\n)\n");
+        std::fs::write(dir.join("route.trk"), trk).unwrap();
+        dir
+    }
+
+    #[test]
+    fn route_env_choice_follows_trk_environment_keys() {
+        let dir = temp_route(
+            "keys",
+            &[
+                ("SummerClear", "SummerClear.env"),
+                ("SummerRain", "SummerRain.env"),
+                ("WinterClear", "WinterClear.env"),
+                ("WinterSnow", "WinterSnow.env"),
+            ],
+        );
+        let clear = route_env_choice(&dir, Weather::Clear).unwrap();
+        assert!(clear.exact);
+        assert_eq!(clear.path.file_name().unwrap(), "SummerClear.env");
+        let rain = route_env_choice(&dir, Weather::Rain).unwrap();
+        assert!(rain.exact);
+        assert_eq!(rain.path.file_name().unwrap(), "SummerRain.env");
+        let snow = route_env_choice(&dir, Weather::Snow).unwrap();
+        assert!(snow.exact);
+        assert_eq!(snow.path.file_name().unwrap(), "WinterSnow.env");
+        let fog = route_env_choice(&dir, Weather::Fog).unwrap();
+        assert!(!fog.exact);
+        assert_eq!(fog.path.file_name().unwrap(), "SummerClear.env");
+        assert!(fog.note.contains("Fog"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn route_env_choice_falls_back_to_nearest_and_logs_reason() {
+        let dir = temp_route(
+            "fallback",
+            &[("SummerClear", "SummerClear.env"), ("WinterClear", "WinterClear.env")],
+        );
+        let snow = route_env_choice(&dir, Weather::Snow).unwrap();
+        assert!(!snow.exact);
+        assert_eq!(snow.requested_key, "WinterSnow");
+        assert_eq!(snow.path.file_name().unwrap(), "WinterClear.env");
+        assert!(snow.note.contains("WinterSnow") && snow.note.contains("WinterClear"));
+        let rain = route_env_choice(&dir, Weather::Rain).unwrap();
+        assert!(!rain.exact);
+        assert_eq!(rain.path.file_name().unwrap(), "SummerClear.env");
+        assert!(rain.note.contains("SummerRain") && rain.note.contains("SummerClear"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

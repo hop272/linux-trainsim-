@@ -3,7 +3,7 @@
 
 use super::*;
 use crate::physics::brakes::brake_retard_force_n;
-use crate::physics::traction::{creep_force_factor, grip_force_n};
+use crate::physics::traction::grip_force_n;
 use crate::route::TrackPath;
 
 /// Dynamic state of one car.
@@ -304,12 +304,13 @@ impl TrainRuntime {
                 // grip does not start a slip (OpenRails scales the grip by
                 // the adhesion factor in its basic model).
                 if target > grip * 1.02 && phys.adhesive_mass_kg() > 0.0 {
-                    // Wheels slip: add slip speed, use sliding grip.
+                    // OpenRails simple adhesion model: the axle force is
+                    // limited to the adhesion limit, so the train still
+                    // pulls at the wheel/rail grip instead of cutting
+                    // traction to zero. Keep the slip state for the HUD.
                     car.wheel_slipping = true;
                     car.wheel_slip_mps = (car.wheel_slip_mps + dt * 3.0).min(2.0);
-                    let creep = creep_force_factor(car.wheel_slip_mps);
-                    let sliding = sliding_adhesion_force_n(phys, abs_v, self.weather);
-                    traction = (sliding * creep).min(target);
+                    traction = target.min(grip);
                 } else {
                     car.wheel_slipping = false;
                     let decay = (-dt / 0.25).exp();
@@ -751,7 +752,7 @@ mod tests {
     }
 
     #[test]
-    fn wheel_slip_on_wet_rail_reduces_traction() {
+    fn low_adhesion_rail_slips_but_still_pulls_at_grip() {
         let track = flat_track();
         let mut loco = VehiclePhysics::default_vehicle(20.0);
         loco.mass_kg = 129_900.0;
@@ -769,18 +770,69 @@ mod tests {
         let dry_force = rt.cars[0].traction_force_n;
         assert!(!rt.cars[0].wheel_slipping, "clear rail should not slip");
 
-        let vehicles = vec![loco];
-        let mut rt_wet = TrainRuntime::new(vehicles);
-        rt_wet.cars[0].s_m = 500.0;
-        rt_wet.weather = Weather::Rain;
+        // Rain 0.8 and snow 0.6 follow OpenRails weather factors. Snow at
+        // full throttle exceeds the grip and starts a slip.
+        let mut rt_rain = TrainRuntime::new(vec![loco.clone()]);
+        rt_rain.cars[0].s_m = 500.0;
+        rt_rain.weather = Weather::Rain;
         for _ in 0..20 {
-            rt_wet.step(0.05, &track, 0.8, 1.0, 0.0);
+            rt_rain.step(0.05, &track, 0.8, 1.0, 0.0);
         }
-        assert!(rt_wet.any_wheel_slip, "wet rail must slip at full throttle");
-        assert!(rt_wet.cars[0].traction_force_n < dry_force);
-        let wet_grip = grip_force_n(&rt_wet.cars[0].physics, 0.0, Weather::Rain);
-        assert!(rt_wet.cars[0].traction_force_n < wet_grip);
-        let _ = rt_wet;
+        assert!(!rt_rain.cars[0].wheel_slipping, "rain grip covers 80% throttle");
+        let rain_grip = grip_force_n(&rt_rain.cars[0].physics, 0.0, Weather::Rain);
+        assert!(rain_grip < grip_force_n(&loco, 0.0, Weather::Clear));
+
+        let mut rt_snow = TrainRuntime::new(vec![loco]);
+        rt_snow.cars[0].s_m = 500.0;
+        rt_snow.weather = Weather::Snow;
+        for _ in 0..20 {
+            rt_snow.step(0.05, &track, 1.0, 1.0, 0.0);
+        }
+        assert!(rt_snow.any_wheel_slip, "snow rail must slip at full throttle");
+        assert!(rt_snow.cars[0].traction_force_n < dry_force);
+        // OpenRails simple adhesion caps traction at the snow grip; it must
+        // not collapse to zero while the throttle stays high.
+        let snow_grip = grip_force_n(
+            &rt_snow.cars[0].physics,
+            rt_snow.cars[0].speed_mps.abs(),
+            Weather::Snow,
+        );
+        // Traction was computed at the speed before the last integration step.
+        assert!((rt_snow.cars[0].traction_force_n - snow_grip).abs() < 5_000.0);
+        assert!(rt_snow.cars[0].speed_mps > 0.0, "snow train must still pull away");
+    }
+
+    #[test]
+    fn snow_train_pulls_away_at_sane_throttle() {
+        let track = flat_track();
+        let mut loco = VehiclePhysics::default_vehicle(20.0);
+        loco.mass_kg = 129_900.0;
+        loco.power_w = 2_460_000.0;
+        loco.max_tractive_force_n = 409_000.0;
+        loco.max_speed_mps = 33.5;
+        loco.axle_offsets_m = vec![-5.0, -3.0, -1.0, 1.0, 3.0, 5.0];
+        loco.powered_axles = 6;
+        let mut rt = TrainRuntime::new(vec![loco]);
+        rt.cars[0].s_m = 500.0;
+        rt.weather = Weather::Snow;
+        // 40% throttle: below the OpenRails snow adhesion limit.
+        for _ in 0..100 {
+            rt.step(0.05, &track, 0.4, 1.0, 0.0);
+        }
+        assert!(rt.cars[0].speed_mps > 1.0, "snow train should pull away: {}", rt.cars[0].speed_mps);
+        assert!(!rt.cars[0].wheel_slipping);
+        // Full throttle slips at low speed, but simple adhesion still applies
+        // grip force, so it keeps pulling instead of staying still.
+        let mut rt_full = TrainRuntime::new(vec![rt.cars[0].physics.clone()]);
+        rt_full.cars[0].s_m = 500.0;
+        rt_full.weather = Weather::Snow;
+        let mut slipped = false;
+        for _ in 0..100 {
+            rt_full.step(0.05, &track, 1.0, 1.0, 0.0);
+            slipped |= rt_full.cars[0].wheel_slipping;
+        }
+        assert!(slipped, "snow full throttle should slip at start");
+        assert!(rt_full.cars[0].speed_mps > 1.0, "full throttle must still pull at grip");
     }
 
     #[test]

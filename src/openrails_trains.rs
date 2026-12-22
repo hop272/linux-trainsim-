@@ -166,6 +166,39 @@ fn speed_mps_value(text: &str) -> Option<f32> {
     }
 }
 
+fn resistance_nspm(text: &str) -> Option<f32> {
+    let t = text.trim().to_ascii_lowercase();
+    let v = leading_number(&t)?;
+    if t.ends_with("lbf/mph") {
+        Some(v * 9.950_388_4)
+    } else {
+        Some(v)
+    }
+}
+
+/// OpenRails legacy MSTS `Friction ( C1 E1 V2 C2 E2 )` block, used when
+/// the vehicle has no `ORTSDavis_A` and no `ORTSBearingType`.
+fn parse_legacy_friction(root: &Node) -> Option<(f32, f32, f32, f32)> {
+    let node = root.find("Friction")?;
+    let a = &node.args;
+    let c1 = resistance_nspm(a.first()?)?;
+    let e1 = leading_number(a.get(1)?)?;
+    let v2 = speed_mps_value(a.get(2)?)?;
+    let c2 = resistance_nspm(a.get(3)?)?;
+    let e2 = leading_number(a.get(4)?)?;
+    physics::openrails_legacy_friction(c1, e1, v2, c2, e2)
+}
+
+fn parse_curtius_kniffler(root: &Node) -> Option<(f32, f32, f32)> {
+    let node = root
+        .find("ORTSCurtius_Kniffler")
+        .or_else(|| root.find("ORTSAdhesion").and_then(|n| n.find("ORTSCurtius_Kniffler")))?;
+    let a = node.args.first().and_then(|s| leading_number(s)).filter(|v| *v > 0.0)?;
+    let b = node.args.get(1).and_then(|s| leading_number(s)).filter(|v| *v > 0.0).unwrap_or(44.0);
+    let c = node.args.get(2).and_then(|s| leading_number(s)).filter(|v| *v > 0.0).unwrap_or(0.161);
+    Some((a, b, c))
+}
+
 fn first_force(root: &Node, name: &str) -> Option<f32> {
     root.find(name)
         .and_then(|n| n.first_arg())
@@ -413,6 +446,11 @@ pub fn vehicle_physics_from_root(
         Some(t) if t.contains("grease") => BearingType::Grease,
         _ => BearingType::Friction,
     };
+    if let Some((a, b, c)) = parse_curtius_kniffler(root) {
+        p.curtius_kniffler_a = a;
+        p.curtius_kniffler_b = b;
+        p.curtius_kniffler_c = c;
+    }
 
     // Dimensions and bogies. OpenRails MSTSWagon: coupler-face length is
     // Size length unless ORTSLengthCouplerFace is given; car body length is
@@ -468,6 +506,14 @@ pub fn vehicle_physics_from_root(
         .and_then(|n| n.first_arg())
         .and_then(leading_number)
         .unwrap_or_else(|| physics::davis_c_value(p.frontal_area_m2, p.drag_constant));
+    if root.find("ORTSDavis_A").is_none() && root.find("ORTSBearingType").is_none() {
+        if let Some((standstill, a, b, c)) = parse_legacy_friction(root) {
+            p.standstill_friction_n = standstill;
+            p.davis_a_n = a;
+            p.davis_b_n_per_ms = b;
+            p.davis_c_n_per_ms2 = c;
+        }
+    }
     if let Some(v) = first_force(root, "ORTSStandstillFriction") {
         p.standstill_friction_n = v;
     }
@@ -573,6 +619,9 @@ pub fn physics_to_spec(p: &VehiclePhysics) -> VehiclePhysicsSpec {
         brake_pipe_pressure_psi: Some(p.brake_pipe_pressure_psi),
         skid_friction: Some(p.skid_friction),
         adhesion_multiplier: Some(p.adhesion_multiplier),
+        curtius_kniffler_a: Some(p.curtius_kniffler_a),
+        curtius_kniffler_b: Some(p.curtius_kniffler_b),
+        curtius_kniffler_c: Some(p.curtius_kniffler_c),
         max_continuous_force_n: Some(p.max_continuous_force_n),
         unloading_speed_mps: Some(p.unloading_speed_mps),
         r0_x_m: Some(p.coupler.r0_x_m),

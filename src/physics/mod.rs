@@ -20,12 +20,15 @@ pub use couplers::{
     CouplerForce, CouplerState, solve_advanced_coupler_force, solve_coupler_forces,
     solve_simple_coupler_force,
 };
-pub use forces::{curve_resistance_n, davis_a_value, davis_b_value, gravity_force_n, resistance_n};
+pub use forces::{
+    curve_resistance_n, davis_a_value, davis_b_value, gravity_force_n, openrails_legacy_friction,
+    resistance_n,
+};
 pub use placement::{CarFrame, PlacementRequest, place_car};
 pub use sim::{CarRuntime, TrainRuntime};
 pub use traction::{
     Weather, adhesion_coefficient, adhesion_force_n, available_traction_force_n,
-    sliding_adhesion_force_n, traction_force_n,
+    sliding_adhesion_force_n, traction_force_n, wagon_friction_coefficient,
 };
 
 /// Standard gravity, m/s^2 (OpenRails `GravitationalAccelerationMpS2`).
@@ -363,6 +366,10 @@ pub struct VehiclePhysics {
     pub brake_pipe_pressure_psi: f32,
     pub skid_friction: f32,
     pub adhesion_multiplier: f32,
+    /// OpenRails `ORTSCurtius_Kniffler` A, B, C (default 7.5, 44.0, 0.161).
+    pub curtius_kniffler_a: f32,
+    pub curtius_kniffler_b: f32,
+    pub curtius_kniffler_c: f32,
     pub coupler: CouplerSpec,
 }
 
@@ -418,6 +425,9 @@ impl VehiclePhysics {
             // OpenRails basic adhesion model scales the calculated grip by
             // at least 1.3 (Simulator.Settings.AdhesionFactor 100% = 1.0).
             adhesion_multiplier: 1.3,
+            curtius_kniffler_a: 7.5,
+            curtius_kniffler_b: 44.0,
+            curtius_kniffler_c: 0.161,
             coupler: CouplerSpec::default(),
         }
     }

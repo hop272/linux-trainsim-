@@ -120,6 +120,83 @@ fn internal_start_friction(bearing: BearingType, temp_c: f32, wheel_radius_m: f3
     }
 }
 
+/// OpenRails legacy MSTS `Friction` block recovery from
+/// `MSTSWagon.UpdateTrainBaseResistance_ORTS`: fits Davis A/B/C over
+/// V2..80 mph and computes `Friction0N` at 0.25 mph for standstill.
+/// Returns `(standstill_friction_n, davis_a_n, davis_b_n_per_ms, davis_c_n_per_ms2)`.
+pub fn openrails_legacy_friction(
+    friction_c1: f32,
+    friction_e1: f32,
+    friction_v2_mps: f32,
+    friction_c2: f32,
+    friction_e2: f32,
+) -> Option<(f32, f32, f32, f32)> {
+    if !(friction_v2_mps >= 0.0 && friction_v2_mps <= 4.4407) {
+        return None;
+    }
+    if friction_c1 <= 0.0 || !friction_c1.is_finite() || !friction_e1.is_finite()
+        || friction_c2 < 0.0 || !friction_c2.is_finite() || !friction_e2.is_finite()
+    {
+        return None;
+    }
+    let mps1 = friction_v2_mps;
+    let mps2 = 80.0_f32 * 0.44704;
+    let s = mps2 - mps1;
+    if s <= 0.0 {
+        return None;
+    }
+    let mut x1 = mps1 * mps1;
+    let mut x2 = mps2 * mps2;
+    let sx = (x2 - x1) / 2.0;
+    let mut y1;
+    let mut y2;
+    let y0 = friction_c1 * mps1.powf(friction_e1) + friction_c2 * mps1;
+    if friction_c2 == 0.0 {
+        y1 = 0.0;
+        y2 = 0.0;
+    } else {
+        y1 = friction_c2 * mps1.powf(friction_e2) * mps1;
+        y2 = friction_c2 * mps2.powf(friction_e2) * mps2;
+    }
+    let sy = y0 * (mps2 - mps1) + (y2 - y1) / (1.0 + friction_e2);
+    y1 *= mps1;
+    y2 *= mps2;
+    let syx = y0 * (x2 - x1) / 2.0 + (y2 - y1) / (2.0 + friction_e2);
+    x1 *= mps1;
+    x2 *= mps2;
+    let sx2 = (x2 - x1) / 3.0;
+    y1 *= mps1;
+    y2 *= mps2;
+    let syx2 = y0 * (x2 - x1) / 3.0 + (y2 - y1) / (3.0 + friction_e2);
+    x1 *= mps1;
+    x2 *= mps2;
+    let sx3 = (x2 - x1) / 4.0;
+    x1 *= mps1;
+    x2 *= mps2;
+    let sx4 = (x2 - x1) / 5.0;
+    let s1 = syx - sy * sx / s;
+    let s2 = sx * sx2 / s - sx3;
+    let s3 = sx2 - sx * sx / s;
+    let s4 = syx2 - sy * sx2 / s;
+    let s5 = sx2 * sx2 / s - sx4;
+    let s6 = sx3 - sx * sx2 / s;
+    let den = s3 * s5 - s2 * s6;
+    if den.abs() < 1e-12 {
+        return None;
+    }
+    let davis_c = (s1 * s6 - s3 * s4) / den;
+    let davis_b = (s1 + davis_c * s2) / s3;
+    let davis_a = (sy - davis_b * sx - davis_c * sx2) / s;
+    let mut standstill = friction_c1;
+    if friction_e1 < 0.0 {
+        standstill *= (0.0025_f32 * 0.44704).powf(friction_e1);
+    }
+    if !standstill.is_finite() || !davis_a.is_finite() || !davis_b.is_finite() || !davis_c.is_finite() {
+        return None;
+    }
+    Some((standstill, davis_a, davis_b, davis_c))
+}
+
 /// Starting track resistance from axle load (OpenRails `StartFrictionTrackN`).
 fn track_start_friction(axle_load_kg: f32) -> f32 {
     let low_load_kg = 5.0 * KG_PER_UK_TON;
@@ -311,5 +388,25 @@ mod tests {
         let b_freight = davis_b_value(BearingType::Roller, 100_000.0, 4, WagonType::Freight);
         let b_pass = davis_b_value(BearingType::Roller, 100_000.0, 4, WagonType::Passenger);
         assert!(b_pass < b_freight);
+    }
+
+    #[test]
+    fn legacy_msts_friction_matches_openrails_fcalc() {
+        // BNSF SLI intermodal wagon: Friction ( 556.0N/m/s -0.10 1.5mph 5.318N/m/s 1.962 )
+        let (f0, a, b, c) = openrails_legacy_friction(556.0, -0.10, 1.5 * 0.44704, 5.318, 1.962)
+            .expect("legacy friction");
+        assert!((f0 - 1097.1).abs() < 0.5, "Friction0N {f0}");
+        assert!((a - 569.2).abs() < 1.0, "Davis A {a}");
+        assert!((b - 5.306).abs() < 0.05, "Davis B {b}");
+        assert!((c - 4.509).abs() < 0.05, "Davis C {c}");
+        let mut p = VehiclePhysics::default_vehicle(20.0);
+        p.mass_kg = 75_000.0;
+        p.standstill_friction_n = f0;
+        p.davis_a_n = a;
+        p.davis_b_n_per_ms = b;
+        p.davis_c_n_per_ms2 = c;
+        let hold = resistance_n(&p, 0.0, 20.0);
+        assert!(hold < 1300.0 && hold > 1000.0, "legacy wagon hold {hold}");
+        assert!(openrails_legacy_friction(556.0, -0.10, 5.0, 5.318, 1.962).is_none());
     }
 }

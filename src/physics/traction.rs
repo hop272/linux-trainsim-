@@ -6,23 +6,64 @@
 
 use super::*;
 
-/// Weather classes used by OpenRails for adhesion.
+/// Weather classes used by OpenRails for adhesion. OpenRails has three
+/// activity weather types (Clear, Rain, Snow); fog/frost uses the same
+/// visibility factor in `MSTSLocomotive.UpdateFrictionCoefficient`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Weather {
     #[default]
     Clear,
     Rain,
     Snow,
+    Fog,
+}
+
+/// OpenRails `MSTSLocomotive.UpdateFrictionCoefficient` weather factor:
+/// the lower of the precipitation factor and the fog/frost visibility
+/// factor, clamped to 0.5..1.0. `precipitation_pps_pm2` is
+/// `Weather.PrecipitationIntensityPPSPM2`; `visibility_m` is
+/// `Weather.VisibilityM`.
+pub fn openrails_weather_factor(precipitation_pps_pm2: f32, visibility_m: f32) -> f32 {
+    let pric = precipitation_pps_pm2 * 1000.0;
+    // Linear from 60% at the snow intensity (5) to 80% at the rain
+    // intensity (10), capped at 90% for heavier precipitation.
+    let precip_factor = if pric <= 1.0 {
+        1.0
+    } else if pric > 0.0 {
+        let prec_grad = (0.2_f32 - 0.0) / (10.0_f32 - 5.0_f32);
+        ((pric - 5.0) * prec_grad + 0.6).min(0.9)
+    } else {
+        1.0
+    };
+    // OpenRails fog range: 20 km is clear; below 2 km the factor reaches
+    // 60%, and the final clamp allows down to 50% in dense fog or frost.
+    let fog_factor = if visibility_m < 20_000.0 {
+        (visibility_m * 2.75e-4 + 0.6).min(1.0)
+    } else {
+        1.0
+    };
+    fog_factor.min(precip_factor).clamp(0.5, 1.0)
 }
 
 impl Weather {
-    /// Base adhesion factor from OpenRails weather handling.
-    pub fn adhesion_factor(self) -> f32 {
+    /// OpenRails weather defaults from `Weather.SetInitialWeatherParameters`
+    /// and `Weather.UpdateWeatherParameters`: clear 20 km with no
+    /// precipitation, rain 1 km with 0.010 PPSPM2, snow 500 m with 0.005
+    /// PPSPM2. Fog is our fog/frost state; it uses the same low-visibility
+    /// path as OpenRails fog with 500 m visibility.
+    pub fn openrails_conditions(self) -> (f32, f32) {
         match self {
-            Weather::Clear => 1.0,
-            Weather::Rain => 0.6,
-            Weather::Snow => 0.5,
+            Weather::Clear => (0.0, 20_000.0),
+            Weather::Rain => (0.010, 1_000.0),
+            Weather::Snow => (0.005, 500.0),
+            Weather::Fog => (0.0, 500.0),
         }
+    }
+
+    /// Weather friction/adhesion factor from OpenRails.
+    pub fn adhesion_factor(self) -> f32 {
+        let (precipitation_pps_pm2, visibility_m) = self.openrails_conditions();
+        openrails_weather_factor(precipitation_pps_pm2, visibility_m)
     }
 
     pub fn name(self) -> &'static str {
@@ -30,6 +71,7 @@ impl Weather {
             Weather::Clear => "clear",
             Weather::Rain => "rain",
             Weather::Snow => "snow",
+            Weather::Fog => "fog/frost",
         }
     }
 }
@@ -49,8 +91,36 @@ pub fn curtius_adhesion(speed_mps: f32) -> f32 {
 /// scaled by the weather factor and an adhesion multiplier, clamped to the
 /// OpenRails range 0.05..0.8.
 pub fn adhesion_coefficient(speed_mps: f32, weather: Weather, adhesion_multiplier: f32) -> f32 {
-    (curtius_adhesion(speed_mps) * weather.adhesion_factor() * adhesion_multiplier)
-        .clamp(0.05, 0.8)
+    adhesion_coefficient_for(
+        speed_mps,
+        weather,
+        adhesion_multiplier,
+        CURTIUS_A,
+        CURTIUS_B,
+        CURTIUS_C,
+    )
+}
+
+/// OpenRails `BaseuMax = A / (kmh + B) + C` with the vehicle's
+/// `ORTSCurtius_Kniffler` constants, scaled by weather and adhesion multiplier.
+pub fn adhesion_coefficient_for(
+    speed_mps: f32,
+    weather: Weather,
+    adhesion_multiplier: f32,
+    a: f32,
+    b: f32,
+    c: f32,
+) -> f32 {
+    let kmh = speed_mps.abs() * KPH_PER_MPS;
+    let base = a / (kmh + b.max(1e-3)) + c;
+    (base * weather.adhesion_factor() * adhesion_multiplier).clamp(0.05, 0.8)
+}
+
+/// OpenRails `Train.WagonCoefficientFriction`: wagon Curtius-Kniffler
+/// coefficient scaled by the same weather factor, used for curve resistance
+/// and brake skid.
+pub fn wagon_friction_coefficient(speed_mps: f32, weather: Weather) -> f32 {
+    curtius_adhesion(speed_mps) * weather.adhesion_factor()
 }
 
 /// Grip force from a mass on the driving wheels and a friction coefficient.
@@ -60,7 +130,14 @@ pub fn adhesion_force_n(mass_on_drivers_kg: f32, mu: f32) -> f32 {
 
 /// Grip force available to a vehicle from its adhesion data.
 pub fn grip_force_n(phys: &VehiclePhysics, speed_mps: f32, weather: Weather) -> f32 {
-    let mu = adhesion_coefficient(speed_mps, weather, phys.adhesion_multiplier);
+    let mu = adhesion_coefficient_for(
+        speed_mps,
+        weather,
+        phys.adhesion_multiplier,
+        phys.curtius_kniffler_a,
+        phys.curtius_kniffler_b,
+        phys.curtius_kniffler_c,
+    );
     adhesion_force_n(phys.adhesive_mass_kg(), mu)
 }
 
@@ -68,7 +145,14 @@ pub fn grip_force_n(phys: &VehiclePhysics, speed_mps: f32, weather: Weather) -> 
 /// grip is lower than the static grip. OpenRails uses a sliding friction of
 /// about 75% of the adhesion limit.
 pub fn sliding_adhesion_force_n(phys: &VehiclePhysics, speed_mps: f32, weather: Weather) -> f32 {
-    let mu = adhesion_coefficient(speed_mps, weather, phys.adhesion_multiplier);
+    let mu = adhesion_coefficient_for(
+        speed_mps,
+        weather,
+        phys.adhesion_multiplier,
+        phys.curtius_kniffler_a,
+        phys.curtius_kniffler_b,
+        phys.curtius_kniffler_c,
+    );
     adhesion_force_n(phys.adhesive_mass_kg(), (mu * 0.75).clamp(0.05, 0.8))
 }
 
@@ -128,7 +212,14 @@ pub fn available_traction_force_n(
         return 0.0;
     }
     let target = traction_force_n(phys, t.abs(), speed_mps);
-    let mu = adhesion_coefficient(speed_mps, weather, phys.adhesion_multiplier * mu_scale.clamp(0.0, 2.0));
+    let mu = adhesion_coefficient_for(
+        speed_mps,
+        weather,
+        phys.adhesion_multiplier * mu_scale.clamp(0.0, 2.0),
+        phys.curtius_kniffler_a,
+        phys.curtius_kniffler_b,
+        phys.curtius_kniffler_c,
+    );
     let grip = adhesion_force_n(phys.adhesive_mass_kg(), mu);
     target.min(grip) * t.signum()
 }
@@ -263,12 +354,24 @@ mod tests {
         // OpenRails Curtius formula at standstill.
         let raw0 = curtius_adhesion(0.0);
         assert!((raw0 - 0.3315).abs() < 0.002, "raw0 {raw0}");
-        // Wet weather scales the base by 0.6 -> about 0.20.
+        // OpenRails weather factors: rain 0.8, snow 0.6, fog/frost 0.7375,
+        // and the dense-fog floor is 0.5.
+        assert!((Weather::Clear.adhesion_factor() - 1.0).abs() < 1e-6);
+        assert!((Weather::Rain.adhesion_factor() - 0.8).abs() < 1e-6);
+        assert!((Weather::Snow.adhesion_factor() - 0.6).abs() < 1e-6);
+        assert!((Weather::Fog.adhesion_factor() - 0.7375).abs() < 1e-4);
+        // OpenRails visibility path (fog/frost); 100 m gives about 0.6275.
+        assert!((openrails_weather_factor(0.0, 100.0) - 0.6275).abs() < 1e-4);
+        assert!(openrails_weather_factor(0.0, 10.0) >= 0.5);
+        // Rain scales the base by 0.8 -> about 0.2652.
         let wet_mu = adhesion_coefficient(0.0, Weather::Rain, 1.0);
-        assert!((wet_mu - 0.20).abs() < 0.005, "wet mu {wet_mu}");
+        assert!((wet_mu - raw0 * 0.8).abs() < 0.002, "wet mu {wet_mu}");
         let wet_grip = grip_force_n(&p, 0.0, Weather::Rain);
-        assert!((wet_grip / 1000.0 - 255.0).abs() < 3.0, "wet grip {wet_grip}");
-        // Wet grip is the limit when the force target is higher.
+        assert!((wet_grip / 1000.0 - 337.8).abs() < 2.0, "wet grip {wet_grip}");
+        let snow_grip = grip_force_n(&p, 0.0, Weather::Snow);
+        assert!((snow_grip / 1000.0 - 253.4).abs() < 2.0, "snow grip {snow_grip}");
+        assert!(dry_grip > wet_grip && wet_grip > snow_grip);
+        // Weather grip is the limit when the force target is higher.
         let wet_available = available_traction_force_n(&p, 1.0, 0.0, Weather::Rain, 1.0);
         assert!((wet_available - wet_grip).abs() < 1.0);
         let dry_available = available_traction_force_n(&p, 1.0, 0.0, Weather::Clear, 1.0);
@@ -282,6 +385,8 @@ mod tests {
         }
         // Grip falls with speed under Curtius-Kniffler.
         assert!(curtius_adhesion(0.0) > curtius_adhesion(20.0));
+        // Wagon friction uses the same weather factor.
+        assert!((wagon_friction_coefficient(0.0, Weather::Snow) - raw0 * 0.6).abs() < 1e-4);
         // Sliding grip is lower than static grip.
         assert!(sliding_adhesion_force_n(&p, 0.0, Weather::Rain) < wet_grip);
     }

@@ -203,7 +203,7 @@ impl SaveData {
         state.runtime.weather = match self.weather {
             Weather::Rain => crate::physics::Weather::Rain,
             Weather::Snow => crate::physics::Weather::Snow,
-            Weather::Fog => crate::physics::Weather::Rain,
+            Weather::Fog => crate::physics::Weather::Fog,
             Weather::Clear => crate::physics::Weather::Clear,
         };
         state.runtime.air.brake = self.brake_command;
