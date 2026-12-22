@@ -218,7 +218,15 @@ load both the sample route and the sample train.
   sound output and real BNSF Starter Route content need checking on your
   own machine.
 
+## Licence
+
+linux-trainsim is proprietary software. The game code and the game content
+are proprietary: copyright (c) 2026 Struan Mountford, all rights reserved.
+The source is visible for reference only. People may buy and play a released
+copy of the game for their own personal use. See [LICENSE](LICENSE).
+
 ## Credits
 
-See [CREDITS.md](CREDITS.md). All content is self-made or generated in code
-and is CC0; no copyrighted MSTS/OpenRails content is included.
+See [CREDITS.md](CREDITS.md) and [THIRD_PARTY.md](THIRD_PARTY.md). All game
+content is self-made or generated in code; no copyrighted MSTS/OpenRails
+content is included.
