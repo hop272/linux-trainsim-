@@ -147,6 +147,20 @@ pub(super) fn build_settings(root: &mut ChildSpawnerCommands) {
                         );
                         setting_row(
                             left,
+                            "RCAS sharpening",
+                            MenuLabel::Sharpen,
+                            MenuAction::ToggleSharpen,
+                            MenuAction::ToggleSharpen,
+                        );
+                        setting_row(
+                            left,
+                            "Sharpen strength",
+                            MenuLabel::SharpenAmount,
+                            MenuAction::SharpenAmount(-crate::settings::SHARPEN_AMOUNT_STEP),
+                            MenuAction::SharpenAmount(crate::settings::SHARPEN_AMOUNT_STEP),
+                        );
+                        setting_row(
+                            left,
                             "Sound volume",
                             MenuLabel::Volume,
                             MenuAction::Volume(-0.1),
@@ -288,7 +302,7 @@ pub(super) fn build_settings(root: &mut ChildSpawnerCommands) {
                             },
                         ));
                         right.spawn((
-                            Text::new("Options keys: B browse, G quality, -/= volume, ,/. sensitivity, L speed limit assist, K AWS, F7/F8 time, Y weather, F5 reload."),
+                            Text::new("Options keys: B browse, G quality, S sharpening, Z/X sharpen strength, -/= volume, ,/. sensitivity, L speed limit assist, K AWS, F7/F8 time, Y weather, F5 reload."),
                             text_font(11.0),
                             TextColor(TEXT_DIM),
                             Node {

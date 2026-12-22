@@ -114,6 +114,8 @@ enum MenuAction {
     Screen(MenuScreen),
     CycleQuality(i32),
     ToggleFsr,
+    ToggleSharpen,
+    SharpenAmount(f32),
     Volume(f32),
     Sensitivity(f32),
     ToggleEnforce,
@@ -185,6 +187,8 @@ pub enum MenuLabel {
     Direction,
     Quality,
     Fsr,
+    Sharpen,
+    SharpenAmount,
     Volume,
     Sensitivity,
     Enforce,
@@ -272,6 +276,8 @@ MAIN MENU
 OPTIONS
   B ..................... Browse content folder
   G ..................... Graphics quality
+  S ..................... Sharpening on / off
+  Z / X ................. Sharpening strength down / up
   - / = ................. Sound volume
   , / . ................. Mouse sensitivity
   L ..................... Speed limit assist

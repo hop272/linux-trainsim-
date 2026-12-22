@@ -146,6 +146,18 @@ pub fn rcas_amount(settings: &Settings) -> f32 {
     }
 }
 
+/// Update the RCAS amount in an existing uniform from the settings. Returns
+/// true when the value changed, so a sharpen change applies while driving
+/// without rebuilding the session.
+pub fn sync_sharpen_params(params: &mut FsrParams, settings: &Settings) -> bool {
+    let wanted = rcas_amount(settings);
+    if (params.sharpness - wanted).abs() < 1e-6 {
+        return false;
+    }
+    params.sharpness = wanted;
+    true
+}
+
 /// Uniform values for one output/internal pair and the player settings.
 pub fn params_for(
     output: (u32, u32),
@@ -350,6 +362,11 @@ pub(crate) fn update_upscale_target(
         window.physical_width().max(1),
         window.physical_height().max(1),
     );
+    // A sharpening change applies at once, even when the target size stays
+    // the same.
+    if let Some(mut material) = materials.get_mut(&state.material) {
+        sync_sharpen_params(&mut material.params, &settings);
+    }
     if output == state.output {
         return;
     }
@@ -378,7 +395,7 @@ pub(crate) fn update_upscale_target(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::settings::Quality;
+    use crate::settings::{Quality, SHARPEN_AMOUNT_DEFAULT};
 
     #[test]
     fn internal_size_matches_fsr_scale() {
@@ -464,6 +481,22 @@ mod tests {
         settings.sharpen = true;
         settings.sharpen_amount = 0.65;
         assert!((rcas_amount(&settings) - 0.65).abs() < 1e-6);
+    }
+
+    #[test]
+    fn sharpen_change_updates_material_params_live() {
+        let mut settings = Settings::default();
+        let mut params = params_for((1280, 720), (1280, 720), false, &settings);
+        assert!((params.sharpness - SHARPEN_AMOUNT_DEFAULT).abs() < 1e-6);
+        // A new strength changes the uniform without a new session.
+        settings.sharpen_amount = 0.25;
+        assert!(sync_sharpen_params(&mut params, &settings));
+        assert!((params.sharpness - 0.25).abs() < 1e-6);
+        assert!(!sync_sharpen_params(&mut params, &settings));
+        // Switching sharpening off sets RCAS to zero.
+        settings.sharpen = false;
+        assert!(sync_sharpen_params(&mut params, &settings));
+        assert_eq!(params.sharpness, 0.0);
     }
 
     #[test]

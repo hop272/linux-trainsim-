@@ -227,6 +227,16 @@ pub fn update_menu_labels(
                     "Off".to_string()
                 };
             }
+            MenuLabel::Sharpen => {
+                text.0 = if settings.sharpen {
+                    "On".to_string()
+                } else {
+                    "Off".to_string()
+                };
+            }
+            MenuLabel::SharpenAmount => {
+                text.0 = format!("{:.2}", settings.sharpen_amount);
+            }
             MenuLabel::Volume => {
                 text.0 = format!("{:.0}%", settings.master_volume * 100.0);
             }
@@ -650,6 +660,8 @@ pub(super) fn apply_action(action: MenuAction, ctx: &mut ActionCtx) {
         }
         MenuAction::CycleQuality(step) => settings.quality = settings.quality.next(step),
         MenuAction::ToggleFsr => settings.fsr = !settings.fsr,
+        MenuAction::ToggleSharpen => settings.toggle_sharpen(),
+        MenuAction::SharpenAmount(delta) => settings.step_sharpen_amount(delta),
         MenuAction::Volume(delta) => {
             settings.master_volume = (settings.master_volume + delta).clamp(0.0, 1.0);
         }
@@ -1147,6 +1159,18 @@ pub fn menu_keyboard(
             }
             if keys.just_pressed(KeyCode::KeyK) {
                 settings.aws_enabled = !settings.aws_enabled;
+                changed = true;
+            }
+            if keys.just_pressed(KeyCode::KeyS) {
+                settings.toggle_sharpen();
+                changed = true;
+            }
+            if keys.just_pressed(KeyCode::KeyZ) {
+                settings.step_sharpen_amount(-crate::settings::SHARPEN_AMOUNT_STEP);
+                changed = true;
+            }
+            if keys.just_pressed(KeyCode::KeyX) {
+                settings.step_sharpen_amount(crate::settings::SHARPEN_AMOUNT_STEP);
                 changed = true;
             }
             if keys.just_pressed(KeyCode::F7) {
