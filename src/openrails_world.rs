@@ -1287,6 +1287,28 @@ pub struct RoadItem {
     pub world: [f32; 2],
 }
 
+/// One subsection of a dynamic track object (`DyntrackObj`, token 306).
+/// `curved` selects an arc (`param1` radians, `param2` radius) or a straight
+/// piece (`param1` metres). Unused slots have `uid == u32::MAX` and are skipped.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DynTrackSection {
+    pub curved: bool,
+    pub param1: f32,
+    pub param2: f32,
+}
+
+/// A dynamic track object from a `.w` world file. OpenRails draws these with
+/// the default track profile because they have no shape model of their own.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DynTrackItem {
+    pub position: [f32; 3],
+    pub quat: [f32; 4],
+    pub uid: u32,
+    pub sections: Vec<DynTrackSection>,
+    /// Real world X/Z in f64, kept precise like `TrackItem::precise`.
+    pub precise: [f64; 2],
+}
+
 /// One track piece placed in the world from a `.w` TrackObj. The shape file
 /// comes from the tsection.dat TrackShape table, as OpenRails does.
 #[derive(Debug, Clone)]
@@ -1325,6 +1347,7 @@ pub struct WorldTileData {
     pub scenery: Vec<SceneryItem>,
     pub roads: Vec<RoadItem>,
     pub tracks: Vec<TrackItem>,
+    pub dyntracks: Vec<DynTrackItem>,
     pub signals: Vec<SignalItem>,
 }
 
@@ -1485,6 +1508,57 @@ fn block_qdir(block: &BinBlock) -> Option<[f32; 4]> {
     Some([q[0], q[1], q[2], q[3]])
 }
 
+/// TrackSections (token 409) of a DyntrackObj: up to five TrackSection blocks
+/// (token 410). Each TrackSection has a SectionCurve child (token 420) with
+/// the curve flag, then UiD, param1 and param2 as little-endian scalars.
+fn parse_dyn_track_sections(block: &BinBlock) -> Vec<DynTrackSection> {
+    let Some(list) = bin_child(block, 409) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for section in list.children.iter().filter(|c| c.token == 410).take(5) {
+        let Some((curve_token, start, end)) = bin_block_bounds(&section.data, 0) else {
+            continue;
+        };
+        // The embedded block stores the world token offset by 300, so the
+        // raw token 120 is absolute token 420 (`Curved` / section bounds).
+        if curve_token != 120 || end + 12 > section.data.len() {
+            continue;
+        }
+        let curved = bin_u32(&section.data[start..end]).unwrap_or(0) != 0;
+        let uid = u32::from_le_bytes([
+            section.data[end],
+            section.data[end + 1],
+            section.data[end + 2],
+            section.data[end + 3],
+        ]);
+        if uid == u32::MAX {
+            continue;
+        }
+        let param1 = f32::from_le_bytes([
+            section.data[end + 4],
+            section.data[end + 5],
+            section.data[end + 6],
+            section.data[end + 7],
+        ]);
+        let param2 = f32::from_le_bytes([
+            section.data[end + 8],
+            section.data[end + 9],
+            section.data[end + 10],
+            section.data[end + 11],
+        ]);
+        if !param1.is_finite() || !param2.is_finite() || param1 == 0.0 {
+            continue;
+        }
+        out.push(DynTrackSection {
+            curved,
+            param1,
+            param2,
+        });
+    }
+    out
+}
+
 fn parse_signal_units(block: &BinBlock) -> Vec<u32> {
     let mut out = Vec::new();
     let Some(units) = bin_child(block, 486) else {
@@ -1568,6 +1642,29 @@ pub fn load_world_tile(
                 s: 0.0,
                 lateral: 0.0,
                 world: [ox, oz],
+                precise: [
+                    ox_i as f64 * 2048.0 + pos[0] as f64,
+                    oz_i as f64 * 2048.0 + pos[2] as f64,
+                ],
+            });
+        }
+        // Dynamic track objects (DyntrackObj, token 306): procedural track
+        // sections defined inline in the world file instead of by a shape.
+        let mut dyn_objs = Vec::new();
+        collect_bin(&root, 306, &mut dyn_objs);
+        for item in dyn_objs {
+            let Some(pos) = block_position(item) else {
+                continue;
+            };
+            let sections = parse_dyn_track_sections(item);
+            if sections.is_empty() {
+                continue;
+            }
+            out.dyntracks.push(DynTrackItem {
+                position: [pos[0] + ox, pos[1], pos[2] + oz],
+                quat: block_qdir(item).unwrap_or([0.0, 0.0, 0.0, 1.0]),
+                uid: block_u32(item, 408).unwrap_or(0),
+                sections,
                 precise: [
                     ox_i as f64 * 2048.0 + pos[0] as f64,
                     oz_i as f64 * 2048.0 + pos[2] as f64,

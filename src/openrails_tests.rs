@@ -205,6 +205,51 @@ fn bundled_sample_train_loads() {
 }
 
 #[test]
+fn coupler_face_length_spaces_cars_from_vehicle_data() {
+    use crate::trains::{
+        Livery, TrainKind, TrainSpec, VehicleKind, VehiclePhysicsSpec, VehicleSpec,
+    };
+    let car = |length: f32, face: f32, body: f32| VehicleSpec {
+        kind: VehicleKind::Coach,
+        length_m: length,
+        livery: Livery::Intercity,
+        label: "Coach".to_string(),
+        shape: Some("coach.s".to_string()),
+        shape_folder: None,
+        physics: VehiclePhysicsSpec {
+            length_coupler_face_m: Some(face),
+            length_carbody_m: Some(body),
+            r0_x_m: Some(0.2),
+            ..Default::default()
+        },
+    };
+    let spec = TrainSpec {
+        name: "Test".to_string(),
+        number: "1".to_string(),
+        description: String::new(),
+        kind: TrainKind::Hst,
+        mass_kg: 200_000.0,
+        power_kw: 3000.0,
+        max_tractive_kn: 200.0,
+        max_brake_kn: 200.0,
+        max_speed_kmh: 200.0,
+        vehicles: vec![car(20.0, 21.0, 20.2), car(20.0, 21.5, 20.7)],
+    };
+    assert!((spec.vehicle_coupler_face_length_m(0) - 21.0).abs() < 1e-4);
+    assert!((spec.vehicle_coupler_face_length_m(1) - 21.5).abs() < 1e-4);
+    let spacing = spec.vehicle_center_offset(1) - spec.vehicle_center_offset(0);
+    let expected = (21.0 + 21.5) * 0.5 + 0.2;
+    assert!((spacing - expected).abs() < 1e-4, "spacing {spacing}");
+    assert!((spec.consist_length_m() - (21.0 + 21.5 + 0.2)).abs() < 1e-4);
+    let physics = spec.vehicle_physics(0);
+    assert!((physics.coupler_face_length_m - 21.0).abs() < 1e-4);
+    assert!((physics.car_body_length_m - 20.2).abs() < 1e-4);
+    let runtime = crate::physics::TrainRuntime::new(spec.vehicle_physics_list());
+    let gap = runtime.cars[1].s_m - runtime.cars[0].s_m;
+    assert!((gap - expected).abs() < 1e-4, "runtime gap {gap}");
+}
+
+#[test]
 fn folder_scan_finds_nested_routes_trains_and_compressed_trk() {
     let dir = std::env::temp_dir().join(format!("lts_folder_scan_{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);

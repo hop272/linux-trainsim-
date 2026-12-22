@@ -102,12 +102,23 @@ pub struct RouteSkySatellite {
     pub fog: f32,
 }
 
+/// One water surface layer from `world_water_layers` in a route `.env` file.
+/// OpenRails draws one full water mesh per layer, each at the tile water
+/// height plus `height`, blended with the layer texture.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RouteWaterLayer {
+    pub height: f32,
+    pub texture: String,
+}
+
 /// Parsed information from one route `.env` file.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct RouteEnvironment {
     pub source: PathBuf,
     pub layers: Vec<RouteSkyLayerInfo>,
     pub satellites: Vec<RouteSkySatellite>,
+    /// Water layers from `world_water`, in draw order (bottom first).
+    pub water_layers: Vec<RouteWaterLayer>,
     /// Average horizon colour of the day sky texture, in sRGB 0..1.
     pub horizon: [f32; 3],
     /// Average upper colour of the day sky texture, in sRGB 0..1.
@@ -394,10 +405,39 @@ pub fn parse_environment_text(text: &str) -> Option<RouteEnvironment> {
         .map(|s| s.fog)
         .or_else(|| satellites.iter().map(|s| s.fog).find(|v| *v > 0.0))
         .unwrap_or(0.0);
+    // `world_water_layers ( <count> <layer>... )`. OpenRails reads the count
+    // and ignores any extra layer block after it (some routes have a hidden
+    // editor layer there).
+    let mut water_layers = Vec::new();
+    if let Some(water) = world.find("world_water") {
+        if let Some(list) = water.find("world_water_layers") {
+            let mut nodes = Vec::new();
+            list.collect("world_water_layer", &mut nodes);
+            let count = list
+                .first_arg()
+                .and_then(|a| a.parse::<usize>().ok())
+                .unwrap_or(nodes.len());
+            for node in nodes.into_iter().take(count) {
+                let height = node
+                    .find("world_water_layer_height")
+                    .and_then(|n| n.numbers().first().copied())
+                    .unwrap_or(0.0);
+                let texture = node
+                    .find("terrain_texslot")
+                    .and_then(|n| n.first_arg())
+                    .unwrap_or("")
+                    .to_string();
+                if !texture.is_empty() {
+                    water_layers.push(RouteWaterLayer { height, texture });
+                }
+            }
+        }
+    }
     Some(RouteEnvironment {
         source: PathBuf::new(),
         layers,
         satellites,
+        water_layers,
         horizon: [0.0; 3],
         zenith: [0.0; 3],
         fog_hint,

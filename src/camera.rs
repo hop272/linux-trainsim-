@@ -174,10 +174,13 @@ fn free_start(track: &TrackPath, state: &TrainState) -> (Vec3, Vec3) {
     (eye, train_center(track, state) + Vec3::Y * 2.0)
 }
 
+/// Point on the track at the centre of the leading engine.
+fn front_engine_s(state: &TrainState) -> f32 {
+    (state.s_front - state.loco_center_offset).max(0.0)
+}
+
 fn train_center(track: &TrackPath, state: &TrainState) -> Vec3 {
-    track
-        .sample((state.s_front - state.consist_length * 0.45).max(0.0))
-        .position
+    track.sample(front_engine_s(state)).position
 }
 
 /// Unit look direction from yaw (zero looks along +Z) and pitch.
@@ -197,7 +200,7 @@ fn look_angles(from: Vec3, to: Vec3) -> (f32, f32) {
 /// Eye position, look-at target and field of view for the selected camera.
 pub fn camera_pose(rig: &CameraRig, state: &TrainState, track: &TrackPath) -> (Vec3, Vec3, f32) {
     let front = state.s_front;
-    let loco_center = track.sample((front - 6.0).max(0.0));
+    let loco_center = track.sample(front_engine_s(state));
     let forward = Vec3::new(loco_center.heading.sin(), 0.0, loco_center.heading.cos());
     let right = loco_center.right();
     let center = train_center(track, state);
@@ -210,14 +213,14 @@ pub fn camera_pose(rig: &CameraRig, state: &TrainState, track: &TrackPath) -> (V
                 + right * rig.chase_yaw.sin() * cp
                 + Vec3::Y * rig.chase_pitch.sin())
                 * rig.chase_distance;
-            // Never let the camera sink below the ground behind the train.
+            // Never let the camera sink below the ground under the camera.
             let mut eye = target + offset;
-            let eye_s = (front - state.consist_length - 14.0).max(0.3);
+            let eye_s = track.nearest_s(eye);
             let ground = track.sample(eye_s).position.y + 1.2;
             if eye.y < ground {
                 eye.y = ground;
             }
-            (eye, target + forward * 5.0, 52.0_f32.to_radians())
+            (eye, target, 52.0_f32.to_radians())
         }
         CameraMode::Cab => {
             let eye_sample = track.sample((front - 0.30).max(0.0));
@@ -502,6 +505,35 @@ mod tests {
         let (eye, _, _) = free_pose_at(&track, 500.0, true);
         assert!((track.nearest_s(eye) - 500.0).abs() < 8.0);
         assert!(eye.y > track.sample(500.0).position.y + 5.0);
+    }
+
+    #[test]
+    fn chase_camera_centres_on_front_engine() {
+        let track = TrackPath::load_default().unwrap();
+        let catalog = crate::trains::TrainCatalog::builtin();
+        let spec = catalog
+            .trains
+            .iter()
+            .max_by(|a, b| {
+                a.spec
+                    .consist_length_m()
+                    .total_cmp(&b.spec.consist_length_m())
+            })
+            .unwrap()
+            .spec
+            .clone();
+        assert!(spec.consist_length_m() > 60.0);
+        let state = TrainState::new(track.length, spec);
+        let expected = track
+            .sample((state.s_front - state.loco_center_offset).max(0.0))
+            .position;
+        assert!(train_center(&track, &state).distance(expected) < 0.05);
+        let rig = CameraRig::default();
+        let (eye, target, _) = camera_pose(&rig, &state, &track);
+        assert!(target.distance(expected + Vec3::Y * 2.2) < 0.05);
+        // The eye is behind the target by the chase distance, not behind the
+        // whole consist.
+        assert!(eye.distance(target) < rig.chase_distance + 2.0);
     }
 
     #[test]
