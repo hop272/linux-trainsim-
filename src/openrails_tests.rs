@@ -867,6 +867,7 @@ fn trackside_clearance_removes_plants_and_rocks_from_ballast() {
         kind,
         position: [x as f32, 0.0, z as f32],
         yaw: 0.0,
+        quat: [0.0, 0.0, 0.0, 1.0],
         scale: 1.0,
         shape: shape.to_string(),
         s: 0.0,
@@ -917,6 +918,36 @@ fn classifier_does_not_treat_timber_trestles_as_trees() {
     assert_eq!(classify_shape("ENRBushClump3.s"), SceneryKind::Bush);
 }
 
-
-
-
+#[test]
+fn bridge_static_keeps_stored_height_and_full_qdirection() {
+    use super::world::{load_world_tile, scenery_yaw, world_rotation};
+    let dir = std::env::temp_dir().join(format!("lts_bridge_static_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    // A bridge deck on a grade: stored Y is well above the valley floor and
+    // QDirection has yaw plus a small tilt. OpenRails draws it as stored.
+    let world = "SIMISA@@@@@@@@@@JINX0T1t______\n\
+World (\n\
+  TrackObj ( UiD ( 1 ) FileName ( \"track.s\" ) )\n\
+  Static ( UiD ( 2 ) FileName ( \"br_trstle_1trk_50m.s\" ) Position ( 100.0 199.5 -50.0 ) QDirection ( -0.001 0.9835 0.0051 0.181 ) )\n\
+)\n";
+    let path = dir.join("w000000+000000.w");
+    fs::write(&path, world).unwrap();
+    let data = load_world_tile(&path, &HashMap::new(), &HashMap::new());
+    assert_eq!(data.scenery.len(), 1);
+    let deck = &data.scenery[0];
+    assert!((deck.position[1] - 199.5).abs() < 1e-6, "stored height kept");
+    assert_eq!(deck.quat, [-0.001, 0.9835, 0.0051, 0.181]);
+    let rotation = world_rotation(deck.quat);
+    // Our raw-frame rotation matches track piece rotation for the same
+    // QDirection, and preserves the grade pitch.
+    let track_rotation = crate::world::track_piece_rotation(deck.quat);
+    assert!(rotation.abs_diff_eq(track_rotation, 1e-5));
+    assert!((deck.yaw - scenery_yaw(deck.quat)).abs() < 1e-6);
+    // A pure yaw QDirection must turn the model the same way as the track.
+    let q = [0.0, -0.1837, 0.0, 0.983];
+    let forward = world_rotation(q) * Vec3::Z;
+    assert!(forward.x > 0.3 && forward.z > 0.9, "forward {forward:?}");
+    assert_eq!(world_rotation(q), crate::world::track_piece_rotation(q));
+    let _ = fs::remove_dir_all(&dir);
+}

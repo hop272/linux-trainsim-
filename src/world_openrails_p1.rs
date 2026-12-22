@@ -129,23 +129,21 @@ pub(super) fn spawn_openrails_scenery(
             .unwrap_or(0.0);
         // Real terrain tiles give the true ground height at the object's
         // real position, relative to the real rail height at the same place.
-        let ground_y = if let Some(tiles) = terrain_tiles {
+        let ground_y = if anchored {
+            item.position[1]
+        } else if let Some(tiles) = terrain_tiles {
             tiles
                 .height_at_precise(item.precise[0], item.precise[1])
                 .unwrap_or(sample.position.y)
         } else {
-            let y_extra = if anchored {
-                0.0
-            } else {
-                item.position[1].clamp(-1.0, 6.0)
-            };
+            let y_extra = item.position[1].clamp(-1.0, 6.0);
             sample.position.y + terrain_offset(s, lateral) + y_extra + terrain_h
         };
         let pos = Vec3::new(item.position[0], 0.0, item.position[2]);
         let root = commands
             .spawn((
                 Transform::from_translation(Vec3::new(pos.x, ground_y, pos.z))
-                    .with_rotation(Quat::from_rotation_y(item.yaw))
+                    .with_rotation(static_rotation(item.quat))
                     .with_scale(Vec3::splat(item.scale)),
                 Visibility::default(),
                 SceneryRoot,
@@ -363,4 +361,3 @@ pub(super) fn spawn_openrails_scenery(
         ),
     );
 }
-

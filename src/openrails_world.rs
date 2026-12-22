@@ -19,8 +19,10 @@ pub struct SceneryItem {
     pub kind: SceneryKind,
     /// World position in metres (tile offset plus tile-local position).
     pub position: [f32; 3],
-    /// Facing around the vertical axis, in radians.
+    /// Facing around the vertical axis, in radians, in the raw MSTS frame.
     pub yaw: f32,
+    /// Full `QDirection` (x, y, z, w) from the world file, as stored.
+    pub quat: [f32; 4],
     /// Size multiplier from ScaleRange.
     pub scale: f32,
     /// Shape file name from the world file.
@@ -175,19 +177,20 @@ pub fn world_scenery(folder: &Path) -> Vec<SceneryItem> {
                     // Objects without a Position are spread beside the line.
                     _ => (index as f32 * 16.0 - 24.0, 0.0, 60.0 + index as f32 * 22.0),
                 };
-                // QDirection ( x y z w ): only the turn around the vertical
-                // axis is used.
-                let yaw = item
+                // QDirection ( x y z w ): keep the full quaternion so
+                // bridges and trestles on a grade keep their pitch and roll.
+                let quat = item
                     .child("QDirection")
                     .map(|q| {
                         let q = q.numbers();
                         if q.len() >= 4 {
-                            2.0 * q[1].atan2(q[3])
+                            [q[0], q[1], q[2], q[3]]
                         } else {
-                            0.0
+                            [0.0, 0.0, 0.0, 1.0]
                         }
                     })
-                    .unwrap_or(0.0);
+                    .unwrap_or([0.0, 0.0, 0.0, 1.0]);
+                let yaw = scenery_yaw(quat);
                 let scale = item
                     .child("ScaleRange")
                     .map(|s| {
@@ -205,6 +208,7 @@ pub fn world_scenery(folder: &Path) -> Vec<SceneryItem> {
                     kind: classify_shape(&shape),
                     position: [px as f32, y, pz as f32],
                     yaw,
+                    quat,
                     scale,
                     shape,
                     s: 0.0,
@@ -656,6 +660,29 @@ fn bin_string(data: &[u8]) -> Option<String> {
     Some(String::from_utf16_lossy(&units))
 }
 
+/// Water corner levels from a `terrain_water_height_offset` block payload:
+/// SW, SE, NE, NW floats. OpenRails fills missing corners with zero and uses
+/// SW for any corner that is zero (`Tiles.cs` WaterNE/NW/SE). Return them in
+/// the same SW, SE, NE, NW order so the water mesh matches the terrain cut.
+fn terrain_water_levels(data: &[u8]) -> Option<[f32; 4]> {
+    if data.len() % 4 != 0 {
+        return None;
+    }
+    let mut raw = [0.0_f32; 4];
+    for (i, chunk) in data.chunks_exact(4).take(4).enumerate() {
+        let value = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+        if !value.is_finite() {
+            return None;
+        }
+        raw[i] = value;
+    }
+    let sw = raw[0];
+    let se = if raw[1] != 0.0 { raw[1] } else { sw };
+    let ne = if raw[2] != 0.0 { raw[2] } else { sw };
+    let nw = if raw[3] != 0.0 { raw[3] } else { sw };
+    Some([sw, se, ne, nw])
+}
+
 /// Bounds of one block inside a byte slice: `(token, data_start, end)`.
 fn bin_block_bounds(data: &[u8], pos: usize) -> Option<(u32, usize, usize)> {
     if pos + 9 > data.len() {
@@ -896,12 +923,7 @@ fn read_terrain_tile(path: &Path) -> Result<TerrainTile, String> {
     let ybuffer = bin_child(samples, 146).and_then(|b| bin_string(&b.data));
     let shaders = terrain_shaders_from_root(&root);
     let (patch_count, patches) = terrain_patches_from_root(&root);
-    let water = bin_child(&root, 251)
-        .and_then(|b| bin_floats(&b.data, 4))
-        .and_then(|v| {
-            let arr: [f32; 4] = v.try_into().ok()?;
-            arr.iter().all(|x| x.is_finite()).then_some(arr)
-        });
+    let water = bin_child(&root, 251).and_then(|b| terrain_water_levels(&b.data));
     let texture = shaders.iter().find_map(|s| s.textures.first().cloned());
     let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
     let (tile_x, tile_z) = decode_tile_name(stem)
@@ -1138,9 +1160,8 @@ fn scenery_from_bin(block: &BinBlock, offset_x: f64, offset_z: f64) -> Option<Sc
         return None;
     }
     let pos = bin_floats(&bin_child(block, 397)?.data, 3)?;
-    let yaw = bin_child(block, 945)
-        .and_then(|q| bin_floats(&q.data, 4).map(|q| 2.0 * q[1].atan2(q[3])))
-        .unwrap_or(0.0);
+    let quat = block_qdir(block).unwrap_or([0.0, 0.0, 0.0, 1.0]);
+    let yaw = scenery_yaw(quat);
     let scale = bin_child(block, 503)
         .and_then(|s| bin_floats(&s.data, 2))
         .map(|s| ((s[0] + s[1]) * 0.5).clamp(0.5, 3.0))
@@ -1151,6 +1172,7 @@ fn scenery_from_bin(block: &BinBlock, offset_x: f64, offset_z: f64) -> Option<Sc
         kind: classify_shape(&shape),
         position: [px as f32, pos[1], pz as f32],
         yaw,
+        quat,
         scale,
         shape,
         s: 0.0,
@@ -1158,6 +1180,24 @@ fn scenery_from_bin(block: &BinBlock, offset_x: f64, offset_z: f64) -> Option<Sc
         world: [px as f32, pz as f32],
         precise: [px, pz],
     })
+}
+
+/// Raw MSTS-frame yaw of a `QDirection`: negate the quaternion vector part
+/// like OpenRails does for the Z-flipped frame, mapped back to our frame.
+pub fn scenery_yaw(quat: [f32; 4]) -> f32 {
+    2.0 * (-quat[1]).atan2(quat[3])
+}
+
+/// Full raw MSTS-frame rotation of a `QDirection` (x, y, z, w). OpenRails
+/// builds XNA `(x, y, -z, w)`; conjugating by the Z flip gives `(-x, -y,
+/// -z, w)` in our raw frame, the same rule as track pieces.
+pub fn world_rotation(quat: [f32; 4]) -> bevy::prelude::Quat {
+    let q = bevy::prelude::Quat::from_xyzw(-quat[0], -quat[1], -quat[2], quat[3]);
+    if q.length_squared() > 1e-8 {
+        q.normalize()
+    } else {
+        bevy::prelude::Quat::IDENTITY
+    }
 }
 
 // --- Scenery alignment ------------------------------------------------------
@@ -1838,10 +1878,22 @@ fn scenery_from_text(item: &Node, ox: f64, oz: f64) -> Option<SceneryItem> {
         .unwrap_or(1.0);
     let px = pos[0] as f64 + ox;
     let pz = pos[2] as f64 + oz;
+    let quat = item
+        .child("QDirection")
+        .map(|q| {
+            let q = q.numbers();
+            if q.len() >= 4 {
+                [q[0], q[1], q[2], q[3]]
+            } else {
+                [0.0, 0.0, 0.0, 1.0]
+            }
+        })
+        .unwrap_or([0.0, 0.0, 0.0, 1.0]);
     Some(SceneryItem {
         kind: classify_shape(&shape),
         position: [px as f32, pos[1], pz as f32],
-        yaw: text_yaw(item),
+        yaw: scenery_yaw(quat),
+        quat,
         scale,
         shape,
         s: 0.0,
@@ -2112,4 +2164,47 @@ pub fn load_sigcfg(folder: &Path) -> Option<SigConfig> {
         }
     }
     Some(cfg)
+}
+
+#[cfg(test)]
+mod placement_tests {
+    use super::*;
+
+    fn floats(values: &[f32]) -> Vec<u8> {
+        values.iter().flat_map(|v| v.to_le_bytes()).collect()
+    }
+
+    #[test]
+    fn water_corners_use_sw_when_zero_like_openrails() {
+        // OpenRails Tiles.cs WaterNE/NW/SE fall back to SW when zero.
+        assert_eq!(
+            terrain_water_levels(&floats(&[2.0, 2.0, 0.0, 0.0])),
+            Some([2.0, 2.0, 2.0, 2.0])
+        );
+        // A block with only SW still yields a flat level, not missing water.
+        assert_eq!(terrain_water_levels(&floats(&[20.0])), Some([20.0; 4]));
+        assert_eq!(
+            terrain_water_levels(&floats(&[1.0, 2.0, 3.0, 4.0])),
+            Some([1.0, 2.0, 3.0, 4.0])
+        );
+        assert!(terrain_water_levels(&[0, 0, 0]).is_none());
+    }
+
+    #[test]
+    fn scenery_rotation_keeps_grade_and_matches_track_frame() {
+        // A graded/tilted piece: raw frame matches the track piece rule and
+        // keeps the stored tilt, while the old yaw-only path lost it and
+        // turned the opposite way.
+        let q = [0.1, 0.0, 0.0, 0.99499];
+        let rot = world_rotation(q);
+        let track = crate::world::track_piece_rotation(q);
+        assert!(rot.abs_diff_eq(track, 1e-5));
+        // A vector along local +Z must lean after the tilt around X.
+        let axis = rot * bevy::prelude::Vec3::Z;
+        assert!(axis.y.abs() > 0.15, "tilt lost: {axis:?}");
+        let yaw_q = [0.0, -0.1837, 0.0, 0.983];
+        assert!(scenery_yaw(yaw_q) > 0.3, "yaw sign");
+        let forward = world_rotation(yaw_q) * bevy::prelude::Vec3::Z;
+        assert!(forward.x > 0.3 && forward.z > 0.9, "forward {forward:?}");
+    }
 }

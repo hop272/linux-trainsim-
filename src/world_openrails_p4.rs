@@ -244,6 +244,18 @@ fn cached_shape_parts(
     entry.clone()
 }
 
+/// Full raw MSTS-frame rotation of a `QDirection` (x, y, z, w). OpenRails
+/// builds XNA `(x, y, -z, w)`; conjugating by the Z flip gives `(-x, -y,
+/// -z, w)` in our raw frame, the same rule as track pieces.
+pub(super) fn static_rotation(quat: [f32; 4]) -> Quat {
+    let q = Quat::from_xyzw(-quat[0], -quat[1], -quat[2], quat[3]);
+    if q.length_squared() > 1e-8 {
+        q.normalize()
+    } else {
+        Quat::IDENTITY
+    }
+}
+
 /// Spawn a slice of already aligned scenery items (one streamed `.w` tile).
 /// Real `.s` shapes are always preferred. A tree or bush whose shape cannot
 /// be read is skipped, never drawn as a cone or blob.
@@ -257,7 +269,7 @@ pub(super) fn spawn_scenery_tile(
     track: &TrackPath,
     folder: Option<&Path>,
     shape_cache: &mut HashMap<String, Option<ShapeParts>>,
-    terrain_tiles: Option<&openrails::TerrainTiles>,
+    _terrain_tiles: Option<&openrails::TerrainTiles>,
     quality: Quality,
 ) -> Vec<Entity> {
     use openrails::SceneryKind;
@@ -287,13 +299,11 @@ pub(super) fn spawn_scenery_tile(
                 continue;
             }
         }
-        let ground_y = if let Some(tiles) = terrain_tiles {
-            tiles
-                .height_at_precise(item.precise[0], item.precise[1])
-                .unwrap_or(item.position[1])
-        } else {
-            item.position[1]
-        };
+        // OpenRails places every Static object at its stored world position
+        // and quaternion (`Scenery.cs` WorldPositionFromMSTSLocation). Do not
+        // snap it to the terrain: bridge decks and trestles stand above a
+        // valley or water, and snapping drops them below the rails.
+        let ground_y = item.position[1];
         // Plants get varied sizes and a small yaw change so a group of the
         // same shape does not look cloned. Keep the route's stored scale and
         // yaw near the track: a large clump turned or enlarged by our scatter
@@ -306,10 +316,14 @@ pub(super) fn spawn_scenery_tile(
         } else {
             item.scale
         };
-        let yaw = if plant && !near_track {
-            item.yaw + ((((h >> 16) & 0xFF) as f32 / 255.0) - 0.5) * 0.9
+        let base_rotation = static_rotation(item.quat);
+        let mut yaw = item.yaw;
+        let rotation = if plant && !near_track {
+            let extra = ((((h >> 16) & 0xFF) as f32 / 255.0) - 0.5) * 0.9;
+            yaw += extra;
+            Quat::from_rotation_y(extra) * base_rotation
         } else {
-            item.yaw
+            base_rotation
         };
         // Remove any tree, bush, grass or rock whose real shape geometry
         // would reach the rails, sleepers or ballast shoulder. This uses the
@@ -325,7 +339,6 @@ pub(super) fn spawn_scenery_tile(
                 }
             }
         }
-        let rotation = Quat::from_rotation_y(yaw);
         let root = commands
             .spawn((
                 Transform::from_xyz(item.position[0], ground_y, item.position[2])
@@ -675,6 +688,7 @@ mod tests {
             kind: SceneryKind::Tree,
             position: [8.0, 0.0, 500.0],
             yaw: 0.0,
+            quat: [0.0, 0.0, 0.0, 1.0],
             scale: 1.0,
             shape: "ENRFir6.s".to_string(),
             s: 500.0,
