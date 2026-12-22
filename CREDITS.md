@@ -1,6 +1,7 @@
 # Credits and licences
 
-linux-trainsim is proprietary software. See [LICENSE](LICENSE).
+linux-trainsim is proprietary software. See [LICENSE](LICENSE) and
+[THIRD_PARTY.md](THIRD_PARTY.md).
 All rights in the game and its source code belong to Struan Mountford.
 
 Some third-party parts keep their own licences. They are listed below.
@@ -35,9 +36,10 @@ the OpenRails terrain shader approach. No OpenRails code is copied.
 - `assets/fonts/LiberationSans-Regular.ttf`
 - `assets/fonts/LiberationSans-Bold.ttf`
 
-Licence: SIL Open Font License 1.1. Liberation is a trademark of Red Hat,
-Inc. The font files stay under the SIL Open Font License. The repository
-does not include the OFL text file yet.
+Liberation Sans, version 2.1.5. Licence: SIL Open Font License 1.1.
+Copyright (c) 2010 Google Corporation. Copyright (c) 2012 Red Hat, Inc.
+Liberation is a trademark of Red Hat, Inc. The font files stay under the SIL
+Open Font License. The full licence text is in `assets/fonts/OFL.txt`.
 
 ## Game content
 
