@@ -245,9 +245,55 @@ pub(crate) fn nearest_s(alignment: &Alignment, p: Vec2) -> f32 {
 
 pub(crate) fn terrain_height(alignment: &Alignment, dem: &mut DemCache, p: Vec2) -> f32 {
     let ll = from_local(alignment.origin, p);
-    dem.height(ll.lat, ll.lon)
+    let raw = dem
+        .height(ll.lat, ll.lon)
         .map(|h| h - alignment.base_elev_m)
-        .unwrap_or(0.0)
+        .unwrap_or(0.0);
+    // Close to the line the ground follows the rail. A 30 m elevation model
+    // is a surface model: it holds roofs, bridges and tree tops, which would
+    // otherwise bury the track in a canyon at large stations. Far from the
+    // line the raw height stays.
+    const INNER_M: f32 = 10.0;
+    const OUTER_M: f32 = 55.0;
+    let n = alignment.samples.len();
+    if n == 0 {
+        return raw;
+    }
+    // Coarse scan then refine around the best sample (samples are in travel
+    // order), so this stays cheap for every terrain vertex.
+    let step = (n / 128).max(1);
+    let mut best_i = 0usize;
+    let mut best_d = f32::INFINITY;
+    let mut i = 0usize;
+    while i < n {
+        let d = alignment.samples[i].local.distance_squared(p);
+        if d < best_d {
+            best_d = d;
+            best_i = i;
+        }
+        i += step;
+    }
+    let lo = best_i.saturating_sub(step);
+    let hi = (best_i + step + 1).min(n);
+    for sm in &alignment.samples[lo..hi] {
+        let d = sm.local.distance_squared(p);
+        if d < best_d {
+            best_d = d;
+            best_i = alignment.samples[lo..hi]
+                .iter()
+                .position(|s| std::ptr::eq(s, sm))
+                .map(|k| lo + k)
+                .unwrap_or(best_i);
+        }
+    }
+    let d = best_d.sqrt();
+    if d >= OUTER_M {
+        return raw;
+    }
+    let rail = alignment.samples[best_i].elev_m - alignment.base_elev_m;
+    let t = ((d - INNER_M) / (OUTER_M - INNER_M)).clamp(0.0, 1.0);
+    let smooth = t * t * (3.0 - 2.0 * t);
+    rail + (raw - rail) * smooth
 }
 
 /// Shift from the alignment-local frame to the track sample frame near `s`.

@@ -589,6 +589,34 @@ pub fn project_features(
             continue;
         }
         let radius = outline.iter().map(|p| p.distance(c)).fold(0.0f32, f32::max);
+        // A large building that contains the line is a train shed or a
+        // building mapped over the track: skip it, or the train drives
+        // through its walls.
+        // Also skip a building whose walls or roof come within 4 m of the
+        // line: on real stations OSM often maps the train shed as several
+        // building parts that hug the platforms.
+        if radius > 6.0
+            && outline.len() >= 3
+            && alignment.samples.iter().any(|sm| {
+                let p = local(sm.pos);
+                if (p.x - c.x).abs() > radius + 5.0 || (p.y - c.y).abs() > radius + 5.0 {
+                    return false;
+                }
+                if point_in_outline(p, &outline) {
+                    return true;
+                }
+                let mut j = outline.len() - 1;
+                for i in 0..outline.len() {
+                    if dist_point_segment(p, outline[j], outline[i]) < 4.0 {
+                        return true;
+                    }
+                    j = i;
+                }
+                false
+            })
+        {
+            continue;
+        }
         let kind = b.kind.clone();
         let roof = b
             .roof_height_m
@@ -757,6 +785,34 @@ pub fn project_features(
         }
     }
     out
+}
+
+/// Distance from a point to a line segment.
+fn dist_point_segment(p: Vec2, a: Vec2, b: Vec2) -> f32 {
+    let ab = b - a;
+    let len2 = ab.length_squared();
+    let t = if len2 > 1e-9 {
+        ((p - a).dot(ab) / len2).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    p.distance(a + ab * t)
+}
+
+/// Point-in-polygon test (ray casting) for a building outline.
+fn point_in_outline(p: Vec2, outline: &[Vec2]) -> bool {
+    let mut inside = false;
+    let n = outline.len();
+    let mut j = n - 1;
+    for i in 0..n {
+        let a = outline[i];
+        let b = outline[j];
+        if (a.y > p.y) != (b.y > p.y) && p.x < (b.x - a.x) * (p.y - a.y) / (b.y - a.y) + a.x {
+            inside = !inside;
+        }
+        j = i;
+    }
+    inside
 }
 
 fn is_pitched_roof_kind(kind: &str) -> bool {
