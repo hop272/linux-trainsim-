@@ -181,7 +181,7 @@ pub fn sky_look(pos: SolarPos) -> SkyLook {
         horizon,
         ground,
         ambient_colour,
-        ambient_brightness: 170.0 * day + 25.0,
+        ambient_brightness: 260.0 * day + 40.0,
         day,
     }
 }

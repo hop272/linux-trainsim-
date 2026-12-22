@@ -20,7 +20,7 @@ use bevy::mesh::{Indices, PrimitiveTopology};
 use bevy::prelude::*;
 
 use super::LatLon;
-use super::corridor::{AreaKind, RoadKind, TreeKind, WaterKind};
+use super::corridor::{AreaKind, BarrierKind, FurnitureKind, RoadKind, TreeKind, WaterKind};
 use super::dem::DemCache;
 use super::materials::Surface;
 use super::mesh::{
@@ -282,7 +282,7 @@ fn land_weights(features: &OwFeatures, p: Vec2) -> [f32; 4] {
             AreaKind::Scrub => [0.45, 0.25, 0.30, 0.0],
             AreaKind::Grass | AreaKind::Park | AreaKind::Cemetery => [0.75, 0.25, 0.0, 0.0],
             AreaKind::Farmland => [0.08, 0.92, 0.0, 0.0],
-            AreaKind::Residential | AreaKind::Industrial => [0.28, 0.04, 0.28, 0.0],
+            AreaKind::Residential | AreaKind::Industrial => [0.52, 0.08, 0.36, 0.0],
             AreaKind::Wetland => [0.45, 0.15, 0.40, 0.0],
             AreaKind::Heath => [0.20, 0.10, 0.35, 0.35],
             AreaKind::Orchard => [0.45, 0.10, 0.45, 0.0],
@@ -744,10 +744,10 @@ fn build_track(
             if let Some((pc, pm, ph, ps)) = prev_wire {
                 // Each wire is two crossed thin ribbons (a flat one and an
                 // upright one) so it stays a thin line from every angle.
-                let across = smp.right() * 0.008;
-                let across_m = smp.right() * 0.009;
-                let upright = Vec3::Y * 0.006;
-                let upright_m = Vec3::Y * 0.006;
+                let across = smp.right() * 0.016;
+                let across_m = smp.right() * 0.016;
+                let upright = Vec3::Y * 0.013;
+                let upright_m = Vec3::Y * 0.012;
                 let wire = chunk.solid(Surface::Wire);
                 wire.quad_two_sided(
                     [pc - across, pc + across, contact + across, contact - across],
@@ -825,6 +825,192 @@ fn build_track(
 }
 
 // --- Platforms ---------------------------------------------------------------
+
+/// Every other railway line near the line: ballast shoulder, real rail
+/// profile (head, web) and sleepers close up. Main lines are clean; sidings
+/// are duller; disused and lifted lines are rusty and overgrown.
+fn build_other_rails(
+    chunk: &mut PhotoChunk,
+    alignment: &Alignment,
+    features: &OwFeatures,
+    dem: &mut DemCache,
+    track: &TrackPath,
+    s0: f32,
+    s1: f32,
+) {
+    let mut sleepers_left = 700usize;
+    for r in &features.rails {
+        if r.points.len() < 2 || r.s + r.radius + 4.0 < s0 || r.s - r.radius - 4.0 > s1 {
+            continue;
+        }
+        let shift = frame_shift(alignment, track, r.s);
+        let pts: Vec<Vec2> = r.points.iter().map(|p| *p + shift).collect();
+        let (ballast_s, ballast_c, rail_s, rail_c, sleep_s, sleep_c) = match r.look {
+            0 => (
+                Surface::Ballast,
+                WHITE,
+                Surface::RailSteel,
+                WHITE,
+                Surface::Sleeper,
+                WHITE,
+            ),
+            1 => (
+                Surface::Ballast,
+                [0.80, 0.75, 0.70, 1.0],
+                Surface::RailSteel,
+                [0.70, 0.62, 0.56, 1.0],
+                Surface::Sleeper,
+                [0.86, 0.82, 0.76, 1.0],
+            ),
+            _ => (
+                Surface::Gravel,
+                [0.60, 0.64, 0.46, 1.0],
+                Surface::RustClad,
+                [0.60, 0.40, 0.30, 1.0],
+                Surface::RustClad,
+                [0.50, 0.38, 0.28, 1.0],
+            ),
+        };
+        let hw = 2.1f32;
+        // Ballast shoulder (trapezoid), sleepers and rails between `prev`
+        // and the next resampled point along the way.
+        let mut prev: Option<(Vec2, Vec2, f32, f32, bool)> = None;
+        for w in pts.windows(2) {
+            let (a, b) = (w[0], w[1]);
+            let seg = b - a;
+            let len = seg.length();
+            if len < 0.05 {
+                prev = None;
+                continue;
+            }
+            let n = (len / 4.0).ceil().max(1.0) as usize;
+            for k in 0..=n {
+                let p = a + seg * (k as f32 / n as f32);
+                let (cs, cd) = nearest_sd(alignment, p);
+                let keep = cs >= s0 - 1.0 && cs <= s1 + 1.0;
+                let y = terrain_height(alignment, dem, p);
+                let dir = seg / len;
+                if let Some((pp, pdir, py, pd, pk)) = prev {
+                    if keep && pk {
+                        let r0 = Vec2::new(-pdir.y, pdir.x);
+                        let r1 = Vec2::new(-dir.y, dir.x);
+                        let top = |q: Vec2, rv: Vec2, yy: f32, off: f32, up: f32| {
+                            Vec3::new(q.x + rv.x * off, yy + up, q.y + rv.y * off)
+                        };
+                        // Ballast top.
+                        let v0 = top(pp, r0, py, -hw, 0.24);
+                        let v1 = top(pp, r0, py, hw, 0.24);
+                        let v2 = top(p, r1, y, hw, 0.24);
+                        let v3 = top(p, r1, y, -hw, 0.24);
+                        let uv = [Vec2::ZERO, Vec2::ZERO, Vec2::ZERO, Vec2::ZERO];
+                        let (v0, v1, v2, v3) = if v0.cross(v1 - v0).cross(v2 - v0).y >= 0.0 {
+                            (v0, v1, v2, v3)
+                        } else {
+                            (v1, v0, v3, v2)
+                        };
+                        chunk
+                            .solid(ballast_s)
+                            .quad_n([v0, v1, v2, v3], uv, Vec3::Y, ballast_c);
+                        // Ballast shoulders down to the ground.
+                        for side in [-1.0f32, 1.0f32] {
+                            let s0a = top(pp, r0, py, side * hw, 0.24);
+                            let s0b = top(pp, r0, py, side * (hw + 0.7), -0.10);
+                            let s1a = top(p, r1, y, side * hw, 0.24);
+                            let s1b = top(p, r1, y, side * (hw + 0.7), -0.10);
+                            let nrm = Vec3::new(r1.x * side, 0.7, r1.y * side).normalize();
+                            let (qa, qb, qc, qd) = if side > 0.0 {
+                                (s1b, s1a, s0a, s0b)
+                            } else {
+                                (s0b, s0a, s1a, s1b)
+                            };
+                            let mut n2 = (qa - qb).cross(qd - qb);
+                            if n2.y < 0.0 {
+                                n2 = -n2;
+                            }
+                            chunk.solid(ballast_s).quad_n(
+                                [qb, qa, qd, qc],
+                                uv,
+                                n2.normalize_or_zero(),
+                                ballast_c,
+                            );
+                            let _ = nrm;
+                        }
+                        // Rails: head top, then both sides of head and web.
+                        for side in [-RAIL_HALF_SPACING_M, RAIL_HALF_SPACING_M] {
+                            let off = side;
+                            let hw_h = 0.036f32;
+                            let head_y = 0.52f32;
+                            // Run the rail surface 0.52 m above the ballast top
+                            // base (bed height) -> top of rail.
+                            let rail_quad =
+                                |m: &mut PhotoMesh,
+                                 a_off: f32,
+                                 a_y: f32,
+                                 b_off: f32,
+                                 b_y: f32,
+                                 nrm: Vec3| {
+                                    let pa0 = top(pp, r0, py, off + a_off, 0.24 + a_y);
+                                    let pb0 = top(pp, r0, py, off + b_off, 0.24 + b_y);
+                                    let pa1 = top(p, r1, y, off + a_off, 0.24 + a_y);
+                                    let pb1 = top(p, r1, y, off + b_off, 0.24 + b_y);
+                                    m.quad_n([pb0, pa0, pa1, pb1], uv, nrm, rail_c);
+                                };
+                            rail_quad(
+                                &mut chunk.solid(rail_s),
+                                -hw_h,
+                                head_y,
+                                hw_h,
+                                head_y,
+                                Vec3::Y,
+                            );
+                            for sd in [-1.0f32, 1.0f32] {
+                                let nrm = Vec3::new(r1.x * sd, 0.0, r1.y * sd);
+                                rail_quad(
+                                    &mut chunk.solid(rail_s),
+                                    sd * hw_h,
+                                    head_y,
+                                    sd * hw_h,
+                                    head_y - 0.05,
+                                    nrm,
+                                );
+                                rail_quad(
+                                    &mut chunk.solid(rail_s),
+                                    sd * 0.018,
+                                    head_y - 0.05,
+                                    sd * 0.018,
+                                    0.0,
+                                    nrm,
+                                );
+                            }
+                        }
+                        // Sleepers every 0.72 m where the line is close
+                        // enough to see them.
+                        if pd < 45.0 && sleepers_left > 0 {
+                            let yaw = dir.x.atan2(dir.y);
+                            for j in 0..6 {
+                                if sleepers_left == 0 {
+                                    break;
+                                }
+                                let f = (j as f32 + 0.5) / 6.0;
+                                let q = pp + (p - pp) * f;
+                                let yy = py + (y - py) * f;
+                                chunk.solid(sleep_s).box_yaw(
+                                    Vec3::new(q.x, yy + 0.24 + 0.07, q.y),
+                                    Vec3::new(SLEEPER_LEN_M * 0.5, 0.07, 0.125),
+                                    yaw,
+                                    1.0,
+                                    sleep_c,
+                                );
+                                sleepers_left -= 1;
+                            }
+                        }
+                    }
+                }
+                prev = Some((p, dir, y, cd, keep));
+            }
+        }
+    }
+}
 
 fn build_platforms(
     chunk: &mut PhotoChunk,
@@ -1388,7 +1574,11 @@ fn add_building(
         return;
     }
     let h_wall = hash01((centre.x * 3.1) as i32, (centre.y * 1.7) as i32, 91);
-    let wall = pick_wall_surface(&b.kind, h_wall);
+    let wall = if b.shop {
+        Surface::RenderCream
+    } else {
+        pick_wall_surface(&b.kind, h_wall)
+    };
     let wall_t = wall_tile(wall);
     let flat = matches!(b.roof_shape.as_str(), "flat") || b.roof <= 0.6;
     let h_roof = hash01((centre.x * 5.3) as i32, (centre.y * 2.9) as i32, 92);
@@ -1917,15 +2107,20 @@ fn build_roads(
                 Vec2::new(u0, v1),
             ];
             // Winding: make sure the normal points up.
+            // Asphalt footpaths and cycleways are light paving, not a dark
+            // strip of carriageway across the grass.
+            let tint = if road.kind.is_path() && mat == Surface::Asphalt {
+                [1.32, 1.26, 1.16, 1.0]
+            } else {
+                WHITE
+            };
             let n = (p[1] - p[0]).cross(p[3] - p[0]);
             if n.y >= 0.0 {
-                chunk.solid(mat).quad(p, uv, WHITE);
+                chunk.solid(mat).quad(p, uv, tint);
             } else {
-                chunk.solid(mat).quad(
-                    [p[3], p[2], p[1], p[0]],
-                    [uv[3], uv[2], uv[1], uv[0]],
-                    WHITE,
-                );
+                chunk
+                    .solid(mat)
+                    .quad([p[3], p[2], p[1], p[0]], [uv[3], uv[2], uv[1], uv[0]], tint);
             }
             if crown > 0.0 && hw > 2.0 {
                 // Centre line strips of the road (both halves at +crown),
@@ -1965,6 +2160,398 @@ fn build_roads(
                 }
             }
             run += len;
+        }
+    }
+}
+
+/// Signed lateral distance from the line at `s`: positive to the right of
+/// travel. Used to tell when a road passes from one side to the other.
+fn lateral_side(alignment: &Alignment, s: f32, p: Vec2) -> Option<f32> {
+    if alignment.samples.len() < 2 {
+        return None;
+    }
+    let (i, _) = alignment.at(s.clamp(0.0, alignment.length_m));
+    let sm = &alignment.samples[i];
+    let t = Vec2::new(sm.heading.sin(), sm.heading.cos());
+    let n = Vec2::new(t.y, -t.x);
+    Some((p - sm.local).dot(n))
+}
+
+/// Street lamps, benches, shelters, bins, cycle stands, post boxes, fountains,
+/// walls, fences, guard rails, gantries over the track and level-crossing
+/// decks where a road crosses the line. All of it is streamed with the chunk.
+fn build_street_furniture(
+    chunk: &mut PhotoChunk,
+    alignment: &Alignment,
+    features: &OwFeatures,
+    dem: &mut DemCache,
+    track: &TrackPath,
+    s0: f32,
+    s1: f32,
+) {
+    let in_chunk = |s: f32| s >= s0 - 1.0 && s <= s1 + 1.0;
+    let steel = [0.52, 0.56, 0.60, 1.0];
+
+    // Street lamps: pole, arm and a pale warm lamp head.
+    for l in &features.lamps {
+        if !in_chunk(l.s) {
+            continue;
+        }
+        let shift = frame_shift(alignment, track, l.s);
+        let p = l.pos + shift;
+        let g = terrain_height(alignment, dem, p);
+        chunk.solid(Surface::MastSteel).box_yaw(
+            Vec3::new(p.x, g + 3.6, p.y),
+            Vec3::new(0.07, 3.6, 0.07),
+            0.0,
+            1.0,
+            steel,
+        );
+        chunk.solid(Surface::MastSteel).box_yaw(
+            Vec3::new(p.x, g + 7.22, p.y),
+            Vec3::new(0.45, 0.05, 0.05),
+            0.0,
+            0.5,
+            steel,
+        );
+        chunk.solid(Surface::FrameWhite).box_yaw(
+            Vec3::new(p.x + 0.38, g + 7.14, p.y),
+            Vec3::new(0.22, 0.07, 0.12),
+            0.0,
+            0.5,
+            [1.4, 1.3, 1.05, 1.0],
+        );
+    }
+
+    // Small furniture: benches, shelters, bins, cycle stands, post boxes and
+    // fountains.
+    for f in &features.furniture {
+        if !in_chunk(f.s) {
+            continue;
+        }
+        let shift = frame_shift(alignment, track, f.s);
+        let p = f.pos + shift;
+        let g = terrain_height(alignment, dem, p);
+        match f.kind {
+            FurnitureKind::Bench => {
+                let wood = [0.72, 0.56, 0.40, 1.0];
+                chunk.solid(Surface::Bark).box_yaw(
+                    Vec3::new(p.x, g + 0.44, p.y),
+                    Vec3::new(0.85, 0.04, 0.22),
+                    0.0,
+                    0.8,
+                    wood,
+                );
+                chunk.solid(Surface::Bark).box_yaw(
+                    Vec3::new(p.x, g + 0.70, p.y - 0.20),
+                    Vec3::new(0.85, 0.18, 0.03),
+                    0.0,
+                    0.8,
+                    wood,
+                );
+                for dx in [-0.7f32, 0.7] {
+                    chunk.solid(Surface::MetalClad).box_yaw(
+                        Vec3::new(p.x + dx, g + 0.22, p.y),
+                        Vec3::new(0.03, 0.22, 0.20),
+                        0.0,
+                        1.0,
+                        WHITE,
+                    );
+                }
+            }
+            FurnitureKind::Shelter => {
+                for dx in [-0.9f32, 0.9] {
+                    for dz in [-0.6f32, 0.6] {
+                        chunk.solid(Surface::MetalClad).box_yaw(
+                            Vec3::new(p.x + dx, g + 1.2, p.y + dz),
+                            Vec3::new(0.04, 1.2, 0.04),
+                            0.0,
+                            1.0,
+                            steel,
+                        );
+                    }
+                }
+                chunk.solid(Surface::MetalClad).box_yaw(
+                    Vec3::new(p.x, g + 2.42, p.y),
+                    Vec3::new(1.05, 0.05, 0.75),
+                    0.0,
+                    1.0,
+                    steel,
+                );
+                chunk.solid(Surface::Glass).box_yaw(
+                    Vec3::new(p.x, g + 1.25, p.y - 0.6),
+                    Vec3::new(0.9, 1.05, 0.02),
+                    0.0,
+                    1.0,
+                    [0.8, 0.9, 0.95, 1.0],
+                );
+            }
+            FurnitureKind::Bin => {
+                chunk.solid(Surface::MetalClad).box_yaw(
+                    Vec3::new(p.x, g + 0.42, p.y),
+                    Vec3::new(0.18, 0.42, 0.18),
+                    0.0,
+                    1.0,
+                    [0.30, 0.34, 0.32, 1.0],
+                );
+            }
+            FurnitureKind::CycleParking => {
+                for k in 0..3 {
+                    chunk.solid(Surface::MetalClad).box_yaw(
+                        Vec3::new(p.x + k as f32 * 0.6 - 0.6, g + 0.45, p.y),
+                        Vec3::new(0.03, 0.45, 0.35),
+                        0.0,
+                        1.0,
+                        [0.62, 0.66, 0.70, 1.0],
+                    );
+                }
+            }
+            FurnitureKind::PostBox => {
+                chunk.solid(Surface::BrickRed).box_yaw(
+                    Vec3::new(p.x, g + 0.65, p.y),
+                    Vec3::new(0.24, 0.65, 0.24),
+                    0.0,
+                    1.0,
+                    [1.05, 0.35, 0.28, 1.0],
+                );
+                chunk.solid(Surface::BrickDark).box_yaw(
+                    Vec3::new(p.x, g + 1.33, p.y),
+                    Vec3::new(0.27, 0.05, 0.27),
+                    0.0,
+                    1.0,
+                    WHITE,
+                );
+            }
+            FurnitureKind::Fountain => {
+                chunk.solid(Surface::StoneGrey).box_yaw(
+                    Vec3::new(p.x, g + 0.35, p.y),
+                    Vec3::new(0.8, 0.35, 0.8),
+                    0.0,
+                    1.5,
+                    WHITE,
+                );
+                chunk.solid(Surface::HillWater).box_yaw(
+                    Vec3::new(p.x, g + 0.66, p.y),
+                    Vec3::new(0.65, 0.05, 0.65),
+                    0.0,
+                    1.0,
+                    [0.7, 0.85, 0.9, 1.0],
+                );
+            }
+        }
+    }
+
+    // Walls, fences, retaining walls and guard rails.
+    let mut segs_left = 500usize;
+    for b in &features.barriers {
+        if b.s + b.radius + 3.0 < s0 || b.s - b.radius - 3.0 > s1 {
+            continue;
+        }
+        let shift = frame_shift(alignment, track, b.s);
+        let pts: Vec<Vec2> = b.points.iter().map(|p| *p + shift).collect();
+        for w in pts.windows(2) {
+            if segs_left == 0 {
+                break;
+            }
+            let (a, c) = (w[0], w[1]);
+            let seg = c - a;
+            let len = seg.length();
+            if len < 0.05 || len > 80.0 {
+                continue;
+            }
+            let mid = (a + c) * 0.5;
+            let (cs, cd) = nearest_sd(alignment, mid);
+            if cs < s0 - 1.0 || cs > s1 + 1.0 || cd < 3.4 {
+                continue;
+            }
+            let dir = seg / len;
+            let yaw = dir.x.atan2(dir.y);
+            let ga = terrain_height(alignment, dem, a);
+            let gc = terrain_height(alignment, dem, c);
+            let gm = (ga + gc) * 0.5;
+            segs_left -= 1;
+            match b.kind {
+                BarrierKind::Fence => {
+                    let posts = (len / 2.5).ceil().max(1.0) as usize;
+                    for k in 0..=posts {
+                        let q = a + seg * (k as f32 / posts as f32);
+                        let g = ga + (gc - ga) * (k as f32 / posts as f32);
+                        chunk.solid(Surface::Bark).box_yaw(
+                            Vec3::new(q.x, g + 0.6, q.y),
+                            Vec3::new(0.05, 0.6, 0.05),
+                            yaw,
+                            1.0,
+                            [0.62, 0.52, 0.40, 1.0],
+                        );
+                    }
+                    for h in [0.45f32, 0.95] {
+                        chunk.solid(Surface::Bark).box_yaw(
+                            Vec3::new(mid.x, gm + h, mid.y),
+                            Vec3::new(0.025, 0.05, len * 0.5),
+                            yaw,
+                            1.0,
+                            [0.66, 0.56, 0.44, 1.0],
+                        );
+                    }
+                }
+                BarrierKind::GuardRail => {
+                    chunk.solid(Surface::MetalClad).box_yaw(
+                        Vec3::new(mid.x, gm + 0.62, mid.y),
+                        Vec3::new(0.04, 0.14, len * 0.5),
+                        yaw,
+                        1.0,
+                        [0.66, 0.70, 0.74, 1.0],
+                    );
+                    let posts = (len / 2.5).ceil().max(1.0) as usize;
+                    for k in 0..=posts {
+                        let q = a + seg * (k as f32 / posts as f32);
+                        let g = ga + (gc - ga) * (k as f32 / posts as f32);
+                        chunk.solid(Surface::MetalClad).box_yaw(
+                            Vec3::new(q.x, g + 0.35, q.y),
+                            Vec3::new(0.05, 0.35, 0.05),
+                            yaw,
+                            1.0,
+                            steel,
+                        );
+                    }
+                }
+                BarrierKind::Wall | BarrierKind::RetainingWall => {
+                    let (h, thick, mat, col) = if b.kind == BarrierKind::RetainingWall {
+                        (2.3f32, 0.30f32, Surface::Concrete, [0.82, 0.82, 0.80, 1.0])
+                    } else {
+                        (1.15f32, 0.24f32, Surface::BrickRed, WHITE)
+                    };
+                    let n = (len / 6.0).ceil().max(1.0) as usize;
+                    for k in 0..n {
+                        let p0 = a + seg * (k as f32 / n as f32);
+                        let p1 = a + seg * ((k + 1) as f32 / n as f32);
+                        let g0 = terrain_height(alignment, dem, p0);
+                        let g1 = terrain_height(alignment, dem, p1);
+                        let pm = (p0 + p1) * 0.5;
+                        let g = (g0 + g1) * 0.5;
+                        let l2 = p0.distance(p1).max(0.05);
+                        let d2 = (p1 - p0) / l2;
+                        let y2 = d2.x.atan2(d2.y);
+                        chunk.solid(mat).box_yaw(
+                            Vec3::new(pm.x, g + h * 0.5 - 0.15, pm.y),
+                            Vec3::new(thick, h * 0.5 + 0.15, l2 * 0.5),
+                            y2,
+                            1.0,
+                            col,
+                        );
+                        chunk.solid(mat).box_yaw(
+                            Vec3::new(pm.x, g + h - 0.15 + 0.04, pm.y),
+                            Vec3::new(thick + 0.06, 0.05, l2 * 0.5 + 0.02),
+                            y2,
+                            1.0,
+                            [col[0] * 0.92, col[1] * 0.92, col[2] * 0.92, 1.0],
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    // Gantries over the tracks: two posts, two chords and verticals.
+    for g in &features.gantries {
+        if !in_chunk(g.s) {
+            continue;
+        }
+        let shift = frame_shift(alignment, track, g.s);
+        let pts: Vec<Vec2> = g.points.iter().map(|p| *p + shift).collect();
+        if pts.len() < 2 {
+            continue;
+        }
+        let mut best = (0usize, 0.0f32);
+        for (i, w) in pts.windows(2).enumerate() {
+            let l = w[0].distance(w[1]);
+            if l > best.1 {
+                best = (i, l);
+            }
+        }
+        let (a, c) = (pts[best.0], pts[best.0 + 1]);
+        let mid = (a + c) * 0.5;
+        if best.1 < 3.0 || best.1 > 60.0 || dist_to_alignment(alignment, mid) > 30.0 {
+            continue;
+        }
+        let dir = (c - a) / best.1;
+        let yaw = dir.x.atan2(dir.y);
+        let ga = terrain_height(alignment, dem, a);
+        let gc = terrain_height(alignment, dem, c);
+        let top = ga.max(gc) + 6.4;
+        for (q, gy) in [(a, ga), (c, gc)] {
+            chunk.solid(Surface::MastSteel).box_yaw(
+                Vec3::new(q.x, (gy + top) * 0.5, q.y),
+                Vec3::new(0.11, (top - gy) * 0.5, 0.11),
+                0.0,
+                1.0,
+                steel,
+            );
+        }
+        for dy in [0.0f32, -0.9] {
+            chunk.solid(Surface::MastSteel).box_yaw(
+                Vec3::new(mid.x, top + dy, mid.y),
+                Vec3::new(0.08, 0.08, best.1 * 0.5),
+                yaw,
+                1.0,
+                steel,
+            );
+        }
+        let bays = (best.1 / 1.6).ceil().max(1.0) as usize;
+        for k in 0..bays {
+            let f = (k as f32 + 0.5) / bays as f32;
+            let q = a + (c - a) * f;
+            chunk.solid(Surface::MastSteel).box_yaw(
+                Vec3::new(q.x, top - 0.45, q.y),
+                Vec3::new(0.04, 0.5, 0.05),
+                yaw,
+                1.0,
+                steel,
+            );
+        }
+    }
+
+    // Level crossings: where a road passes from one side of the line to the
+    // other, lay a deck across the rails flush with the rail heads.
+    for r in &features.roads {
+        if r.bridge || r.s + r.radius + 4.0 < s0 || r.s - r.radius - 4.0 > s1 {
+            continue;
+        }
+        let shift = frame_shift(alignment, track, r.s);
+        let pts: Vec<Vec2> = r.points.iter().map(|p| *p + shift).collect();
+        let mut prev: Option<(Vec2, f32)> = None;
+        for w in pts.windows(2) {
+            let seg = w[1] - w[0];
+            let n = (seg.length() / 1.0).ceil().max(1.0) as usize;
+            for k in 0..=n {
+                let q = w[0] + seg * (k as f32 / n as f32);
+                let (cs, cd) = nearest_sd(alignment, q);
+                let side = lateral_side(alignment, cs, q).unwrap_or(0.0);
+                if let Some((pq, ps)) = prev {
+                    if ps * side < 0.0 && cd < 4.5 && cs >= s0 - 1.0 && cs <= s1 + 1.0 {
+                        let (apos, rail_y) = alignment.local_at(cs);
+                        let p = apos + shift;
+                        let (i, _) = alignment.at(cs.clamp(0.0, alignment.length_m));
+                        let h = alignment.samples[i].heading;
+                        let half_len = (r.width * 0.5 + 0.6).clamp(1.6, 6.0);
+                        let half_w = RAIL_HALF_SPACING_M + 0.55;
+                        let _ = pq;
+                        let (mat, col) = if r.kind.is_path() {
+                            (Surface::Gravel, [0.78, 0.74, 0.68, 1.0])
+                        } else {
+                            (Surface::Asphalt, [0.60, 0.60, 0.62, 1.0])
+                        };
+                        chunk.solid(mat).box_yaw(
+                            Vec3::new(p.x, rail_y - 0.05, p.y),
+                            Vec3::new(half_w, 0.06, half_len),
+                            h,
+                            1.2,
+                            col,
+                        );
+                    }
+                }
+                prev = Some((q, side));
+            }
         }
     }
 }
@@ -2504,7 +3091,13 @@ fn build_vegetation(
         }
     }
 
-    // Scatter in land-cover polygons.
+    // Scatter in land-cover polygons. Candidates from every area of the
+    // chunk are gathered first and then thinned evenly, so one large wood or
+    // field cannot use up the whole budget for the rest of the chunk.
+    // Tree candidate: base, seed, height, width, conifer, tint.
+    let mut cand_trees: Vec<(Vec3, i32, f32, f32, bool, f32)> = Vec::new();
+    let mut cand_bushes: Vec<(Vec3, f32, i32)> = Vec::new();
+    let mut cand_grass: Vec<(Vec3, f32, i32)> = Vec::new();
     for area in &features.areas {
         if !(area.s + area.radius >= s0 - 1.0 && area.s - area.radius <= s1 + 1.0) {
             continue;
@@ -2598,54 +3191,78 @@ fn build_vegetation(
                             let height = 9.5 + hash01(ix, iz, 24) * 9.0;
                             let width = height * (0.50 + hash01(ix, iz, 28) * 0.2);
                             let base = Vec3::new(p.x, ground, p.y);
-                            match kind {
-                                TreeKind::Conifer => {
-                                    add_conifer(chunk, base, height, width, jx, 0.0);
-                                }
-                                _ => {
-                                    let tint = 0.88 + hash01(ix, iz, 33) * 0.24;
-                                    add_broadleaf(
-                                        chunk,
-                                        base,
-                                        height,
-                                        width,
-                                        jx,
-                                        [tint, tint, tint, 1.0],
-                                    );
-                                }
-                            }
-                            tree_budget -= 1;
+                            let conifer = match kind {
+                                TreeKind::Conifer => true,
+                                _ => false,
+                            };
+                            let tint = 0.88 + hash01(ix, iz, 33) * 0.24;
+                            cand_trees.push((base, jx, height, width, conifer, tint));
                         } else if bush_budget > 0 && hash01(ix, iz, 41) > 0.55 {
-                            add_bush(
-                                chunk,
+                            cand_bushes.push((
                                 Vec3::new(p.x, ground, p.y),
                                 1.0 + hash01(ix, iz, 42) * 1.1,
                                 jx,
-                            );
-                            bush_budget -= 1;
+                            ));
                         }
                     } else if is_scrub {
                         if bush_budget > 0 && hash01(ix, iz, 27) > 0.45 {
-                            add_bush(
-                                chunk,
+                            cand_bushes.push((
                                 Vec3::new(p.x, ground, p.y),
                                 0.7 + hash01(ix, iz, 25) * 0.9,
                                 jx,
-                            );
-                            bush_budget -= 1;
+                            ));
                         }
                     } else if grass_budget > 0 && hash01(ix, iz, 27) > 0.25 {
-                        add_tuft(
-                            chunk,
+                        cand_grass.push((
                             Vec3::new(p.x, ground, p.y),
                             0.32 + hash01(ix, iz, 25) * 0.5,
                             jx,
-                        );
-                        grass_budget -= 1;
+                        ));
                     }
                 }
             }
         }
+    }
+
+    // Thin each candidate list evenly to its budget. A new stride and phase
+    // per chunk keep the plants in one wood from lining up in rows.
+    let thin = |n: usize, budget: usize| -> usize {
+        if n <= budget || budget == 0 {
+            1
+        } else {
+            n.div_ceil(budget)
+        }
+    };
+    let stride = thin(cand_trees.len(), tree_budget);
+    let phase = (s0 as usize / 400) * 3 % stride.max(1);
+    for (i, (base, jx, height, width, conifer, tint)) in cand_trees.drain(..).enumerate() {
+        if i % stride != phase || tree_budget == 0 {
+            continue;
+        }
+        if conifer {
+            add_conifer(chunk, base, height, width, jx, 0.0);
+        } else {
+            add_broadleaf(chunk, base, height, width, jx, [tint, tint, tint, 1.0]);
+        }
+        tree_budget -= 1;
+    }
+    let stride = thin(cand_bushes.len(), bush_budget);
+    let phase = (s0 as usize / 400) * 5 % stride.max(1);
+    for (i, (base, size, seed)) in cand_bushes.drain(..).enumerate() {
+        if i % stride != phase || bush_budget == 0 {
+            continue;
+        }
+        add_bush(chunk, base, size, seed);
+        bush_budget -= 1;
+    }
+    let stride = thin(cand_grass.len(), grass_budget);
+    let phase = (s0 as usize / 400) * 7 % stride.max(1);
+    for (i, (base, size, seed)) in cand_grass.drain(..).enumerate() {
+        if i % stride != phase || grass_budget == 0 {
+            continue;
+        }
+        add_tuft(chunk, base, size, seed);
+        grass_budget -= 1;
     }
 
     bevy::log::info!(
@@ -2786,6 +3403,7 @@ pub fn build_photo_chunk(
     let t1 = std::time::Instant::now();
     build_track(&mut chunk, alignment, features, dem, track, s0, s1);
     let t2 = std::time::Instant::now();
+    build_other_rails(&mut chunk, alignment, features, dem, track, s0, s1);
     build_platforms(&mut chunk, alignment, features, track, s0, s1);
     for (b, pad) in chunk_buildings.iter().zip(pads.iter()) {
         add_building(&mut chunk, alignment, dem, track, b, pad.y);
@@ -2793,6 +3411,7 @@ pub fn build_photo_chunk(
     let t3 = std::time::Instant::now();
     build_roads(&mut chunk, alignment, features, dem, track, s0, s1);
     let t4 = std::time::Instant::now();
+    build_street_furniture(&mut chunk, alignment, features, dem, track, s0, s1);
     build_water(&mut chunk, alignment, features, dem, track, s0, s1);
     let t5 = std::time::Instant::now();
     build_vegetation(&mut chunk, alignment, features, dem, track, s0, s1, quality);
@@ -2875,6 +3494,7 @@ mod tests {
             name: String::new(),
             s: 30.0,
             shed: false,
+            shop: false,
             radius: 12.0,
         });
         let chunk = build_photo_chunk(

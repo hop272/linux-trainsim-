@@ -39,6 +39,46 @@ pub struct CorridorData {
     pub tree_rows: Vec<Vec<LatLon>>,
     /// Hedgerows (`barrier=hedge`), as polylines.
     pub hedges: Vec<Vec<LatLon>>,
+    /// Street lamps (`highway=street_lamp` nodes).
+    pub lamps: Vec<LatLon>,
+    /// Walls, fences and guard rails, as polylines.
+    pub barriers: Vec<Barrier>,
+    /// Benches, shelters, bins and other small street furniture near the line.
+    pub furniture: Vec<Furniture>,
+    /// Gantry ways (`man_made=gantry`) that span the tracks.
+    pub gantries: Vec<Vec<LatLon>>,
+}
+
+/// A fence, wall, retaining wall or guard rail mapped along the line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BarrierKind {
+    Fence,
+    Wall,
+    RetainingWall,
+    GuardRail,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Barrier {
+    pub kind: BarrierKind,
+    pub points: Vec<LatLon>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FurnitureKind {
+    Bench,
+    Shelter,
+    Bin,
+    CycleParking,
+    PostBox,
+    Fountain,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Furniture {
+    pub pos: LatLon,
+    pub kind: FurnitureKind,
+    pub name: String,
 }
 
 impl CorridorData {
@@ -54,7 +94,7 @@ impl CorridorData {
     /// Short summary for logs and the pause Content report.
     pub fn summary(&self) -> String {
         format!(
-            "{} rail way(s), {} station(s), {} platform(s), {} building(s), {} road(s), {} water, {} area(s), {} tree(s)",
+            "{} rail way(s), {} station(s), {} platform(s), {} building(s), {} road(s), {} water, {} area(s), {} tree(s), {} lamp(s), {} barrier(s), {} furniture, {} gantry(ies)",
             self.rail.ways.len(),
             self.rail.stations.len(),
             self.platforms.len(),
@@ -63,6 +103,10 @@ impl CorridorData {
             self.water.len(),
             self.areas.len(),
             self.trees.len() + self.tree_rows.iter().map(|r| r.len()).sum::<usize>(),
+            self.lamps.len(),
+            self.barriers.len(),
+            self.furniture.len(),
+            self.gantries.len(),
         )
     }
 }
@@ -101,6 +145,8 @@ pub struct Building {
     pub roof_shape: String,
     pub roof_height_m: Option<f32>,
     pub min_height_m: Option<f32>,
+    /// A shop, cafe, pub, bank and so on (`shop` or a public `amenity` tag).
+    pub shop: bool,
 }
 
 impl Building {
@@ -188,12 +234,25 @@ pub struct Road {
     pub tunnel: bool,
     pub layer: i32,
     pub width_m: Option<f32>,
+    /// Number of lanes when tagged (`lanes`).
+    pub lanes: Option<u32>,
     pub surface: String,
 }
 
 impl Road {
     pub fn width_m(&self) -> f32 {
-        self.width_m.unwrap_or_else(|| self.kind.default_width_m())
+        if let Some(w) = self.width_m {
+            return w;
+        }
+        // A lane count sets the carriageway width: about 3.3 m per lane plus
+        // a little shoulder, kept within sane limits for the road class.
+        if !self.kind.is_path() {
+            if let Some(l) = self.lanes {
+                let l = l.clamp(1, 8) as f32;
+                return (l * 3.3 + 0.8).clamp(self.kind.default_width_m() * 0.75, 30.0);
+            }
+        }
+        self.kind.default_width_m()
     }
 }
 
@@ -278,10 +337,15 @@ way[\"waterway\"]({b});\
 way[\"natural\"=\"water\"]({b});\
 way[\"landuse\"=\"reservoir\"]({b});\
 way[\"natural\"~\"^(wood|scrub|heath|grassland|wetland|tree_row)$\"]({b});\
-way[\"barrier\"=\"hedge\"]({b});\
-way[\"landuse\"~\"^(forest|grass|meadow|farmland|farmyard|residential|industrial|commercial|retail|recreation_ground|orchard|village_green|cemetery|quarry|brownfield|greenfield)$\"]({b});\
+way[\"barrier\"~\"^(hedge|fence|wall|retaining_wall|guard_rail)$\"]({b});\
+way[\"man_made\"=\"gantry\"]({b});\
+way[\"landuse\"~\"^(forest|grass|meadow|farmland|farmyard|residential|industrial|commercial|retail|recreation_ground|orchard|village_green|cemetery|quarry|brownfield|greenfield|railway|allotments|construction|landfill)$\"]({b});\
 way[\"leisure\"~\"^(park|garden|pitch|golf_course|nature_reserve)$\"]({b});\
 node[\"natural\"=\"tree\"]({b});\
+node[\"highway\"=\"street_lamp\"]({b});\
+node[\"power\"=\"catenary_mast\"]({b});\
+node[\"amenity\"~\"^(bench|waste_basket|bins|shelter|shelters|bicycle_parking|post_box|fountain|drinking_water)$\"]({b});\
+node[\"shop\"]({b});\
 );out tags geom;"
     )
 }
@@ -497,9 +561,8 @@ fn area_kind(tags: &serde_json::Map<String, serde_json::Value>) -> Option<AreaKi
                 }
             }
             "residential" => Some(AreaKind::Residential),
-            "industrial" | "commercial" | "retail" | "quarry" | "brownfield" | "greenfield" => {
-                Some(AreaKind::Industrial)
-            }
+            "industrial" | "commercial" | "retail" | "quarry" | "brownfield" | "greenfield"
+            | "railway" | "construction" | "landfill" | "allotments" => Some(AreaKind::Industrial),
             "cemetery" => Some(AreaKind::Cemetery),
             _ => None,
         };
@@ -597,6 +660,35 @@ pub fn parse_overpass_corridor(json: &str, bbox: Bbox) -> Result<CorridorData, S
                     height_m: parse_metres(tag(tags, "height")),
                 });
             }
+            if tag(tags, "highway") == Some("street_lamp") {
+                data.lamps.push(pos);
+            }
+            if tag(tags, "power") == Some("catenary_mast") {
+                data.rail_nodes.push(RailNode {
+                    pos,
+                    kind: "catenary_mast".to_string(),
+                    name: String::new(),
+                    direction: String::new(),
+                });
+            }
+            if let Some(a) = tag(tags, "amenity") {
+                let kind = match a {
+                    "bench" => Some(FurnitureKind::Bench),
+                    "shelter" | "shelters" => Some(FurnitureKind::Shelter),
+                    "waste_basket" | "bins" => Some(FurnitureKind::Bin),
+                    "bicycle_parking" => Some(FurnitureKind::CycleParking),
+                    "post_box" => Some(FurnitureKind::PostBox),
+                    "fountain" | "drinking_water" => Some(FurnitureKind::Fountain),
+                    _ => None,
+                };
+                if let Some(kind) = kind {
+                    data.furniture.push(Furniture {
+                        pos,
+                        kind,
+                        name: tag(tags, "name").unwrap_or("").to_string(),
+                    });
+                }
+            }
             continue;
         }
 
@@ -674,6 +766,33 @@ pub fn parse_overpass_corridor(json: &str, bbox: Bbox) -> Result<CorridorData, S
                         roof_shape: tag(tags, "roof:shape").unwrap_or("").to_string(),
                         roof_height_m: parse_metres(tag(tags, "roof:height")),
                         min_height_m: parse_metres(tag(tags, "min_height")),
+                        shop: tag(tags, "shop").is_some()
+                            || matches!(
+                                tag(tags, "amenity"),
+                                Some(
+                                    "restaurant"
+                                        | "cafe"
+                                        | "fast_food"
+                                        | "pub"
+                                        | "bar"
+                                        | "bank"
+                                        | "post_office"
+                                        | "pharmacy"
+                                        | "fuel"
+                                        | "library"
+                                        | "cinema"
+                                        | "theatre"
+                                        | "community_centre"
+                                        | "place_of_worship"
+                                        | "school"
+                                        | "kindergarten"
+                                        | "dentist"
+                                        | "doctors"
+                                        | "veterinary"
+                                        | "marketplace"
+                                        | "bus_station"
+                                )
+                            ),
                     });
                 }
             }
@@ -693,6 +812,12 @@ pub fn parse_overpass_corridor(json: &str, bbox: Bbox) -> Result<CorridorData, S
                     tunnel: is_yes(tag(tags, "tunnel")),
                     layer: parse_layer(tag(tags, "layer")),
                     width_m: parse_width_m(tag(tags, "width")),
+                    lanes: tag(tags, "lanes").and_then(|t| {
+                        t.trim()
+                            .split(|c| c == ';' || c == ' ')
+                            .next()
+                            .and_then(|v| v.parse::<u32>().ok())
+                    }),
                     surface: tag(tags, "surface").unwrap_or("").to_string(),
                 });
             }
@@ -728,6 +853,32 @@ pub fn parse_overpass_corridor(json: &str, bbox: Bbox) -> Result<CorridorData, S
         // Hedgerows: planted as a dense line of bushes.
         if tag(tags, "barrier") == Some("hedge") {
             data.hedges.push(points);
+            continue;
+        }
+
+        // Fences, walls, retaining walls and guard rails.
+        if let Some(b) = tag(tags, "barrier") {
+            let kind = match b {
+                "fence" => Some(BarrierKind::Fence),
+                "guard_rail" => Some(BarrierKind::GuardRail),
+                "wall" | "retaining_wall" => Some(
+                    if b == "retaining_wall" || tag(tags, "wall") == Some("retaining_wall") {
+                        BarrierKind::RetainingWall
+                    } else {
+                        BarrierKind::Wall
+                    },
+                ),
+                _ => None,
+            };
+            if let Some(kind) = kind {
+                data.barriers.push(Barrier { kind, points });
+                continue;
+            }
+        }
+
+        // Gantries over the tracks.
+        if tag(tags, "man_made") == Some("gantry") {
+            data.gantries.push(points);
             continue;
         }
 

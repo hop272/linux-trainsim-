@@ -96,6 +96,8 @@ pub struct OwBuilding {
     /// True when the footprint contains the railway line: an over-track
     /// shed (built with its ends open toward the platforms).
     pub shed: bool,
+    /// A shop, cafe, pub or other public building (`shop`/`amenity` tag).
+    pub shop: bool,
     /// Centre along the track and reach, for chunk assignment.
     pub s: f32,
     pub radius: f32,
@@ -156,6 +158,50 @@ pub struct OwPlatform {
     pub radius: f32,
 }
 
+/// Another railway line near the train: a loop, a siding, a branch, a
+/// preserved or light line, or another main line. The planned route is
+/// built as the drivable track and is not repeated here.
+#[derive(Debug, Clone)]
+pub struct OwRail {
+    pub points: Vec<Vec2>,
+    /// 0 = main line (clean), 1 = siding or minor line, 2 = disused (rusty).
+    pub look: u8,
+    pub s: f32,
+    pub radius: f32,
+}
+
+/// Wall, fence or guard-rail polyline near the route.
+#[derive(Debug, Clone)]
+pub struct OwBarrier {
+    pub kind: super::corridor::BarrierKind,
+    pub points: Vec<Vec2>,
+    pub s: f32,
+    pub radius: f32,
+}
+
+/// A bench, shelter, bin or other piece of street furniture.
+#[derive(Debug, Clone)]
+pub struct OwFurniture {
+    pub kind: super::corridor::FurnitureKind,
+    pub pos: Vec2,
+    pub s: f32,
+}
+
+/// A street lamp or other single point prop.
+#[derive(Debug, Clone)]
+pub struct OwPoint {
+    pub pos: Vec2,
+    pub s: f32,
+}
+
+/// A gantry way crossing the tracks.
+#[derive(Debug, Clone)]
+pub struct OwGantry {
+    pub points: Vec<Vec2>,
+    pub s: f32,
+    pub radius: f32,
+}
+
 /// Corridor features projected into the local track frame (x east, z north).
 #[derive(Debug, Clone, Default)]
 pub struct OwFeatures {
@@ -170,6 +216,17 @@ pub struct OwFeatures {
     pub platforms: Vec<OwPlatform>,
     pub masts: Vec<Vec2>,
     pub signals: Vec<Vec2>,
+    /// Every other railway line near the route (screened, sidings, loops,
+    /// branches and other main lines).
+    pub rails: Vec<OwRail>,
+    /// Wall, fence and guard-rail lines near the route.
+    pub barriers: Vec<OwBarrier>,
+    /// Small street furniture near the route: benches, shelters, bins...
+    pub furniture: Vec<OwFurniture>,
+    /// Street lamps near the route.
+    pub lamps: Vec<OwPoint>,
+    /// Gantries spanning the tracks.
+    pub gantries: Vec<OwGantry>,
 }
 
 /// Session state of the Open World world: prepared route, features and the
@@ -584,6 +641,55 @@ pub fn project_features(
         }
     }
 
+    // Every other railway line near the train. The planned route itself is
+    // skipped: it is the drivable track built by `build_track`.
+    for w in &corridor.rail.ways {
+        if w.points.len() < 2 {
+            continue;
+        }
+        let pts: Vec<Vec2> = w.points.iter().map(|p| local(*p)).collect();
+        let on_route = pts
+            .iter()
+            .filter(|p| dist_to_route(alignment, **p) < 4.0)
+            .count();
+        if on_route * 2 > pts.len() {
+            continue;
+        }
+        let mut best = f32::INFINITY;
+        let mut bi = 0usize;
+        for (i, p) in pts.iter().enumerate() {
+            let d = dist_to_route(alignment, *p);
+            if d < best {
+                best = d;
+                bi = i;
+            }
+        }
+        if best > 170.0 {
+            continue;
+        }
+        let c = centroid(&pts);
+        let radius = pts.iter().map(|p| p.distance(c)).fold(0.0f32, f32::max);
+        let look = match w.tags.railway.as_str() {
+            "disused" | "abandoned" | "dismantled" | "razed" | "construction" => 2,
+            "rail"
+                if !matches!(
+                    w.tags.service.as_str(),
+                    "spur" | "siding" | "yard" | "crossover"
+                ) =>
+            {
+                0
+            }
+            _ => 1,
+        };
+        let rs = nearest_s(alignment, pts[bi]);
+        out.rails.push(OwRail {
+            points: pts,
+            look,
+            s: rs,
+            radius,
+        });
+    }
+
     for b in &corridor.buildings {
         if !near(b.outline[0]) {
             continue;
@@ -651,6 +757,7 @@ pub fn project_features(
             levels,
             name: b.name.clone(),
             shed: contains,
+            shop: b.shop,
             s: nearest_s(alignment, c),
             radius,
         });
@@ -796,6 +903,52 @@ pub fn project_features(
         }
         if line.len() >= 2 {
             out.hedges.push(line);
+        }
+    }
+    // Walls, fences, guard rails, street lamps, furniture and gantries near
+    // the line. Each is kept only when it is close to the route and is
+    // streamed with the chunk it belongs to.
+    let mut keep_line = |pts: &[LatLon]| -> Option<(Vec<Vec2>, f32, f32)> {
+        let l: Vec<Vec2> = pts.iter().map(|p| local(*p)).collect();
+        let c = centroid(&l);
+        if dist_to_route(alignment, c) > FEATURE_RANGE_M {
+            return None;
+        }
+        let radius = l.iter().map(|p| p.distance(c)).fold(0.0f32, f32::max);
+        Some((l, nearest_s(alignment, c), radius))
+    };
+    for b in &corridor.barriers {
+        if let Some((points, s, radius)) = keep_line(&b.points) {
+            out.barriers.push(OwBarrier {
+                kind: b.kind,
+                points,
+                s,
+                radius,
+            });
+        }
+    }
+    for g in &corridor.gantries {
+        if let Some((points, s, radius)) = keep_line(g) {
+            out.gantries.push(OwGantry { points, s, radius });
+        }
+    }
+    for l in &corridor.lamps {
+        let p = local(*l);
+        if dist_to_route(alignment, p) <= 90.0 {
+            out.lamps.push(OwPoint {
+                pos: p,
+                s: nearest_s(alignment, p),
+            });
+        }
+    }
+    for f in &corridor.furniture {
+        let p = local(f.pos);
+        if dist_to_route(alignment, p) <= 90.0 {
+            out.furniture.push(OwFurniture {
+                kind: f.kind,
+                pos: p,
+                s: nearest_s(alignment, p),
+            });
         }
     }
     out
