@@ -3265,15 +3265,6 @@ fn build_vegetation(
         grass_budget -= 1;
     }
 
-    bevy::log::info!(
-        "Open World chunk {:.0}-{:.0} plants left: budget trees {}, bushes {}, hedges {}, grass {}",
-        s0,
-        s1,
-        tree_budget,
-        bush_budget,
-        hedge_budget,
-        grass_budget
-    );
     // Lineside grass and scrub where there is no tagged land cover.
     let mut gs = s0;
     while gs < s1 && grass_budget > 0 {

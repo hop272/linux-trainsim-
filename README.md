@@ -218,6 +218,13 @@ load both the sample route and the sample train.
   sound output and real BNSF Starter Route content need checking on your
   own machine.
 
+## Open World mode
+
+Open World mode builds the world live along any railway line you pick on a
+map, from OpenStreetMap and Copernicus DEM data. See
+[OPEN_WORLD.md](OPEN_WORLD.md) for how to start a drive, the controls,
+settings, graphics features, texture credits and build steps.
+
 ## Licence
 
 linux-trainsim is proprietary software. The game code and the game content
