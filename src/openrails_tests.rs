@@ -279,6 +279,7 @@ fn coupler_face_length_spaces_cars_from_vehicle_data() {
         },
         sound_sms: Vec::new(),
         cab: None,
+        exhaust_stack: None,
     };
     let spec = TrainSpec {
         name: "Test".to_string(),
@@ -497,6 +498,54 @@ fn consist_file_builds_full_train_rake() {
         consist.spec.max_brake_kn
     );
     assert!(trains.iter().all(|t| !t.name.contains("AI Copy")));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn engine_effects_exhaust_stack_is_read_for_each_diesel() {
+    let dir = std::env::temp_dir().join(format!("lts_exhaust_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    fs::create_dir_all(dir.join("TRAINS/TRAINSET/SetOne")).unwrap();
+    fs::create_dir_all(dir.join("TRAINS/consists")).unwrap();
+    let engine_text = |name: &str, z: f32| {
+        format!(
+            "Engine ( \"{name}\" Type ( Diesel ) )\nEngineID ( \"{name}\" 100 )\nMass ( 120t )\nMaxPower ( 3300kW )\nMaxTractiveEffort ( 600kN )\nMaxVelocity ( 70mph )\nMaxBrakingForce ( 250kN )\nWagon ( \"{name}\" WagonShape ( \"loco.s\" ) Size ( 3.0 4.2 22.0 ) )\nEngine ( \"{name}\" Type ( Diesel ) Effects ( DieselSpecialEffects ( Exhaust1 ( 0 4.83 {z} 0 1 0 0.2 ) ) ) )\n"
+        )
+    };
+    fs::write(
+        dir.join("TRAINS/TRAINSET/SetOne/LocoA.eng"),
+        engine_text("Loco A", -3.683),
+    )
+    .unwrap();
+    fs::write(
+        dir.join("TRAINS/TRAINSET/SetOne/LocoB.eng"),
+        engine_text("Loco B", -2.5),
+    )
+    .unwrap();
+    fs::write(
+        dir.join("TRAINS/TRAINSET/SetOne/Box.wag"),
+        "Wagon ( \"Box Car\" Mass ( 30t ) MaxBrakingForce ( 80kN ) Shape ( \"box.s\" ) Size ( 3.0 3.8 18.0 ) )\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("TRAINS/consists/Exhaust Test.con"),
+        "Train ( TrainCfg ( \"Exhaust Test\" Serial ( 1 ) Engine ( EngineData ( LocoA SetOne ) ) Engine ( EngineData ( LocoB SetOne ) ) Wagon ( WagonData ( Box SetOne ) ) ) )\n",
+    )
+    .unwrap();
+    let trains = load_trains(&dir);
+    let consist = trains
+        .iter()
+        .find(|t| t.name == "Exhaust Test (OpenRails)")
+        .expect("consist should load");
+    let spec = &consist.spec;
+    assert_eq!(spec.vehicles.len(), 3);
+    // OpenRails negates MSTS Z, so -3.683 becomes +3.683 local forward.
+    assert_eq!(spec.vehicles[0].exhaust_stack, Some([0.0, 4.83, 3.683]));
+    assert_eq!(spec.vehicles[1].exhaust_stack, Some([0.0, 4.83, 2.5]));
+    assert_eq!(spec.vehicles[2].exhaust_stack, None);
+    assert_eq!(spec.exhaust_stack_offset(0), Some([0.0, 4.83, 3.683]));
+    assert_eq!(spec.exhaust_stack_offset(1), Some([0.0, 4.83, 2.5]));
+    assert_eq!(spec.exhaust_stack_offset(2), None);
     let _ = fs::remove_dir_all(&dir);
 }
 

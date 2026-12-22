@@ -340,11 +340,32 @@ pub fn sky_material(
 
 // --- Exhaust smoke and headlights -------------------------------------------
 
+/// Cap of pooled smoke puffs per exhaust emitter (one emitter per powered
+/// diesel locomotive). Oldest puffs are reused when the cap is reached.
+const MAX_EXHAUST_PUFFS_PER_LOCO: usize = 32;
+
 #[derive(Component)]
 pub struct SmokePuff {
     velocity: Vec3,
     age: f32,
     life: f32,
+    base_scale: f32,
+}
+
+/// Marks a pooled puff and which emitter/slot owns it.
+#[derive(Component)]
+struct ExhaustPool {
+    emitter: usize,
+    #[allow(dead_code)]
+    slot: usize,
+}
+
+struct ExhaustEmitter {
+    car_index: usize,
+    local_offset: Vec3,
+    accumulator: f32,
+    next_slot: usize,
+    seed: u32,
 }
 
 #[derive(Component)]
@@ -356,7 +377,8 @@ pub struct Headlight {
 pub struct EffectAssets {
     puff_mesh: Handle<Mesh>,
     puff_material: Handle<StandardMaterial>,
-    smoke_clock: f32,
+    emitters: Vec<ExhaustEmitter>,
+    pools: Vec<Vec<Entity>>,
 }
 
 pub fn setup_effects(
@@ -364,6 +386,7 @@ pub fn setup_effects(
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
     settings: Res<Settings>,
+    state: Res<TrainState>,
 ) {
     let puff_mesh = meshes.add(Sphere::new(0.42).mesh().uv(10, 6));
     let puff_material = materials.add(StandardMaterial {
@@ -372,10 +395,57 @@ pub fn setup_effects(
         unlit: true,
         ..default()
     });
+
+    // One fixed, reused puff pool per powered diesel locomotive. Electric
+    // locomotives, unpowered cars and vehicles without a trusted stack
+    // position get no pool at all. Low quality keeps exhaust off.
+    let mut emitters = Vec::new();
+    let mut pools = Vec::new();
+    if settings.quality != Quality::Low {
+        for car_index in 0..state.train.vehicles.len() {
+            let Some(stack) = state.train.exhaust_stack_offset(car_index) else {
+                continue;
+            };
+            let emitter_index = emitters.len();
+            emitters.push(ExhaustEmitter {
+                car_index,
+                local_offset: Vec3::from_array(stack),
+                accumulator: 0.0,
+                next_slot: 0,
+                seed: 0x9E37_79B1_u32.wrapping_mul(car_index as u32 + 1),
+            });
+            let mut pool = Vec::with_capacity(MAX_EXHAUST_PUFFS_PER_LOCO);
+            for slot in 0..MAX_EXHAUST_PUFFS_PER_LOCO {
+                let entity = commands
+                    .spawn((
+                        SessionEntity,
+                        SmokePuff {
+                            velocity: Vec3::ZERO,
+                            age: 0.0,
+                            life: 0.0,
+                            base_scale: 0.0,
+                        },
+                        ExhaustPool {
+                            emitter: emitter_index,
+                            slot,
+                        },
+                        Mesh3d(puff_mesh.clone()),
+                        MeshMaterial3d(puff_material.clone()),
+                        Transform::from_translation(Vec3::ZERO),
+                        Visibility::Hidden,
+                        NotShadowCaster,
+                    ))
+                    .id();
+                pool.push(entity);
+            }
+            pools.push(pool);
+        }
+    }
     commands.insert_resource(EffectAssets {
         puff_mesh,
         puff_material,
-        smoke_clock: 0.0,
+        emitters,
+        pools,
     });
 
     // Two headlights at the front of the train. They are off at midday and
@@ -401,9 +471,9 @@ pub fn setup_effects(
     }
 }
 
-/// Move the headlights with the locomotive and puff exhaust smoke.
+/// Move the headlights with the locomotive and emit diesel exhaust smoke
+/// from each powered locomotive's own stack.
 pub fn update_effects(
-    mut commands: Commands,
     time: Res<Time>,
     state: Res<TrainState>,
     track: Res<TrackPath>,
@@ -411,7 +481,7 @@ pub fn update_effects(
     assets: Option<ResMut<EffectAssets>>,
     visuals: Option<Res<crate::environment::EnvironmentVisuals>>,
     mut headlights: Query<(&Headlight, &mut Transform, &mut SpotLight), Without<SmokePuff>>,
-    mut puffs: Query<(Entity, &mut SmokePuff, &mut Transform, &mut Visibility), Without<Headlight>>,
+    mut puffs: Query<(&mut SmokePuff, &mut Transform, &mut Visibility), Without<Headlight>>,
 ) {
     let Some(mut assets) = assets else {
         return;
@@ -447,55 +517,113 @@ pub fn update_effects(
         };
     }
 
-    // Existing puffs drift, spread and fade away (shrink).
-    for (entity, mut puff, mut transform, mut visibility) in &mut puffs {
-        puff.age += dt;
-        if puff.age >= puff.life {
-            commands.entity(entity).try_despawn();
+    // Pooled puffs drift up and back, spread and shrink away. Dead slots
+    // stay hidden until their emitter reuses them.
+    for (mut puff, mut transform, mut visibility) in &mut puffs {
+        if puff.life <= 0.0 {
+            *visibility = Visibility::Hidden;
             continue;
         }
-        let t = puff.age / puff.life;
+        puff.age += dt;
+        if puff.age >= puff.life {
+            puff.life = 0.0;
+            puff.age = 0.0;
+            *visibility = Visibility::Hidden;
+            continue;
+        }
+        let t = (puff.age / puff.life).clamp(0.0, 1.0);
         puff.velocity *= 1.0 - 0.35 * dt;
         puff.velocity.y += 0.55 * dt;
         transform.translation += puff.velocity * dt;
-        let scale = 1.0 + t * 4.2;
-        transform.scale = Vec3::splat(scale * (1.0 - t * 0.55).max(0.15));
+        let grow = 1.0 + t * 4.0;
+        let fade = (1.0 - t).max(0.0).sqrt();
+        transform.scale = Vec3::splat((puff.base_scale * grow * fade).max(0.01));
         *visibility = Visibility::Visible;
     }
 
-    // Exhaust smoke: thick at High, light at Medium, off at Low. Electric
-    // trains make no exhaust.
-    let interval = match settings.quality {
-        Quality::High => 0.075,
-        Quality::Medium => 0.22,
-        Quality::Low => return,
-    };
-    if state.train.kind == crate::trains::TrainKind::Electric {
+    // Exhaust smoke: thick at High, light at Medium, off at Low. Rate and
+    // size scale with throttle/load and speed, roughly as OpenRails does.
+    if settings.quality == Quality::Low {
         return;
     }
-    assets.smoke_clock += dt;
-    if assets.smoke_clock >= interval {
-        assets.smoke_clock -= interval;
-        let exhaust_s = (state.s_front - state.loco_center_offset - 2.0).max(0.0);
-        let sample = track.sample(exhaust_s);
-        let loco_forward = Vec3::new(sample.heading.sin(), 0.0, sample.heading.cos());
-        let speed = state.speed_mps;
-        let throttle = state.throttle_fraction();
-        let position = sample.position + Vec3::Y * 4.45;
-        let drift = -loco_forward * (1.2 + speed.abs() * 0.25);
-        commands.spawn((
-            SessionEntity,
-            SmokePuff {
-                velocity: Vec3::new(drift.x, 1.6 + 1.6 * throttle, drift.z),
-                age: 0.0,
-                life: 2.2 + 1.2 * throttle,
-            },
-            Mesh3d(assets.puff_mesh.clone()),
-            MeshMaterial3d(assets.puff_material.clone()),
-            Transform::from_translation(position).with_scale(Vec3::splat(0.6 + 0.5 * throttle)),
-            Visibility::Visible,
-            NotShadowCaster,
-        ));
+    if assets.emitters.is_empty() {
+        return;
+    }
+    let load = state.throttle_fraction();
+    let speed = state.speed_mps;
+    let speed_abs = speed.abs();
+    let speed_frac = (speed_abs / 25.0).clamp(0.0, 1.0);
+    let base_rate = match settings.quality {
+        Quality::High => 12.0,
+        Quality::Medium => 3.6,
+        Quality::Low => 0.0,
+    };
+    let rate = base_rate * (0.45 + 0.90 * load) * (0.85 + 0.35 * speed_frac);
+    let life_base = 1.9 + 1.4 * load;
+    let scale_base = 0.55 + 0.55 * load;
+    let rise_speed = 1.5 + 1.7 * load;
+    use crate::physics::REFERENCE_HEIGHT_M;
+    let EffectAssets {
+        emitters, pools, ..
+    } = &mut *assets;
+    for (emitter_index, emitter) in emitters.iter_mut().enumerate() {
+        emitter.accumulator = (emitter.accumulator + dt * rate).min(4.0);
+        let count = emitter.accumulator.floor() as usize;
+        if count == 0 {
+            continue;
+        }
+        emitter.accumulator -= count as f32;
+        let Some(pool) = pools.get(emitter_index) else {
+            continue;
+        };
+        if pool.is_empty() {
+            continue;
+        }
+        // Stack world position follows the locomotive body every frame, so
+        // it stays on its own roof through curves, grades and body roll.
+        let (origin, rotation, forward) = match state
+            .runtime
+            .cars
+            .get(emitter.car_index)
+            .and_then(|car| car.frame.as_ref())
+        {
+            Some(frame) => {
+                let origin = frame.position - frame.up * REFERENCE_HEIGHT_M;
+                let forward = frame.forward.normalize_or_zero();
+                (origin, frame.body_rotation(), forward)
+            }
+            None => {
+                let center_offset = state.train.vehicle_center_offset(emitter.car_index);
+                let s = (state.s_front - center_offset).clamp(0.0, track.length);
+                let sample = track.sample(s);
+                let forward = Vec3::new(sample.heading.sin(), 0.0, sample.heading.cos());
+                (sample.position, Quat::from_rotation_y(sample.heading), forward)
+            }
+        };
+        let stack_position = origin + rotation * emitter.local_offset;
+        let loco_velocity = forward * speed;
+        for _ in 0..count {
+            let slot = emitter.next_slot % pool.len();
+            emitter.next_slot = (emitter.next_slot + 1) % pool.len();
+            let r1 = hash(slot as i32, emitter.car_index as i32, emitter.seed) - 0.5;
+            let r2 = hash(emitter.next_slot as i32, slot as i32, emitter.seed ^ 0xA53C_9E17) - 0.5;
+            let lateral = rotation * Vec3::new(r1 * 0.55, 0.0, 0.0);
+            let velocity = loco_velocity * 0.35
+                + Vec3::Y * rise_speed * (0.85 + 0.35 * r2)
+                - forward * (0.25 + speed_abs * 0.06)
+                + lateral;
+            let life = life_base * (0.85 + 0.30 * r2);
+            let base_scale = scale_base * (0.85 + 0.30 * r1);
+            if let Ok((mut puff, mut transform, mut visibility)) = puffs.get_mut(pool[slot]) {
+                puff.velocity = velocity;
+                puff.age = 0.0;
+                puff.life = life.max(0.1);
+                puff.base_scale = base_scale.max(0.05);
+                transform.translation = stack_position;
+                transform.scale = Vec3::splat(puff.base_scale);
+                *visibility = Visibility::Visible;
+            }
+        }
     }
 }
 

@@ -61,6 +61,34 @@ fn wagon_shape(root: &Node) -> Option<String> {
     if arg.is_empty() { None } else { Some(arg) }
 }
 
+/// First diesel exhaust stack from the `.eng` `Effects ( DieselSpecialEffects
+/// ( Exhaust1 ( x y z dx dy dz width ) ) )` block. OpenRails negates MSTS Z
+/// (`ParticleEmitterData`), so the result uses vehicle-local +Z forward.
+fn parse_exhaust_stack(root: &Node) -> Option<[f32; 3]> {
+    let effects = root
+        .find("DieselSpecialEffects")
+        .or_else(|| root.find("SpecialEffects"))?;
+    let stack = effects.children.iter().find(|child| {
+        child
+            .name
+            .to_ascii_lowercase()
+            .starts_with("exhaust")
+    })?;
+    let nums: Vec<f32> = stack
+        .args
+        .iter()
+        .filter_map(|arg| leading_number(arg))
+        .collect();
+    let [x, y, z, ..] = nums.as_slice() else {
+        return None;
+    };
+    if x.is_finite() && y.is_finite() && z.is_finite() {
+        Some([*x, *y, -*z])
+    } else {
+        None
+    }
+}
+
 /// Length in metres from a `Size ( width height length )` block.
 fn wagon_length(root: &Node) -> Option<f32> {
     let size = root
@@ -765,6 +793,7 @@ fn parse_engine_spec(path: &Path, wagons: &[WagonSpec]) -> Result<TrainInfo, Str
         physics: physics_to_spec(&loco_physics),
         sound_sms: vehicle_sounds(&root),
         cab,
+        exhaust_stack: parse_exhaust_stack(&root),
     }];
     let mut mass_kg = loco_mass_t * 1000.0;
     let mut brake_kn = brake_loco_kn * 1000.0;
@@ -779,6 +808,7 @@ fn parse_engine_spec(path: &Path, wagons: &[WagonSpec]) -> Result<TrainInfo, Str
             physics: wagon.physics.clone(),
             sound_sms: wagon.sound_sms.clone(),
             cab: None,
+            exhaust_stack: None,
         });
         mass_kg += wagon.mass_t * 1000.0;
         brake_kn += wagon.brake_kn * 1000.0;
@@ -921,6 +951,11 @@ fn read_vehicle_file(
         physics: physics_to_spec(&phys),
         sound_sms: vehicle_sounds(&root),
         cab,
+        exhaust_stack: if kind == VehicleKind::Loco {
+            parse_exhaust_stack(&root)
+        } else {
+            None
+        },
     };
     Some((spec, mass_t, brake_kn, power_kw, traction_kn, max_speed_kmh))
 }
