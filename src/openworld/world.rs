@@ -93,6 +93,9 @@ pub struct OwBuilding {
     pub roof_shape: String,
     pub levels: u32,
     pub name: String,
+    /// True when the footprint contains the railway line: an over-track
+    /// shed (built with its ends open toward the platforms).
+    pub shed: bool,
     /// Centre along the track and reach, for chunk assignment.
     pub s: f32,
     pub radius: f32,
@@ -120,6 +123,8 @@ pub struct OwWaterLine {
 #[derive(Debug, Clone)]
 pub struct OwWaterArea {
     pub outline: Vec<Vec2>,
+    /// River, stream, canal or drain: the surface follows the valley slope.
+    pub kind: super::corridor::WaterKind,
     pub level: f32,
     pub s: f32,
     pub radius: f32,
@@ -589,32 +594,38 @@ pub fn project_features(
             continue;
         }
         let radius = outline.iter().map(|p| p.distance(c)).fold(0.0f32, f32::max);
-        // A large building that contains the line is a train shed or a
-        // building mapped over the track: skip it, or the train drives
-        // through its walls.
-        // Also skip a building whose walls or roof come within 4 m of the
-        // line: on real stations OSM often maps the train shed as several
-        // building parts that hug the platforms.
-        if radius > 6.0
-            && outline.len() >= 3
-            && alignment.samples.iter().any(|sm| {
+        // How the footprint meets the railway line:
+        //  - it contains the line: an over-track shed (roof over the line,
+        //    ends open toward the platforms);
+        //  - it only comes within 2.5 m of the line: a shed wall or a wall
+        //    mapped beside the track; skip it so it cannot hug the trains.
+        let mut contains = false;
+        let mut hugs = false;
+        if outline.len() >= 3 && radius > 4.0 {
+            let reach = radius + 3.0;
+            for sm in &alignment.samples {
                 let p = local(sm.pos);
-                if (p.x - c.x).abs() > radius + 5.0 || (p.y - c.y).abs() > radius + 5.0 {
-                    return false;
+                if (p.x - c.x).abs() > reach || (p.y - c.y).abs() > reach {
+                    continue;
                 }
                 if point_in_outline(p, &outline) {
-                    return true;
+                    contains = true;
+                    break;
                 }
                 let mut j = outline.len() - 1;
                 for i in 0..outline.len() {
-                    if dist_point_segment(p, outline[j], outline[i]) < 4.0 {
-                        return true;
+                    if dist_point_segment(p, outline[j], outline[i]) < 2.5 {
+                        hugs = true;
+                        break;
                     }
                     j = i;
                 }
-                false
-            })
-        {
+                if hugs {
+                    break;
+                }
+            }
+        }
+        if hugs && !contains {
             continue;
         }
         let kind = b.kind.clone();
@@ -639,6 +650,7 @@ pub fn project_features(
             roof_shape: b.roof_shape.clone(),
             levels,
             name: b.name.clone(),
+            shed: contains,
             s: nearest_s(alignment, c),
             radius,
         });
@@ -688,7 +700,9 @@ pub fn project_features(
             }
             out.water_areas.push(OwWaterArea {
                 outline: pts,
-                level: level + 0.05,
+                kind: w.kind,
+                // Sit the surface just below the banks so the shore stays dry.
+                level: level - 0.12,
                 s,
                 radius,
             });

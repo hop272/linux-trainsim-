@@ -139,7 +139,7 @@ impl AutoShots {
                 name: "03_tree_line".into(),
                 mode: ShotMode::TreeLine,
                 s: tree.unwrap_or(0.0),
-                frac: if tree.is_some() { 0.0 } else { 0.62 },
+                frac: if tree.is_some() { 0.0 } else { 0.25 },
             },
             Shot {
                 name: "04_water".into(),
@@ -297,8 +297,15 @@ pub fn auto_shoot(
         }
         auto.last_frame = Some(std::time::Instant::now());
     }
-    if !auto.active || auto.shots.is_empty() || auto.saved as usize >= auto.shots.len() {
-        if auto.active && auto.saved as usize >= auto.shots.len() && !auto.shots.is_empty() {
+    if !auto.active
+        || auto.shots.is_empty()
+        || auto.saved as usize >= auto.shots.len()
+        || auto.shot >= auto.shots.len()
+    {
+        if auto.active
+            && (auto.saved as usize >= auto.shots.len() || auto.shot >= auto.shots.len())
+            && !auto.shots.is_empty()
+        {
             auto.done_frames += 1;
             if auto.done_frames == 25 {
                 let avg = auto.time_sum_ms / auto.time_frames.max(1) as f64;
@@ -361,31 +368,74 @@ pub fn auto_shoot(
             // Pick the largest wood, orchard or scrub area ahead of the train;
             // the view is from above the track just before it, so the eye is
             // always in open air and the trees are seen along the line.
-            let mut best: Option<(f32, f32)> = None;
+            // Pick a wood beside the line ahead of the train and aim at the
+            // point of that wood which is nearest to the track: the trees
+            // fill the view and the chunk streamer has them loaded.
+            let xy = |q: Vec2, shift: Vec2| Vec3::new(q.x + shift.x, 0.0, q.y + shift.y);
+            let on_water = |p: Vec2| {
+                data.features.water_areas.iter().any(|w| {
+                    super::mesh::point_in_poly(p, &w.outline)
+                        || w.outline
+                            .iter()
+                            .map(|q| q.distance(p))
+                            .fold(f32::INFINITY, f32::min)
+                            < 25.0
+                })
+            };
+            let mut best: Option<(f32, f32, Vec3)> = None;
             for a in &data.features.areas {
                 if !matches!(
                     a.kind,
-                    super::corridor::AreaKind::Wood
-                        | super::corridor::AreaKind::Orchard
-                        | super::corridor::AreaKind::Scrub
+                    super::corridor::AreaKind::Wood | super::corridor::AreaKind::Orchard
                 ) {
                     continue;
                 }
-                let ts = a.s.clamp(0.0, len);
-                if ts < s + 180.0 || ts > s + 950.0 {
+                if a.radius < 25.0 {
                     continue;
                 }
-                let score = a.radius - (ts - s) * 0.03;
-                if best.as_ref().is_none_or(|b| score > b.0) {
-                    best = Some((score, ts));
+                let ts = a.s.clamp(0.0, len);
+                if ts < s + 150.0 || ts > s + 1100.0 {
+                    continue;
+                }
+                let shift = super::mesh::frame_shift(alignment, &track, ts);
+                // Nearest outline vertex to the track inside the window.
+                let mut near: Option<(f32, f32, Vec3)> = None;
+                for q in a.outline.iter().step_by((a.outline.len() / 48).max(1)) {
+                    let mut dmin = f32::INFINITY;
+                    let mut sm = 0.0f32;
+                    for smp in alignment.samples.iter().step_by(4) {
+                        let d = (smp.local + shift - *q).length();
+                        if d < dmin {
+                            dmin = d;
+                            sm = smp.s_m;
+                        }
+                    }
+                    if !(16.0..=120.0).contains(&dmin) || sm < s + 150.0 || sm > s + 1100.0 {
+                        continue;
+                    }
+                    if on_water(*q) {
+                        continue;
+                    }
+                    if near.as_ref().is_none_or(|n| dmin < n.1) {
+                        near = Some((sm, dmin, xy(*q, shift)));
+                    }
+                }
+                if let Some((sm, d, target)) = near {
+                    let key = (sm - s) * 0.05 + d * 0.01 - a.radius.min(120.0) * 0.01;
+                    if best.as_ref().is_none_or(|b| key < b.0) {
+                        best = Some((key, sm, target));
+                    }
                 }
             }
-            let ts = best.map(|b| b.1).unwrap_or((s + 300.0).clamp(0.0, len));
-            // Raised view above the line looking down toward the wood: high
-            // enough to clear cuttings, bridges and the train.
-            let eye_s = (ts - 100.0).clamp(0.0, len);
+            let (ts, target) = best.map(|b| (b.1, Some(b.2))).unwrap_or((s + 300.0, None));
+            // Standing above the line clears cuttings and bridges; looking
+            // level at the wood shows the crowns against the sky.
+            let eye_s = (ts - 90.0).clamp(0.0, len);
             let eye = track.sample(eye_s).position + Vec3::Y * 42.0;
-            let look = track.sample(ts.clamp(0.0, len)).position + Vec3::Y * 2.0;
+            let look = match target {
+                Some(t) => Vec3::new(t.x, eye.y - 4.0, t.z),
+                None => track.sample(ts.clamp(0.0, len)).position + Vec3::Y * 30.0,
+            };
             info!(
                 "Open World auto: tree view eye {:?} look {:?} area s {:.0}",
                 eye, look, ts
@@ -393,31 +443,30 @@ pub fn auto_shoot(
             aim_free(&mut rig, eye, look);
         }
         ShotMode::Water => {
-            // Move the train so the streamer loads the chunks around the water.
-            state.s_front = s;
-            // Largest water receiver near `s` (a lake or wide river).
-            let smp_w = track.sample(s.clamp(0.0, alignment.length_m)).position;
-            let mut best: Option<(f32, Vec3, f32, f32)> = None;
-            for recs in data.receivers.values() {
-                for r in recs {
-                    if r.kind != 0 {
-                        continue;
-                    }
-                    let c2 = Vec2::new(r.centre.x, r.centre.z);
-                    let d = Vec2::new(smp_w.x, smp_w.z).distance(c2);
-                    if d > 2500.0 {
-                        continue;
-                    }
-                    let area = r.half_w * r.half_h;
-                    let score = area / (1.0 + d * 0.0005);
-                    if best.as_ref().is_none_or(|b| score > b.0) {
-                        best = Some((score, r.centre, r.half_w, r.half_h));
-                    }
+            // Find the largest still water area (lake, pond, reservoir) ahead
+            // and move the train so the streamer loads the chunks around it.
+            let len = alignment.length_m;
+            let mut pick: Option<(f32, f32, Vec2, f32)> = None;
+            for w in &data.features.water_areas {
+                if !matches!(
+                    w.kind,
+                    super::corridor::WaterKind::Lake
+                        | super::corridor::WaterKind::Pond
+                        | super::corridor::WaterKind::Reservoir
+                        | super::corridor::WaterKind::Basin
+                ) {
+                    continue;
+                }
+                if w.radius < 12.0 {
+                    continue;
+                }
+                let ts = w.s.clamp(0.0, len);
+                let score = w.radius - (ts - s).abs() * 0.004;
+                if pick.as_ref().is_none_or(|b| score > b.0) {
+                    pick = Some((score, ts, super::mesh::centroid(&w.outline), w.radius));
                 }
             }
-            // Wait for the streamer to load the chunks around `s` before the
-            // water receivers of that area exist.
-            let Some((area, c, half_w, half_h)) = best else {
+            let Some((_, ts, c_local, w_radius)) = pick else {
                 auto.stall += 1;
                 if auto.stall > 240 {
                     auto.shot += 1;
@@ -427,20 +476,51 @@ pub fn auto_shoot(
                 }
                 return;
             };
-            // Stand just above the water near one edge, looking across it
-            // toward the sun: this shows Fresnel reflection and the glitter.
+            state.s_front = ts;
+            let shift = super::mesh::frame_shift(alignment, &track, ts);
+            let target = Vec2::new(c_local.x + shift.x, c_local.y + shift.y);
+            info!(
+                "Open World auto: water pick s {:.0} radius {:.0} target {:?}",
+                ts, w_radius, target
+            );
+            // The flat receiver of that water body, once its chunk is loaded.
+            let mut best: Option<(f32, Vec3, f32, f32)> = None;
+            for recs in data.receivers.values() {
+                for r in recs {
+                    if r.kind != 0 {
+                        continue;
+                    }
+                    let d = Vec2::new(r.centre.x - target.x, r.centre.z - target.y).length();
+                    if d < (w_radius * 0.6 + 15.0) && best.as_ref().is_none_or(|b| d < b.0) {
+                        best = Some((d, r.centre, r.half_w, r.half_h));
+                    }
+                }
+            }
+            let Some((_, c, half_w, half_h)) = best else {
+                auto.stall += 1;
+                if auto.stall > 120 {
+                    auto.shot += 1;
+                    auto.frames_in_shot = 0;
+                    auto.requested = false;
+                    auto.stall = 0;
+                }
+                return;
+            };
+            // Stand over the water on the side away from the sun, looking
+            // across it toward the sun: Fresnel reflection and glitter show.
             let view_dir = sky
                 .as_ref()
                 .map(|s| super::sky::sun_azimuth(s))
                 .unwrap_or(Vec2::Y);
             let extent = half_w.max(half_h);
-            let back = (extent * 0.30 + 8.0).min(140.0);
-            let eye = Vec3::new(c.x - view_dir.x * back, c.y + 2.2, c.z - view_dir.y * back);
+            let back = (extent * 0.50).min(120.0);
+            let eye = Vec3::new(c.x - view_dir.x * back, c.y + 3.0, c.z - view_dir.y * back);
             let look = Vec3::new(
                 c.x + view_dir.x * back * 0.6,
-                c.y,
+                c.y + 0.5,
                 c.z + view_dir.y * back * 0.6,
             );
+            let area = half_w * half_h;
             info!(
                 "Open World auto: water view eye {:?} centre {:?} area {:.0} half {:.0}x{:.0}",
                 eye, c, area, half_w, half_h

@@ -301,6 +301,109 @@ fn mix_weights(a: [f32; 4], b: [f32; 4], t: f32) -> [f32; 4] {
     ]
 }
 
+/// Flat ground pad under one building: the terrain is levelled to `y`
+/// inside the footprint and in a 2 m apron around it, so the building
+/// sits flat and no ground pokes into its floor.
+struct BuildingPad {
+    outline: Vec<Vec2>,
+    bbox: (f32, f32, f32, f32),
+    y: f32,
+}
+
+impl BuildingPad {
+    fn contains(&self, p: Vec2) -> bool {
+        if p.x < self.bbox.0 || p.x > self.bbox.2 || p.y < self.bbox.1 || p.y > self.bbox.3 {
+            return false;
+        }
+        if point_in_poly(p, &self.outline) {
+            return true;
+        }
+        let mut j = self.outline.len() - 1;
+        for i in 0..self.outline.len() {
+            if dist_to_segment(p, self.outline[j], self.outline[i]) < 2.0 {
+                return true;
+            }
+            j = i;
+        }
+        false
+    }
+}
+
+/// One water body of a chunk: outline shifted to the track frame, water
+/// level and whether it is flowing water (surface follows the valley).
+struct WaterBed {
+    outline: Vec<Vec2>,
+    bbox: (f32, f32, f32, f32),
+    level: f32,
+    flowing: bool,
+}
+
+impl WaterBed {
+    fn contains(&self, p: Vec2) -> bool {
+        if p.x < self.bbox.0 || p.x > self.bbox.2 || p.y < self.bbox.1 || p.y > self.bbox.3 {
+            return false;
+        }
+        point_in_poly(p, &self.outline)
+    }
+}
+
+fn water_flows(kind: WaterKind) -> bool {
+    matches!(
+        kind,
+        WaterKind::River | WaterKind::Stream | WaterKind::Canal | WaterKind::Drain
+    )
+}
+
+fn dist_to_segment(p: Vec2, a: Vec2, b: Vec2) -> f32 {
+    let ab = b - a;
+    let len2 = ab.length_squared();
+    let t = if len2 > 1e-9 {
+        ((p - a).dot(ab) / len2).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    p.distance(a + ab * t)
+}
+
+/// Distance along the route and lateral distance of the closest point
+/// (coarse scan, then a local refine): fast enough for every plant candidate.
+fn nearest_sd(alignment: &Alignment, p: Vec2) -> (f32, f32) {
+    let n = alignment.samples.len();
+    if n == 0 {
+        return (0.0, 0.0);
+    }
+    let step = (n / 64).max(1);
+    let mut best = (f32::INFINITY, 0usize);
+    let mut i = 0usize;
+    while i < n {
+        let d = alignment.samples[i].local.distance_squared(p);
+        if d < best.0 {
+            best = (d, i);
+        }
+        i += step;
+    }
+    let lo = best.1.saturating_sub(step);
+    let hi = (best.1 + step + 1).min(n);
+    let mut bi = best.1;
+    for k in lo..hi {
+        let d = alignment.samples[k].local.distance_squared(p);
+        if d < best.0 {
+            best = (d, k);
+            bi = k;
+        }
+    }
+    (alignment.samples[bi].s_m, best.0.sqrt())
+}
+
+/// Lateral distance from a point to the rail alignment.
+fn dist_to_alignment(alignment: &Alignment, p: Vec2) -> f32 {
+    let mut best = f32::INFINITY;
+    for w in alignment.samples.windows(2) {
+        best = best.min(dist_to_segment(p, w[0].local, w[1].local));
+    }
+    best
+}
+
 fn build_terrain(
     chunk: &mut PhotoChunk,
     alignment: &Alignment,
@@ -309,6 +412,8 @@ fn build_terrain(
     track: &TrackPath,
     s0: f32,
     s1: f32,
+    pads: &[BuildingPad],
+    waters: &[WaterBed],
 ) {
     let step = 6.25f32;
     let cols = (((s1 - s0) / step).ceil() as usize).max(1) + 1;
@@ -324,11 +429,27 @@ fn build_terrain(
                 -TERRAIN_HALF_WIDTH_M + 2.0 * TERRAIN_HALF_WIDTH_M * r as f32 / (rows - 1) as f32;
             let x = smp.position.x + right.x * off;
             let z = smp.position.z + right.z * off;
-            let mut y = terrain_height(alignment, dem, Vec2::new(x, z));
-            let rail_bottom = smp.position.y - BALLAST_DEPTH_M - 0.55;
-            let blend = (off.abs() / 16.0).clamp(0.0, 1.0);
-            let blend = blend * blend * (3.0 - 2.0 * blend);
-            y = rail_bottom + (y - rail_bottom) * blend;
+            let p2 = Vec2::new(x, z);
+            let mut y = terrain_height(alignment, dem, p2);
+            // Level the ground under a building footprint.
+            for pad in pads {
+                if pad.contains(p2) {
+                    y = pad.y - 0.03;
+                    break;
+                }
+            }
+            // Carve the bed of a lake or river below its water surface, so
+            // the water sheet is visible and the banks stand above it.
+            for w in waters {
+                if w.contains(p2) {
+                    y = if w.flowing {
+                        terrain_height(alignment, dem, p2) - 0.55
+                    } else {
+                        w.level - 0.5
+                    };
+                    break;
+                }
+            }
             grid.push(Vec3::new(x, y, z));
             let mut w = land_weights(features, Vec2::new(x, z));
             // Lineside shoulder: trackbed soil and gravel close to the ballast.
@@ -1153,7 +1274,9 @@ fn add_building(
     dem: &mut DemCache,
     track: &TrackPath,
     b: &super::world::OwBuilding,
+    pad_y: f32,
 ) {
+    let _ = dem;
     if b.outline.len() < 3 {
         return;
     }
@@ -1172,18 +1295,98 @@ fn add_building(
     if area < 0.0 {
         poly.reverse();
     }
-    let mut g_min = f32::INFINITY;
-    let mut g_max = f32::NEG_INFINITY;
-    for p in &poly {
-        let g = terrain_height(alignment, dem, *p);
-        g_min = g_min.min(g);
-        g_max = g_max.max(g);
-    }
-    // Sit the walls 0.4 m into the ground so slopes never open a gap.
-    let base = g_min - 0.4;
-    let ground_ref = g_max.min(g_min + 1.2);
+    // The terrain is levelled to `pad_y` under the footprint. The walls run
+    // 0.45 m into the pad so no gap opens at the base; the walls stand on
+    // the pad, so the building is level and never sunk into a slope.
+    let base = pad_y - 0.45;
+    let ground_ref = pad_y;
     let eaves = ground_ref + b.height;
     let seed = (centre.x * 13.0) as i32 + (centre.y * 7.0) as i32 * 31;
+
+    if b.shed {
+        // Over-track shed: a roof over the line, walls only on the sides
+        // that lie away from the track, and the ends open toward the
+        // platforms. Columns carry the roof.
+        let roof_y = pad_y + b.height.max(6.8);
+        let (rc, u, v, hu, hv) = oriented_rect(&poly);
+        let u3 = Vec3::new(u.x, 0.0, u.y);
+        let v3 = Vec3::new(v.x, 0.0, v.y);
+        let c3 = Vec3::new(rc.x, 0.0, rc.y);
+        let ov = 0.25;
+        let (eu, ev) = (hu + ov, hv + ov);
+        let pt = |a: f32, b: f32, y: f32| c3 + u3 * a + v3 * b + Vec3::Y * y;
+        let t = 2.5;
+        let uv = [
+            Vec2::new(0.0, 0.0),
+            Vec2::new(2.0 * eu / t, 0.0),
+            Vec2::new(2.0 * eu / t, 2.0 * ev / t),
+            Vec2::new(0.0, 2.0 * ev / t),
+        ];
+        let top = [
+            pt(-eu, -ev, roof_y),
+            pt(eu, -ev, roof_y),
+            pt(eu, ev, roof_y),
+            pt(-eu, ev, roof_y),
+        ];
+        chunk
+            .solid(Surface::FlatRoof)
+            .quad_n(top, uv, Vec3::Y, WHITE);
+        // Underside, seen from the platforms.
+        let under = [
+            pt(-eu, ev, roof_y - 0.06),
+            pt(eu, ev, roof_y - 0.06),
+            pt(eu, -ev, roof_y - 0.06),
+            pt(-eu, -ev, roof_y - 0.06),
+        ];
+        chunk
+            .solid(Surface::FlatRoof)
+            .quad_n(under, uv, Vec3::NEG_Y, [0.72, 0.72, 0.74, 1.0]);
+        // Side walls away from the line, with columns.
+        let wall = pick_wall_surface(&b.kind, 0.3);
+        let wall_t = wall_tile(wall);
+        let n = poly.len();
+        for i in 0..n {
+            let a = poly[i];
+            let c = poly[(i + 1) % n];
+            let mid = (a + c) * 0.5;
+            if dist_to_alignment(alignment, mid) < 6.0 {
+                continue;
+            }
+            let e = c - a;
+            let len = e.length();
+            if len < 0.05 {
+                continue;
+            }
+            let dir = e / len;
+            let out = Vec2::new(dir.y, -dir.x);
+            let h = roof_y - (pad_y - 0.2);
+            let pa = Vec3::new(a.x, pad_y - 0.2, a.y);
+            let pc = Vec3::new(c.x, pad_y - 0.2, c.y);
+            chunk.solid(wall).quad_n(
+                [pa, pa + Vec3::Y * h, pc + Vec3::Y * h, pc],
+                [
+                    Vec2::new(0.0, 0.0),
+                    Vec2::new(0.0, h / wall_t),
+                    Vec2::new(len / wall_t, h / wall_t),
+                    Vec2::new(len / wall_t, 0.0),
+                ],
+                Vec3::new(out.x, 0.0, out.y),
+                WHITE,
+            );
+            let bays = (len / 12.0).ceil().max(1.0) as usize;
+            for k in 0..=bays {
+                let cp = a + e * (k as f32 / bays as f32);
+                chunk.solid(Surface::Concrete).box_yaw(
+                    Vec3::new(cp.x, (pad_y + roof_y) * 0.5, cp.y),
+                    Vec3::new(0.18, (roof_y - pad_y) * 0.5, 0.18),
+                    0.0,
+                    1.0,
+                    WHITE,
+                );
+            }
+        }
+        return;
+    }
     let h_wall = hash01((centre.x * 3.1) as i32, (centre.y * 1.7) as i32, 91);
     let wall = pick_wall_surface(&b.kind, h_wall);
     let wall_t = wall_tile(wall);
@@ -1777,20 +1980,30 @@ fn build_water(
 ) {
     let in_chunk = |s: f32, radius: f32| s + radius >= s0 - 1.0 && s - radius <= s1 + 1.0;
     for w in &features.water_areas {
-        if !in_chunk(w.s, w.radius + 2.0) {
+        if !in_chunk(w.s, w.radius + 2.0) || w.outline.len() < 3 {
             continue;
         }
         let shift = frame_shift(alignment, track, w.s);
         let pts: Vec<Vec2> = w.outline.iter().map(|p| *p + shift).collect();
         let y = w.level;
+        // A lake is one flat sheet. A river or canal surface follows the
+        // valley: a flat sheet at one level would flood the whole shore.
+        let flowing = water_flows(w.kind);
+        let mut surface = |p: Vec2| -> f32 {
+            if flowing {
+                terrain_height(alignment, dem, p) - 0.05
+            } else {
+                y
+            }
+        };
         for tri in triangulate(&w.outline) {
             let a = pts[tri[0] as usize];
             let b = pts[tri[1] as usize];
             let c = pts[tri[2] as usize];
             let (va, vb, vc) = (
-                Vec3::new(a.x, y, a.y),
-                Vec3::new(b.x, y, b.y),
-                Vec3::new(c.x, y, c.y),
+                Vec3::new(a.x, surface(a), a.y),
+                Vec3::new(b.x, surface(b), b.y),
+                Vec3::new(c.x, surface(c), c.y),
             );
             let up = (vb - va).cross(vc - va).y >= 0.0;
             let uvs = [
@@ -1821,14 +2034,17 @@ fn build_water(
             min_z = min_z.min(p.y);
             max_z = max_z.max(p.y);
         }
-        chunk.receivers.push(Receiver {
-            centre: Vec3::new((min_x + max_x) * 0.5, y, (min_z + max_z) * 0.5),
-            right: Vec3::X,
-            up: Vec3::Z,
-            half_w: (max_x - min_x) * 0.5,
-            half_h: (max_z - min_z) * 0.5,
-            kind: 0,
-        });
+        // Planar receivers only for still water of a sensible size.
+        if !flowing && w.radius <= 300.0 {
+            chunk.receivers.push(Receiver {
+                centre: Vec3::new((min_x + max_x) * 0.5, y, (min_z + max_z) * 0.5),
+                right: Vec3::X,
+                up: Vec3::Z,
+                half_w: (max_x - min_x) * 0.5,
+                half_h: (max_z - min_z) * 0.5,
+                kind: 0,
+            });
+        }
     }
     for w in &features.water_lines {
         if !in_chunk(w.s, w.radius + 2.0) {
@@ -1930,8 +2146,11 @@ fn add_solid_card(
         Vec2::new(u0, v0),
     ];
     let n = normal.normalize_or_zero();
-    let c0 = [1.0, 1.0, 1.0, sway_base.clamp(0.0, 1.0)];
-    let c1 = [1.0, 1.0, 1.0, sway_top.clamp(0.0, 1.0)];
+    // The sway weight lives in vertex colour alpha, but StandardMaterial
+    // multiplies leaf texture alpha by it. Keep the stored alpha in 0.5..1
+    // so an opaque leaf texel is never cut away at the root of the plant.
+    let c0 = [1.0, 1.0, 1.0, 0.5 + 0.5 * sway_base.clamp(0.0, 1.0)];
+    let c1 = [1.0, 1.0, 1.0, 0.5 + 0.5 * sway_top.clamp(0.0, 1.0)];
     let i0 = mesh.vertex(p[0], n, uvs[0], c0);
     let i1 = mesh.vertex(p[1], n, uvs[1], c0);
     let i2 = mesh.vertex(p[2], n, uvs[2], c1);
@@ -2219,10 +2438,10 @@ fn build_vegetation(
     quality: Quality,
 ) {
     let dens = veg_density(quality);
-    let mut tree_budget = (420.0 * dens) as usize;
-    let mut bush_budget = (520.0 * dens) as usize;
+    let mut tree_budget = (650.0 * dens) as usize;
+    let mut bush_budget = (700.0 * dens) as usize;
     let mut hedge_budget = (900.0 * dens) as usize;
-    let mut grass_budget = (420.0 * dens) as usize;
+    let mut grass_budget = (500.0 * dens) as usize;
 
     // Mapped individual trees first.
     for t in &features.trees {
@@ -2260,6 +2479,12 @@ fn build_vegetation(
             if len < 0.5 {
                 continue;
             }
+            // Each chunk plants only its own stretch of the hedge, so
+            // neighbouring chunks never duplicate the same bushes.
+            let (hs, hd) = nearest_sd(alignment, (a + b) * 0.5);
+            if hs < s0 - 1.0 || hs >= s1 + 1.0 || hd < 3.6 {
+                continue;
+            }
             let dir = (b - a) / len;
             let perp = Vec2::new(-dir.y, dir.x);
             let n = (len / 1.35).ceil().max(1.0) as usize;
@@ -2293,22 +2518,69 @@ fn build_vegetation(
             continue;
         }
         let step = if is_wood {
-            6.5 / dens.sqrt()
+            8.0 / dens.sqrt()
         } else {
             4.6 / dens.sqrt()
         };
-        let mut zi = z0;
-        while zi <= z1 {
-            let mut xi = x0;
-            while xi <= x1 {
-                let ix = (xi / step) as i32;
-                let iz = (zi / step) as i32;
-                let jx = ix * 31 + iz * 17;
+        // Scan-fill the outline into a grid of `step` cells once: testing
+        // every candidate against every outline edge is far too slow for a
+        // large, detailed land-use polygon.
+        let nx = (((x1 - x0) / step).ceil() as usize).max(1) + 1;
+        let nz = (((z1 - z0) / step).ceil() as usize).max(1) + 1;
+        let mut inside = vec![false; nx * nz];
+        let mut xs: Vec<f32> = Vec::new();
+        for iz in 0..nz {
+            let z = z0 + (iz as f32 + 0.5) * step;
+            xs.clear();
+            let m = outline.len();
+            for i in 0..m {
+                let a = outline[i];
+                let b = outline[(i + 1) % m];
+                if (a.y <= z) != (b.y <= z) {
+                    let t = (z - a.y) / (b.y - a.y);
+                    xs.push(a.x + t * (b.x - a.x));
+                }
+            }
+            xs.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+            let mut k = 0;
+            while k + 1 < xs.len() {
+                let xa = ((xs[k] - x0) / step - 0.5).ceil().max(0.0) as usize;
+                let xb = (((xs[k + 1] - x0) / step - 0.5).floor().min((nx - 1) as f32)).max(0.0)
+                    as usize;
+                if xa < nx {
+                    for ix in xa..=xb.min(nx - 1) {
+                        inside[iz * nx + ix] = true;
+                    }
+                }
+                k += 2;
+            }
+        }
+        for czi in 0..nz {
+            for cxi in 0..nx {
+                if !inside[czi * nx + cxi] {
+                    continue;
+                }
+                let cix = cxi as i32;
+                let ciz = czi as i32;
+                let jx = cix * 31 + ciz * 17;
                 let p = Vec2::new(
-                    xi + (hash01(ix, iz, 21) - 0.5) * step * 0.95,
-                    zi + (hash01(ix, iz, 22) - 0.5) * step * 0.95,
+                    x0 + (cxi as f32 + 0.5 + (hash01(cix, ciz, 21) - 0.5) * 0.95) * step,
+                    z0 + (czi as f32 + 0.5 + (hash01(cix, ciz, 22) - 0.5) * 0.95) * step,
                 );
-                if p.x >= x0 && p.x <= x1 && p.y >= z0 && p.y <= z1 && point_in_poly(p, &outline) {
+                let (ix, iz) = (cix, ciz);
+                {
+                    // Each chunk plants only the plants along its own stretch
+                    // of the line: no duplicates at chunk seams and the budget
+                    // is spent where the train can see it.
+                    let (cs, cd) = nearest_sd(alignment, p);
+                    if cs < s0 || cs >= s1 {
+                        continue;
+                    }
+                    // Keep trees and bushes clear of the track so the line
+                    // and its sightline stay open.
+                    if cd < if is_wood { 8.0 } else { 3.4 } {
+                        continue;
+                    }
                     let ground = terrain_height(alignment, dem, p);
                     if is_wood {
                         if tree_budget > 0 && hash01(ix, iz, 26) > 0.18 {
@@ -2372,12 +2644,19 @@ fn build_vegetation(
                         grass_budget -= 1;
                     }
                 }
-                xi += step;
             }
-            zi += step;
         }
     }
 
+    bevy::log::info!(
+        "Open World chunk {:.0}-{:.0} plants left: budget trees {}, bushes {}, hedges {}, grass {}",
+        s0,
+        s1,
+        tree_budget,
+        bush_budget,
+        hedge_budget,
+        grass_budget
+    );
     // Lineside grass and scrub where there is no tagged land cover.
     let mut gs = s0;
     while gs < s1 && grass_budget > 0 {
@@ -2433,18 +2712,102 @@ pub fn build_photo_chunk(
     if s1 <= s0 {
         return chunk;
     }
-    build_terrain(&mut chunk, alignment, features, dem, track, s0, s1);
-    build_track(&mut chunk, alignment, features, dem, track, s0, s1);
-    build_platforms(&mut chunk, alignment, features, track, s0, s1);
+    // Ground pads for the buildings of this chunk, computed before the
+    // terrain so the ground can be levelled under each footprint.
+    let mut pads: Vec<BuildingPad> = Vec::new();
+    let mut chunk_buildings: Vec<&super::world::OwBuilding> = Vec::new();
     for b in &features.buildings {
         if b.s + b.radius + 2.0 < s0 || b.s - b.radius - 2.0 > s1 {
             continue;
         }
-        add_building(&mut chunk, alignment, dem, track, b);
+        if b.outline.len() < 3 {
+            continue;
+        }
+        let shift = frame_shift(alignment, track, b.s);
+        let outline: Vec<Vec2> = b.outline.iter().map(|p| *p + shift).collect();
+        let (mut g_min, mut g_max) = (f32::INFINITY, f32::NEG_INFINITY);
+        for p in &outline {
+            let g = terrain_height(alignment, dem, *p);
+            g_min = g_min.min(g);
+            g_max = g_max.max(g);
+        }
+        // An over-track shed sits at the low corner, near rail level; any
+        // other building sits half-way between its lowest and highest corner.
+        let y = if b.shed { g_min } else { (g_min + g_max) * 0.5 };
+        let mut bbox = (
+            f32::INFINITY,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            f32::NEG_INFINITY,
+        );
+        for p in &outline {
+            bbox.0 = bbox.0.min(p.x - 2.0);
+            bbox.1 = bbox.1.min(p.y - 2.0);
+            bbox.2 = bbox.2.max(p.x + 2.0);
+            bbox.3 = bbox.3.max(p.y + 2.0);
+        }
+        pads.push(BuildingPad { outline, bbox, y });
+        chunk_buildings.push(b);
     }
+    let t0 = std::time::Instant::now();
+    let waters: Vec<WaterBed> = features
+        .water_areas
+        .iter()
+        .filter(|w| w.s + w.radius + 2.0 >= s0 && w.s - w.radius - 2.0 <= s1)
+        .filter_map(|w| {
+            let shift = frame_shift(alignment, track, w.s);
+            let outline: Vec<Vec2> = w.outline.iter().map(|p| *p + shift).collect();
+            if outline.len() < 3 {
+                return None;
+            }
+            let (mut x0, mut z0, mut x1, mut z1) = (
+                f32::INFINITY,
+                f32::INFINITY,
+                f32::NEG_INFINITY,
+                f32::NEG_INFINITY,
+            );
+            for p in &outline {
+                x0 = x0.min(p.x);
+                z0 = z0.min(p.y);
+                x1 = x1.max(p.x);
+                z1 = z1.max(p.y);
+            }
+            Some(WaterBed {
+                outline,
+                bbox: (x0, z0, x1, z1),
+                level: w.level,
+                flowing: water_flows(w.kind),
+            })
+        })
+        .collect();
+    build_terrain(
+        &mut chunk, alignment, features, dem, track, s0, s1, &pads, &waters,
+    );
+    let t1 = std::time::Instant::now();
+    build_track(&mut chunk, alignment, features, dem, track, s0, s1);
+    let t2 = std::time::Instant::now();
+    build_platforms(&mut chunk, alignment, features, track, s0, s1);
+    for (b, pad) in chunk_buildings.iter().zip(pads.iter()) {
+        add_building(&mut chunk, alignment, dem, track, b, pad.y);
+    }
+    let t3 = std::time::Instant::now();
     build_roads(&mut chunk, alignment, features, dem, track, s0, s1);
+    let t4 = std::time::Instant::now();
     build_water(&mut chunk, alignment, features, dem, track, s0, s1);
+    let t5 = std::time::Instant::now();
     build_vegetation(&mut chunk, alignment, features, dem, track, s0, s1, quality);
+    let t6 = std::time::Instant::now();
+    bevy::log::info!(
+        "Open World chunk {:.0}-{:.0}: terrain {} ms, track {} ms, buildings {} ms, roads {} ms, water {} ms, plants {} ms",
+        s0,
+        s1,
+        (t1 - t0).as_millis(),
+        (t2 - t1).as_millis(),
+        (t3 - t2).as_millis(),
+        (t4 - t3).as_millis(),
+        (t5 - t4).as_millis(),
+        (t6 - t5).as_millis()
+    );
     chunk
 }
 
@@ -2511,6 +2874,7 @@ mod tests {
             levels: 2,
             name: String::new(),
             s: 30.0,
+            shed: false,
             radius: 12.0,
         });
         let chunk = build_photo_chunk(

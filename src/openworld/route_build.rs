@@ -174,9 +174,11 @@ pub fn build_alignment(
         elev.push(ground_height(*p)? as f64);
     }
 
-    // Smooth the profile (moving average, two passes, window about 110 m).
-    let half = (4.0 / step.max(1.0)).round() as isize;
-    let half = half.clamp(1, 6) as usize;
+    // Smooth the profile (moving average, three passes, window about 400 m):
+    // a real line bridges a river or a small valley instead of dipping into
+    // it, and a rail profile is gentle over hundreds of metres.
+    let half = (130.0 / step.max(1.0)).round() as isize;
+    let half = half.clamp(1, 40) as usize;
     for _ in 0..3 {
         let src = elev.clone();
         for i in 0..n {

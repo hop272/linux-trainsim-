@@ -249,51 +249,73 @@ pub(crate) fn terrain_height(alignment: &Alignment, dem: &mut DemCache, p: Vec2)
         .height(ll.lat, ll.lon)
         .map(|h| h - alignment.base_elev_m)
         .unwrap_or(0.0);
-    // Close to the line the ground follows the rail. A 30 m elevation model
-    // is a surface model: it holds roofs, bridges and tree tops, which would
-    // otherwise bury the track in a canyon at large stations. Far from the
-    // line the raw height stays.
-    const INNER_M: f32 = 10.0;
-    const OUTER_M: f32 = 55.0;
     let n = alignment.samples.len();
     if n == 0 {
         return raw;
     }
-    // Coarse scan then refine around the best sample (samples are in travel
-    // order), so this stays cheap for every terrain vertex.
+    // Distance to the nearest point on the rail alignment, and the rail
+    // height there. Coarse scan, then a refine around the best sample.
     let step = (n / 128).max(1);
     let mut best_i = 0usize;
-    let mut best_d = f32::INFINITY;
+    let mut best_d2 = f32::INFINITY;
     let mut i = 0usize;
     while i < n {
         let d = alignment.samples[i].local.distance_squared(p);
-        if d < best_d {
-            best_d = d;
+        if d < best_d2 {
+            best_d2 = d;
             best_i = i;
         }
         i += step;
     }
     let lo = best_i.saturating_sub(step);
     let hi = (best_i + step + 1).min(n);
-    for sm in &alignment.samples[lo..hi] {
-        let d = sm.local.distance_squared(p);
-        if d < best_d {
-            best_d = d;
-            best_i = alignment.samples[lo..hi]
-                .iter()
-                .position(|s| std::ptr::eq(s, sm))
-                .map(|k| lo + k)
-                .unwrap_or(best_i);
+    for k in lo..hi {
+        let d = alignment.samples[k].local.distance_squared(p);
+        if d < best_d2 {
+            best_d2 = d;
+            best_i = k;
         }
     }
-    let d = best_d.sqrt();
-    if d >= OUTER_M {
-        return raw;
+    let mut best = (best_d2.sqrt(), 0.0f32);
+    for (a, b) in [
+        (best_i.saturating_sub(1), best_i),
+        (best_i, (best_i + 1).min(n - 1)),
+    ] {
+        if a == b {
+            best = (
+                p.distance(alignment.samples[a].local),
+                alignment.samples[a].elev_m - alignment.base_elev_m,
+            );
+            break;
+        }
+        let pa = alignment.samples[a].local;
+        let pb = alignment.samples[b].local;
+        let ab = pb - pa;
+        let l2 = ab.length_squared();
+        let t = if l2 > 1e-9 {
+            ((p - pa).dot(ab) / l2).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let d = p.distance(pa + ab * t);
+        if d < best.0 {
+            let ya = alignment.samples[a].elev_m - alignment.base_elev_m;
+            let yb = alignment.samples[b].elev_m - alignment.base_elev_m;
+            best = (d, ya + (yb - ya) * t);
+        }
     }
-    let rail = alignment.samples[best_i].elev_m - alignment.base_elev_m;
-    let t = ((d - INNER_M) / (OUTER_M - INNER_M)).clamp(0.0, 1.0);
+    let (d, rail) = best;
+    // Top of the trackbed soil, just below the ballast.
+    let bed = rail - BALLAST_DEPTH_M - 0.55;
+    let delta = raw - bed;
+    // The ground leaves the trackbed with a gentle slope of at most 1:4,
+    // over at least 26 m: a cutting or an embankment, never a wall. A 30 m
+    // surface model holds roofs, bridges and tree tops; this keeps them from
+    // burying the line at large stations.
+    let width = (delta.abs() * 4.0).clamp(26.0, 220.0);
+    let t = ((d - 3.4) / width).clamp(0.0, 1.0);
     let smooth = t * t * (3.0 - 2.0 * t);
-    rail + (raw - rail) * smooth
+    bed + delta * smooth
 }
 
 /// Shift from the alignment-local frame to the track sample frame near `s`.

@@ -33,7 +33,8 @@ fn vertex(input: Vertex) -> VertexOutput {
     out.world_position = mesh_functions::mesh_position_local_to_world(world_from_local, vec4<f32>(v.position, 1.0));
     out.uv = v.uv;
     out.color = v.color;
-    let weight = clamp(out.color.w, 0.0, 1.0);
+    // Stored alpha is 0.5 at the root and 1.0 at the tip.
+    let weight = clamp((out.color.w - 0.5) * 2.0, 0.0, 1.0);
     if (weight > 0.001) {
         let p = out.world_position.xyz;
         let t = globals.time * wind.speed;
