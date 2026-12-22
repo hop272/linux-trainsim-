@@ -10,13 +10,14 @@ use bevy::{
 
 use crate::{
     camera::CameraRig,
-    route::TrackPath,
-    save::{SaveNotice, SaveSlotState, SessionClock},
+    route::{RouteCatalog, TrackPath},
+    save::{PendingLoad, SaveNotice, SaveSlotState, SessionClock},
     settings::{AppState, Paused, Settings},
     train::TrainState,
+    trains::TrainCatalog,
 };
 
-use super::actions::save_session;
+use super::actions::{load_saved_session, save_session};
 use super::ui::*;
 use super::*;
 
@@ -43,13 +44,16 @@ pub fn pause_keys(
     mut paused: ResMut<Paused>,
     mut report: ResMut<ReportPage>,
     mut next: ResMut<NextState<AppState>>,
-    settings: Res<Settings>,
+    mut settings: ResMut<Settings>,
     track: Res<TrackPath>,
     state: Res<TrainState>,
     rig: Res<CameraRig>,
     clock: Res<SessionClock>,
     mut notice: ResMut<SaveNotice>,
     mut slot: ResMut<SaveSlotState>,
+    routes: Res<RouteCatalog>,
+    trains: Res<TrainCatalog>,
+    mut pending: ResMut<PendingLoad>,
 ) {
     if !paused.0 {
         for _ in wheel.read() {}
@@ -112,6 +116,67 @@ pub fn pause_keys(
             &mut notice,
             &mut slot,
         );
+    }
+    if keys.just_pressed(KeyCode::F9) {
+        match load_saved_session(&mut settings, &routes, &trains, &mut pending, &mut slot) {
+            Ok(()) => {
+                paused.0 = false;
+                next.set(AppState::Loading);
+            }
+            Err(error) => {
+                warn!("Resume refused: {error}");
+                notice.0 = format!("Resume refused: {error}");
+                slot.error = Some(error);
+            }
+        }
+    }
+}
+
+/// Driving keys that work without opening the pause menu: F6 saves the
+/// whole session, F9 loads it back. F3 (FPS), Z (electric override), F7/F8
+/// (time) and Y (weather) are handled by their own driving systems.
+#[allow(clippy::too_many_arguments)]
+pub fn driving_keys(
+    keys: Res<ButtonInput<KeyCode>>,
+    paused: Res<Paused>,
+    mut settings: ResMut<Settings>,
+    routes: Res<RouteCatalog>,
+    trains: Res<TrainCatalog>,
+    track: Res<TrackPath>,
+    state: Res<TrainState>,
+    rig: Res<CameraRig>,
+    clock: Res<SessionClock>,
+    mut pending: ResMut<PendingLoad>,
+    mut notice: ResMut<SaveNotice>,
+    mut slot: ResMut<SaveSlotState>,
+    mut next: ResMut<NextState<AppState>>,
+) {
+    if paused.0 {
+        return;
+    }
+    if keys.just_pressed(KeyCode::F6) {
+        save_session(
+            &settings,
+            &track,
+            &state,
+            &rig,
+            &clock,
+            &mut notice,
+            &mut slot,
+        );
+    }
+    if keys.just_pressed(KeyCode::F9) {
+        match load_saved_session(&mut settings, &routes, &trains, &mut pending, &mut slot) {
+            Ok(()) => {
+                notice.0 = "Loading saved session...".to_string();
+                next.set(AppState::Loading);
+            }
+            Err(error) => {
+                warn!("Resume refused: {error}");
+                notice.0 = format!("Resume refused: {error}");
+                slot.error = Some(error);
+            }
+        }
     }
 }
 
@@ -196,6 +261,7 @@ pub(super) fn build_pause_panel(overlay: &mut ChildSpawnerCommands) {
             ));
             panel_button(panel, "Resume", MenuAction::Resume, true);
             panel_button(panel, "Save session (F6)", MenuAction::SaveSession, false);
+            panel_button(panel, "Load saved session (F9)", MenuAction::ResumeSaved, false);
             panel_button(panel, "Content report (F10)", MenuAction::ToggleReport, false);
             panel
                 .spawn(Node {
@@ -254,7 +320,7 @@ pub(super) fn build_pause_panel(overlay: &mut ChildSpawnerCommands) {
                     ));
                 });
             panel.spawn((
-                Text::new("Esc or Enter: resume.  F6: save session.  F10: content report.  Backspace: restart."),
+                Text::new("Esc/Enter: resume.  F6: save.  F9: load saved session.  F10: report.  Backspace: restart."),
                 TextFont::from_font_size(12.0),
                 TextColor(TEXT_DIM),
                 Node {

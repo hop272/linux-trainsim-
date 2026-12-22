@@ -621,3 +621,81 @@ fn heading_at_start(
     }
     heading
 }
+
+#[test]
+fn speed_posts_use_route_units_direction_and_limits() {
+    // Straight 1000 m track, heading north (+Z). World tile 0, so the
+    // TrItemRData X/Z values are local route coordinates.
+    let track = TrackPath::from_ron(
+        "(name: \"Posts\", description: \"\", speed_limit_kmh: 100.0, segments: [(name: \"Line\", length_m: 1000.0, curve: Straight, grade_percent: 0.0)])",
+    )
+    .unwrap();
+    let item = |id: u32, z: f32, flags: u32, value: Option<f32>, angle: f32| {
+        let mut args = format!("{flags}");
+        if let Some(v) = value {
+            args.push_str(&format!(" {v}"));
+        }
+        args.push_str(&format!(" {angle}"));
+        format!(
+            "SpeedPostItem ( TrItemId ( {id} ) TrItemSData ( 0.0 00000006 ) TrItemRData ( 0.0 0.0 {z} 0 0 ) SpeedpostTrItemData ( {args} ) )"
+        )
+    };
+    // Forward-facing signs (angle -3 pi/4), 30 mph limit and 50 mph raise.
+    // Reverse-facing sign (angle +3 pi/4), 25 mph. One milepost is ignored.
+    let text = format!(
+        "TrackDB ( TrItemTable ( {} {} {} {} {} ) )",
+        item(0, 300.0, 384, Some(1700.0), 0.0),
+        item(1, 300.0, 386, Some(30.0), -2.356),
+        item(2, 700.0, 386, Some(50.0), -2.356),
+        item(3, 600.0, 386, Some(25.0), 2.356),
+        item(4, 800.0, 386, Some(45.0), -2.356),
+    );
+    let posts = super::track::parse_speed_posts(&text, &track, 100.0);
+    let limits: Vec<_> = posts.iter().filter(|p| !p.resume).collect();
+    assert_eq!(limits.len(), 4, "milepost must be skipped: {posts:?}");
+    let forward: Vec<_> = limits.iter().filter(|p| p.direction == 1).collect();
+    let reverse: Vec<_> = limits.iter().filter(|p| p.direction == -1).collect();
+    assert_eq!(forward.len(), 3, "forward signs: {posts:?}");
+    assert_eq!(reverse.len(), 1, "reverse signs: {posts:?}");
+    let first = forward.iter().find(|p| (p.at_m - 300.0).abs() < 5.0).unwrap();
+    assert!((first.limit_kmh - 30.0 * 1.609_344).abs() < 0.1, "30 mph in km/h");
+    assert!((reverse[0].at_m - 600.0).abs() < 5.0);
+    assert!((reverse[0].limit_kmh - 25.0 * 1.609_344).abs() < 0.1);
+}
+
+#[test]
+fn reads_route_electric_supply_and_trk_speed_limit() {
+    let dir = std::env::temp_dir().join(format!("lts_electric_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let trk = "SIMISA@@@@@@@@@@JINX0T1t______\n\
+Route (\n\
+  RouteID ( \"Elec\" )\n\
+  Name ( \"Electric Test Line\" )\n\
+  Description ( \"Test\" )\n\
+  TrackDB ( \"Elec.tdb\" )\n\
+  Electrified ( 1 )\n\
+  MaxLineVoltage ( 15000 )\n\
+  SpeedLimit ( 22.352 )\n\
+)\n";
+    fs::write(dir.join("Elec.trk"), trk).unwrap();
+    let tsection = "SIMISA@@@@@@@@@@JINX0D0t______\n\
+TrackSections ( 1\n\
+TrackSection ( 10 SectionSize ( 1.435 200.0 ) )\n\
+)\n";
+    fs::write(dir.join("Elec.tsection.dat"), tsection).unwrap();
+    let tdb = "SIMISA@@@@@@@@@@JINX0T1t______\n\
+TrackDB (\n\
+  TrackNodes ( 1\n\
+TrackNode ( 0 TrackSection ( 10 ) )\n\
+  )\n\
+)\n";
+    fs::write(dir.join("Elec.tdb"), tdb).unwrap();
+    let track = load_route_track(&dir).unwrap();
+    assert!(track.electrified, "Electrified ( 1 ) must mean overhead supply");
+    assert!((track.max_line_voltage - 15000.0).abs() < 0.1);
+    // .trk SpeedLimit is in m/s: 22.352 m/s = 80.47 km/h.
+    assert!((track.default_limit_kmh - 80.4672).abs() < 0.05);
+    assert!((track.speed_limit_for(50.0, 20.0, true) - 80.4672).abs() < 0.05);
+    let _ = fs::remove_dir_all(&dir);
+}

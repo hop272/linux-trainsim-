@@ -363,6 +363,108 @@ pub fn load_route_track(folder: &Path) -> Result<TrackPath, String> {
 
 /// Like `load_route_track`, with the OpenRails junctions in `branches` set to
 /// their branch pin. The track nodes and pins come from the `.tdb` graph.
+/// Read OpenRails `.tdb` SpeedPostItem records and turn the limit/resume
+/// signs into route speed limits. Sign positions come from their real world
+/// `TrItemRData` coordinates, matched to the baked track; this works for
+/// any routed path through the `.tdb` graph. Sign facing angle gives the
+/// travel direction, like OpenRails `Signals.AddSpeed`.
+pub(super) fn parse_speed_posts(
+    text: &str,
+    track: &TrackPath,
+    default_limit_kmh: f32,
+) -> Vec<crate::route::SpeedLimit> {
+    let nodes = parse_text(text);
+    let root = Node {
+        name: String::new(),
+        args: Vec::new(),
+        children: nodes,
+    };
+    let mut items = Vec::new();
+    root.collect("SpeedPostItem", &mut items);
+    let mut out = Vec::new();
+    for item in items {
+        let Some(data) = item.child("SpeedpostTrItemData") else {
+            continue;
+        };
+        let Some(flags) = data.args.first().and_then(|a| a.parse::<u32>().ok()) else {
+            continue;
+        };
+        // Flags bit 0 warning, bit 1 limit, both = resume; neither = milepost.
+        let is_warning = flags & 1 != 0;
+        let is_limit = flags & 2 != 0;
+        let is_resume = is_warning && is_limit;
+        if flags & 3 == 0 || (is_warning && !is_limit) {
+            continue;
+        }
+        let nums = data.numbers();
+        let angle = nums.last().copied().unwrap_or(0.0);
+        let limit_kmh = if is_resume {
+            default_limit_kmh
+        } else {
+            let Some(value) = data.args.get(1).and_then(|a| a.parse::<f32>().ok()) else {
+                continue;
+            };
+            if !value.is_finite() || value <= 0.0 {
+                continue;
+            }
+            let is_mph = flags & (1 << 8) != 0;
+            if is_mph {
+                value * 1.609_344
+            } else {
+                value
+            }
+        };
+        let Some(pos) = item.child("TrItemRData") else {
+            continue;
+        };
+        let r = pos.numbers();
+        if r.len() < 5 {
+            continue;
+        }
+        let world_x = r[3] as f64 * 2048.0 + r[0] as f64;
+        let world_z = r[4] as f64 * 2048.0 + r[2] as f64;
+        let local = Vec3::new(
+            (world_x - track.world_origin[0] as f64) as f32,
+            0.0,
+            (world_z - track.world_origin[1] as f64) as f32,
+        );
+        let at_m = track.nearest_s(local);
+        if at_m <= 1.0 || at_m >= track.length - 1.0 {
+            continue;
+        }
+        // Facing angle: same test as OpenRails Signals.AddSpeed. A sign that
+        // faces along the forward line applies to reverse travel and vice versa.
+        let heading = track.sample(at_m).heading;
+        let mut delta = heading - (std::f32::consts::FRAC_PI_2 - angle);
+        while delta > std::f32::consts::PI {
+            delta -= std::f32::consts::TAU;
+        }
+        while delta < -std::f32::consts::PI {
+            delta += std::f32::consts::TAU;
+        }
+        let direction = if delta.abs() < std::f32::consts::FRAC_PI_2 {
+            -1
+        } else {
+            1
+        };
+        let label = if is_resume {
+            "Resume".to_string()
+        } else if flags & (1 << 8) != 0 {
+            format!("Speed post {:.0} mph", data.args.get(1).and_then(|a| a.parse::<f32>().ok()).unwrap_or(0.0))
+        } else {
+            format!("Speed post {:.0} km/h", limit_kmh)
+        };
+        out.push(crate::route::SpeedLimit {
+            at_m,
+            limit_kmh,
+            label,
+            direction,
+            resume: is_resume,
+        });
+    }
+    out
+}
+
 pub fn load_route_track_with(folder: &Path, branches: &[String]) -> Result<TrackPath, String> {
     let info = route_info(folder)?;
     let trk = find_trk(folder).ok_or_else(|| "no .trk route file".to_string())?;
@@ -447,10 +549,33 @@ pub fn load_route_track_with(folder: &Path, branches: &[String]) -> Result<Track
     // Build the track through the RON route format, so the same baking code
     // is used for built-in and OpenRails routes.
     let escape = |text: &str| text.replace('\\', "\\\\").replace('"', "\\\"");
-    // Line speed limit from the .trk file, in km/h (OpenRails MaxLineSpeed).
-    let max_line_kmh = node_quantity(&root, "MaxLineSpeed", quantity_kmh)
+    // Line speed limit from the .trk file, in km/h. OpenRails `SpeedLimit`
+    // is stored in m/s; older/sample routes use `MaxLineSpeed` in km/h.
+    let trk_speed_mps = root
+        .find("SpeedLimit")
+        .and_then(|n| n.first_arg())
+        .and_then(|a| a.trim().trim_end_matches(|c: char| c.is_ascii_alphabetic() || c == '/' || c == '_').parse::<f32>().ok())
+        .filter(|v| v.is_finite() && *v > 0.0);
+    let max_line_kmh = if let Some(mps) = trk_speed_mps {
+        mps * 3.6
+    } else {
+        node_quantity(&root, "MaxLineSpeed", quantity_kmh)
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .unwrap_or(crate::route::DEFAULT_LIMIT_KMH)
+    };
+    // Route electric supply data from the .trk file.
+    let electrified_flag = root
+        .find("Electrified")
+        .and_then(|n| n.first_arg())
+        .and_then(|a| a.parse::<f32>().ok())
+        .unwrap_or(0.0);
+    let max_line_voltage = root
+        .find("MaxLineVoltage")
+        .and_then(|n| n.first_arg())
+        .and_then(|a| a.trim().trim_end_matches(|c: char| c.is_ascii_alphabetic()).parse::<f32>().ok())
         .filter(|v| v.is_finite() && *v > 0.0)
-        .unwrap_or(crate::route::DEFAULT_LIMIT_KMH);
+        .unwrap_or(0.0);
+    let electrified = electrified_flag > 0.0 || max_line_voltage > 0.0;
     let mut ron = format!(
         "(name: \"{}\", description: \"{}\", speed_limit_kmh: {:.1}, segments: [\n",
         escape(&info.name),
@@ -505,6 +630,36 @@ pub fn load_route_track_with(folder: &Path, branches: &[String]) -> Result<Track
         }
         track.bake_exact_path(&exact_pieces, origin);
     }
+    // Speed posts from the .tdb give the real per-direction speed limits.
+    let speedposts = tdb
+        .as_deref()
+        .and_then(|path| read_text(path).ok())
+        .map(|text| parse_speed_posts(&text, &track, max_line_kmh))
+        .unwrap_or_default();
+    let post_count = speedposts.len();
+    let forward_posts = speedposts
+        .iter()
+        .filter(|p| !p.resume && p.direction == 1)
+        .count();
+    let reverse_posts = speedposts
+        .iter()
+        .filter(|p| !p.resume && p.direction == -1)
+        .count();
+    let mut next_forward: Vec<_> = speedposts
+        .iter()
+        .filter(|p| !p.resume && p.direction == 1 && p.at_m > 1017.0)
+        .collect();
+    next_forward.sort_by(|a, b| a.at_m.total_cmp(&b.at_m));
+    let next_text: Vec<String> = next_forward
+        .iter()
+        .take(4)
+        .map(|p| format!("{:.0} m {:.0} km/h ({})", p.at_m, p.limit_kmh, p.label))
+        .collect();
+    track.set_openrails_speed_limits(max_line_kmh, speedposts, electrified, max_line_voltage);
+    bevy::log::info!(
+        "OpenRails route {}: line limit {:.1} km/h, {} speed post(s) ({} forward, {} reverse; next forward: {}), electrified {} ({} V)",
+        info.name, max_line_kmh, post_count, forward_posts, reverse_posts, next_text.join("; "), electrified, max_line_voltage
+    );
     bevy::log::info!(
         "OpenRails route {}: {} sections, {:.0} m, {junction_count} junction(s)",
         info.name,

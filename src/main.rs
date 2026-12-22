@@ -352,6 +352,7 @@ fn main() {
         .init_resource::<save::SessionClock>()
         .init_resource::<save::PendingLoad>()
         .init_resource::<save::SaveSlotState>()
+        .init_resource::<hud::HudState>()
         .init_resource::<world::ShapeCache>()
         .init_resource::<world::SceneryWindow>()
         .init_resource::<world::RouteWorldIndex>()
@@ -396,6 +397,10 @@ fn main() {
                 menu::update_menu_labels.run_if(menu::labels_visible),
             )
                 .chain(),
+        )
+        .add_systems(
+            Update,
+            menu::driving_keys.run_if(in_state(AppState::Playing)),
         )
         .add_observer(menu::on_menu_activate)
         // Session build. The loading screen stays up while the first world
@@ -455,6 +460,7 @@ fn main() {
                 (
                     camera::update_camera,
                     world::update_wind_sway,
+                    hud::hud_input,
                     save::advance_clock,
                     hud::update_hud,
                 )
@@ -468,7 +474,7 @@ fn main() {
 
 /// Load the selected route and reset the train for a new driving session.
 fn prepare_session(
-    settings: Res<Settings>,
+    mut settings: ResMut<Settings>,
     routes: Res<RouteCatalog>,
     trains: Res<TrainCatalog>,
     mut track: ResMut<TrackPath>,
@@ -494,7 +500,7 @@ fn prepare_session(
                 .routes
                 .iter()
                 .position(|route| route.name == data.route_name)
-                .or(Some(data.route_index))
+                .or_else(|| (data.route_index < routes.routes.len()).then_some(data.route_index))
         })
         .unwrap_or(settings.selected_route);
     // Scenery objects to draw for this route (OpenRails world files only).
@@ -599,6 +605,7 @@ fn prepare_session(
         *rig = CameraRig::default();
         match data.apply(&mut state, &mut rig) {
             Ok(()) => {
+                data.apply_settings(&mut settings);
                 clock.elapsed_s = data.in_game_time_s;
                 info!("Resumed session: {}", data.summary());
                 return;
@@ -683,14 +690,17 @@ fn cleanup_session(
     entities: Query<Entity, Or<(With<SessionEntity>, With<menu::PauseRoot>)>>,
     mut paused: ResMut<Paused>,
     mut clock: ResMut<save::SessionClock>,
+    mut hud: ResMut<hud::HudState>,
 ) {
     for entity in &entities {
         commands.entity(entity).try_despawn();
     }
     commands.remove_resource::<cab::CabScene>();
     commands.remove_resource::<signals::SignalMaterials>();
+    commands.remove_resource::<hud::MiniMapGeom>();
     paused.0 = false;
     clock.elapsed_s = 0.0;
+    *hud = hud::HudState::default();
 }
 
 fn return_to_playing(mut next: ResMut<NextState<AppState>>) {

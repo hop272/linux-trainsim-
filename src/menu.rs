@@ -185,6 +185,8 @@ const CONTROLS_TEXT: &str = "\
 DRIVING
 W/S or Up/Down: throttle        A/D or Left/Right: brake
 R: reverser        Space: horn        X: cancel AWS
+F6: save session        F9: load saved session
+F3: FPS counter on/off        Z: electric supply override
 
 CAMERAS 1-6
 1 cab · 2 chase · 3 side · 4 overhead · 5 trackside · 6 free
@@ -202,7 +204,7 @@ B browse · G quality · -/= volume · ,/. sensitivity
 L limit assist · K AWS · F7/F8 time · Y weather · F5 reload
 
 PAUSE
-Esc/Enter resume · F6 save · F10 content report
+Esc/Enter resume · F6 save · F9 load · F10 content report
 Backspace restart
 
 Speed limits only warn; assist never stops the train.
@@ -546,4 +548,4 @@ pub use actions::{
     SessionRefs, labels_visible, menu_keyboard, on_menu_activate, update_button_colors,
     update_menu_labels,
 };
-pub use pause::{pause_keys, sync_pause_ui, toggle_pause};
+pub use pause::{driving_keys, pause_keys, sync_pause_ui, toggle_pause};
