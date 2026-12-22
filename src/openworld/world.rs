@@ -17,11 +17,11 @@ use std::collections::HashSet;
 use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex};
 
-use super::corridor::CorridorData;
+use super::corridor::{CorridorData, TreeKind};
 use super::dem::DemCache;
 use super::graph::RoutePlan;
 use super::map_data::Bbox;
-use super::mesh::{MatKind, build_chunk_meshes};
+use super::mesh::{MatKind, build_chunk_meshes, tree_mesh, tuft_mesh};
 use super::route_build::{self, Alignment, dem_height, from_local, to_local};
 use super::{LatLon, SessionKind};
 use crate::route::TrackPath;
@@ -177,6 +177,11 @@ pub struct OwData {
     pub matte: Handle<StandardMaterial>,
     pub steel: Handle<StandardMaterial>,
     pub water: Handle<StandardMaterial>,
+    /// Foliage material for tree canopies and grass tufts (double sided).
+    pub foliage: Handle<StandardMaterial>,
+    pub tree_conifer: Handle<Mesh>,
+    pub tree_broadleaf: Handle<Mesh>,
+    pub tuft: Handle<Mesh>,
 }
 
 impl Default for OwData {
@@ -194,6 +199,10 @@ impl Default for OwData {
             matte: Handle::default(),
             steel: Handle::default(),
             water: Handle::default(),
+            foliage: Handle::default(),
+            tree_conifer: Handle::default(),
+            tree_broadleaf: Handle::default(),
+            tuft: Handle::default(),
         }
     }
 }
@@ -201,6 +210,38 @@ impl Default for OwData {
 /// Marks every entity that belongs to a built chunk.
 #[derive(Component)]
 pub struct OwChunk(pub i32);
+
+/// Wind sway for a tree or a grass tuft. The entity's origin is at its base,
+/// so a small rotation about the base makes the top move in the wind.
+#[derive(Component)]
+pub struct OwSway {
+    pub phase: f32,
+    pub freq: f32,
+    pub amp: f32,
+    /// Wind direction in radians in the ground plane.
+    pub dir: f32,
+}
+
+/// Sway trees and grass in the wind. The wind is steady in direction with a
+/// slow gust envelope, so the whole lineside moves together.
+pub fn sway_vegetation(time: Res<Time>, mut q: Query<(&OwSway, &mut Transform)>) {
+    let t = time.elapsed_secs();
+    let gust = 0.72 + 0.28 * (t * 0.37).sin() * (t * 0.61 + 1.3).cos();
+    for (sway, mut tf) in &mut q {
+        let a = (t * sway.freq + sway.phase).sin() * gust
+            + (t * sway.freq * 2.17 + sway.phase * 1.7).sin() * 0.32;
+        let b = (t * sway.freq * 0.83 + sway.phase * 0.6).cos() * 0.45 * gust;
+        let tilt = Quat::from_axis_angle(
+            Vec3::new(-sway.dir.sin(), 0.0, -sway.dir.cos()),
+            a * sway.amp,
+        );
+        let side = Quat::from_axis_angle(
+            Vec3::new(sway.dir.cos(), 0.0, -sway.dir.sin()),
+            b * sway.amp,
+        );
+        tf.rotation = tilt * side;
+    }
+}
 
 // --- Loading -----------------------------------------------------------------
 
@@ -794,7 +835,22 @@ pub fn setup_openworld(
         metallic: 0.1,
         ..default()
     });
+    data.foliage = materials.add(StandardMaterial {
+        base_color: Color::WHITE,
+        perceptual_roughness: 0.86,
+        metallic: 0.0,
+        double_sided: true,
+        cull_mode: None,
+        ..default()
+    });
+    data.tree_conifer = meshes.add(tree_mesh(TreeKind::Conifer));
+    data.tree_broadleaf = meshes.add(tree_mesh(TreeKind::Broadleaf));
+    data.tuft = meshes.add(tuft_mesh());
     build_chunks_around(&mut commands, &mut data, &mut meshes, &track, state.s_front);
+}
+
+fn hash_angle(seed: i32) -> f32 {
+    ((seed as f32 * 0.618_034).fract()) * std::f32::consts::TAU
 }
 
 fn chunk_range(centre_s: f32) -> (i32, i32) {
@@ -844,7 +900,49 @@ fn spawn_chunk(
     let Some(dem) = data.dem.as_mut() else {
         return;
     };
-    let parts = build_chunk_meshes(alignment, &data.features, dem, track, s0, s1);
+    let (parts, trees, grass) = build_chunk_meshes(alignment, &data.features, dem, track, s0, s1);
+    for inst in trees {
+        let (mesh, amp, freq) = match inst.kind {
+            TreeKind::Conifer => (data.tree_conifer.clone(), 0.010, 1.15),
+            _ => (data.tree_broadleaf.clone(), 0.016, 0.95),
+        };
+        let h = inst.height * (0.9 + (inst.seed as f32 * 0.137).sin().abs() * 0.2);
+        let width = h * (0.9 + (inst.seed as f32 * 0.311).sin().abs() * 0.25);
+        commands.spawn((
+            Mesh3d(mesh),
+            MeshMaterial3d(data.foliage.clone()),
+            Transform::from_xyz(inst.pos.x, inst.ground - 0.1, inst.pos.y)
+                .with_rotation(Quat::from_rotation_y(hash_angle(inst.seed)))
+                .with_scale(Vec3::new(width, h, width)),
+            OwSway {
+                phase: (inst.seed as f32 * 0.731).fract() * 6.283,
+                freq: freq * (0.85 + (inst.seed as f32 * 0.193).sin().abs() * 0.4),
+                amp,
+                dir: 0.7,
+            },
+            NotShadowCaster,
+            OwChunk(idx),
+            SessionEntity,
+        ));
+    }
+    for inst in grass {
+        commands.spawn((
+            Mesh3d(data.tuft.clone()),
+            MeshMaterial3d(data.foliage.clone()),
+            Transform::from_xyz(inst.pos.x, inst.ground - 0.03, inst.pos.y)
+                .with_rotation(Quat::from_rotation_y(hash_angle(inst.seed)))
+                .with_scale(Vec3::new(inst.height * 1.6, inst.height, inst.height * 1.6)),
+            OwSway {
+                phase: (inst.seed as f32 * 0.417).fract() * 6.283,
+                freq: 2.1 + (inst.seed as f32 * 0.271).sin().abs() * 1.4,
+                amp: 0.16,
+                dir: 0.7,
+            },
+            NotShadowCaster,
+            OwChunk(idx),
+            SessionEntity,
+        ));
+    }
     for (kind, buf) in parts {
         let Some(mesh) = buf.into_mesh() else {
             continue;

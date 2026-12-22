@@ -303,79 +303,26 @@ fn roof_colour(seed: i32) -> [f32; 3] {
     }
 }
 
-fn add_tree(buf: &mut MeshBuf, pos: Vec2, ground: f32, height: f32, kind: TreeKind, seed: i32) {
-    let (canopy, base_r, trunk_top, tip, mid): ([f32; 3], f32, f32, f32, f32) = match kind {
-        TreeKind::Conifer => (
-            [0.09, 0.22, 0.13],
-            height * 0.20,
-            height * 0.16,
-            height * 1.0,
-            height * 0.45,
-        ),
-        TreeKind::Broadleaf => (
-            [0.17, 0.33, 0.13],
-            height * 0.30,
-            height * 0.34,
-            height * 1.0,
-            height * 0.62,
-        ),
-        TreeKind::Unknown => (
-            [0.14, 0.28, 0.13],
-            height * 0.25,
-            height * 0.25,
-            height * 1.0,
-            height * 0.55,
-        ),
-    };
-    let v = 0.86 + hash01(seed, 3, 9) * 0.28;
-    let colour = linear([canopy[0] * v, canopy[1] * v, canopy[2] * v]);
-    let centre = Vec3::new(pos.x, ground, pos.y);
-    buf.box_yaw(
-        centre + Vec3::Y * (trunk_top * 0.5),
-        Vec3::new(height * 0.028, trunk_top * 0.5, height * 0.028),
-        hash01(seed, 5, 1) * 3.0,
-        linear([0.24, 0.18, 0.13]),
-    );
-    let sides = 6usize;
-    let apex = centre + Vec3::Y * tip;
-    let ring = |y: f32, r: f32| -> Vec<Vec3> {
-        (0..sides)
-            .map(|k| {
-                let a = k as f32 / sides as f32 * std::f32::consts::TAU + seed as f32 * 0.7;
-                centre + Vec3::new(a.cos() * r, y, a.sin() * r)
-            })
-            .collect()
-    };
-    match kind {
-        TreeKind::Conifer => {
-            for (lo_y, lo_r, hi_y, hi_r) in [
-                (trunk_top, base_r, mid + height * 0.18, base_r * 0.55),
-                (mid, base_r * 0.62, tip, 0.02),
-            ] {
-                let lo = ring(lo_y, lo_r);
-                let hi = ring(hi_y, hi_r);
-                for k in 0..sides {
-                    let n = (k + 1) % sides;
-                    buf.quad_two_sided(lo[k], lo[n], hi[n], hi[k], colour);
-                }
-            }
-        }
-        _ => {
-            let lo = ring(trunk_top, base_r * 0.72);
-            let wide = ring(mid, base_r);
-            let top = ring(tip - height * 0.08, base_r * 0.30);
-            for k in 0..sides {
-                let n = (k + 1) % sides;
-                buf.quad_two_sided(lo[k], lo[n], wide[n], wide[k], colour);
-                buf.quad_two_sided(wide[k], wide[n], top[n], top[k], colour);
-                buf.triangle(top[k], top[n], apex - Vec3::Y * height * 0.02, colour);
-            }
-        }
-    }
+/// One tree of a chunk: placed at its base in the local track frame.
+pub struct TreeInst {
+    pub pos: Vec2,
+    pub ground: f32,
+    pub height: f32,
+    pub kind: TreeKind,
+    pub seed: i32,
+}
+
+/// One grass tuft of a chunk.
+pub struct GrassInst {
+    pub pos: Vec2,
+    pub ground: f32,
+    pub height: f32,
+    pub seed: i32,
 }
 
 /// Build all mesh buffers of one chunk between `s0` and `s1` metres along
-/// the route. Returns one buffer per material in use.
+/// the route. Returns one buffer per material in use, plus the trees and
+/// grass tufts of the chunk (placed as separate entities so they can sway).
 pub fn build_chunk_meshes(
     alignment: &Alignment,
     features: &OwFeatures,
@@ -383,7 +330,7 @@ pub fn build_chunk_meshes(
     track: &TrackPath,
     s0: f32,
     s1: f32,
-) -> Vec<(MatKind, MeshBuf)> {
+) -> (Vec<(MatKind, MeshBuf)>, Vec<TreeInst>, Vec<GrassInst>) {
     let mut matte = MeshBuf::default();
     let mut steel = MeshBuf::default();
     let mut water = MeshBuf::default();
@@ -848,9 +795,10 @@ pub fn build_chunk_meshes(
         }
     }
 
-    // --- Trees -------------------------------------------------------------
+    // --- Trees and grass tufts ---------------------------------------------
+    let mut trees: Vec<TreeInst> = Vec::new();
+    let mut grass: Vec<GrassInst> = Vec::new();
     let mut tree_budget = 420usize;
-    let mut seed = 1000i32;
     for t in &features.trees {
         if tree_budget == 0 {
             break;
@@ -861,27 +809,32 @@ pub fn build_chunk_meshes(
         let shift = frame_shift(alignment, track, t.s);
         let p = t.pos + shift;
         let ground = terrain_height(alignment, dem, p);
-        add_tree(&mut matte, p, ground, t.height, t.kind, seed);
-        seed += 1;
+        trees.push(TreeInst {
+            pos: p,
+            ground,
+            height: t.height,
+            kind: t.kind,
+            seed: tree_budget as i32 * 37 + 11,
+        });
         tree_budget -= 1;
     }
+    let mut grass_budget = 260usize;
     for area in &features.areas {
-        if tree_budget == 0 {
-            break;
-        }
-        if !matches!(area.kind, AreaKind::Wood | AreaKind::Orchard)
-            || !in_chunk(area.s, area.radius)
-        {
+        if !in_chunk(area.s, area.radius) {
             continue;
         }
         let shift = frame_shift(alignment, track, area.s);
         let outline: Vec<Vec2> = area.outline.iter().map(|p| *p + shift).collect();
         let (x0, z0, x1, z1) = area.bbox;
-        let step = 9.0f32;
+        let is_wood = matches!(area.kind, AreaKind::Wood | AreaKind::Orchard);
+        if !is_wood && grass_budget == 0 {
+            continue;
+        }
+        let step = if is_wood { 9.0f32 } else { 5.5 };
         let mut zi = z0;
-        while zi <= z1 && tree_budget > 0 {
+        while zi <= z1 {
             let mut xi = x0;
-            while xi <= x1 && tree_budget > 0 {
+            while xi <= x1 {
                 let ix = (xi / step) as i32;
                 let iz = (zi / step) as i32;
                 let jx = ix * 31 + iz * 17;
@@ -891,30 +844,289 @@ pub fn build_chunk_meshes(
                 );
                 if p.x >= x0 && p.x <= x1 && p.y >= z0 && p.y <= z1 && point_in_poly(p, &outline) {
                     let ground = terrain_height(alignment, dem, p);
-                    let kind = match area.leaf_type.as_str() {
-                        "needleleaved" | "needleleaf" => TreeKind::Conifer,
-                        "broadleaved" | "broadleaf" => TreeKind::Broadleaf,
-                        _ => {
-                            if hash01(ix, iz, 23) > 0.35 {
-                                TreeKind::Broadleaf
-                            } else {
-                                TreeKind::Conifer
-                            }
+                    if is_wood {
+                        if tree_budget > 0 {
+                            let kind = match area.leaf_type.as_str() {
+                                "needleleaved" | "needleleaf" => TreeKind::Conifer,
+                                "broadleaved" | "broadleaf" => TreeKind::Broadleaf,
+                                _ => {
+                                    if hash01(ix, iz, 23) > 0.35 {
+                                        TreeKind::Broadleaf
+                                    } else {
+                                        TreeKind::Conifer
+                                    }
+                                }
+                            };
+                            let height = 9.0 + hash01(ix, iz, 24) * 8.0;
+                            trees.push(TreeInst {
+                                pos: p,
+                                ground,
+                                height,
+                                kind,
+                                seed: jx,
+                            });
+                            tree_budget -= 1;
                         }
-                    };
-                    let height = 9.0 + hash01(ix, iz, 24) * 8.0;
-                    add_tree(&mut matte, p, ground, height, kind, jx);
-                    tree_budget -= 1;
+                    } else if grass_budget > 0 && hash01(ix, iz, 27) > 0.30 {
+                        grass.push(GrassInst {
+                            pos: p,
+                            ground,
+                            height: 0.35 + hash01(ix, iz, 25) * 0.45,
+                            seed: jx,
+                        });
+                        grass_budget -= 1;
+                    }
                 }
                 xi += step;
             }
             zi += step;
         }
     }
+    // Grass tufts along the lineside where there is no tagged land cover.
+    let s = s0;
+    let mut gs = s;
+    while gs < s1 && grass_budget > 0 {
+        let smp = track.sample(gs);
+        let right = smp.right();
+        for side in [-1.0f32, 1.0f32] {
+            for k in 0..3 {
+                if grass_budget == 0 {
+                    break;
+                }
+                let gi = (gs / 2.5) as i32 * 13 + k * 7 + if side > 0.0 { 3 } else { 0 };
+                if hash01(gi, 5, 31) < 0.35 {
+                    continue;
+                }
+                let off = side * (3.4 + hash01(gi, 1, 33) * 22.0);
+                let along = (hash01(gi, 2, 34) - 0.5) * 2.2;
+                let fwd = Vec2::new(smp.heading.sin(), smp.heading.cos());
+                let p = Vec2::new(
+                    smp.position.x + right.x * off,
+                    smp.position.z + right.z * off,
+                ) + Vec2::new(right.x, right.z) * 0.0
+                    + Vec2::new(fwd.x, fwd.y) * along;
+                let ground = terrain_height(alignment, dem, p);
+                grass.push(GrassInst {
+                    pos: p,
+                    ground,
+                    height: 0.28 + hash01(gi, 4, 35) * 0.42,
+                    seed: gi,
+                });
+                grass_budget -= 1;
+            }
+        }
+        gs += 2.5;
+    }
 
-    vec![
-        (MatKind::Matte, matte),
-        (MatKind::Steel, steel),
-        (MatKind::Water, water),
-    ]
+    (
+        vec![
+            (MatKind::Matte, matte),
+            (MatKind::Steel, steel),
+            (MatKind::Water, water),
+        ],
+        trees,
+        grass,
+    )
+}
+
+fn unit_tree_vertex(
+    positions: &mut Vec<[f32; 3]>,
+    normals: &mut Vec<[f32; 3]>,
+    colors: &mut Vec<[f32; 4]>,
+    indices: &mut Vec<u32>,
+    pos: Vec3,
+    normal: Vec3,
+    colour: [f32; 4],
+) -> u32 {
+    let i = positions.len() as u32;
+    positions.push([pos.x, pos.y, pos.z]);
+    normals.push([normal.x, normal.y, normal.z]);
+    colors.push(colour);
+    i
+}
+
+/// Shared unit-height mesh of one tree kind (base at the origin, top at
+/// y = 1). Vertex colours give the trunk and canopy; instances scale it.
+pub fn tree_mesh(kind: TreeKind) -> Mesh {
+    let mut positions: Vec<[f32; 3]> = Vec::new();
+    let mut normals: Vec<[f32; 3]> = Vec::new();
+    let mut colors: Vec<[f32; 4]> = Vec::new();
+    let mut indices: Vec<u32> = Vec::new();
+    let trunk = linear([0.24, 0.17, 0.12]);
+    let (canopy, base_r, trunk_top, tip, mid): ([f32; 3], f32, f32, f32, f32) = match kind {
+        TreeKind::Conifer => ([0.085, 0.20, 0.12], 0.20, 0.10, 1.0, 0.42),
+        TreeKind::Broadleaf => ([0.16, 0.31, 0.12], 0.30, 0.32, 1.0, 0.62),
+        TreeKind::Unknown => ([0.13, 0.26, 0.12], 0.25, 0.24, 1.0, 0.55),
+    };
+    let leaf = linear(canopy);
+    let leaf_dark = linear([canopy[0] * 0.72, canopy[1] * 0.74, canopy[2] * 0.72]);
+    let sides = 7usize;
+    let mut tri = |a: Vec3, b: Vec3, c: Vec3, col: [f32; 4]| {
+        let n = (b - a).cross(c - a);
+        let n = if n.length_squared() > 1e-12 {
+            n.normalize()
+        } else {
+            Vec3::Y
+        };
+        let i0 = unit_tree_vertex(
+            &mut positions,
+            &mut normals,
+            &mut colors,
+            &mut indices,
+            a,
+            n,
+            col,
+        );
+        let i1 = unit_tree_vertex(
+            &mut positions,
+            &mut normals,
+            &mut colors,
+            &mut indices,
+            b,
+            n,
+            col,
+        );
+        let i2 = unit_tree_vertex(
+            &mut positions,
+            &mut normals,
+            &mut colors,
+            &mut indices,
+            c,
+            n,
+            col,
+        );
+        indices.extend_from_slice(&[i0, i1, i2]);
+    };
+    // Trunk: a tapered square post, slightly conical.
+    let tw = 0.030;
+    let corners = [(-tw, -tw), (tw, -tw), (tw, tw), (-tw, tw)];
+    for k in 0..4 {
+        let (x0, z0) = corners[k];
+        let (x1, z1) = corners[(k + 1) % 4];
+        let bt = 0.018;
+        let b0 = Vec3::new(x0, 0.0, z0);
+        let b1 = Vec3::new(x1, 0.0, z1);
+        let t0 = Vec3::new(x0 * 0.6, trunk_top, z0 * 0.6);
+        let t1 = Vec3::new(x1 * 0.6, trunk_top, z1 * 0.6);
+        tri(b0, b1, t1, trunk);
+        tri(b0, t1, t0, trunk);
+        let _ = bt;
+    }
+    let ring = |y: f32, r: f32| -> Vec<Vec3> {
+        (0..sides)
+            .map(|k| {
+                let a = k as f32 / sides as f32 * std::f32::consts::TAU;
+                Vec3::new(a.cos() * r, y, a.sin() * r)
+            })
+            .collect()
+    };
+    match kind {
+        TreeKind::Conifer => {
+            // Two stacked cones with dark gaps between the tiers.
+            for (lo_y, lo_r, hi_y, hi_r, col) in [
+                (trunk_top, base_r, mid + 0.10, base_r * 0.52, leaf_dark),
+                (mid, base_r * 0.66, tip, 0.015, leaf),
+            ] {
+                let lo = ring(lo_y, lo_r);
+                let hi = ring(hi_y, hi_r);
+                for k in 0..sides {
+                    let n = (k + 1) % sides;
+                    tri(lo[k], lo[n], hi[n], col);
+                    tri(lo[k], hi[n], hi[k], col);
+                }
+            }
+        }
+        _ => {
+            let lo = ring(trunk_top, base_r * 0.68);
+            let wide = ring(mid, base_r);
+            let top = ring(tip - 0.07, base_r * 0.30);
+            let apex = Vec3::new(0.0, tip, 0.0);
+            for k in 0..sides {
+                let n = (k + 1) % sides;
+                tri(lo[k], lo[n], wide[n], leaf_dark);
+                tri(lo[k], wide[n], wide[k], leaf_dark);
+                tri(wide[k], wide[n], top[n], leaf);
+                tri(wide[k], top[n], top[k], leaf);
+                tri(top[k], top[n], apex, leaf);
+            }
+        }
+    }
+    let mut mesh = Mesh::new(
+        PrimitiveTopology::TriangleList,
+        RenderAssetUsages::default(),
+    );
+    mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, positions);
+    mesh.insert_attribute(Mesh::ATTRIBUTE_NORMAL, normals);
+    mesh.insert_attribute(Mesh::ATTRIBUTE_COLOR, colors);
+    mesh.insert_indices(Indices::U32(indices));
+    mesh
+}
+
+/// Shared unit-height grass tuft: three crossed blades, base at y = 0.
+pub fn tuft_mesh() -> Mesh {
+    let mut positions: Vec<[f32; 3]> = Vec::new();
+    let mut normals: Vec<[f32; 3]> = Vec::new();
+    let mut colors: Vec<[f32; 4]> = Vec::new();
+    let mut indices: Vec<u32> = Vec::new();
+    let base = linear([0.16, 0.24, 0.09]);
+    let tipc = linear([0.42, 0.52, 0.20]);
+    for k in 0..3 {
+        let a = k as f32 * std::f32::consts::PI / 3.0;
+        let (s, c) = a.sin_cos();
+        let dir = Vec3::new(c, 0.0, s);
+        let side = Vec3::new(-s, 0.0, c) * 0.16;
+        let lean = Vec3::new(-c, 0.0, -s) * 0.10;
+        let bl = -side;
+        let br = side;
+        let tl = -side * 0.25 + Vec3::Y + lean;
+        let tr = side * 0.25 + Vec3::Y + lean;
+        let _ = dir;
+        let n = Vec3::new(-s, 0.6, c).normalize();
+        let i0 = unit_tree_vertex(
+            &mut positions,
+            &mut normals,
+            &mut colors,
+            &mut indices,
+            bl,
+            n,
+            base,
+        );
+        let i1 = unit_tree_vertex(
+            &mut positions,
+            &mut normals,
+            &mut colors,
+            &mut indices,
+            br,
+            n,
+            base,
+        );
+        let i2 = unit_tree_vertex(
+            &mut positions,
+            &mut normals,
+            &mut colors,
+            &mut indices,
+            tr,
+            n,
+            tipc,
+        );
+        let i3 = unit_tree_vertex(
+            &mut positions,
+            &mut normals,
+            &mut colors,
+            &mut indices,
+            tl,
+            n,
+            tipc,
+        );
+        indices.extend_from_slice(&[i0, i1, i2, i0, i2, i3]);
+    }
+    let mut mesh = Mesh::new(
+        PrimitiveTopology::TriangleList,
+        RenderAssetUsages::default(),
+    );
+    mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, positions);
+    mesh.insert_attribute(Mesh::ATTRIBUTE_NORMAL, normals);
+    mesh.insert_attribute(Mesh::ATTRIBUTE_COLOR, colors);
+    mesh.insert_indices(Indices::U32(indices));
+    mesh
 }

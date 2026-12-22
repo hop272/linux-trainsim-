@@ -552,6 +552,7 @@ fn main() {
                     world::stream_world_scenery,
                     world::stream_openrails_world,
                     openworld::world::stream_openworld,
+                    openworld::world::sway_vegetation,
                 )
                     .chain(),
                 (
