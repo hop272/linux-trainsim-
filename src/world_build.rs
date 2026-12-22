@@ -65,9 +65,8 @@ pub(super) fn spawn_lamps(
 pub(super) fn spawn_terrain(
     commands: &mut Commands,
     meshes: &mut Assets<Mesh>,
-    materials: &mut Assets<StandardMaterial>,
+    ground: Handle<crate::terrain_overlay::TerrainMaterial>,
     track: &TrackPath,
-    textures: &Textures,
     from: f32,
     to: f32,
 ) {
@@ -77,13 +76,14 @@ pub(super) fn spawn_terrain(
     let mut normals: Vec<[f32; 3]> = Vec::with_capacity(rows * cols);
     let mut uvs: Vec<[f32; 2]> = Vec::with_capacity(rows * cols);
     let mut heights = vec![0.0_f32; rows * cols];
-    let lateral_spacing = -1.0 + 2.0 * (TERRAIN_COLUMNS as f32 - 1.0);
+    // Columns span the full valley from -1 to +1 across the track.
+    let half_cols = ((TERRAIN_COLUMNS as f32 - 1.0) * 0.5).max(1.0);
 
     for (r, row) in (0..rows).enumerate() {
         let s = (from + row as f32 * TERRAIN_STEP_M).min(track.length);
         for c in 0..cols {
             // Denser columns near the track, wider spacing toward the valley sides.
-            let t = -1.0 + 2.0 * c as f32 / lateral_spacing.max(1.0);
+            let t = (c as f32 - half_cols) / half_cols;
             let lateral = t.signum() * t.abs().powf(1.7) * TERRAIN_HALF_WIDTH_M;
             let sample = track.sample(s.min(track.length));
             let right = sample.right();
@@ -123,7 +123,6 @@ pub(super) fn spawn_terrain(
     mesh.insert_attribute(Mesh::ATTRIBUTE_UV_0, uvs);
     mesh.insert_indices(Indices::U32(indices));
 
-    let ground = graphics::material(materials, &textures.grass, Color::WHITE, 0.0, 0.94, 1.0);
     commands.spawn((
         Mesh3d(meshes.add(mesh)),
         MeshMaterial3d(ground),
@@ -690,6 +689,7 @@ pub(super) fn spawn_route_window(
     quality: Quality,
     center: f32,
     real_terrain: bool,
+    ground: Handle<crate::terrain_overlay::TerrainMaterial>,
 ) -> Handle<StandardMaterial> {
     let (from, to) = window_range(track.length, center);
     let head = spawn_lamp_material(materials);
@@ -702,7 +702,7 @@ pub(super) fn spawn_route_window(
     if real_terrain {
         return head;
     }
-    spawn_terrain(commands, meshes, materials, track, textures, from, to);
+    spawn_terrain(commands, meshes, ground, track, from, to);
     if (from..=to).contains(&95.0) {
         spawn_station(commands, meshes, materials, track, textures);
     }

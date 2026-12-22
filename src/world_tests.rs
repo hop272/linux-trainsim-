@@ -12,7 +12,7 @@ fn terrain_grid_interpolates_and_mesh_uses_heights() {
     assert!((grid.height_at(0.0, 0.0) - 0.0).abs() < 1e-4);
     assert!((grid.height_at(1.0, 1.0) - 30.0).abs() < 1e-4);
     assert!((grid.height_at(0.5, 0.5) - 15.0).abs() < 1e-4);
-    let mesh = terrain_mesh(&grid, 100.0, 100.0, 4);
+    let mesh = terrain_mesh(&grid, 100.0, 100.0, 4, None);
     let positions = mesh
         .attribute(Mesh::ATTRIBUTE_POSITION)
         .and_then(|a| a.as_float3())

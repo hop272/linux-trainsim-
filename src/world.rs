@@ -195,6 +195,19 @@ pub struct RouteSigConfig(pub Option<crate::openrails::SigConfig>);
 #[derive(Resource, Default)]
 pub struct RouteTextureIndex(pub HashMap<String, PathBuf>);
 
+/// Asset and terrain-cache handles used while building route scenery.
+/// Grouped into one `SystemParam` so the setup/stream systems stay inside
+/// Bevy's parameter-count limit.
+#[derive(SystemParam)]
+pub struct WorldBuildAssets<'w> {
+    pub meshes: ResMut<'w, Assets<Mesh>>,
+    pub materials: ResMut<'w, Assets<StandardMaterial>>,
+    pub terrain_materials: ResMut<'w, Assets<crate::terrain_overlay::TerrainMaterial>>,
+    pub images: ResMut<'w, Assets<Image>>,
+    pub mat_cache: ResMut<'w, TerrainMaterialCache>,
+    pub tex_index: ResMut<'w, RouteTextureIndex>,
+}
+
 /// Cached composited terrain materials (base + overlay) shared by tiles.
 #[derive(Resource, Default)]
 pub struct TerrainMaterialCache {
@@ -203,13 +216,23 @@ pub struct TerrainMaterialCache {
     pub fallback: Option<Handle<crate::terrain_overlay::TerrainMaterial>>,
     /// Shared OpenRails `microtex` detail overlay for every terrain shader.
     pub overlay_image: Option<Handle<Image>>,
-    /// Shared water materials: one per `world_water_layer` of the route `.env`.
-    pub water_layers: Vec<(f32, Handle<StandardMaterial>)>,
+    /// Shared snow microtexture from the route TERRTEX/SNOW folder.
+    pub overlay_snow_image: Option<Handle<Image>>,
+    /// Route TERRTEX/SNOW texture files by lower-case file name.
+    pub snow_index: HashMap<String, PathBuf>,
+    /// Snow base textures cached by source texture name.
+    pub snow_base_images: HashMap<String, Handle<Image>>,
+    pub snow_fallback_image: Option<Handle<Image>>,
+    pub fallback_day_image: Option<Handle<Image>>,
+    /// Every terrain material whose snow amount follows the weather live.
+    pub snow_mats: Vec<Handle<crate::terrain_overlay::TerrainMaterial>>,
+    pub snow_active: bool,
 }
 
 pub struct TerrainMatEntry {
     pub mat: Handle<crate::terrain_overlay::TerrainMaterial>,
     pub image: Handle<Image>,
+    pub snow_image: Handle<Image>,
     pub last_used: u64,
 }
 
@@ -274,9 +297,7 @@ mod tests;
 #[allow(clippy::too_many_arguments)]
 pub fn setup_world(
     mut commands: Commands,
-    mut meshes: ResMut<Assets<Mesh>>,
-    mut materials: ResMut<Assets<StandardMaterial>>,
-    mut images: ResMut<Assets<Image>>,
+    assets: WorldBuildAssets,
     track: Res<TrackPath>,
     state: Res<crate::train::TrainState>,
     settings: Res<Settings>,
@@ -286,10 +307,16 @@ pub fn setup_world(
     mut scenery_window: ResMut<SceneryWindow>,
     mut terrain: ResMut<RouteTerrain>,
     mut stream: ResMut<WorldStream>,
-    mut mat_cache: ResMut<TerrainMaterialCache>,
-    mut tex_index: ResMut<RouteTextureIndex>,
     world_index: Res<RouteWorldIndex>,
 ) {
+    let WorldBuildAssets {
+        mut meshes,
+        mut materials,
+        mut terrain_materials,
+        mut images,
+        mut mat_cache,
+        mut tex_index,
+    } = assets;
     let quality = settings.quality;
     stream.tiles.clear();
     stream.built = false;
@@ -302,9 +329,16 @@ pub fn setup_world(
     mat_cache.generation = 0;
     mat_cache.fallback = None;
     mat_cache.overlay_image = None;
-    mat_cache.water_layers.clear();
+    mat_cache.overlay_snow_image = None;
+    mat_cache.snow_base_images.clear();
+    mat_cache.snow_fallback_image = None;
+    mat_cache.fallback_day_image = None;
+    mat_cache.snow_mats.clear();
+    mat_cache.snow_active = settings.weather == crate::settings::Weather::Snow;
+    mat_cache.snow_index.clear();
     if let Some(folder) = folder.0.as_deref() {
         *tex_index = RouteTextureIndex(build_texture_index(folder));
+        mat_cache.snow_index = build_snow_texture_index(folder);
     } else {
         tex_index.0.clear();
     }
@@ -361,6 +395,12 @@ pub fn setup_world(
         // the lamp material is shared with the procedural window.
         build::spawn_lamp_material(&mut materials)
     } else {
+        let fallback_ground = terrain_ron_material(
+            &mut mat_cache,
+            &mut terrain_materials,
+            &mut images,
+            &tex_index.0,
+        );
         spawn_route_window(
             &mut commands,
             &mut meshes,
@@ -370,6 +410,7 @@ pub fn setup_world(
             quality,
             window_center,
             false,
+            fallback_ground,
         )
     };
     commands.insert_resource(WorldWindow {
@@ -384,6 +425,7 @@ pub fn setup_world(
             &mut commands,
             &mut meshes,
             &mut materials,
+            &mut terrain_materials,
             &mut images,
             &track,
             &scenery.0,
@@ -392,6 +434,8 @@ pub fn setup_world(
             window_center,
             &mut shape_cache.0,
             terrain.0.as_ref(),
+            &tex_index,
+            &mut mat_cache,
         );
         spawn_route_terrain(
             &mut commands,
@@ -467,7 +511,7 @@ pub fn setup_world(
                 inner: PerspectiveProjection {
                     fov: 52.0_f32.to_radians(),
                     near: 0.1,
-                    far: 3_500.0,
+                    far: 12_000.0,
                     ..default()
                 },
             }),
@@ -550,8 +594,7 @@ pub fn setup_world(
 #[allow(clippy::too_many_arguments)]
 pub fn stream_world_window(
     mut commands: Commands,
-    mut meshes: ResMut<Assets<Mesh>>,
-    mut materials: ResMut<Assets<StandardMaterial>>,
+    assets: WorldBuildAssets,
     track: Res<TrackPath>,
     state: Res<crate::train::TrainState>,
     settings: Res<Settings>,
@@ -560,6 +603,14 @@ pub fn stream_world_window(
     mut window: ResMut<WorldWindow>,
     old: Query<Entity, With<RouteWindow>>,
 ) {
+    let WorldBuildAssets {
+        mut meshes,
+        mut materials,
+        mut terrain_materials,
+        mut images,
+        mut mat_cache,
+        mut tex_index,
+    } = assets;
     if !window.built || track.length <= WINDOW_BACK_M + WINDOW_AHEAD_M {
         return;
     }
@@ -571,6 +622,12 @@ pub fn stream_world_window(
     }
     let center = state.s_front;
     if terrain.0.is_none() {
+        let fallback_ground = terrain_ron_material(
+            &mut mat_cache,
+            &mut terrain_materials,
+            &mut images,
+            &tex_index.0,
+        );
         spawn_route_window(
             &mut commands,
             &mut meshes,
@@ -580,6 +637,7 @@ pub fn stream_world_window(
             settings.quality,
             center,
             false,
+            fallback_ground,
         );
     }
     window.center = center;
@@ -590,9 +648,7 @@ pub fn stream_world_window(
 #[allow(clippy::too_many_arguments)]
 pub fn stream_world_scenery(
     mut commands: Commands,
-    mut meshes: ResMut<Assets<Mesh>>,
-    mut materials: ResMut<Assets<StandardMaterial>>,
-    mut images: ResMut<Assets<Image>>,
+    assets: WorldBuildAssets,
     track: Res<TrackPath>,
     state: Res<crate::train::TrainState>,
     settings: Res<Settings>,
@@ -600,12 +656,19 @@ pub fn stream_world_scenery(
     folder: Res<RouteFolder>,
     terrain: Res<RouteTerrain>,
     textures: Res<WorldTextures>,
-    mut terrain_materials: ResMut<Assets<crate::terrain_overlay::TerrainMaterial>>,
     mut shape_cache: ResMut<ShapeCache>,
     mut window: ResMut<SceneryWindow>,
     old: Query<Entity, With<SceneryRoot>>,
     old_terrain: Query<Entity, With<RouteTerrainRoot>>,
 ) {
+    let WorldBuildAssets {
+        mut meshes,
+        mut materials,
+        mut terrain_materials,
+        mut images,
+        mut mat_cache,
+        mut tex_index,
+    } = assets;
     if !window.built || track.world_anchor.is_none() {
         return;
     }
@@ -623,6 +686,7 @@ pub fn stream_world_scenery(
         &mut commands,
         &mut meshes,
         &mut materials,
+        &mut terrain_materials,
         &mut images,
         &track,
         &scenery.0,
@@ -631,6 +695,8 @@ pub fn stream_world_scenery(
         center,
         &mut shape_cache.0,
         terrain.0.as_ref(),
+        &tex_index,
+        &mut mat_cache,
     );
     spawn_route_terrain(
         &mut commands,
@@ -705,7 +771,6 @@ pub struct StreamRefs<'w> {
     terrain: ResMut<'w, RouteTerrain>,
     world_index: Res<'w, RouteWorldIndex>,
     stream: ResMut<'w, WorldStream>,
-    route_sky: Option<Res<'w, crate::route_sky::RouteSkyState>>,
 }
 
 /// Load terrain and scenery tiles ahead of the train in the direction of
@@ -726,13 +791,7 @@ pub fn stream_openrails_world(
         mut terrain,
         world_index,
         mut stream,
-        route_sky,
     } = refs;
-    let water_layers: Vec<crate::route_sky::RouteWaterLayer> = route_sky
-        .as_ref()
-        .and_then(|sky| sky.environment.as_ref())
-        .map(|env| env.water_layers.clone())
-        .unwrap_or_default();
     let StreamAssets {
         mut meshes,
         mut materials,
@@ -901,13 +960,26 @@ pub fn stream_openrails_world(
                         &mut images,
                         &tex_index.0,
                     );
+                    let snow_overlay = openrails_scenery::terrain_snow_overlay_texture(
+                        &mut mat_cache,
+                        &mut images,
+                    );
+                    let snow_base = openrails_scenery::terrain_snow_fallback_texture(
+                        &mut mat_cache,
+                        &mut images,
+                    );
+                    let snow_amount = if mat_cache.snow_active { 1.0 } else { 0.0 };
                     let handle =
                         terrain_materials.add(crate::terrain_overlay::TerrainOverlay::material(
                             textures.0.grass.0.clone(),
-                            Color::srgb(0.60, 0.73, 0.50),
+                            Color::WHITE,
                             overlay,
-                            8.0,
+                            snow_base,
+                            snow_overlay,
+                            32.0,
+                            snow_amount,
                         ));
+                    mat_cache.snow_mats.push(handle.clone());
                     mat_cache.fallback = Some(handle.clone());
                     handle
                 };
@@ -923,8 +995,6 @@ pub fn stream_openrails_world(
                     tiles,
                     quality,
                     fallback,
-                    folder.0.as_deref(),
-                    &water_layers,
                     textures.0.water.1.clone(),
                 );
                 spawned_terrain += 1;
@@ -974,7 +1044,6 @@ pub fn stream_openrails_world(
                 &mut images,
                 &track,
                 &data.tracks,
-                &data.dyntracks,
                 folder_path,
                 &mut shape_cache.0,
             );
@@ -1081,5 +1150,33 @@ pub fn stream_openrails_world(
         );
         stream.built = true;
         stream.last_log_s = s_front;
+    }
+}
+
+/// Switch all terrain materials between the day and snow texture sets when
+/// the weather changes (Y key or menu) without rebuilding the world.
+pub fn update_terrain_snow(
+    settings: Res<Settings>,
+    mut cache: ResMut<TerrainMaterialCache>,
+    mut materials: ResMut<Assets<crate::terrain_overlay::TerrainMaterial>>,
+) {
+    let want = settings.weather == crate::settings::Weather::Snow;
+    if cache.snow_active == want {
+        return;
+    }
+    info!(
+        "Terrain snow: {} ({} cached terrain material(s))",
+        if want { "on" } else { "off" },
+        cache.snow_mats.len()
+    );
+    cache.snow_active = want;
+    let amount = if want { 1.0 } else { 0.0 };
+    cache.snow_mats.retain(|handle| materials.contains(handle));
+    for handle in &cache.snow_mats {
+        if let Some(mut material) = materials.get_mut(handle) {
+            if (material.extension.snow_amount - amount).abs() > 0.001 {
+                material.extension.snow_amount = amount;
+            }
+        }
     }
 }

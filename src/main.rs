@@ -536,6 +536,7 @@ fn main() {
                     .chain(),
                 (
                     environment::update_environment,
+                    world::update_terrain_snow,
                     environment::apply_exposure,
                     graphics::update_track_weather,
                     world::animate_water,

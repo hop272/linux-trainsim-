@@ -25,6 +25,7 @@ pub(super) fn spawn_openrails_scenery(
     commands: &mut Commands,
     meshes: &mut Assets<Mesh>,
     materials: &mut Assets<StandardMaterial>,
+    terrain_materials: &mut Assets<crate::terrain_overlay::TerrainMaterial>,
     images: &mut Assets<Image>,
     track: &TrackPath,
     items: &[openrails::SceneryItem],
@@ -33,6 +34,8 @@ pub(super) fn spawn_openrails_scenery(
     center: f32,
     shape_cache: &mut HashMap<String, Option<ShapeParts>>,
     terrain_tiles: Option<&openrails::TerrainTiles>,
+    tex_index: &RouteTextureIndex,
+    mat_cache: &mut TerrainMaterialCache,
 ) {
     use openrails::SceneryKind;
     if items.is_empty() {
@@ -211,13 +214,13 @@ pub(super) fn spawn_openrails_scenery(
                                 let mesh = meshes.add(shape_mesh_part(&data, &indices));
                                 let material = shape_mats
                                     .get(material_index)
-                                    .cloned()
-                                    .unwrap_or_else(|| shape_mats[0].clone());
-                                let is_plant = data
-                                    .images
+                                    .map(|(handle, _)| handle.clone())
+                                    .unwrap_or_else(|| shape_mats[0].0.clone());
+                                let no_shadow = shape_mats
                                     .get(material_index)
-                                    .is_some_and(|name| is_plant_texture(name));
-                                (mesh, material, is_plant)
+                                    .map(|(_, no_shadow)| *no_shadow)
+                                    .unwrap_or(true);
+                                (mesh, material, no_shadow)
                             })
                             .collect();
                         info!(
@@ -242,8 +245,8 @@ pub(super) fn spawn_openrails_scenery(
             });
             if let Some(parts) = entry.clone() {
                 commands.entity(root).with_children(|p| {
-                    for (mesh, material, part_plant) in parts {
-                        if part_plant {
+                    for (mesh, material, no_shadow) in parts {
+                        if no_shadow {
                             p.spawn((
                                 Mesh3d(mesh),
                                 MeshMaterial3d(material),
@@ -304,20 +307,26 @@ pub(super) fn spawn_openrails_scenery(
         if let Some(grid) = terrain.as_ref() {
             if grid.width_m >= 200.0 && grid.depth_m >= 200.0 {
                 let mid = track.sample(track.length * 0.5).position;
-                let ground = plain(materials, Color::srgb(0.24, 0.34, 0.17), 0.0, 0.95);
+                let ground = terrain_ron_material(
+                    mat_cache,
+                    terrain_materials,
+                    images,
+                    &tex_index.0,
+                );
                 let drawn_m = 1400.0_f32;
                 let cells = match quality {
                     Quality::Low => 24,
                     Quality::Medium => 40,
                     Quality::High => 56,
                 };
-                let mesh = terrain_mesh(grid, drawn_m, drawn_m, cells);
+                let mesh = terrain_mesh(grid, drawn_m, drawn_m, cells, Some((&track, mid)));
                 commands.spawn((
                     Mesh3d(meshes.add(mesh)),
                     MeshMaterial3d(ground),
                     Transform::from_xyz(mid.x, mid.y - 1.35, mid.z),
                     NotShadowCaster,
                     crate::settings::SessionEntity,
+                    SceneryRoot,
                 ));
                 info!(
                     "OpenRails terrain: heightfield ground from terrain.ron ({}x{} samples, {} x {} m, drawn {:.0} m, {cells}x{cells} cells)",

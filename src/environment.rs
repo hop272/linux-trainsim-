@@ -148,6 +148,15 @@ pub fn look_with_route(
             sun_colour = mix(sun_colour, [0.86, 0.88, 0.90], 0.5);
             light = 0.52;
         }
+        Weather::Snow => {
+            sky = mix(
+                sky,
+                [0.70 * dl + 0.02, 0.76 * dl + 0.03, 0.86 * dl + 0.04],
+                0.72,
+            );
+            sun_colour = mix(sun_colour, [0.88, 0.92, 1.0], 0.6);
+            light = 0.66;
+        }
     }
 
     // Sun path: rises in the east (+X) at 06:00, peaks in the south at
@@ -204,12 +213,14 @@ pub fn look_with_route(
         Weather::Clear => 12.1 - 1.15 * night,
         Weather::Rain => 11.7 - 0.95 * night,
         Weather::Fog => 11.8 - 0.95 * night,
+        Weather::Snow => 11.9 - 0.95 * night,
     };
     let wet = match settings.weather {
         Weather::Clear => 0.0,
         Weather::Rain => 1.0,
         // Fog weather follows rain in the Y key cycle: rails stay damp.
         Weather::Fog => 0.35,
+        Weather::Snow => 0.0,
     };
 
     let (mut fog_start, mut fog_end) = match quality {
@@ -235,6 +246,9 @@ pub fn look_with_route(
         Weather::Clear => (1.0, 1.0),
         Weather::Rain => (0.45, 0.55),
         Weather::Fog => (0.20, 0.28),
+        // Snow keeps the distance open: near-white flakes tint the haze, but
+        // far snowy ground and mountains must stay visible like OpenRails.
+        Weather::Snow => (0.85, 0.95),
     };
     let fog_start = fog_start * start_scale * (1.0 - 0.25 * night);
     let fog_end = (fog_end * end_scale * (1.0 - 0.25 * night)).max(60.0);
@@ -247,6 +261,7 @@ pub fn look_with_route(
         ),
         Weather::Rain => mix([0.05, 0.06, 0.10], [0.62, 0.66, 0.70], day),
         Weather::Fog => mix([0.06, 0.07, 0.10], [0.86, 0.88, 0.90], day),
+        Weather::Snow => mix([0.06, 0.07, 0.11], [0.80, 0.86, 0.95], day),
     };
 
     let fog_colour = route
@@ -256,12 +271,14 @@ pub fn look_with_route(
                 Weather::Clear => base,
                 Weather::Rain => mix(base, [0.42, 0.45, 0.50], 0.55),
                 Weather::Fog => mix(base, [0.76, 0.78, 0.81], 0.55),
+                Weather::Snow => mix(base, [0.74, 0.79, 0.87], 0.45),
             }
         })
         .unwrap_or(match settings.weather {
             Weather::Clear => sky,
             Weather::Rain => mix(sky, [0.72, 0.75, 0.80], 0.3),
             Weather::Fog => mix(sky, [0.90, 0.92, 0.94], 0.35),
+            Weather::Snow => mix(sky, [0.78, 0.83, 0.90], 0.3),
         });
 
     EnvironmentLook {
@@ -307,6 +324,16 @@ pub struct RainDrop {
 /// Low mist sheet shown in fog weather.
 #[derive(Component)]
 pub struct MistLayer;
+
+/// Falling snow parent and one flake.
+#[derive(Component)]
+pub struct SnowRoot;
+
+#[derive(Component)]
+pub struct SnowFlake {
+    speed: f32,
+    drift: f32,
+}
 
 /// Build the rain and mist objects for the session. They are shown only in
 /// the matching weather.
@@ -380,6 +407,52 @@ pub fn setup_environment(
         Visibility::Hidden,
         NotShadowCaster,
     ));
+
+    // Snow: soft white flakes that drift slowly around the camera.
+    let flake_count = match settings.quality {
+        Quality::Low => 60,
+        Quality::Medium => 140,
+        Quality::High => 220,
+    };
+    let flake = meshes.add(Sphere::new(0.035).mesh().uv(6, 4));
+    let flake_mat = materials.add(StandardMaterial {
+        base_color: Color::srgba(0.96, 0.98, 1.0, 0.82),
+        alpha_mode: AlphaMode::Blend,
+        unlit: true,
+        fog_enabled: false,
+        ..default()
+    });
+    let mut seed = 0x0F1A_2B3C_4D5E_6F70_u64;
+    let mut next = move || {
+        seed = seed
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        ((seed >> 40) as u32) as f32 / ((1_u32 << 24) as f32)
+    };
+    commands
+        .spawn((
+            SessionEntity,
+            SnowRoot,
+            Transform::default(),
+            Visibility::Hidden,
+        ))
+        .with_children(|root| {
+            for _ in 0..flake_count {
+                let x = next() * 38.0 - 19.0;
+                let y = next() * 20.0;
+                let z = -next() * 34.0 + 8.0;
+                root.spawn((
+                    SnowFlake {
+                        speed: 1.2 + next() * 1.8,
+                        drift: next() * 2.0 - 1.0,
+                    },
+                    Mesh3d(flake.clone()),
+                    MeshMaterial3d(flake_mat.clone()),
+                    Transform::from_xyz(x, y, z),
+                    NotShadowCaster,
+                ));
+            }
+        });
 }
 
 /// Keys in a driving session: F7 / F8 move the time back / forward by half
@@ -409,6 +482,16 @@ pub fn environment_input(keys: Res<ButtonInput<KeyCode>>, mut settings: ResMut<S
     }
 }
 
+/// Sky/light resources grouped into one parameter to keep the environment
+/// update system inside Bevy's parameter-count limit.
+#[derive(bevy::ecs::system::SystemParam)]
+pub struct SkyResources<'w> {
+    clear: ResMut<'w, ClearColor>,
+    ambient: ResMut<'w, GlobalAmbientLight>,
+    materials: ResMut<'w, Assets<StandardMaterial>>,
+    visual_state: Option<ResMut<'w, EnvironmentVisuals>>,
+}
+
 /// Apply the time of day and weather to the light, sky, fog, lamps and rain.
 #[allow(clippy::too_many_arguments)]
 pub fn update_environment(
@@ -417,21 +500,49 @@ pub fn update_environment(
     track: Res<TrackPath>,
     route_sky: Option<Res<RouteSkyState>>,
     lamp: Option<Res<NightLamp>>,
-    mut clear: ResMut<ClearColor>,
-    mut ambient: ResMut<GlobalAmbientLight>,
-    mut materials: ResMut<Assets<StandardMaterial>>,
-    mut visual_state: Option<ResMut<EnvironmentVisuals>>,
+    sky: SkyResources,
     mut suns: Query<(&mut DirectionalLight, &mut Transform), With<SunLight>>,
     skies: Query<&MeshMaterial3d<StandardMaterial>, (With<SkyDome>, Without<RouteSkyLayer>)>,
     mut fogs: Query<&mut DistanceFog, With<MainCamera>>,
     cameras: Query<&GlobalTransform, With<MainCamera>>,
     mut roots: Query<
         (&mut Transform, &mut Visibility),
-        (With<RainRoot>, Without<MistLayer>, Without<SunLight>),
+        (
+            With<RainRoot>,
+            Without<MistLayer>,
+            Without<SunLight>,
+            Without<SnowRoot>,
+            Without<SnowFlake>,
+        ),
     >,
     mut drops: Query<
         (&RainDrop, &mut Transform),
-        (Without<RainRoot>, Without<MistLayer>, Without<SunLight>),
+        (
+            Without<RainRoot>,
+            Without<MistLayer>,
+            Without<SunLight>,
+            Without<SnowRoot>,
+            Without<SnowFlake>,
+        ),
+    >,
+    mut snow_roots: Query<
+        (&mut Transform, &mut Visibility),
+        (
+            With<SnowRoot>,
+            Without<RainRoot>,
+            Without<MistLayer>,
+            Without<SunLight>,
+            Without<SnowFlake>,
+        ),
+    >,
+    mut flakes: Query<
+        (&SnowFlake, &mut Transform),
+        (
+            Without<RainRoot>,
+            Without<SnowRoot>,
+            Without<MistLayer>,
+            Without<SunLight>,
+        ),
     >,
     mut mist: Query<
         (&mut Transform, &mut Visibility),
@@ -443,6 +554,12 @@ pub fn update_environment(
         ),
     >,
 ) {
+    let SkyResources {
+        mut clear,
+        mut ambient,
+        mut materials,
+        mut visual_state,
+    } = sky;
     let look = look_with_route(
         &settings,
         settings.quality,
@@ -520,6 +637,30 @@ pub fn update_environment(
             transform.translation.x -= 0.6 * dt;
             if transform.translation.y < -3.0 {
                 transform.translation.y += 19.0;
+            }
+        }
+    }
+
+    // Snow follows the camera and drifts slowly down while the weather is Snow.
+    let snowing = settings.weather == Weather::Snow;
+    for (mut transform, mut visibility) in &mut snow_roots {
+        *visibility = if snowing {
+            Visibility::Visible
+        } else {
+            Visibility::Hidden
+        };
+        if let Some(camera) = camera {
+            transform.translation = camera;
+        }
+    }
+    if snowing {
+        let t = time.elapsed_secs();
+        for (flake, mut transform) in &mut flakes {
+            transform.translation.y -= flake.speed * dt;
+            transform.translation.x +=
+                (flake.drift * 0.6 + (t * 0.7 + flake.drift * 5.0).sin() * 0.35) * dt;
+            if transform.translation.y < -3.0 {
+                transform.translation.y += 23.0;
             }
         }
     }
