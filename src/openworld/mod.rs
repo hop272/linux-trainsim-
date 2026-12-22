@@ -37,7 +37,9 @@ pub const NOMINATIM_CREDIT: &str = "Search by OpenStreetMap Nominatim";
 pub const NATURAL_EARTH_CREDIT: &str = "Basemap: Natural Earth (public domain)";
 pub const DEM_CREDIT: &str =
     "Elevation: Copernicus DEM GLO-30 © DLR e.V. 2010-2014, Airbus DS GmbH, ESA";
-pub const SHORT_CREDITS: &str = "Map data © OpenStreetMap contributors, ODbL 1.0  |  Search: OpenStreetMap Nominatim  |  Basemap: Natural Earth  |  Elevation: Copernicus DEM GLO-30 © DLR e.V. 2010-2014, Airbus DS GmbH, ESA";
+pub const TEXTURE_CREDIT: &str =
+    "PBR textures: VasTexture (CC0 1.0), samples from Zenodo record 12629301";
+pub const SHORT_CREDITS: &str = "Map data © OpenStreetMap contributors, ODbL 1.0  |  Search: OpenStreetMap Nominatim  |  Basemap: Natural Earth  |  Elevation: Copernicus DEM GLO-30 © DLR e.V. 2010-2014, Airbus DS GmbH, ESA  |  Textures: VasTexture (CC0 1.0), Zenodo record 12629301";
 
 /// Which world a driving session runs in. OpenRails routes keep
 /// `SessionKind::Routes`; only the map screen's Start Driving sets
