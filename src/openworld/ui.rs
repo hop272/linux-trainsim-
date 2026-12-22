@@ -32,7 +32,7 @@ use crate::ui_theme::{bold_font, text_font};
 
 /// True once the driving session builder exists. Until then Start Driving
 /// stays disabled with a clear note so it can never start a broken session.
-pub const DRIVE_READY: bool = false;
+pub const DRIVE_READY: bool = true;
 
 const BG: Color = Color::srgb(0.047, 0.078, 0.110);
 const PANEL: Color = Color::srgb(0.075, 0.114, 0.152);
@@ -605,6 +605,8 @@ pub fn on_map_activate(
     trains: Res<TrainCatalog>,
     mut screen: ResMut<MenuScreen>,
     mut dirty: ResMut<MenuDirty>,
+    mut kind: ResMut<crate::openworld::SessionKind>,
+    mut next: ResMut<NextState<crate::AppState>>,
     time: Res<Time>,
 ) {
     let Ok(button) = buttons.get(activate.entity) else {
@@ -737,7 +739,11 @@ pub fn on_map_activate(
         }
         MapAction::StartDriving => {
             if ui.can_start(!trains.trains.is_empty()) && DRIVE_READY {
-                ui.status = "Start Driving is ready in the next stage.".to_string();
+                ui.fail_start(String::new());
+                *kind = crate::openworld::SessionKind::OpenWorld;
+                *screen = MenuScreen::Main;
+                dirty.0 = true;
+                next.set(crate::AppState::Loading);
             } else if matches!(&ui.preview, PreviewState::Failed(_))
                 || ui.start.is_none()
                 || ui.end.is_none()
@@ -1105,7 +1111,7 @@ fn recompute_preview(ui: &mut OpenWorldUi) {
     ui.dirty_text = true;
 }
 
-fn display_name(point: &PlacePoint, fallback: &str) -> String {
+pub fn display_name(point: &PlacePoint, fallback: &str) -> String {
     if point.name.trim().is_empty() {
         fallback.to_string()
     } else {

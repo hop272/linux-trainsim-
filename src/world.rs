@@ -310,6 +310,7 @@ pub fn setup_world(
     mut terrain: ResMut<RouteTerrain>,
     mut stream: ResMut<WorldStream>,
     world_index: Res<RouteWorldIndex>,
+    kind: Res<crate::openworld::SessionKind>,
 ) {
     let WorldBuildAssets {
         mut meshes,
@@ -391,81 +392,91 @@ pub fn setup_world(
 
     // Procedural track, terrain and lineside items for the window around the
     // train. Built-in short routes fit in one window; long real routes are
-    // streamed by `stream_world_window`.
-    let window_center = state.s_front;
-    let lamp_head = if terrain.0.is_some() {
-        // A real route draws its own track shapes from the .w tiles; only
-        // the lamp material is shared with the procedural window.
-        build::spawn_lamp_material(&mut materials)
+    // streamed by `stream_world_window`. Open World builds its own world.
+    if *kind == crate::openworld::SessionKind::OpenWorld {
+        commands.insert_resource(WorldWindow {
+            center: state.s_front,
+            built: false,
+        });
+        commands.insert_resource(NightLamp {
+            head: build::spawn_lamp_material(&mut materials),
+        });
     } else {
-        let fallback_ground = terrain_ron_material(
-            &mut mat_cache,
-            &mut terrain_materials,
-            &mut images,
-            &tex_index.0,
-        );
-        spawn_route_window(
-            &mut commands,
-            &mut meshes,
-            &mut materials,
-            &track,
-            &textures,
-            quality,
-            window_center,
-            false,
-            fallback_ground,
-        )
-    };
-    commands.insert_resource(WorldWindow {
-        center: window_center,
-        built: true,
-    });
-    commands.insert_resource(NightLamp { head: lamp_head });
-    // Real routes with indexed world/terrain tiles are loaded on demand by
-    // `stream_openrails_world` (already added to Update for this session).
-    if !streamed {
-        spawn_openrails_scenery(
-            &mut commands,
-            &mut meshes,
-            &mut materials,
-            &mut terrain_materials,
-            &mut images,
-            &track,
-            &scenery.0,
-            quality,
-            folder.0.as_deref(),
-            window_center,
-            &mut shape_cache.0,
-            terrain.0.as_ref(),
-            &tex_index,
-            &mut mat_cache,
-        );
-        spawn_route_terrain(
-            &mut commands,
-            &mut meshes,
-            &mut materials,
-            &mut images,
-            &track,
-            terrain.0.as_ref(),
-            &textures,
-            folder.0.as_deref(),
-            window_center,
-            quality,
-        );
-    } else {
-        info!(
-            "OpenRails streaming: indexed {} world tile(s) and {} terrain tile(s); loading ahead on demand",
-            world_index.files.len(),
-            terrain.0.as_ref().map(|t| t.tile_files.len()).unwrap_or(0)
-        );
+        let window_center = state.s_front;
+        let lamp_head = if terrain.0.is_some() {
+            // A real route draws its own track shapes from the .w tiles; only
+            // the lamp material is shared with the procedural window.
+            build::spawn_lamp_material(&mut materials)
+        } else {
+            let fallback_ground = terrain_ron_material(
+                &mut mat_cache,
+                &mut terrain_materials,
+                &mut images,
+                &tex_index.0,
+            );
+            spawn_route_window(
+                &mut commands,
+                &mut meshes,
+                &mut materials,
+                &track,
+                &textures,
+                quality,
+                window_center,
+                false,
+                fallback_ground,
+            )
+        };
+        commands.insert_resource(WorldWindow {
+            center: window_center,
+            built: true,
+        });
+        commands.insert_resource(NightLamp { head: lamp_head });
+        // Real routes with indexed world/terrain tiles are loaded on demand by
+        // `stream_openrails_world` (already added to Update for this session).
+        if !streamed {
+            spawn_openrails_scenery(
+                &mut commands,
+                &mut meshes,
+                &mut materials,
+                &mut terrain_materials,
+                &mut images,
+                &track,
+                &scenery.0,
+                quality,
+                folder.0.as_deref(),
+                window_center,
+                &mut shape_cache.0,
+                terrain.0.as_ref(),
+                &tex_index,
+                &mut mat_cache,
+            );
+            spawn_route_terrain(
+                &mut commands,
+                &mut meshes,
+                &mut materials,
+                &mut images,
+                &track,
+                terrain.0.as_ref(),
+                &textures,
+                folder.0.as_deref(),
+                window_center,
+                quality,
+            );
+        } else {
+            info!(
+                "OpenRails streaming: indexed {} world tile(s) and {} terrain tile(s); loading ahead on demand",
+                world_index.files.len(),
+                terrain.0.as_ref().map(|t| t.tile_files.len()).unwrap_or(0)
+            );
+        }
+        scenery_window.center = window_center;
+        scenery_window.built = !streamed;
     }
-    scenery_window.center = window_center;
-    scenery_window.built = !streamed;
     // Signal models: procedural posts for built-in/sample routes, route
     // `.s` signal models and sigcfg lamp heads for streamed real routes.
     let signal_materials = signals::signal_materials(&mut materials);
     commands.insert_resource(signal_materials);
-    if !streamed {
+    if !streamed && *kind != crate::openworld::SessionKind::OpenWorld {
         let _ = signals::spawn_signal_posts(&mut commands, &mut meshes, &mut materials, &track);
         commands.insert_resource(signals::signal_materials(&mut materials));
     }
@@ -605,7 +616,11 @@ pub fn stream_world_window(
     terrain: Res<RouteTerrain>,
     mut window: ResMut<WorldWindow>,
     old: Query<Entity, With<RouteWindow>>,
+    kind: Res<crate::openworld::SessionKind>,
 ) {
+    if *kind == crate::openworld::SessionKind::OpenWorld {
+        return;
+    }
     let WorldBuildAssets {
         mut meshes,
         mut materials,

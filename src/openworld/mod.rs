@@ -16,7 +16,10 @@ pub mod fetch;
 pub mod graph;
 pub mod map;
 pub mod map_data;
+pub mod mesh;
+pub mod route_build;
 pub mod ui;
+pub mod world;
 
 #[cfg(test)]
 #[path = "tests.rs"]

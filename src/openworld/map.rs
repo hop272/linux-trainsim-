@@ -223,9 +223,24 @@ impl Default for OpenWorldUi {
     }
 }
 
+impl PreviewState {
+    pub fn plan(&self) -> Option<&RoutePlan> {
+        match self {
+            PreviewState::Ready(plan) => Some(plan),
+            _ => None,
+        }
+    }
+}
+
 impl OpenWorldUi {
     pub fn can_start(&self, trains_available: bool) -> bool {
         trains_available && matches!(&self.preview, PreviewState::Ready(plan) if plan.can_drive())
+    }
+
+    /// Stop a start request with a clear message on the map screen.
+    pub fn fail_start(&mut self, message: String) {
+        self.status = message;
+        self.dirty_text = true;
     }
 
     /// Set the active start or end point from a map click. The point snaps
