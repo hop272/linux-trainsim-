@@ -8,10 +8,8 @@
 
 mod audio;
 mod cab;
-mod cabview;
 mod camera;
 mod content;
-mod cvf;
 mod drive;
 mod environment;
 mod graphics;
@@ -19,40 +17,31 @@ mod hud;
 mod menu;
 mod openrails;
 mod openrails_frame;
-mod physics;
 mod route;
 mod route_sky;
 mod save;
 mod settings;
-mod shape_parts;
 mod shapes;
 mod signals;
 mod simisa;
-mod sms;
-mod sound_engine;
 mod terrain_overlay;
 mod texture_util;
 mod topology;
 mod train;
 mod trains;
-mod ui_theme;
 mod upscale;
 mod world;
 
-use bevy::{
-    ecs::{resource::IsResource, system::SystemParam},
-    prelude::*,
-    window::WindowResolution,
-};
+use bevy::{ecs::resource::IsResource, prelude::*, window::WindowResolution};
 
 use camera::{CameraRig, camera_input};
 use menu::MenuRoot;
 use route::{RouteCatalog, RouteSource, TrackPath};
-use settings::{AppState, Paused, SessionEntity, Settings, UiHidden, gameplay_active};
+use settings::{AppState, Paused, SessionEntity, Settings, gameplay_active};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, TryRecvError};
 use std::sync::{Arc, Mutex};
-use train::{TrainState, step_physics_on_track, update_vehicle_transforms};
+use train::{TrainState, step_physics, update_vehicle_transforms};
 use trains::TrainCatalog;
 
 /// Route data built on a background thread so the window stays responsive.
@@ -89,46 +78,6 @@ impl Default for LoadingTask {
 struct LoadingRoot;
 #[derive(Component)]
 struct LoadingText;
-#[derive(Component)]
-struct LoadingFill;
-
-/// True when the selected train has no cab vehicle, so the cab view is not
-/// available and the session starts in the chase camera.
-#[derive(Resource, Default)]
-struct CabMissing(bool);
-
-/// Session start resources kept in one parameter to stay inside Bevy's
-/// system parameter limit.
-#[derive(SystemParam)]
-struct SessionWorldRefs<'w> {
-    scenery: ResMut<'w, openrails::SceneryItems>,
-    folder: ResMut<'w, world::RouteFolder>,
-    terrain_tiles: ResMut<'w, world::RouteTerrain>,
-    world_index: ResMut<'w, world::RouteWorldIndex>,
-    sigcfg: ResMut<'w, world::RouteSigConfig>,
-}
-
-#[derive(SystemParam)]
-struct StartNoticeRefs<'w> {
-    cab_missing: ResMut<'w, CabMissing>,
-    message: ResMut<'w, hud::MessageLine>,
-}
-
-/// Update the loading screen text and progress bar.
-fn set_loading_ui(
-    fraction: f32,
-    message: &str,
-    labels: &mut Query<&mut Text, With<LoadingText>>,
-    fills: &mut Query<&mut Node, With<LoadingFill>>,
-) {
-    let pct = (fraction.clamp(0.0, 1.0) * 100.0).round() as u32;
-    for mut text in labels {
-        text.0 = format!("{message}  ({pct}%)");
-    }
-    for mut node in fills {
-        node.width = Val::Percent(fraction.clamp(0.0, 1.0) * 100.0);
-    }
-}
 
 fn cleanup_loading(mut commands: Commands, roots: Query<Entity, With<LoadingRoot>>) {
     for entity in &roots {
@@ -146,11 +95,6 @@ fn start_loading(
     task: Res<LoadingTask>,
 ) {
     let route_index = settings.selected_route;
-    let route_name = routes
-        .routes
-        .get(route_index)
-        .map(|route| route.name.clone())
-        .unwrap_or_else(|| "Route".to_string());
     let branches = settings.branch_switches.clone();
     let routes_clone = routes.clone();
     let progress = task.progress.clone();
@@ -235,72 +179,47 @@ fn start_loading(
         let _ = tx.send(result);
     });
 
-    // OpenRails loading screen: plain dark screen, route name in the centre
-    // and a thin full-width grey bar at the bottom that fills white.
     commands
         .spawn((
             LoadingRoot,
             Camera2d,
             Node {
-                position_type: PositionType::Absolute,
-                left: Val::Px(0.0),
-                top: Val::Px(0.0),
                 width: Val::Percent(100.0),
                 height: Val::Percent(100.0),
                 flex_direction: FlexDirection::Column,
                 justify_content: JustifyContent::Center,
                 align_items: AlignItems::Center,
+                row_gap: Val::Px(16.0),
                 ..default()
             },
-            BackgroundColor(Color::srgb(0.0, 0.0, 0.0)),
+            BackgroundColor(Color::srgb(0.06, 0.09, 0.11)),
         ))
         .with_children(|root| {
             root.spawn((
                 Text::new("linux-trainsim"),
-                ui_theme::text_font(13.0),
-                TextColor(Color::srgb(0.62, 0.62, 0.62)),
-            ));
-            root.spawn((
-                Text::new(route_name),
-                ui_theme::bold_font(26.0),
-                TextColor(Color::srgb(1.0, 1.0, 1.0)),
-                Node {
-                    margin: UiRect::top(Val::Px(6.0)),
+                TextFont {
+                    font_size: bevy::text::FontSize::Px(42.0),
                     ..default()
                 },
+                TextColor(Color::srgb(0.92, 0.94, 0.90)),
             ));
             root.spawn((
                 LoadingText,
-                Text::new(format!("Loading route...  ({}%)", 5)),
-                ui_theme::text_font(13.0),
-                TextColor(Color::srgb(0.78, 0.78, 0.78)),
-                Node {
-                    margin: UiRect::top(Val::Px(8.0)),
+                Text::new("Loading route..."),
+                TextFont {
+                    font_size: bevy::text::FontSize::Px(24.0),
                     ..default()
                 },
+                TextColor(Color::srgb(0.70, 0.82, 0.86)),
             ));
             root.spawn((
-                Node {
-                    position_type: PositionType::Absolute,
-                    left: Val::Px(0.0),
-                    right: Val::Px(0.0),
-                    bottom: Val::Px(0.0),
-                    height: Val::Px(10.0),
+                Text::new("The window stays open. Please wait."),
+                TextFont {
+                    font_size: bevy::text::FontSize::Px(16.0),
                     ..default()
                 },
-                BackgroundColor(Color::srgb(0.50, 0.50, 0.50)),
-            ))
-            .with_children(|bar| {
-                bar.spawn((
-                    LoadingFill,
-                    Node {
-                        width: Val::Percent(5.0),
-                        height: Val::Percent(100.0),
-                        ..default()
-                    },
-                    BackgroundColor(Color::srgb(1.0, 1.0, 1.0)),
-                ));
-            });
+                TextColor(Color::srgb(0.55, 0.62, 0.64)),
+            ));
         });
 }
 
@@ -311,11 +230,12 @@ fn poll_loading(
     mut preloaded: ResMut<PreloadedRouteSlot>,
     mut next: ResMut<NextState<AppState>>,
     mut labels: Query<&mut Text, With<LoadingText>>,
-    mut fills: Query<&mut Node, With<LoadingFill>>,
 ) {
     if let Ok(p) = task.progress.lock() {
         let (fraction, ref message) = *p;
-        set_loading_ui(fraction, message, &mut labels, &mut fills);
+        for mut text in &mut labels {
+            text.0 = format!("{} ({}%)", message, (fraction * 100.0).round() as u32);
+        }
     }
     let received = task
         .receiver
@@ -410,12 +330,8 @@ fn main() {
             brightness: 520.0,
             ..default()
         })
-        .add_systems(Startup, ui_theme::load_fonts)
         .init_state::<AppState>()
         .init_resource::<Paused>()
-        .init_resource::<UiHidden>()
-        .init_resource::<hud::MessageLine>()
-        .init_resource::<CabMissing>()
         .init_resource::<CameraRig>()
         .init_resource::<menu::MenuScreen>()
         .init_resource::<menu::MenuDirty>()
@@ -436,6 +352,7 @@ fn main() {
         .init_resource::<save::SessionClock>()
         .init_resource::<save::PendingLoad>()
         .init_resource::<save::SaveSlotState>()
+        .init_resource::<hud::HudState>()
         .init_resource::<world::ShapeCache>()
         .init_resource::<world::SceneryWindow>()
         .init_resource::<world::RouteWorldIndex>()
@@ -471,11 +388,7 @@ fn main() {
         .add_systems(
             Update,
             (
-                hud::toggle_ui_hidden.run_if(in_state(AppState::Playing)),
-                hud::update_hud_visibility.run_if(in_state(AppState::Playing)),
-                hud::update_message_line.run_if(in_state(AppState::Playing)),
                 menu::update_button_colors,
-                menu::update_pause_button_colors,
                 menu::toggle_pause.run_if(in_state(AppState::Playing)),
                 menu::pause_keys.run_if(in_state(AppState::Playing)),
                 menu::sync_pause_ui.run_if(in_state(AppState::Playing)),
@@ -484,6 +397,10 @@ fn main() {
                 menu::update_menu_labels.run_if(menu::labels_visible),
             )
                 .chain(),
+        )
+        .add_systems(
+            Update,
+            menu::driving_keys.run_if(in_state(AppState::Playing)),
         )
         .add_observer(menu::on_menu_activate)
         // Session build. The loading screen stays up while the first world
@@ -497,7 +414,6 @@ fn main() {
                     train::spawn_train,
                     hud::setup_hud,
                     cab::setup_cab,
-                    cabview::setup_cab_view,
                     environment::setup_environment,
                 ),
                 tag_session_entities,
@@ -523,12 +439,10 @@ fn main() {
                     upscale::update_upscale_target,
                     signals::update_signals,
                     signals::update_signal_lamps,
-                    cabview::update_cab_view,
                     cab::update_cab,
                     cab::update_cab_controls,
                     cab::update_cab_light,
                     audio::update_audio,
-                    sound_engine::update_sms_audio,
                     update_vehicle_transforms,
                     graphics::update_effects,
                     environment::environment_input,
@@ -536,7 +450,6 @@ fn main() {
                     .chain(),
                 (
                     environment::update_environment,
-                    world::update_terrain_snow,
                     environment::apply_exposure,
                     graphics::update_track_weather,
                     world::animate_water,
@@ -547,6 +460,7 @@ fn main() {
                 (
                     camera::update_camera,
                     world::update_wind_sway,
+                    hud::hud_input,
                     save::advance_clock,
                     hud::update_hud,
                 )
@@ -560,7 +474,7 @@ fn main() {
 
 /// Load the selected route and reset the train for a new driving session.
 fn prepare_session(
-    settings: Res<Settings>,
+    mut settings: ResMut<Settings>,
     routes: Res<RouteCatalog>,
     trains: Res<TrainCatalog>,
     mut track: ResMut<TrackPath>,
@@ -569,21 +483,15 @@ fn prepare_session(
     mut pending: ResMut<save::PendingLoad>,
     mut clock: ResMut<save::SessionClock>,
     mut notice: ResMut<save::SaveNotice>,
-    mut session_world: SessionWorldRefs,
+    mut scenery: ResMut<openrails::SceneryItems>,
+    mut folder: ResMut<world::RouteFolder>,
+    mut terrain_tiles: ResMut<world::RouteTerrain>,
+    mut world_index: ResMut<world::RouteWorldIndex>,
+    mut sigcfg: ResMut<world::RouteSigConfig>,
     mut reload: ResMut<train::ReloadKeep>,
     mut preloaded: ResMut<PreloadedRouteSlot>,
-    mut start_notice: StartNoticeRefs,
 ) {
-    let scenery = &mut session_world.scenery;
-    let folder = &mut session_world.folder;
-    let terrain_tiles = &mut session_world.terrain_tiles;
-    let world_index = &mut session_world.world_index;
-    let sigcfg = &mut session_world.sigcfg;
-    let cab_missing = &mut start_notice.cab_missing;
-    let message = &mut start_notice.message;
     notice.0.clear();
-    message.clear();
-    cab_missing.0 = false;
     let resuming = pending.0.take();
     let route_index = resuming
         .as_ref()
@@ -592,7 +500,7 @@ fn prepare_session(
                 .routes
                 .iter()
                 .position(|route| route.name == data.route_name)
-                .or(Some(data.route_index))
+                .or_else(|| (data.route_index < routes.routes.len()).then_some(data.route_index))
         })
         .unwrap_or(settings.selected_route);
     // Scenery objects to draw for this route (OpenRails world files only).
@@ -607,10 +515,10 @@ fn prepare_session(
     if use_preloaded {
         let data = preloaded.0.take().unwrap();
         *track = data.track;
-        **scenery = openrails::SceneryItems(data.scenery);
+        *scenery = openrails::SceneryItems(data.scenery);
         folder.0 = data.folder;
         terrain_tiles.0 = data.terrain;
-        **world_index = data.world_index;
+        *world_index = data.world_index;
         sigcfg.0 = data.sigcfg;
         info!(
             "Starting on preloaded route: {} ({}) - {} switch(es), {} signal(s), switches set to branch: {:?}",
@@ -654,12 +562,12 @@ fn prepare_session(
                 );
             }
         }
-        **scenery = openrails::SceneryItems(scenery_items);
+        *scenery = openrails::SceneryItems(scenery_items);
         terrain_tiles.0 = folder
             .0
             .as_ref()
             .and_then(|route_folder| openrails::load_terrain_tiles(route_folder, &track));
-        **world_index = world::RouteWorldIndex::default();
+        *world_index = world::RouteWorldIndex::default();
         sigcfg.0 = None;
         if let Some(route_folder) = folder.0.as_ref() {
             let indexed = track.world_anchor.is_some()
@@ -697,6 +605,7 @@ fn prepare_session(
         *rig = CameraRig::default();
         match data.apply(&mut state, &mut rig) {
             Ok(()) => {
+                data.apply_settings(&mut settings);
                 clock.elapsed_s = data.in_game_time_s;
                 info!("Resumed session: {}", data.summary());
                 return;
@@ -713,12 +622,6 @@ fn prepare_session(
         .unwrap_or(&trains.trains[0])
         .spec;
     info!("Selected train: {} ({})", train.name, train.number);
-    // A consist without a cab vehicle has no cab view. The notice goes on
-    // the single message line when the session starts, not in a pop-up.
-    cab_missing.0 = !train.vehicles.iter().any(|v| v.kind.has_cab());
-    if cab_missing.0 {
-        info!("Cab not found for {}", train.name);
-    }
     *state = TrainState::new(track.length, train.clone());
     *rig = CameraRig::default();
     if let Some(keep) = reload.0.take() {
@@ -787,31 +690,30 @@ fn cleanup_session(
     entities: Query<Entity, Or<(With<SessionEntity>, With<menu::PauseRoot>)>>,
     mut paused: ResMut<Paused>,
     mut clock: ResMut<save::SessionClock>,
+    mut hud: ResMut<hud::HudState>,
 ) {
     for entity in &entities {
         commands.entity(entity).try_despawn();
     }
     commands.remove_resource::<cab::CabScene>();
-    commands.remove_resource::<cabview::OpenRailsCab>();
     commands.remove_resource::<signals::SignalMaterials>();
-    commands.remove_resource::<sound_engine::SmsAudio>();
+    commands.remove_resource::<hud::MiniMapGeom>();
     paused.0 = false;
     clock.elapsed_s = 0.0;
+    *hud = hud::HudState::default();
 }
 
 fn return_to_playing(mut next: ResMut<NextState<AppState>>) {
     next.set(AppState::Preparing);
 }
 
-/// Refresh the loading screen text and bar from the shared progress value.
-fn update_loading_label(
-    task: Res<LoadingTask>,
-    mut labels: Query<&mut Text, With<LoadingText>>,
-    mut fills: Query<&mut Node, With<LoadingFill>>,
-) {
+/// Refresh the loading screen text from the shared progress value.
+fn update_loading_label(task: Res<LoadingTask>, mut labels: Query<&mut Text, With<LoadingText>>) {
     if let Ok(p) = task.progress.lock() {
         let (fraction, ref message) = *p;
-        set_loading_ui(fraction, message, &mut labels, &mut fills);
+        for mut text in &mut labels {
+            text.0 = format!("{} ({}%)", message, (fraction * 100.0).round() as u32);
+        }
     }
 }
 
@@ -820,10 +722,7 @@ fn update_loading_label(
 fn finish_preparing(
     stream: Res<world::WorldStream>,
     task: Res<LoadingTask>,
-    cab_missing: Res<CabMissing>,
-    mut message_line: ResMut<hud::MessageLine>,
     mut labels: Query<&mut Text, With<LoadingText>>,
-    mut fills: Query<&mut Node, With<LoadingFill>>,
     mut next: ResMut<NextState<AppState>>,
 ) {
     if stream.initial {
@@ -837,20 +736,16 @@ fn finish_preparing(
         if let Ok(mut p) = task.progress.lock() {
             *p = (fraction, message.clone());
         }
-        set_loading_ui(fraction, &message, &mut labels, &mut fills);
+        for mut text in &mut labels {
+            text.0 = format!("{} ({}%)", message, (fraction * 100.0).round() as u32);
+        }
         return;
     }
     if let Ok(mut p) = task.progress.lock() {
         *p = (1.0, "Ready".to_string());
     }
-    set_loading_ui(1.0, "Ready", &mut labels, &mut fills);
-    if cab_missing.0 {
-        message_line.show(
-            "Route ready.  Cab not found for this train - using chase view.",
-            9.0,
-        );
-    } else {
-        message_line.show("Route ready", 8.0);
+    for mut text in &mut labels {
+        text.0 = "Ready (100%)".to_string();
     }
     info!("Route ready: first frame built, entering driving session");
     next.set(AppState::Playing);
@@ -881,23 +776,13 @@ fn handle_driving_input(keys: Res<ButtonInput<KeyCode>>, mut state: ResMut<Train
 }
 
 /// Run one physics step using the grade under the locomotive.
-fn drive_train(
-    time: Res<Time>,
-    track: Res<TrackPath>,
-    settings: Res<Settings>,
-    mut state: ResMut<TrainState>,
-) {
+fn drive_train(time: Res<Time>, track: Res<TrackPath>, mut state: ResMut<TrainState>) {
     let dt = time.delta_secs().min(0.1);
     if dt <= 0.0 {
         return;
     }
-    // Weather affects wheel/rail adhesion and curve resistance.
-    let (weather, friction) = match settings.weather {
-        settings::Weather::Clear => (physics::Weather::Clear, 0.35),
-        settings::Weather::Rain => (physics::Weather::Rain, 0.25),
-        settings::Weather::Fog => (physics::Weather::Rain, 0.28),
-    };
-    state.runtime.weather = weather;
-    state.runtime.wagon_friction = friction;
-    step_physics_on_track(&mut state, &track, dt);
+    let grade = track
+        .sample((state.s_front - state.loco_center_offset).max(0.0))
+        .grade_percent;
+    step_physics(&mut state, grade, track.length, dt);
 }

@@ -318,6 +318,11 @@ pub struct SpeedLimit {
     pub at_m: f32,
     pub limit_kmh: f32,
     pub label: String,
+    /// Which travel direction the sign applies to: 0 both, 1 forward,
+    /// -1 reverse. OpenRails speed posts face one direction of travel.
+    pub direction: i8,
+    /// A resume sign restores the route line limit; `limit_kmh` is unused.
+    pub resume: bool,
 }
 
 /// A named place along the route.
@@ -413,6 +418,11 @@ pub struct TrackPath {
     pub default_limit_kmh: f32,
     /// Speed limit zones sorted by `at_m`. The first one starts at 0 m.
     pub speed_limits: Vec<SpeedLimit>,
+    /// True when the OpenRails route file says the line is electrified
+    /// (`Electrified` is not zero or `MaxLineVoltage` is above zero).
+    pub electrified: bool,
+    /// Route line voltage from the `.trk` file, in volts. 0 when none.
+    pub max_line_voltage: f32,
     /// Named stations sorted by `at_m`.
     pub stations: Vec<Station>,
     /// Switches sorted by `at_m`.
@@ -476,6 +486,8 @@ impl TrackPath {
                 at_m: limit.at_m,
                 limit_kmh: limit.limit_kmh,
                 label: limit.label.clone(),
+                direction: 0,
+                resume: false,
             });
         }
         let mut stations = Vec::with_capacity(file.stations.len());
@@ -754,6 +766,8 @@ impl TrackPath {
                     at_m: 0.0,
                     limit_kmh: default_limit_kmh,
                     label: "Line limit".to_string(),
+                    direction: 0,
+                    resume: false,
                 },
             );
         } else {
@@ -802,6 +816,8 @@ impl TrackPath {
             step_len,
             default_limit_kmh,
             speed_limits: merged,
+            electrified: false,
+            max_line_voltage: 0.0,
             stations,
             switches: Vec::new(),
             signals,
@@ -949,6 +965,129 @@ impl TrackPath {
             if step.curvature.abs() < 1e-7 {
                 step.grade_percent = 0.0;
             }
+        }
+    }
+
+    /// Replace the speed limits with OpenRails `.tdb` speed posts. The list
+    /// must already be sorted by `at_m`; a base line limit at 0 m is added.
+    pub fn set_openrails_speed_limits(
+        &mut self,
+        default_limit_kmh: f32,
+        mut limits: Vec<SpeedLimit>,
+        electrified: bool,
+        max_line_voltage: f32,
+    ) {
+        self.default_limit_kmh = default_limit_kmh.max(1.0);
+        self.electrified = electrified;
+        self.max_line_voltage = max_line_voltage.max(0.0);
+        limits.retain(|l| l.at_m.is_finite() && l.at_m >= 0.0 && l.limit_kmh.is_finite() && l.limit_kmh > 0.0);
+        limits.sort_by(|a, b| a.at_m.total_cmp(&b.at_m));
+        let mut merged: Vec<SpeedLimit> = Vec::new();
+        for limit in limits {
+            if let Some(last) = merged.last_mut() {
+                if (last.at_m - limit.at_m).abs() < 0.5 && last.direction == limit.direction {
+                    *last = limit;
+                    continue;
+                }
+            }
+            merged.push(limit);
+        }
+        merged.insert(
+            0,
+            SpeedLimit {
+                at_m: 0.0,
+                limit_kmh: self.default_limit_kmh,
+                label: "Line limit".to_string(),
+                direction: 0,
+                resume: false,
+            },
+        );
+        self.speed_limits = merged;
+    }
+
+    /// Speed limit for the whole train at its current place. `s_front` is the
+    /// front of the locomotive; `consist_len` is the full train length.
+    /// OpenRails rules: a lower limit applies as soon as the leading end
+    /// passes the sign; a higher limit (or a resume sign) waits until the
+    /// whole train has cleared the sign. Signs that face the other travel
+    /// direction are ignored.
+    pub fn speed_limit_for(&self, s_front: f32, consist_len: f32, forward: bool) -> f32 {
+        let base = self.default_limit_kmh;
+        let rear = s_front - consist_len.max(0.0);
+        let leading = if forward { s_front } else { rear };
+        let mut limit = base;
+        if forward {
+            for sign in self.speed_limits.iter().skip(1) {
+                if sign.direction != 0 && sign.direction != 1 {
+                    continue;
+                }
+                if sign.at_m > s_front + 1e-3 {
+                    break;
+                }
+                let next_limit = if sign.resume { base } else { sign.limit_kmh };
+                let raising = sign.resume || next_limit > limit + 0.01;
+                if raising && rear < sign.at_m - 1e-3 {
+                    continue;
+                }
+                limit = next_limit;
+            }
+        } else {
+            for sign in self.speed_limits.iter().skip(1).rev() {
+                if sign.direction != 0 && sign.direction != -1 {
+                    continue;
+                }
+                if sign.at_m < leading - 1e-3 {
+                    break;
+                }
+                let next_limit = if sign.resume { base } else { sign.limit_kmh };
+                let raising = sign.resume || next_limit > limit + 0.01;
+                if raising && s_front > sign.at_m + 1e-3 {
+                    continue;
+                }
+                limit = next_limit;
+            }
+        }
+        limit.max(1.0)
+    }
+
+    /// Next speed sign ahead in the travel direction, as
+    /// `(distance_m_from_leading_end, limit_kmh, label)`.
+    pub fn next_limit_for(
+        &self,
+        s_front: f32,
+        consist_len: f32,
+        forward: bool,
+    ) -> Option<(f32, f32, String)> {
+        let rear = s_front - consist_len.max(0.0);
+        let leading = if forward { s_front } else { rear };
+        if forward {
+            self.speed_limits
+                .iter()
+                .skip(1)
+                .filter(|l| l.direction == 0 || l.direction == 1)
+                .filter(|l| l.at_m > s_front + 0.5)
+                .min_by(|a, b| a.at_m.total_cmp(&b.at_m))
+                .map(|l| {
+                    (
+                        l.at_m - s_front,
+                        if l.resume { self.default_limit_kmh } else { l.limit_kmh },
+                        l.label.clone(),
+                    )
+                })
+        } else {
+            self.speed_limits
+                .iter()
+                .skip(1)
+                .filter(|l| l.direction == 0 || l.direction == -1)
+                .filter(|l| l.at_m < leading - 0.5)
+                .max_by(|a, b| a.at_m.total_cmp(&b.at_m))
+                .map(|l| {
+                    (
+                        leading - l.at_m,
+                        if l.resume { self.default_limit_kmh } else { l.limit_kmh },
+                        l.label.clone(),
+                    )
+                })
         }
     }
 
@@ -1291,5 +1430,49 @@ mod tests {
                 "heading {h}: forward {forward:?} != tangent {tangent:?}"
             );
         }
+    }
+
+    #[test]
+    fn speed_posts_follow_direction_and_rear_clear_rule() {
+        let mut track = TrackPath::from_ron(
+            "(name: \"Limits\", description: \"\", speed_limit_kmh: 100.0, segments: [(name: \"Line\", length_m: 1200.0, curve: Straight, grade_percent: 0.0)])",
+        )
+        .unwrap();
+        let post = |at_m: f32, limit_kmh: f32, direction: i8, resume: bool| SpeedLimit {
+            at_m,
+            limit_kmh,
+            label: "post".to_string(),
+            direction,
+            resume,
+        };
+        track.set_openrails_speed_limits(
+            100.0,
+            vec![
+                post(200.0, 50.0, 1, false),   // forward lower limit
+                post(500.0, 80.0, 1, false),   // forward higher limit
+                post(700.0, 40.0, -1, false),  // reverse only: ignored forward
+                post(900.0, 100.0, 1, true),   // forward resume to line limit
+            ],
+            false,
+            0.0,
+        );
+        // Forward, 100 m train. Lower applies at the head; higher waits for
+        // the whole train to clear the sign.
+        assert!((track.speed_limit_for(199.0, 100.0, true) - 100.0).abs() < 0.01);
+        assert!((track.speed_limit_for(200.5, 100.0, true) - 50.0).abs() < 0.01);
+        assert!((track.speed_limit_for(599.0, 100.0, true) - 50.0).abs() < 0.01);
+        assert!((track.speed_limit_for(600.5, 100.0, true) - 80.0).abs() < 0.01);
+        assert!((track.speed_limit_for(701.0, 100.0, true) - 80.0).abs() < 0.01);
+        assert!((track.speed_limit_for(999.5, 100.0, true) - 80.0).abs() < 0.01);
+        assert!((track.speed_limit_for(1000.5, 100.0, true) - 100.0).abs() < 0.01);
+        // Reverse reads the reverse-facing 40 limit; the forward signs do not apply.
+        assert!((track.speed_limit_for(800.0, 100.0, false) - 40.0).abs() < 0.01);
+        assert!((track.speed_limit_for(650.0, 100.0, false) - 40.0).abs() < 0.01);
+        assert!((track.speed_limit_for(850.0, 100.0, false) - 100.0).abs() < 0.01);
+        // Next sign ahead follows the direction too.
+        let next = track.next_limit_for(450.0, 100.0, true).unwrap();
+        assert!((next.0 - 50.0).abs() < 0.01 && (next.1 - 80.0).abs() < 0.01);
+        let back = track.next_limit_for(850.0, 100.0, false).unwrap();
+        assert!((back.0 - 50.0).abs() < 0.01 && (back.1 - 40.0).abs() < 0.01);
     }
 }

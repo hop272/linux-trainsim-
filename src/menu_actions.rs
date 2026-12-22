@@ -304,6 +304,39 @@ pub fn update_menu_labels(
 
 // --- Actions ----------------------------------------------------------------
 
+/// Load the save file and prepare an automatic route rebuild and resume.
+/// Used by F9 in the main menu, the pause menu and while driving. The route
+/// is found again by its saved name (fallback index), so the player never
+/// has to rebuild the route by hand.
+pub(crate) fn load_saved_session(
+    settings: &mut Settings,
+    routes: &RouteCatalog,
+    trains: &TrainCatalog,
+    pending: &mut PendingLoad,
+    slot: &mut SaveSlotState,
+) -> Result<(), String> {
+    let data = save::read_save()?;
+    let route_index = routes
+        .routes
+        .iter()
+        .position(|r| r.name == data.route_name)
+        .or_else(|| (data.route_index < routes.routes.len()).then_some(data.route_index))
+        .ok_or_else(|| format!("Saved route '{}' is not in the route list.", data.route_name))?;
+    let train_index = trains
+        .trains
+        .iter()
+        .position(|t| t.name == data.train_name)
+        .or_else(|| (data.train_index < trains.trains.len()).then_some(data.train_index))
+        .ok_or_else(|| format!("Saved train '{}' is not in the train list.", data.train_name))?;
+    settings.selected_route = route_index;
+    settings.selected_train = train_index;
+    data.apply_settings(settings);
+    info!("Resuming saved session: {}", data.summary());
+    *pending = PendingLoad(Some(data));
+    slot.refresh();
+    Ok(())
+}
+
 pub(super) fn cycle_route(settings: &mut Settings, routes: &RouteCatalog, step: i32) {
     if routes.routes.is_empty() {
         return;
@@ -622,23 +655,22 @@ pub(super) fn apply_action(action: MenuAction, ctx: &mut ActionCtx) {
         }
         MenuAction::CancelFolder => {}
         MenuAction::Start => next.set(AppState::Loading),
-        MenuAction::ResumeSaved => match save::read_save() {
-            Ok(data) => {
-                if let Some(index) = routes.routes.iter().position(|r| r.name == data.route_name) {
-                    settings.selected_route = index;
-                }
-                if let Some(index) = trains.trains.iter().position(|t| t.name == data.train_name) {
-                    settings.selected_train = index;
-                }
-                settings.drive_mode = DriveMode::from_key(&data.drive_mode);
-                info!("Resuming saved session: {}", data.summary());
-                ctx.pending.0 = Some(data);
+        MenuAction::ResumeSaved => match load_saved_session(
+            settings,
+            routes,
+            trains,
+            ctx.pending,
+            ctx.slot,
+        ) {
+            Ok(()) => {
+                ctx.paused.0 = false;
                 next.set(AppState::Loading);
             }
             Err(error) => {
                 warn!("Resume refused: {error}");
                 ctx.slot.summary = None;
-                ctx.slot.error = Some(error);
+                ctx.slot.error = Some(error.clone());
+                ctx.notice.0 = format!("Resume refused: {error}");
             }
         },
         MenuAction::SaveSession => {
