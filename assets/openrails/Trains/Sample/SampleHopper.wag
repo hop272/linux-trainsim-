@@ -1,0 +1,6 @@
+SIMISA@@@@@@@@@@JINX0W1b______
+Wagon ( "Sample OpenRails Hopper" )
+WagonID ( "Sample OpenRails Hopper" 9002 )
+Mass ( 70t )
+MaxVelocity ( 75mph )
+MaxBrakingForce ( 60kN )

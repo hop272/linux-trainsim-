@@ -1,0 +1,8 @@
+SIMISA@@@@@@@@@@JINX0E1t______
+Engine ( "Sample OpenRails Diesel" Type ( Diesel ) )
+EngineID ( "Sample OpenRails Diesel" 9001 )
+Mass ( 125t )
+MaxPower ( 1800kW )
+MaxTractiveEffort ( 300kN )
+MaxVelocity ( 90mph )
+MaxBrakingForce ( 280kN )

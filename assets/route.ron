@@ -1,0 +1,74 @@
+// Cedar Valley Line - the hand-made route for stage 1 of linux-trainsim.
+//
+// Each segment is driven in order. "length_m" is the distance along the track.
+// "curve" is Straight, Left(radius_m: R) or Right(radius_m: R), where R is in metres.
+// "grade_percent" is the climb per 100 m of track. Positive values climb.
+(
+    name: "Cedar Valley Line",
+    description: "A short single-track branch line: a level start, a climb through a left-hand curve, a rolling descent and a gentle run to the terminus.",
+    // Line speed limit in km/h and the speed signs along the line.
+    speed_limit_kmh: 100.0,
+    speed_limits: [
+        (at_m: 0.0, limit_kmh: 40.0, label: "Cedar Vale station"),
+        (at_m: 260.0, limit_kmh: 100.0, label: "Line limit"),
+        (at_m: 1600.0, limit_kmh: 60.0, label: "Valley curve"),
+        (at_m: 2350.0, limit_kmh: 100.0, label: "Line limit"),
+        (at_m: 3900.0, limit_kmh: 40.0, label: "Cedar Terminus"),
+    ],
+    stations: [
+        (name: "Cedar Vale", at_m: 95.0),
+        (name: "Mill Halt", at_m: 2520.0),
+        (name: "Cedar Terminus", at_m: 4420.0),
+    ],
+    segments: [
+        // Level start beside the station.
+        (
+            name: "Depot Straight",
+            length_m: 420.0,
+            curve: Straight,
+            grade_percent: 0.0,
+        ),
+        // Gentle left-hand curve while climbing.
+        (
+            name: "Cedar Bank",
+            length_m: 760.0,
+            curve: Left(radius_m: 520.0),
+            grade_percent: 1.4,
+        ),
+        // Steeper straight climb up to the summit.
+        (
+            name: "Ridge Climb",
+            length_m: 620.0,
+            curve: Straight,
+            grade_percent: 2.0,
+        ),
+        // Right-hand curve over the top, grade starts to ease.
+        (
+            name: "Valley Curve",
+            length_m: 820.0,
+            curve: Right(radius_m: 430.0),
+            grade_percent: 0.8,
+        ),
+        // Right-hand curve down the other side.
+        (
+            name: "Mill Descent",
+            length_m: 780.0,
+            curve: Right(radius_m: 650.0),
+            grade_percent: -1.6,
+        ),
+        // Straight run through the meadow.
+        (
+            name: "Meadow Run",
+            length_m: 700.0,
+            curve: Straight,
+            grade_percent: -1.0,
+        ),
+        // Final sweep to the terminus.
+        (
+            name: "Terminus Approach",
+            length_m: 400.0,
+            curve: Left(radius_m: 700.0),
+            grade_percent: 0.0,
+        ),
+    ],
+)

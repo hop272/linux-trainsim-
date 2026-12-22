@@ -1,0 +1,91 @@
+SIMISA@@@@@@@@@@JINX0D0t______
+TrackSections (
+	// Self-made CC0 sample track with real TrackShape/TrackSection data.
+	TrackShape ( 100
+		FileName ( "sample_track_100.s" )
+		NumPaths ( 2 )
+		MainRoute ( 0 )
+		SectionIdx ( 1 -3.5 0 0 0 100 )
+		SectionIdx ( 1 3.5 0 0 0 100 )
+	)
+	TrackShape ( 101
+		FileName ( "sample_track_101.s" )
+		NumPaths ( 1 )
+		SectionIdx ( 1 0 0 0 0 101 )
+	)
+	TrackShape ( 102
+		FileName ( "sample_track_102.s" )
+		NumPaths ( 1 )
+		SectionIdx ( 1 0 0 0 0 102 )
+	)
+	TrackShape ( 103
+		FileName ( "sample_track_103.s" )
+		NumPaths ( 1 )
+		SectionIdx ( 1 0 0 0 0 103 )
+	)
+	TrackShape ( 104
+		FileName ( "sample_track_104.s" )
+		NumPaths ( 1 )
+		SectionIdx ( 1 0 0 0 0 104 )
+	)
+	TrackShape ( 105
+		FileName ( "sample_track_105.s" )
+		NumPaths ( 1 )
+		SectionIdx ( 1 0 0 0 0 105 )
+	)
+	TrackShape ( 106
+		FileName ( "sample_track_106.s" )
+		NumPaths ( 1 )
+		SectionIdx ( 1 0 0 0 0 106 )
+	)
+	TrackShape ( 107
+		FileName ( "sample_track_107.s" )
+		NumPaths ( 1 )
+		SectionIdx ( 1 0 0 0 0 107 )
+	)
+	TrackShape ( 108
+		FileName ( "sample_track_108.s" )
+		NumPaths ( 1 )
+		SectionIdx ( 1 0 0 0 0 108 )
+	)
+	TrackShape ( 109
+		FileName ( "sample_track_109.s" )
+		NumPaths ( 1 )
+		SectionIdx ( 1 0 0 0 0 109 )
+	)
+	TrackSection ( 100
+		SectionSize ( 1.435 160.0 )
+	)
+	TrackSection ( 101
+		SectionSize ( 1.435 0 )
+		SectionCurve ( 500.0000 25.21014 )
+	)
+	TrackSection ( 102
+		SectionSize ( 1.435 260.0 )
+	)
+	TrackSection ( 103
+		SectionSize ( 1.435 0 )
+		SectionCurve ( 598.8020 -28.70520 )
+	)
+	TrackSection ( 104
+		SectionSize ( 1.435 180.0 )
+	)
+	TrackSection ( 105
+		SectionSize ( 1.435 0 )
+		SectionCurve ( 400.0000 34.37747 )
+	)
+	TrackSection ( 106
+		SectionSize ( 1.435 0 )
+		SectionCurve ( 500.0000 -32.08564 )
+	)
+	TrackSection ( 107
+		SectionSize ( 1.435 200.0 )
+	)
+	TrackSection ( 108
+		SectionSize ( 1.435 0 )
+		SectionCurve ( 598.8020 22.96416 )
+	)
+	TrackSection ( 109
+		SectionSize ( 1.435 120.0 )
+	)
+)

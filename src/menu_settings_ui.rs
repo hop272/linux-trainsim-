@@ -1,0 +1,543 @@
+//! Options dialog, Content folder browser and Key Commands page, styled like
+//! the OpenRails Windows Forms dialogs: light grey, white list boxes, thin
+//! borders and plain small black text.
+
+use super::ui::*;
+use super::*;
+
+pub(super) fn list_header(
+    parent: &mut ChildSpawnerCommands,
+    title: String,
+    prev: MenuAction,
+    next: MenuAction,
+) {
+    parent
+        .spawn(Node {
+            width: percent(100),
+            flex_direction: FlexDirection::Row,
+            align_items: AlignItems::Center,
+            column_gap: px(6),
+            ..default()
+        })
+        .with_children(|row| {
+            row.spawn((
+                Text::new(title),
+                bold_font(12.5),
+                TextColor(TEXT_MAIN),
+                Node {
+                    flex_grow: 1.0,
+                    ..default()
+                },
+            ));
+            small_button(row, "<", prev);
+            small_button(row, ">", next);
+        });
+}
+
+pub(super) fn setting_row(
+    parent: &mut ChildSpawnerCommands,
+    caption: &str,
+    label: MenuLabel,
+    minus: MenuAction,
+    plus: MenuAction,
+) {
+    parent
+        .spawn((
+            Node {
+                width: percent(100),
+                height: px(31),
+                flex_direction: FlexDirection::Row,
+                align_items: AlignItems::Center,
+                column_gap: px(6),
+                padding: UiRect::axes(px(6), px(2)),
+                border: UiRect::bottom(px(1)),
+                ..default()
+            },
+            BorderColor::all(Color::srgb(0.88, 0.88, 0.88)),
+        ))
+        .with_children(|row| {
+            row.spawn((
+                Text::new(caption),
+                text_font(12.0),
+                TextColor(TEXT_MAIN),
+                Node {
+                    flex_grow: 1.0,
+                    ..default()
+                },
+            ));
+            small_button(row, "-", minus);
+            row.spawn((
+                Text::new(""),
+                text_font(12.0),
+                TextColor(TEXT_MAIN),
+                label,
+                Node {
+                    width: px(140),
+                    justify_content: JustifyContent::Center,
+                    flex_shrink: 0.0,
+                    ..default()
+                },
+                TextLayout::justify(Justify::Center),
+            ));
+            small_button(row, "+", plus);
+        });
+}
+
+fn dialog_title(root: &mut ChildSpawnerCommands, title: &str) {
+    root.spawn((
+        Text::new(title),
+        bold_font(17.0),
+        TextColor(TEXT_MAIN),
+        Node {
+            margin: UiRect::bottom(px(8)),
+            ..default()
+        },
+    ));
+}
+
+pub(super) fn build_settings(root: &mut ChildSpawnerCommands) {
+    root.spawn(Node {
+        width: percent(100),
+        height: percent(100),
+        flex_direction: FlexDirection::Column,
+        padding: UiRect::axes(px(20), px(16)),
+        ..default()
+    })
+    .with_children(|dialog| {
+        dialog_title(dialog, "Options");
+
+        dialog
+            .spawn((
+                Node {
+                    width: percent(100),
+                    flex_grow: 1.0,
+                    flex_direction: FlexDirection::Row,
+                    border: UiRect::all(px(1)),
+                    overflow: Overflow::clip(),
+                    ..default()
+                },
+                BackgroundColor(LIST_BG),
+                BorderColor::all(BORDER),
+            ))
+            .with_children(|panel| {
+                // Left: options, plain rows.
+                panel
+                    .spawn(Node {
+                        width: px(520),
+                        flex_shrink: 0.0,
+                        flex_direction: FlexDirection::Column,
+                        padding: UiRect::axes(px(12), px(10)),
+                        row_gap: px(1),
+                        ..default()
+                    })
+                    .with_children(|left| {
+                        setting_row(
+                            left,
+                            "Graphics quality",
+                            MenuLabel::Quality,
+                            MenuAction::CycleQuality(-1),
+                            MenuAction::CycleQuality(1),
+                        );
+                        setting_row(
+                            left,
+                            "FSR upscaling",
+                            MenuLabel::Fsr,
+                            MenuAction::ToggleFsr,
+                            MenuAction::ToggleFsr,
+                        );
+                        setting_row(
+                            left,
+                            "RCAS sharpening",
+                            MenuLabel::Sharpen,
+                            MenuAction::ToggleSharpen,
+                            MenuAction::ToggleSharpen,
+                        );
+                        setting_row(
+                            left,
+                            "Sharpen strength",
+                            MenuLabel::SharpenAmount,
+                            MenuAction::SharpenAmount(-crate::settings::SHARPEN_AMOUNT_STEP),
+                            MenuAction::SharpenAmount(crate::settings::SHARPEN_AMOUNT_STEP),
+                        );
+                        setting_row(
+                            left,
+                            "Sound volume",
+                            MenuLabel::Volume,
+                            MenuAction::Volume(-0.1),
+                            MenuAction::Volume(0.1),
+                        );
+                        setting_row(
+                            left,
+                            "Mouse sensitivity",
+                            MenuLabel::Sensitivity,
+                            MenuAction::Sensitivity(-0.1),
+                            MenuAction::Sensitivity(0.1),
+                        );
+                        setting_row(
+                            left,
+                            "Speed limit assist",
+                            MenuLabel::Enforce,
+                            MenuAction::ToggleEnforce,
+                            MenuAction::ToggleEnforce,
+                        );
+                        setting_row(
+                            left,
+                            "AWS signal warning",
+                            MenuLabel::Aws,
+                            MenuAction::ToggleAws,
+                            MenuAction::ToggleAws,
+                        );
+                        setting_row(
+                            left,
+                            "Time of day",
+                            MenuLabel::TimeOfDay,
+                            MenuAction::TimeStep(-1),
+                            MenuAction::TimeStep(1),
+                        );
+                        setting_row(
+                            left,
+                            "Weather",
+                            MenuLabel::Weather,
+                            MenuAction::CycleWeather(-1),
+                            MenuAction::CycleWeather(1),
+                        );
+
+                        // OpenRails content folder: picked with the browser.
+                        left.spawn(Node {
+                            width: percent(100),
+                            flex_direction: FlexDirection::Column,
+                            row_gap: px(4),
+                            padding: UiRect::axes(px(6), px(8)),
+                            border: UiRect::bottom(px(1)),
+                            ..default()
+                        })
+                        .with_children(|boxrow| {
+                            boxrow
+                                .spawn(Node {
+                                    width: percent(100),
+                                    flex_direction: FlexDirection::Row,
+                                    align_items: AlignItems::Center,
+                                    column_gap: px(6),
+                                    ..default()
+                                })
+                                .with_children(|line| {
+                                    line.spawn((
+                                        Text::new("OpenRails content folder"),
+                                        text_font(12.0),
+                                        TextColor(TEXT_MAIN),
+                                        Node {
+                                            flex_grow: 1.0,
+                                            ..default()
+                                        },
+                                    ));
+                                    plain_button(line, "Browse...", MenuAction::BrowseFolder, true);
+                                    plain_button(line, "Reload", MenuAction::ReloadFolder, false);
+                                });
+                            boxrow.spawn((
+                                Text::new(""),
+                                text_font(11.0),
+                                TextColor(TEXT_DIM),
+                                MenuLabel::FolderInput,
+                                Node {
+                                    width: percent(100),
+                                    ..default()
+                                },
+                            ));
+                            boxrow.spawn((
+                                Text::new(""),
+                                text_font(11.0),
+                                TextColor(TEXT_DIM),
+                                MenuLabel::OpenRails,
+                                Node {
+                                    width: percent(100),
+                                    ..default()
+                                },
+                            ));
+                        });
+
+                        left.spawn((
+                            Text::new("Speed assist only slows the train; it never stops it. AWS sounds a horn at Caution or Danger; X cancels it. F7/F8 changes the time, Y changes the weather while driving."),
+                            text_font(11.0),
+                            TextColor(TEXT_DIM),
+                            Node {
+                                width: percent(100),
+                                margin: UiRect::top(px(6)),
+                                ..default()
+                            },
+                        ));
+                    });
+
+                // Right: short key summary and pointer to Key Commands.
+                panel
+                    .spawn((
+                        Node {
+                            flex_grow: 1.0,
+                            flex_direction: FlexDirection::Column,
+                            row_gap: px(6),
+                            padding: UiRect::axes(px(14), px(10)),
+                            border: UiRect::left(px(1)),
+                            ..default()
+                        },
+                        BorderColor::all(Color::srgb(0.88, 0.88, 0.88)),
+                    ))
+                    .with_children(|right| {
+                        right.spawn((
+                            Text::new("Keyboard"),
+                            bold_font(13.0),
+                            TextColor(TEXT_MAIN),
+                        ));
+                        right.spawn((
+                            Text::new(
+                                "The full key list is on the Help page: choose Key Commands on the start screen, or press F1 in the pause menu.\n\n\
+                                 Driving: W/S throttle, A/D brake, R reverser, Space horn, X cancel AWS, G switch.\n\
+                                 Views: 1-6, C cab/chase, B snap behind, T next trackside spot.\n\
+                                 Pause: Esc, Enter resume, F6 save, F1 Key Commands, F10 content report, Backspace restart.\n\
+                                 Display: F12 hides or shows the on-screen display for clean screenshots.",
+                            ),
+                            text_font(12.0),
+                            TextColor(TEXT_MAIN),
+                            Node {
+                                width: percent(100),
+                                ..default()
+                            },
+                        ));
+                        right.spawn((
+                            Text::new("Options keys: B browse, G quality, S sharpening, Z/X sharpen strength, -/= volume, ,/. sensitivity, L speed limit assist, K AWS, F7/F8 time, Y weather, F5 reload."),
+                            text_font(11.0),
+                            TextColor(TEXT_DIM),
+                            Node {
+                                width: percent(100),
+                                margin: UiRect::top(px(6)),
+                                ..default()
+                            },
+                        ));
+                    });
+            });
+
+        dialog
+            .spawn(Node {
+                width: percent(100),
+                flex_direction: FlexDirection::Row,
+                align_items: AlignItems::Center,
+                column_gap: px(10),
+                margin: UiRect::top(px(10)),
+                ..default()
+            })
+            .with_children(|row| {
+                plain_button(row, "OK", MenuAction::Screen(MenuScreen::Main), true);
+                row.spawn((
+                    Text::new("Esc or Backspace: back.  Tab: back."),
+                    text_font(11.0),
+                    TextColor(TEXT_DIM),
+                ));
+            });
+    });
+}
+
+pub(super) fn build_browser(root: &mut ChildSpawnerCommands, browser: &FolderBrowser) {
+    root.spawn(Node {
+        width: percent(100),
+        height: percent(100),
+        flex_direction: FlexDirection::Column,
+        padding: UiRect::axes(px(20), px(16)),
+        ..default()
+    })
+    .with_children(|dialog| {
+        dialog_title(dialog, "Content");
+
+        dialog.spawn((
+            Text::new(""),
+            text_font(12.0),
+            TextColor(TEXT_MAIN),
+            MenuLabel::BrowserPath,
+            Node {
+                width: percent(100),
+                padding: UiRect::axes(px(6), px(5)),
+                margin: UiRect::bottom(px(4)),
+                border: UiRect::all(px(1)),
+                overflow: Overflow::clip(),
+                ..default()
+            },
+        ));
+
+        dialog.spawn((
+            Text::new(""),
+            text_font(11.0),
+            TextColor(TEXT_DIM),
+            MenuLabel::BrowserMessage,
+            Node {
+                width: percent(100),
+                height: px(20),
+                overflow: Overflow::clip(),
+                ..default()
+            },
+        ));
+
+        dialog
+            .spawn((
+                Node {
+                    width: percent(100),
+                    flex_grow: 1.0,
+                    flex_direction: FlexDirection::Column,
+                    row_gap: px(0),
+                    padding: UiRect::all(px(2)),
+                    border: UiRect::all(px(1)),
+                    overflow: Overflow::clip(),
+                    ..default()
+                },
+                BackgroundColor(LIST_BG),
+                BorderColor::all(Color::srgb(0.50, 0.62, 0.75)),
+            ))
+            .with_children(|list| {
+                if browser.entries.is_empty() {
+                    list.spawn((
+                        Text::new("No folders to show. Use 'Up one level' or Cancel."),
+                        text_font(12.0),
+                        TextColor(TEXT_DIM),
+                    ));
+                }
+                let count = browser.entries.len();
+                let start = browser.scroll.min(count.saturating_sub(1));
+                for index in start..(start + BROWSER_ROWS).min(count) {
+                    let entry = &browser.entries[index];
+                    let marker = if entry.has_trk {
+                        "   [route found here]"
+                    } else if entry.has_routes {
+                        "   [Routes folder]"
+                    } else {
+                        ""
+                    };
+                    let name = if entry.is_parent {
+                        entry.name.clone()
+                    } else {
+                        format!("{}{}", entry.path.display(), marker)
+                    };
+                    row_button(
+                        list,
+                        &truncate(&name, 120),
+                        MenuAction::BrowserEnter(index),
+                        index == browser.selected,
+                    );
+                }
+            });
+
+        dialog.spawn((
+            Text::new("Click a folder to open it.  Up/Down: pick.  Enter: open.  Space: use this folder.  Backspace: up.  Esc: cancel."),
+            text_font(11.0),
+            TextColor(TEXT_DIM),
+            Node {
+                margin: UiRect::top(px(6)),
+                ..default()
+            },
+        ));
+
+        dialog
+            .spawn(Node {
+                width: percent(100),
+                flex_direction: FlexDirection::Row,
+                justify_content: JustifyContent::FlexEnd,
+                column_gap: px(8),
+                margin: UiRect::top(px(8)),
+                ..default()
+            })
+            .with_children(|row| {
+                plain_button(row, "Up one level", MenuAction::BrowserUp, false);
+                plain_button(row, "Use this folder", MenuAction::BrowserSelect, true);
+                plain_button(row, "Cancel", MenuAction::BrowserCancel, false);
+            });
+    });
+}
+
+/// Key Commands page, opened from the start screen and the pause menu.
+pub(super) fn build_help(root: &mut ChildSpawnerCommands) {
+    let (left_text, right_text) = key_column_texts();
+    root.spawn(Node {
+        width: percent(100),
+        height: percent(100),
+        flex_direction: FlexDirection::Column,
+        padding: UiRect::axes(px(20), px(16)),
+        ..default()
+    })
+    .with_children(|dialog| {
+        dialog_title(dialog, "Help");
+
+        dialog
+            .spawn((
+                Node {
+                    width: percent(100),
+                    flex_grow: 1.0,
+                    flex_direction: FlexDirection::Row,
+                    column_gap: px(16),
+                    padding: UiRect::all(px(12)),
+                    border: UiRect::all(px(1)),
+                    overflow: Overflow::clip(),
+                    ..default()
+                },
+                BackgroundColor(LIST_BG),
+                BorderColor::all(BORDER),
+            ))
+            .with_children(|panel| {
+                panel
+                    .spawn(Node {
+                        flex_grow: 1.0,
+                        flex_basis: px(0),
+                        flex_direction: FlexDirection::Column,
+                        row_gap: px(4),
+                        ..default()
+                    })
+                    .with_children(|col| {
+                        col.spawn((
+                            Text::new("Key Commands"),
+                            bold_font(13.0),
+                            TextColor(TEXT_MAIN),
+                        ));
+                        col.spawn((
+                            Text::new(left_text),
+                            text_font(11.0),
+                            TextColor(TEXT_MAIN),
+                            Node {
+                                width: percent(100),
+                                ..default()
+                            },
+                        ));
+                    });
+                panel
+                    .spawn(Node {
+                        flex_grow: 1.0,
+                        flex_basis: px(0),
+                        flex_direction: FlexDirection::Column,
+                        row_gap: px(4),
+                        ..default()
+                    })
+                    .with_children(|col| {
+                        col.spawn((
+                            Text::new(right_text),
+                            text_font(11.0),
+                            TextColor(TEXT_MAIN),
+                            Node {
+                                width: percent(100),
+                                ..default()
+                            },
+                        ));
+                    });
+            });
+
+        dialog
+            .spawn(Node {
+                width: percent(100),
+                flex_direction: FlexDirection::Row,
+                align_items: AlignItems::Center,
+                column_gap: px(10),
+                margin: UiRect::top(px(10)),
+                ..default()
+            })
+            .with_children(|row| {
+                plain_button(row, "OK", MenuAction::Screen(MenuScreen::Main), true);
+                row.spawn((
+                    Text::new("Esc: back to the start screen."),
+                    text_font(11.0),
+                    TextColor(TEXT_DIM),
+                ));
+            });
+    });
+}
