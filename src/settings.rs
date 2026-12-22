@@ -90,6 +90,8 @@ pub const SHARPEN_AMOUNT_DEFAULT: f32 = 0.5;
 /// Allowed range for the RCAS sharpening amount.
 pub const SHARPEN_AMOUNT_MIN: f32 = 0.0;
 pub const SHARPEN_AMOUNT_MAX: f32 = 1.0;
+/// One menu step for the RCAS sharpening amount.
+pub const SHARPEN_AMOUNT_STEP: f32 = 0.05;
 
 /// Player settings. Saved as RON under the user's config directory.
 #[derive(Resource, Debug, Clone, Serialize, Deserialize)]
@@ -207,6 +209,29 @@ impl Default for Settings {
 }
 
 impl Settings {
+    /// Flip the RCAS sharpening switch.
+    pub fn toggle_sharpen(&mut self) {
+        self.sharpen = !self.sharpen;
+    }
+
+    /// Move the RCAS sharpening amount by `delta` and clamp it to the range
+    /// the shader accepts. The value is kept to two decimal places so menu
+    /// steps stay exact.
+    pub fn step_sharpen_amount(&mut self, delta: f32) {
+        let base = if self.sharpen_amount.is_finite() {
+            self.sharpen_amount
+        } else {
+            SHARPEN_AMOUNT_DEFAULT
+        };
+        let next = if (delta).is_finite() { base + delta } else { base };
+        let rounded = if next.is_finite() {
+            (next * 100.0).round() / 100.0
+        } else {
+            SHARPEN_AMOUNT_DEFAULT
+        };
+        self.sharpen_amount = rounded.clamp(SHARPEN_AMOUNT_MIN, SHARPEN_AMOUNT_MAX);
+    }
+
     /// Folder that holds the settings file and the saved session.
     pub fn config_dir() -> PathBuf {
         if let Ok(dir) = std::env::var("LINUX_TRAINSIM_CONFIG_DIR") {
