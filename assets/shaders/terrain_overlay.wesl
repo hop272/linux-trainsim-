@@ -5,6 +5,7 @@
 // SNOW microtex replace both maps.
 import bevy_pbr::render::{
     forward_io::{FragmentOutput, VertexOutput},
+    mesh_view_bindings::view,
     pbr_fragment::pbr_input_from_standard_material,
     pbr_functions::{alpha_discard, apply_pbr_lighting, main_pass_post_lighting_processing},
 };
@@ -28,15 +29,25 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
     );
 
     // Day and snow base colours, blended by the live snow cover amount.
+    // Negative view mip bias matches the reduced FSR render target resolution.
     let day_base = pbr_input.material.base_color.rgb;
-    let snow_base = textureSample(snow_texture, snow_sampler, in.uv).rgb;
+    let snow_base = textureSampleBias(snow_texture, snow_sampler, in.uv, view.mip_bias).rgb;
     let blend = clamp(snow_amount, 0.0, 1.0);
     let base_rgb = mix(day_base, snow_base, blend);
 
     // Detail texture, tiled at overlay_scale times the terrain UV.
-    let day_overlay = textureSample(overlay_texture, overlay_sampler, in.uv * overlay_scale).rgb;
-    let snow_overlay =
-        textureSample(snow_overlay_texture, snow_overlay_sampler, in.uv * overlay_scale).rgb;
+    let day_overlay = textureSampleBias(
+        overlay_texture,
+        overlay_sampler,
+        in.uv * overlay_scale,
+        view.mip_bias,
+    ).rgb;
+    let snow_overlay = textureSampleBias(
+        snow_overlay_texture,
+        snow_overlay_sampler,
+        in.uv * overlay_scale,
+        view.mip_bias,
+    ).rgb;
     let overlay = mix(day_overlay, snow_overlay, blend);
     // The route microtex is mid grey around 0.5 with a *2 boost in OpenRails.
     // Rebuild that boost after linearisation so a neutral texel leaves the
