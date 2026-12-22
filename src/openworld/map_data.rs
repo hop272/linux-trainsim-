@@ -5,7 +5,7 @@
 use crate::openworld::LatLon;
 
 /// Bounding box in degrees.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct Bbox {
     pub south: f64,
     pub west: f64,

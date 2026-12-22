@@ -336,3 +336,113 @@ fn dem_live_corridor_stirling_dunblane() {
         assert!(h > -50.0 && h < 1500.0, "height {h} m is not plausible");
     }
 }
+
+#[test]
+fn corridor_parses_every_feature_kind() {
+    use super::corridor::*;
+    let json = r#"{
+      "osm3s": {"timestamp_osm_base": "2026-12-22T13:00:00Z"},
+      "elements": [
+        {"type":"way","id":1,"tags":{"railway":"rail","gauge":"1435","electrified":"contact_line","voltage":"25000","frequency":"50","tracks":"2","maxspeed":"75 mph","usage":"main","bridge":"yes"},
+         "geometry":[{"lat":56.10,"lon":-3.95},{"lat":56.11,"lon":-3.95}]},
+        {"type":"way","id":2,"tags":{"railway":"platform","ref":"1","name":"Stirling"},
+         "geometry":[{"lat":56.10,"lon":-3.951},{"lat":56.10,"lon":-3.949},{"lat":56.101,"lon":-3.949},{"lat":56.101,"lon":-3.951},{"lat":56.10,"lon":-3.951}]},
+        {"type":"node","id":3,"lat":56.10,"lon":-3.95,"tags":{"railway":"station","name":"Stirling"}},
+        {"type":"node","id":4,"lat":56.10,"lon":-3.952,"tags":{"railway":"catenary_mast"}},
+        {"type":"node","id":5,"lat":56.10,"lon":-3.953,"tags":{"railway":"signal","railway:signal:direction":"forward"}},
+        {"type":"way","id":6,"tags":{"building":"house","height":"8 m","roof:shape":"gabled"},
+         "geometry":[{"lat":56.10,"lon":-3.96},{"lat":56.10,"lon":-3.959},{"lat":56.1005,"lon":-3.959},{"lat":56.1005,"lon":-3.96},{"lat":56.10,"lon":-3.96}]},
+        {"type":"way","id":7,"tags":{"highway":"residential","name":"Station Road","bridge":"yes"},
+         "geometry":[{"lat":56.10,"lon":-3.96},{"lat":56.105,"lon":-3.958}]},
+        {"type":"way","id":8,"tags":{"waterway":"river","name":"Allan Water"},
+         "geometry":[{"lat":56.10,"lon":-3.97},{"lat":56.12,"lon":-3.96}]},
+        {"type":"way","id":9,"tags":{"natural":"water","water":"pond"},
+         "geometry":[{"lat":56.10,"lon":-3.98},{"lat":56.10,"lon":-3.979},{"lat":56.101,"lon":-3.979},{"lat":56.101,"lon":-3.98},{"lat":56.10,"lon":-3.98}]},
+        {"type":"way","id":10,"tags":{"landuse":"forest","leaf_type":"needleleaved"},
+         "geometry":[{"lat":56.10,"lon":-3.99},{"lat":56.10,"lon":-3.985},{"lat":56.11,"lon":-3.985},{"lat":56.11,"lon":-3.99},{"lat":56.10,"lon":-3.99}]},
+        {"type":"way","id":11,"tags":{"natural":"tree_row"},
+         "geometry":[{"lat":56.10,"lon":-3.96},{"lat":56.101,"lon":-3.96}]},
+        {"type":"node","id":12,"lat":56.10,"lon":-3.965,"tags":{"natural":"tree","leaf_type":"broadleaved","height":"12"}}
+      ]}"#;
+    let bbox = Bbox::new(56.09, -4.00, 56.12, -3.94);
+    let d = parse_overpass_corridor(json, bbox).expect("corridor");
+    assert_eq!(d.osm_timestamp, "2026-12-22T13:00:00Z");
+    assert_eq!(d.rail.ways.len(), 1);
+    let rt = &d.rail.ways[0].tags;
+    assert!(rt.is_drivable() && rt.is_electrified());
+    assert_eq!(rt.tracks, Some(2));
+    assert!(rt.bridge);
+    assert!((rt.maxspeed_kmh.unwrap() - 120.7).abs() < 0.2);
+    assert_eq!(d.rail.stations.len(), 1);
+    assert_eq!(d.platforms.len(), 1);
+    assert!(d.platforms[0].area);
+    assert_eq!(d.platforms[0].points.len(), 4, "closing point removed");
+    assert_eq!(d.rail_nodes.len(), 2);
+    assert_eq!(d.buildings.len(), 1);
+    assert_eq!(d.buildings[0].kind, "house");
+    assert!((d.buildings[0].estimated_height_m() - 8.0).abs() < 0.01);
+    assert_eq!(d.buildings[0].outline.len(), 4);
+    assert_eq!(d.roads.len(), 1);
+    assert_eq!(d.roads[0].kind, RoadKind::Residential);
+    assert!(d.roads[0].bridge);
+    assert_eq!(d.water.len(), 2);
+    assert!(!d.water[0].area && d.water[1].area);
+    assert_eq!(d.areas.len(), 1);
+    assert_eq!(d.areas[0].kind, AreaKind::Wood);
+    assert_eq!(d.areas[0].leaf_type, "needleleaved");
+    assert_eq!(d.tree_rows.len(), 1);
+    assert_eq!(d.trees.len(), 1);
+    assert_eq!(d.trees[0].kind, TreeKind::Broadleaf);
+    assert_eq!(d.trees[0].height_m, Some(12.0));
+}
+
+#[test]
+fn corridor_query_asks_for_all_the_world_layers() {
+    let bbox = Bbox::new(56.11, -3.99, 56.20, -3.92);
+    let q = super::corridor::corridor_query(bbox);
+    for needle in [
+        "railway",
+        "platform",
+        "catenary_mast",
+        "signal",
+        "building:part",
+        "highway",
+        "waterway",
+        "natural\"=\"water\"",
+        "tree_row",
+        "natural\"=\"tree\"",
+        "landuse",
+        "leisure",
+        "out tags geom",
+    ] {
+        assert!(q.contains(needle), "query is missing {needle}");
+    }
+}
+
+/// Live corridor fetch for Stirling to Dunblane. Not run by default:
+/// `cargo test corridor_live -- --ignored --nocapture`.
+#[test]
+#[ignore]
+fn corridor_live_stirling_dunblane() {
+    use super::corridor::fetch_corridor;
+    use super::map_data::Bbox;
+    let bbox = Bbox::new(56.105, -4.010, 56.200, -3.915);
+    let started = std::time::Instant::now();
+    let (result, cached) = fetch_corridor(bbox);
+    let data = result.expect("corridor fetch");
+    println!(
+        "corridor ({}, {:.1} s): {} | OSM {}",
+        if cached { "cache" } else { "network" },
+        started.elapsed().as_secs_f32(),
+        data.summary(),
+        data.osm_timestamp
+    );
+    assert!(!data.rail.ways.is_empty());
+    assert!(
+        data.buildings.len() > 50,
+        "expected buildings in Stirling/Dunblane"
+    );
+    assert!(!data.roads.is_empty());
+    assert!(data.rail.stations.iter().any(|s| s.name == "Stirling"));
+    assert!(data.rail.stations.iter().any(|s| s.name == "Dunblane"));
+}

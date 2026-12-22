@@ -1,0 +1,743 @@
+//! Corridor data for the Open World world builder.
+//!
+//! One Overpass request fetches everything the world builder needs for a
+//! corridor box: railway lines with all their tags, stations, platforms,
+//! signals and masts, buildings, roads and paths, water, land use, woodland
+//! and trees. The reply is cached per corridor under the user's data folder.
+//! Nothing here is stored in the repository.
+
+use std::collections::HashSet;
+use std::io::{Read, Write};
+use std::path::PathBuf;
+
+use super::LatLon;
+use super::data_dir;
+use super::fetch::{http_post_overpass, is_yes, parse_layer, tag};
+use super::map_data::{
+    Bbox, RailData, RailTags, RailWay, Station, parse_gauge_mm, parse_maxspeed_kmh,
+};
+
+/// Railway way kinds that are fetched (drivable and not drivable).
+pub const RAIL_KINDS: &str = "rail|light_rail|narrow_gauge|tram|subway|disused|abandoned|dismantled|razed|preserved|construction";
+
+/// Everything fetched for one corridor box.
+#[derive(Debug, Clone, Default)]
+pub struct CorridorData {
+    pub bbox: Bbox,
+    /// OSM data timestamp reported by Overpass (`osm3s.timestamp_osm_base`).
+    pub osm_timestamp: String,
+    /// Railway ways and stations, in the same form as the map overlay.
+    pub rail: RailData,
+    pub platforms: Vec<Platform>,
+    /// Signals, catenary masts, buffer stops, crossings and other rail nodes.
+    pub rail_nodes: Vec<RailNode>,
+    pub buildings: Vec<Building>,
+    pub roads: Vec<Road>,
+    pub water: Vec<Water>,
+    pub areas: Vec<LandArea>,
+    pub trees: Vec<Tree>,
+    pub tree_rows: Vec<Vec<LatLon>>,
+}
+
+impl CorridorData {
+    pub fn is_empty(&self) -> bool {
+        self.rail.ways.is_empty()
+            && self.buildings.is_empty()
+            && self.roads.is_empty()
+            && self.water.is_empty()
+            && self.areas.is_empty()
+            && self.trees.is_empty()
+    }
+
+    /// Short summary for logs and the pause Content report.
+    pub fn summary(&self) -> String {
+        format!(
+            "{} rail way(s), {} station(s), {} platform(s), {} building(s), {} road(s), {} water, {} area(s), {} tree(s)",
+            self.rail.ways.len(),
+            self.rail.stations.len(),
+            self.platforms.len(),
+            self.buildings.len(),
+            self.roads.len(),
+            self.water.len(),
+            self.areas.len(),
+            self.trees.len() + self.tree_rows.iter().map(|r| r.len()).sum::<usize>(),
+        )
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Platform {
+    pub id: i64,
+    pub name: String,
+    pub reference: String,
+    pub points: Vec<LatLon>,
+    /// True for a platform area (closed way), false for a platform edge line.
+    pub area: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct RailNode {
+    pub pos: LatLon,
+    /// `signal`, `catenary_mast`, `buffer_stop`, `crossing`, `level_crossing`, ...
+    pub kind: String,
+    pub name: String,
+    /// `railway:signal:direction` or `direction` when tagged.
+    pub direction: String,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Building {
+    pub id: i64,
+    /// Closed outline in degrees (first point not repeated).
+    pub outline: Vec<LatLon>,
+    /// `building` tag value: house, apartments, station, industrial, ...
+    pub kind: String,
+    pub name: String,
+    pub height_m: Option<f32>,
+    pub levels: Option<u32>,
+    pub roof_levels: Option<u32>,
+    pub roof_shape: String,
+    pub roof_height_m: Option<f32>,
+    pub min_height_m: Option<f32>,
+}
+
+impl Building {
+    /// Best height estimate in metres: explicit height, then levels, then a
+    /// default for the building kind.
+    pub fn estimated_height_m(&self) -> f32 {
+        if let Some(h) = self.height_m {
+            return h.clamp(2.0, 300.0);
+        }
+        if let Some(levels) = self.levels {
+            return (levels as f32 * 3.1 + 0.6).clamp(2.0, 300.0);
+        }
+        match self.kind.as_str() {
+            "house" | "detached" | "semidetached_house" | "bungalow" | "terrace" => 7.0,
+            "apartments" | "residential" | "dormitory" => 12.0,
+            "church" | "cathedral" | "chapel" => 14.0,
+            "station" | "train_station" | "transportation" => 9.0,
+            "industrial" | "warehouse" | "factory" | "hangar" => 10.0,
+            "commercial" | "retail" | "office" | "supermarket" => 9.0,
+            "school" | "university" | "college" | "hospital" => 11.0,
+            "garage" | "garages" | "shed" | "hut" | "roof" | "carport" => 3.2,
+            "greenhouse" | "glasshouse" => 4.0,
+            _ => 8.0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RoadKind {
+    Motorway,
+    Primary,
+    Secondary,
+    Tertiary,
+    Residential,
+    Service,
+    Track,
+    Path,
+    Other,
+}
+
+impl RoadKind {
+    pub fn from_highway(value: &str) -> RoadKind {
+        match value {
+            "motorway" | "motorway_link" | "trunk" | "trunk_link" => RoadKind::Motorway,
+            "primary" | "primary_link" => RoadKind::Primary,
+            "secondary" | "secondary_link" => RoadKind::Secondary,
+            "tertiary" | "tertiary_link" => RoadKind::Tertiary,
+            "residential" | "living_street" | "unclassified" | "road" => RoadKind::Residential,
+            "service" | "busway" | "bus_guideway" => RoadKind::Service,
+            "track" => RoadKind::Track,
+            "footway" | "path" | "cycleway" | "bridleway" | "steps" | "pedestrian" | "corridor" => {
+                RoadKind::Path
+            }
+            _ => RoadKind::Other,
+        }
+    }
+
+    /// Default carriageway width in metres when the way has no width tag.
+    pub fn default_width_m(self) -> f32 {
+        match self {
+            RoadKind::Motorway => 11.0,
+            RoadKind::Primary => 9.0,
+            RoadKind::Secondary => 7.5,
+            RoadKind::Tertiary => 6.5,
+            RoadKind::Residential => 5.5,
+            RoadKind::Service => 3.5,
+            RoadKind::Track => 2.6,
+            RoadKind::Path => 1.6,
+            RoadKind::Other => 3.0,
+        }
+    }
+
+    pub fn is_path(self) -> bool {
+        matches!(self, RoadKind::Path | RoadKind::Track)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Road {
+    pub id: i64,
+    pub points: Vec<LatLon>,
+    pub kind: RoadKind,
+    pub name: String,
+    pub bridge: bool,
+    pub tunnel: bool,
+    pub layer: i32,
+    pub width_m: Option<f32>,
+    pub surface: String,
+}
+
+impl Road {
+    pub fn width_m(&self) -> f32 {
+        self.width_m.unwrap_or_else(|| self.kind.default_width_m())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WaterKind {
+    River,
+    Stream,
+    Canal,
+    Drain,
+    Lake,
+    Pond,
+    Reservoir,
+    Basin,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Water {
+    pub id: i64,
+    pub kind: WaterKind,
+    /// Closed outline for areas, centre line for rivers and streams.
+    pub points: Vec<LatLon>,
+    pub area: bool,
+    pub name: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AreaKind {
+    Wood,
+    Scrub,
+    Grass,
+    Farmland,
+    Residential,
+    Industrial,
+    Park,
+    Wetland,
+    Heath,
+    Orchard,
+    Cemetery,
+    Other,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct LandArea {
+    pub id: i64,
+    pub kind: AreaKind,
+    pub outline: Vec<LatLon>,
+    pub name: String,
+    /// `broadleaved`, `needleleaved` or `mixed` for woods.
+    pub leaf_type: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TreeKind {
+    Broadleaf,
+    Conifer,
+    Unknown,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Tree {
+    pub pos: LatLon,
+    pub kind: TreeKind,
+    pub height_m: Option<f32>,
+}
+
+/// Overpass QL for a full corridor: rail, stations, platforms, rail nodes,
+/// buildings, roads, water, land use, woodland and trees.
+pub fn corridor_query(bbox: Bbox) -> String {
+    let b = format!(
+        "{:.5},{:.5},{:.5},{:.5}",
+        bbox.south, bbox.west, bbox.north, bbox.east
+    );
+    format!(
+        "[out:json][timeout:90];(\
+way[\"railway\"~\"^({RAIL_KINDS})$\"]({b});\
+way[\"railway\"=\"platform\"]({b});\
+node[\"railway\"~\"^(station|halt|platform|signal|catenary_mast|buffer_stop|crossing|level_crossing|switch|derail|milestone|signal_box|trainee_signal)$\"]({b});\
+way[\"building\"]({b});\
+way[\"building:part\"]({b});\
+way[\"highway\"]({b});\
+way[\"waterway\"]({b});\
+way[\"natural\"=\"water\"]({b});\
+way[\"landuse\"=\"reservoir\"]({b});\
+way[\"natural\"~\"^(wood|scrub|heath|grassland|wetland|tree_row)$\"]({b});\
+way[\"landuse\"~\"^(forest|grass|meadow|farmland|farmyard|residential|industrial|commercial|retail|recreation_ground|orchard|village_green|cemetery|quarry|brownfield|greenfield)$\"]({b});\
+way[\"leisure\"~\"^(park|garden|pitch|golf_course|nature_reserve)$\"]({b});\
+node[\"natural\"=\"tree\"]({b});\
+);out tags geom;"
+    )
+}
+
+fn corridor_cache_dir() -> PathBuf {
+    data_dir().join("map").join("corridor")
+}
+
+fn corridor_cache_file(bbox: Bbox) -> PathBuf {
+    corridor_cache_dir().join(format!(
+        "corridor_{:.4}_{:.4}_{:.4}_{:.4}.zjson",
+        bbox.south, bbox.west, bbox.north, bbox.east
+    ))
+}
+
+/// Write the Overpass reply zlib compressed. A full corridor reply is mostly
+/// coordinate text; zlib shrinks it about six to eight times.
+fn cache_write_corridor(path: &PathBuf, body: &str) {
+    let dir = corridor_cache_dir();
+    if std::fs::create_dir_all(&dir).is_err() {
+        return;
+    }
+    let mut enc = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+    if enc.write_all(body.as_bytes()).is_err() {
+        return;
+    }
+    let Ok(bytes) = enc.finish() else {
+        return;
+    };
+    let tmp = path.with_extension(format!("zjson.tmp{}", std::process::id()));
+    if std::fs::write(&tmp, &bytes).is_ok() {
+        let _ = std::fs::rename(&tmp, path);
+    }
+}
+
+fn cache_read_corridor(path: &PathBuf) -> Option<String> {
+    let bytes = std::fs::read(path).ok()?;
+    let mut out = String::new();
+    flate2::read::ZlibDecoder::new(&bytes[..])
+        .take(64 * 1024 * 1024)
+        .read_to_string(&mut out)
+        .ok()?;
+    Some(out)
+}
+
+/// Keep only the newest `keep` corridor files so the cache stays small.
+pub fn prune_corridor_cache(keep: usize) {
+    let dir = corridor_cache_dir();
+    let Ok(read) = std::fs::read_dir(&dir) else {
+        return;
+    };
+    let mut files: Vec<(std::time::SystemTime, PathBuf)> = read
+        .filter_map(|e| e.ok())
+        .filter(|e| e.path().extension().is_some_and(|x| x == "zjson"))
+        .filter_map(|e| {
+            let m = e.metadata().ok()?;
+            Some((m.modified().ok()?, e.path()))
+        })
+        .collect();
+    files.sort_by(|a, b| b.0.cmp(&a.0));
+    for (_, path) in files.into_iter().skip(keep) {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+/// Fetch corridor data for a box: from the local cache when present, else
+/// from Overpass. Returns the data and whether it came from the cache.
+pub fn fetch_corridor(bbox: Bbox) -> (Result<CorridorData, String>, bool) {
+    let path = corridor_cache_file(bbox);
+    if let Some(body) = cache_read_corridor(&path) {
+        if let Ok(data) = parse_overpass_corridor(&body, bbox) {
+            // Touch the file so pruning keeps the corridors in recent use.
+            let _ = std::fs::OpenOptions::new().write(true).open(&path);
+            return (Ok(data), true);
+        }
+    }
+    let query = corridor_query(bbox);
+    let body = match http_post_overpass(&query) {
+        Ok(b) => b,
+        Err(e) => return (Err(e), false),
+    };
+    match parse_overpass_corridor(&body, bbox) {
+        Ok(data) => {
+            cache_write_corridor(&path, &body);
+            prune_corridor_cache(4);
+            (Ok(data), false)
+        }
+        Err(e) => (Err(e), false),
+    }
+}
+
+fn geometry_points(el: &serde_json::Value) -> Vec<LatLon> {
+    let mut points = Vec::new();
+    if let Some(geometry) = el.get("geometry").and_then(|g| g.as_array()) {
+        for p in geometry {
+            if let (Some(lat), Some(lon)) = (
+                p.get("lat").and_then(|v| v.as_f64()),
+                p.get("lon").and_then(|v| v.as_f64()),
+            ) {
+                points.push(LatLon::new(lat, lon));
+            }
+        }
+    }
+    points
+}
+
+/// Drop the repeated closing point of a closed outline.
+fn open_outline(points: &[LatLon]) -> Vec<LatLon> {
+    let mut out = points.to_vec();
+    if out.len() > 3 {
+        let (a, b) = (out[0], *out.last().unwrap());
+        if (a.lat - b.lat).abs() < 1e-9 && (a.lon - b.lon).abs() < 1e-9 {
+            out.pop();
+        }
+    }
+    out
+}
+
+fn parse_metres(text: Option<&str>) -> Option<f32> {
+    let t = text?.trim().to_ascii_lowercase();
+    let number: String = t
+        .chars()
+        .take_while(|c| c.is_ascii_digit() || *c == '.' || *c == ',')
+        .collect();
+    let v: f32 = number.replace(',', ".").parse().ok()?;
+    if !v.is_finite() || v <= 0.0 {
+        return None;
+    }
+    if t.contains("ft") || t.contains('\'') {
+        Some(v * 0.3048)
+    } else {
+        Some(v)
+    }
+}
+
+fn parse_count(text: Option<&str>) -> Option<u32> {
+    let t = text?.trim();
+    let number: String = t.chars().take_while(|c| c.is_ascii_digit()).collect();
+    number.parse::<u32>().ok().filter(|v| *v > 0 && *v < 200)
+}
+
+fn parse_width_m(text: Option<&str>) -> Option<f32> {
+    parse_metres(text).map(|v| v.clamp(0.3, 60.0))
+}
+
+fn tree_kind(tags: &serde_json::Map<String, serde_json::Value>) -> TreeKind {
+    match tag(tags, "leaf_type") {
+        Some("broadleaved") | Some("broadleaf") => TreeKind::Broadleaf,
+        Some("needleleaved") | Some("needleleaf") => TreeKind::Conifer,
+        _ => match tag(tags, "genus") {
+            Some("Pinus") | Some("Picea") | Some("Abies") | Some("Larix") | Some("Tsuga")
+            | Some("Cupressus") | Some("Thuja") => TreeKind::Conifer,
+            Some(_) => TreeKind::Broadleaf,
+            None => TreeKind::Unknown,
+        },
+    }
+}
+
+fn water_kind(tags: &serde_json::Map<String, serde_json::Value>) -> Option<(WaterKind, bool)> {
+    if let Some(w) = tag(tags, "waterway") {
+        return match w {
+            "river" => Some((WaterKind::River, false)),
+            "stream" | "brook" => Some((WaterKind::Stream, false)),
+            "canal" => Some((WaterKind::Canal, false)),
+            "drain" | "ditch" => Some((WaterKind::Drain, false)),
+            "riverbank" | "dock" | "boatyard" => Some((WaterKind::River, true)),
+            _ => None,
+        };
+    }
+    if tag(tags, "natural") == Some("water") || tag(tags, "landuse") == Some("reservoir") {
+        let kind = match tag(tags, "water") {
+            Some("pond") => WaterKind::Pond,
+            Some("reservoir") => WaterKind::Reservoir,
+            Some("basin") => WaterKind::Basin,
+            Some("canal") => WaterKind::Canal,
+            Some("river") => WaterKind::River,
+            _ => {
+                if tag(tags, "landuse") == Some("reservoir") {
+                    WaterKind::Reservoir
+                } else {
+                    WaterKind::Lake
+                }
+            }
+        };
+        return Some((kind, true));
+    }
+    None
+}
+
+fn area_kind(tags: &serde_json::Map<String, serde_json::Value>) -> Option<AreaKind> {
+    if let Some(n) = tag(tags, "natural") {
+        let k = match n {
+            "wood" => Some(AreaKind::Wood),
+            "scrub" => Some(AreaKind::Scrub),
+            "heath" => Some(AreaKind::Heath),
+            "grassland" => Some(AreaKind::Grass),
+            "wetland" => Some(AreaKind::Wetland),
+            _ => None,
+        };
+        if k.is_some() {
+            return k;
+        }
+    }
+    if let Some(l) = tag(tags, "landuse") {
+        let k = match l {
+            "forest" => Some(AreaKind::Wood),
+            "grass" | "meadow" | "village_green" | "recreation_ground" => Some(AreaKind::Grass),
+            "farmland" | "farmyard" | "orchard" => {
+                if l == "orchard" {
+                    Some(AreaKind::Orchard)
+                } else {
+                    Some(AreaKind::Farmland)
+                }
+            }
+            "residential" => Some(AreaKind::Residential),
+            "industrial" | "commercial" | "retail" | "quarry" | "brownfield" | "greenfield" => {
+                Some(AreaKind::Industrial)
+            }
+            "cemetery" => Some(AreaKind::Cemetery),
+            _ => None,
+        };
+        if k.is_some() {
+            return k;
+        }
+    }
+    if let Some(l) = tag(tags, "leisure") {
+        let k = match l {
+            "park" | "garden" | "golf_course" | "nature_reserve" | "pitch" => Some(AreaKind::Park),
+            _ => None,
+        };
+        if k.is_some() {
+            return k;
+        }
+    }
+    None
+}
+
+/// Parse an Overpass `out tags geom` reply for a corridor box.
+pub fn parse_overpass_corridor(json: &str, bbox: Bbox) -> Result<CorridorData, String> {
+    let root: serde_json::Value =
+        serde_json::from_str(json).map_err(|e| format!("bad Overpass JSON: {e}"))?;
+    let elements = root
+        .get("elements")
+        .and_then(|e| e.as_array())
+        .ok_or_else(|| "Overpass response has no elements".to_string())?;
+    let mut data = CorridorData {
+        bbox,
+        osm_timestamp: root
+            .get("osm3s")
+            .and_then(|o| o.get("timestamp_osm_base"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string(),
+        ..Default::default()
+    };
+    let mut seen_rail: HashSet<i64> = HashSet::new();
+    let mut seen_station: HashSet<(String, i64, i64)> = HashSet::new();
+
+    for el in elements {
+        let kind = el.get("type").and_then(|v| v.as_str()).unwrap_or("");
+        let id = el.get("id").and_then(|v| v.as_i64()).unwrap_or(0);
+        let Some(tags) = el.get("tags").and_then(|v| v.as_object()) else {
+            continue;
+        };
+
+        if kind == "node" {
+            let (Some(lat), Some(lon)) = (
+                el.get("lat").and_then(|v| v.as_f64()),
+                el.get("lon").and_then(|v| v.as_f64()),
+            ) else {
+                continue;
+            };
+            let pos = LatLon::new(lat, lon);
+            if let Some(railway) = tag(tags, "railway") {
+                match railway {
+                    "station" | "halt" => {
+                        let name = tag(tags, "name").unwrap_or("Station").to_string();
+                        let key = (
+                            name.clone(),
+                            (lat * 1e5).round() as i64,
+                            (lon * 1e5).round() as i64,
+                        );
+                        if seen_station.insert(key) {
+                            data.rail.stations.push(Station {
+                                name,
+                                pos,
+                                kind: railway.to_string(),
+                            });
+                        }
+                    }
+                    "platform" => data.platforms.push(Platform {
+                        id,
+                        name: tag(tags, "name").unwrap_or("").to_string(),
+                        reference: tag(tags, "ref").unwrap_or("").to_string(),
+                        points: vec![pos],
+                        area: false,
+                    }),
+                    other => data.rail_nodes.push(RailNode {
+                        pos,
+                        kind: other.to_string(),
+                        name: tag(tags, "name").unwrap_or("").to_string(),
+                        direction: tag(tags, "railway:signal:direction")
+                            .or_else(|| tag(tags, "direction"))
+                            .unwrap_or("")
+                            .to_string(),
+                    }),
+                }
+            }
+            if tag(tags, "natural") == Some("tree") {
+                data.trees.push(Tree {
+                    pos,
+                    kind: tree_kind(tags),
+                    height_m: parse_metres(tag(tags, "height")),
+                });
+            }
+            continue;
+        }
+
+        if kind != "way" {
+            continue;
+        }
+        let points = geometry_points(el);
+        if points.len() < 2 {
+            continue;
+        }
+
+        // Railway lines.
+        if let Some(railway) = tag(tags, "railway") {
+            if railway == "platform" {
+                let closed = points.len() >= 4
+                    && (points[0].lat - points[points.len() - 1].lat).abs() < 1e-9
+                    && (points[0].lon - points[points.len() - 1].lon).abs() < 1e-9;
+                data.platforms.push(Platform {
+                    id,
+                    name: tag(tags, "name").unwrap_or("").to_string(),
+                    reference: tag(tags, "ref").unwrap_or("").to_string(),
+                    points: if closed {
+                        open_outline(&points)
+                    } else {
+                        points
+                    },
+                    area: closed,
+                });
+                continue;
+            }
+            if RAIL_KINDS.split('|').any(|k| k == railway) && seen_rail.insert(id) {
+                let (gauge_mm, gauge_odd) = match tag(tags, "gauge") {
+                    Some(g) => parse_gauge_mm(g),
+                    None => (None, false),
+                };
+                let tracks = tag(tags, "tracks").and_then(|t| {
+                    t.trim()
+                        .split(|c| c == ';' || c == ' ')
+                        .next()
+                        .and_then(|v| v.parse::<u32>().ok())
+                });
+                let rt = RailTags {
+                    railway: railway.to_string(),
+                    name: tag(tags, "name").unwrap_or("").to_string(),
+                    gauge_mm,
+                    gauge_odd,
+                    electrified: tag(tags, "electrified").unwrap_or("").to_string(),
+                    tracks,
+                    maxspeed_kmh: tag(tags, "maxspeed").and_then(parse_maxspeed_kmh),
+                    usage: tag(tags, "usage").unwrap_or("").to_string(),
+                    service: tag(tags, "service").unwrap_or("").to_string(),
+                    bridge: is_yes(tag(tags, "bridge")),
+                    tunnel: is_yes(tag(tags, "tunnel")),
+                    layer: parse_layer(tag(tags, "layer")),
+                    way_id: id,
+                };
+                data.rail.ways.push(RailWay { tags: rt, points });
+                continue;
+            }
+        }
+
+        // Buildings and building parts.
+        if let Some(building) = tag(tags, "building").or_else(|| tag(tags, "building:part")) {
+            if building != "no" && points.len() >= 4 {
+                let outline = open_outline(&points);
+                if outline.len() >= 3 {
+                    data.buildings.push(Building {
+                        id,
+                        outline,
+                        kind: building.to_string(),
+                        name: tag(tags, "name").unwrap_or("").to_string(),
+                        height_m: parse_metres(tag(tags, "height")),
+                        levels: parse_count(tag(tags, "building:levels")),
+                        roof_levels: parse_count(tag(tags, "roof:levels")),
+                        roof_shape: tag(tags, "roof:shape").unwrap_or("").to_string(),
+                        roof_height_m: parse_metres(tag(tags, "roof:height")),
+                        min_height_m: parse_metres(tag(tags, "min_height")),
+                    });
+                }
+            }
+            continue;
+        }
+
+        // Roads and paths.
+        if let Some(highway) = tag(tags, "highway") {
+            let kind = RoadKind::from_highway(highway);
+            if kind != RoadKind::Other || highway == "construction" {
+                data.roads.push(Road {
+                    id,
+                    points,
+                    kind,
+                    name: tag(tags, "name").unwrap_or("").to_string(),
+                    bridge: is_yes(tag(tags, "bridge")),
+                    tunnel: is_yes(tag(tags, "tunnel")),
+                    layer: parse_layer(tag(tags, "layer")),
+                    width_m: parse_width_m(tag(tags, "width")),
+                    surface: tag(tags, "surface").unwrap_or("").to_string(),
+                });
+            }
+            continue;
+        }
+
+        // Water lines and areas.
+        if let Some((wkind, area)) = water_kind(tags) {
+            let closed = points.len() >= 4
+                && (points[0].lat - points[points.len() - 1].lat).abs() < 1e-9
+                && (points[0].lon - points[points.len() - 1].lon).abs() < 1e-9;
+            let is_area = area && closed;
+            data.water.push(Water {
+                id,
+                kind: wkind,
+                points: if is_area {
+                    open_outline(&points)
+                } else {
+                    points
+                },
+                area: is_area,
+                name: tag(tags, "name").unwrap_or("").to_string(),
+            });
+            continue;
+        }
+
+        // Tree rows.
+        if tag(tags, "natural") == Some("tree_row") {
+            data.tree_rows.push(points);
+            continue;
+        }
+
+        // Land use and vegetation areas.
+        if let Some(akind) = area_kind(tags) {
+            let closed = points.len() >= 4
+                && (points[0].lat - points[points.len() - 1].lat).abs() < 1e-9
+                && (points[0].lon - points[points.len() - 1].lon).abs() < 1e-9;
+            if closed {
+                data.areas.push(LandArea {
+                    id,
+                    kind: akind,
+                    outline: open_outline(&points),
+                    name: tag(tags, "name").unwrap_or("").to_string(),
+                    leaf_type: tag(tags, "leaf_type").unwrap_or("").to_string(),
+                });
+            }
+        }
+    }
+    data.rail.boxes = vec![bbox];
+    Ok(data)
+}

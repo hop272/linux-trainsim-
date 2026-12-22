@@ -136,11 +136,11 @@ fn cache_root() -> PathBuf {
     data_dir().join("map")
 }
 
-fn cache_read(folder: &str, key: &str) -> Option<String> {
+pub(crate) fn cache_read(folder: &str, key: &str) -> Option<String> {
     std::fs::read_to_string(cache_root().join(folder).join(format!("{key}.json"))).ok()
 }
 
-fn cache_write(folder: &str, key: &str, body: &str) {
+pub(crate) fn cache_write(folder: &str, key: &str, body: &str) {
     let dir = cache_root().join(folder);
     if std::fs::create_dir_all(&dir).is_err() {
         return;
@@ -195,12 +195,27 @@ fn fetch_rail(bbox: Bbox, _purpose: FetchPurpose) -> (Result<RailData, String>, 
     }
 }
 
-fn http_post_overpass(query: &str) -> Result<String, String> {
+pub(crate) fn http_post_overpass(query: &str) -> Result<String, String> {
     let body = format!("data={}", url_encode(query));
     let mut last_error = String::from("Overpass request failed");
     for (attempt, endpoint) in OVERPASS_ENDPOINTS.iter().enumerate() {
         for try_no in 0..2 {
-            match http_post(endpoint, &body) {
+            let started = std::time::Instant::now();
+            let result = http_post(endpoint, &body);
+            if std::env::var_os("OPENWORLD_HTTP_DEBUG").is_some() {
+                match &result {
+                    Ok(text) => eprintln!(
+                        "[http] {endpoint} try {try_no}: ok, {} bytes, {:.1} s",
+                        text.len(),
+                        started.elapsed().as_secs_f32()
+                    ),
+                    Err((code, message)) => eprintln!(
+                        "[http] {endpoint} try {try_no}: {message} (code {code}), {:.1} s",
+                        started.elapsed().as_secs_f32()
+                    ),
+                }
+            }
+            match result {
                 Ok(text) => {
                     // Some public mirrors answer 200 with an HTML error page.
                     // Only a JSON body with `elements` counts as success.
@@ -250,9 +265,16 @@ fn http_post(url: &str, body: &str) -> Result<String, (u16, String)> {
         .set("Content-Type", "application/x-www-form-urlencoded")
         .send_string(body)
     {
-        Ok(resp) => resp
-            .into_string()
-            .map_err(|e| (0u16, format!("read error: {e}"))),
+        Ok(resp) => {
+            // `into_string` refuses replies over 10 MB; a full corridor
+            // reply is larger, so read with an explicit cap.
+            let mut text = String::new();
+            resp.into_reader()
+                .take(128 * 1024 * 1024)
+                .read_to_string(&mut text)
+                .map_err(|e| (0u16, format!("read error: {e}")))?;
+            Ok(text)
+        }
         Err(ureq::Error::Status(code, _)) => Err((code, format!("HTTP {code}"))),
         Err(ureq::Error::Transport(t)) => Err((0, format!("network error: {t}"))),
     }
@@ -271,15 +293,18 @@ pub fn url_encode(text: &str) -> String {
     out
 }
 
-fn tag<'a>(tags: &'a serde_json::Map<String, serde_json::Value>, key: &str) -> Option<&'a str> {
+pub(crate) fn tag<'a>(
+    tags: &'a serde_json::Map<String, serde_json::Value>,
+    key: &str,
+) -> Option<&'a str> {
     tags.get(key).and_then(|v| v.as_str())
 }
 
-fn parse_layer(text: Option<&str>) -> i32 {
+pub(crate) fn parse_layer(text: Option<&str>) -> i32 {
     text.and_then(|t| t.trim().parse::<i32>().ok()).unwrap_or(0)
 }
 
-fn is_yes(text: Option<&str>) -> bool {
+pub(crate) fn is_yes(text: Option<&str>) -> bool {
     matches!(text, Some(v) if v.eq_ignore_ascii_case("yes") || v.eq_ignore_ascii_case("true") || v == "1")
 }
 
