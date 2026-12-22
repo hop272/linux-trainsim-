@@ -34,6 +34,8 @@ serde = { version = "=1.0.230", features = ["derive"] }
 # Open World Mode: OpenStreetMap / Nominatim JSON and HTTPS fetch.
 serde_json = "=1.0.157"
 ureq = { version = "=2.12.1", default-features = false, features = ["tls"] }
+# Copernicus DEM GLO-30 GeoTIFF sub-tiles are deflate compressed.
+flate2 = "=1.1.11"
 
 # Keep debug builds fast enough to run smoothly, with small binaries and short link times.
 [profile.dev]

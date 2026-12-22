@@ -216,3 +216,123 @@ fn data_dir_lives_outside_the_repository() {
     assert!(!dir.starts_with(&repo) || std::env::var("LINUX_TRAINSIM_OPENWORLD_DIR").is_ok());
     assert!(dir.to_string_lossy().contains("linux-trainsim"));
 }
+
+#[test]
+fn dem_tile_names_follow_the_copernicus_scheme() {
+    use super::dem::{tile_name, tile_url};
+    assert_eq!(
+        tile_name(56, -4),
+        "Copernicus_DSM_COG_10_N56_00_W004_00_DEM"
+    );
+    assert_eq!(
+        tile_name(-33, 151),
+        "Copernicus_DSM_COG_10_S33_00_E151_00_DEM"
+    );
+    assert!(tile_url(56, -4).ends_with(
+        "/Copernicus_DSM_COG_10_N56_00_W004_00_DEM/Copernicus_DSM_COG_10_N56_00_W004_00_DEM.tif"
+    ));
+    // Stirling and Dunblane both lie in the N56 W004 tile.
+    assert_eq!(super::dem::DemCache::tile_key(56.11965, -3.9343), (56, -4));
+    assert_eq!(super::dem::DemCache::tile_key(56.18584, -3.96571), (56, -4));
+}
+
+#[test]
+fn dem_header_parses_width_tiles_and_georeference() {
+    use super::dem::parse_header;
+    // Minimal classic little-endian TIFF with the tags a GLO-30 tile uses.
+    let mut head = vec![0u8; 4096];
+    head[0..2].copy_from_slice(b"II");
+    head[2..4].copy_from_slice(&42u16.to_le_bytes());
+    head[4..8].copy_from_slice(&8u32.to_le_bytes());
+    let entries: [(u16, u16, u32, u32); 9] = [
+        (256, 3, 1, 2400),   // width
+        (257, 3, 1, 3600),   // height
+        (322, 3, 1, 1024),   // tile width
+        (323, 3, 1, 1024),   // tile height
+        (324, 4, 12, 512),   // tile offsets -> at byte 512
+        (325, 4, 12, 560),   // tile byte counts -> at byte 560
+        (33550, 12, 3, 700), // pixel scale -> at byte 700
+        (33922, 12, 6, 740), // tiepoint -> at byte 740
+        (317, 3, 1, 3),      // predictor
+    ];
+    head[8..10].copy_from_slice(&(entries.len() as u16).to_le_bytes());
+    for (i, (tag, typ, cnt, val)) in entries.iter().enumerate() {
+        let e = 10 + i * 12;
+        head[e..e + 2].copy_from_slice(&tag.to_le_bytes());
+        head[e + 2..e + 4].copy_from_slice(&typ.to_le_bytes());
+        head[e + 4..e + 8].copy_from_slice(&cnt.to_le_bytes());
+        head[e + 8..e + 12].copy_from_slice(&val.to_le_bytes());
+    }
+    for i in 0..12u32 {
+        head[512 + i as usize * 4..516 + i as usize * 4]
+            .copy_from_slice(&(1000 + i * 10).to_le_bytes());
+        head[560 + i as usize * 4..564 + i as usize * 4].copy_from_slice(&(10 + i).to_le_bytes());
+    }
+    for (i, v) in [1.0f64 / 2400.0, 1.0 / 3600.0, 0.0].iter().enumerate() {
+        head[700 + i * 8..708 + i * 8].copy_from_slice(&v.to_le_bytes());
+    }
+    for (i, v) in [0.0f64, 0.0, 0.0, -4.0, 57.0, 0.0].iter().enumerate() {
+        head[740 + i * 8..748 + i * 8].copy_from_slice(&v.to_le_bytes());
+    }
+    let h = parse_header(&head).expect("header");
+    assert_eq!(
+        (h.width, h.height, h.tile_w, h.tile_h),
+        (2400, 3600, 1024, 1024)
+    );
+    assert_eq!((h.tiles_x(), h.tiles_y(), h.tile_count()), (3, 4, 12));
+    assert_eq!(h.predictor, 3);
+    assert_eq!((h.west, h.north), (-4.0, 57.0));
+    assert_eq!(h.offsets[5], 1050);
+    assert_eq!(h.counts[5], 15);
+}
+
+#[test]
+fn dem_subtile_decodes_floating_point_predictor() {
+    use super::dem::decode_tile;
+    use std::io::Write;
+    // Encode one 4 x 2 sub-tile the way GLO-30 stores it (predictor 3):
+    // byte planes per row, then byte delta along the row, then zlib.
+    let (tw, th) = (4usize, 2usize);
+    let src: [f32; 8] = [12.5, 13.0, 20.25, -3.5, 100.0, 101.5, 102.0, 99.0];
+    let mut raw = Vec::new();
+    for r in 0..th {
+        let mut planes = Vec::new();
+        for p in 0..4 {
+            for x in 0..tw {
+                planes.push(src[r * tw + x].to_be_bytes()[p]);
+            }
+        }
+        for i in (1..planes.len()).rev() {
+            planes[i] = planes[i].wrapping_sub(planes[i - 1]);
+        }
+        raw.extend_from_slice(&planes);
+    }
+    let mut enc = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+    enc.write_all(&raw).unwrap();
+    let bytes = enc.finish().unwrap();
+    let got = decode_tile(&bytes, tw, th, 3).expect("decode");
+    assert_eq!(got, src.to_vec());
+}
+
+/// Live check against the public Copernicus DEM bucket. Not run by default:
+/// `cargo test dem_live_corridor -- --ignored --nocapture`.
+#[test]
+#[ignore]
+fn dem_live_corridor_stirling_dunblane() {
+    let mut cache = super::dem::DemCache::new();
+    let spot = |cache: &mut super::dem::DemCache, name: &str, lat: f64, lon: f64| {
+        let h = cache.height(lat, lon).expect("DEM height");
+        println!("{name}: {h:.1} m");
+        h
+    };
+    let stirling = spot(&mut cache, "Stirling", 56.11965, -3.9343);
+    let allan = spot(&mut cache, "Bridge of Allan", 56.15674, -3.95728);
+    let dunblane = spot(&mut cache, "Dunblane", 56.18584, -3.96571);
+    let n = cache
+        .warm_bbox(56.10, -4.00, 56.21, -3.92)
+        .expect("warm corridor");
+    println!("sub-tiles decoded for the corridor: {n}");
+    for h in [stirling, allan, dunblane] {
+        assert!(h > -50.0 && h < 1500.0, "height {h} m is not plausible");
+    }
+}

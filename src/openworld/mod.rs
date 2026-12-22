@@ -10,6 +10,7 @@
 //! module. Open World has its own code path.
 
 pub mod basemap;
+pub mod dem;
 pub mod fetch;
 pub mod graph;
 pub mod map;
