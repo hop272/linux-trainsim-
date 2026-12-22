@@ -8,6 +8,60 @@ fn state_for(index: usize) -> TrainState {
 }
 
 #[test]
+fn reverse_start_places_cars_behind_the_loco_in_order_for_all_trains() {
+    let track = crate::route::TrackPath::load_default().unwrap();
+    let catalog = TrainCatalog::builtin();
+    for (index, entry) in catalog.trains.iter().enumerate() {
+        let mut state = TrainState::new(track.length, entry.spec.clone());
+        crate::drive::apply_explore_start(&mut state, &track, 0.0, true);
+        step_physics_on_track(&mut state, &track, 0.05);
+        assert!(
+            (state.s_front - track.length).abs() < 0.01,
+            "train {index} front {}",
+            state.s_front
+        );
+        assert!(
+            (state.runtime.cars[0].s_m - (state.s_front - state.loco_center_offset)).abs()
+                < 0.05,
+            "train {index} lead car centre {} vs front {}",
+            state.runtime.cars[0].s_m,
+            state.s_front
+        );
+        let mut prev = state.runtime.cars[0].s_m;
+        for (i, car) in state.runtime.cars.iter().enumerate().skip(1) {
+            assert!(
+                car.s_m < prev - 1.0,
+                "train {index} car {i} must sit behind car {}: {} vs {}",
+                i - 1,
+                car.s_m,
+                prev
+            );
+            prev = car.s_m;
+        }
+        let rear = state.runtime.cars.last().unwrap().s_m
+            - state.train.vehicle_coupler_face_length_m(state.runtime.cars.len() - 1) * 0.5;
+        assert!(rear >= -0.05, "train {index} rear face off route: {rear}");
+        assert!(
+            state.runtime.cars.iter().all(|c| c.frame.is_some()),
+            "train {index} missing frame"
+        );
+    }
+}
+
+#[test]
+fn forward_start_places_cars_behind_the_loco_too() {
+    let track = crate::route::TrackPath::load_default().unwrap();
+    let catalog = TrainCatalog::builtin();
+    let mut state = TrainState::new(track.length, catalog.trains[0].spec.clone());
+    crate::drive::apply_explore_start(&mut state, &track, 0.0, false);
+    step_physics_on_track(&mut state, &track, 0.05);
+    let lead = state.runtime.cars[0].s_m;
+    let second = state.runtime.cars[1].s_m;
+    let spacing = state.train.vehicle_center_offset(1) - state.train.vehicle_center_offset(0);
+    assert!((lead - second - spacing).abs() < 0.05);
+}
+
+#[test]
 fn train_state_uses_real_specs() {
     let class66 = state_for(0);
     assert_eq!(class66.train.number, "66752");

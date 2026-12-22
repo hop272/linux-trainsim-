@@ -116,7 +116,10 @@ impl TrainRuntime {
     }
 
     /// Place the cars at rest with car 0 centred at `first_center_s`.
-    /// Spacing is half the two car lengths plus the coupler zero length.
+    /// Car 0 is the front of the train; each following car sits behind it at
+    /// a lower track distance, as OpenRails places cars from the rear
+    /// traveller forward. Spacing is half the two car lengths plus the
+    /// coupler zero length.
     pub fn set_positions(&mut self, first_center_s: f32) {
         let mut s = first_center_s;
         for i in 0..self.cars.len() {
@@ -124,7 +127,7 @@ impl TrainRuntime {
                 let prev = &self.cars[i - 1].physics;
                 let cur = &self.cars[i].physics;
                 let r0 = cur.coupler.zero_length_m().max(prev.coupler.zero_length_m());
-                s += (prev.coupler_face_length_m + cur.coupler_face_length_m) * 0.5 + r0;
+                s -= (prev.coupler_face_length_m + cur.coupler_face_length_m) * 0.5 + r0;
             }
             self.cars[i].s_m = s;
         }

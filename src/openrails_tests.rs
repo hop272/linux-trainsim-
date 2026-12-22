@@ -302,7 +302,8 @@ fn coupler_face_length_spaces_cars_from_vehicle_data() {
     assert!((physics.coupler_face_length_m - 21.0).abs() < 1e-4);
     assert!((physics.car_body_length_m - 20.2).abs() < 1e-4);
     let runtime = crate::physics::TrainRuntime::new(spec.vehicle_physics_list());
-    let gap = runtime.cars[1].s_m - runtime.cars[0].s_m;
+    // Car 0 is the front; car 1 sits behind it at a lower track distance.
+    let gap = runtime.cars[0].s_m - runtime.cars[1].s_m;
     assert!((gap - expected).abs() < 1e-4, "runtime gap {gap}");
 }
 
