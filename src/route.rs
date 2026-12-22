@@ -45,7 +45,7 @@ impl ActivityInfo {
     pub fn weather(&self) -> crate::settings::Weather {
         match self.weather_index {
             2 => crate::settings::Weather::Fog,
-            3 | 4 => crate::settings::Weather::Rain,
+            3 | 4 => crate::settings::Weather::Fog,
             _ => crate::settings::Weather::Clear,
         }
     }
@@ -796,7 +796,6 @@ impl TrackPath {
             station.at_m = station.at_m.clamp(0.0, total);
         }
         stations.dedup_by(|a, b| (a.at_m - b.at_m).abs() < 1.0);
-Append more.
 
         // Default signals: before each speed-limit change and each station.
         // Routes with their own signal list replace these later.
