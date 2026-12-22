@@ -556,6 +556,7 @@ fn main() {
                     hud::hud_input,
                     save::advance_clock,
                     hud::update_hud,
+                    hud::apply_hud_layout,
                 )
                     .chain(),
             )
