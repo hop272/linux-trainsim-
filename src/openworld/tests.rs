@@ -446,3 +446,135 @@ fn corridor_live_stirling_dunblane() {
     assert!(data.rail.stations.iter().any(|s| s.name == "Stirling"));
     assert!(data.rail.stations.iter().any(|s| s.name == "Dunblane"));
 }
+
+fn flat_plan() -> super::graph::RoutePlan {
+    let pts: Vec<LatLon> = (0..=20)
+        .map(|i| LatLon::new(56.0, -4.0 + 0.001 * i as f64))
+        .collect();
+    super::graph::RoutePlan {
+        start: pts[0],
+        end: *pts.last().unwrap(),
+        points: pts,
+        length_m: 1240.0,
+        stations: vec!["Alpha".to_string(), "Beta".to_string()],
+        start_snap_m: 0.0,
+        end_snap_m: 0.0,
+        electrified: true,
+        electrified_fraction: 1.0,
+        gauge_assumed: false,
+        maxspeed_kmh: Some(160.0),
+        tracks_max: 2,
+        warnings: Vec::new(),
+        way_count: 3,
+    }
+}
+
+/// Offline: the rail profile follows the ground on a flat line, keeps the
+/// requested limit and electrification, and gives a usable game track.
+#[test]
+fn alignment_profile_and_track() {
+    use super::corridor::CorridorData;
+    use super::route_build::{build_alignment, track_from_alignment};
+    let plan = flat_plan();
+    let corridor = CorridorData::default();
+    let alignment = build_alignment(&plan, &corridor, |_p| Ok(100.0)).expect("alignment");
+    assert!(
+        (alignment.length_m - 1240.0).abs() < 30.0,
+        "length {}",
+        alignment.length_m
+    );
+    assert!(alignment.samples.len() > 40);
+    assert!(alignment.electrified);
+    for sm in &alignment.samples {
+        assert!((sm.elev_m - 100.0).abs() < 0.01, "elev {}", sm.elev_m);
+        assert!(sm.grade_percent.abs() < 0.2, "grade {}", sm.grade_percent);
+        assert!(sm.heading.is_finite());
+        assert!(sm.curvature.abs() < 1e-3);
+    }
+    // Samples are ordered and spaced about ALIGN_STEP_M apart.
+    for pair in alignment.samples.windows(2) {
+        assert!(pair[1].s_m > pair[0].s_m);
+        let d = pair[1].local.distance(pair[0].local);
+        assert!((d - 20.0).abs() < 1.5, "step {d}");
+    }
+    let track = track_from_alignment(&alignment, "Test line", "offline test").expect("track");
+    assert!(
+        (track.length - alignment.length_m).abs() < 1.0,
+        "track length {}",
+        track.length
+    );
+    assert!(track.electrified);
+    assert!((track.max_line_voltage - 25_000.0).abs() < 1.0);
+    assert_eq!(
+        track.stations.len(),
+        alignment.stations.len().min(track.stations.len())
+    );
+    let smp = track.sample(track.length * 0.5);
+    assert!(smp.position.is_finite());
+    // The baked track uses heights relative to its own base level.
+    assert!(smp.position.y.abs() < 6.0, "rail y {}", smp.position.y);
+}
+
+/// Offline: a steep climb in the ground is clamped to a safe gradient.
+#[test]
+fn alignment_clamps_grade() {
+    use super::corridor::CorridorData;
+    use super::route_build::build_alignment;
+    let plan = flat_plan();
+    let corridor = CorridorData::default();
+    let alignment = build_alignment(&plan, &corridor, |p| {
+        // 40 m climb over about 900 m ending at the far end.
+        let f = ((p.lon + 4.0) / 0.02).clamp(0.0, 1.0);
+        Ok((10.0 + 40.0 * f) as f32)
+    })
+    .expect("alignment");
+    let max_grade = alignment
+        .samples
+        .iter()
+        .map(|s| s.grade_percent.abs())
+        .fold(0.0f32, f32::max);
+    assert!(max_grade <= 2.6, "grade {max_grade}");
+    assert!(alignment.samples.iter().any(|s| s.grade_percent > 0.5));
+    let last = alignment.samples.last().unwrap().elev_m;
+    assert!(last > alignment.samples[0].elev_m + 20.0);
+}
+
+/// Offline: polygon triangulation and point-in-polygon checks.
+#[test]
+fn geometry_helpers() {
+    use super::mesh::{point_in_poly, triangulate};
+    let square = vec![
+        Vec2::new(0.0, 0.0),
+        Vec2::new(4.0, 0.0),
+        Vec2::new(4.0, 4.0),
+        Vec2::new(0.0, 4.0),
+    ];
+    let tris = triangulate(&square);
+    assert_eq!(tris.len(), 2);
+    let area: f32 = tris
+        .iter()
+        .map(|t| {
+            let (a, b, c) = (
+                square[t[0] as usize],
+                square[t[1] as usize],
+                square[t[2] as usize],
+            );
+            ((b - a).perp_dot(c - a) * 0.5).abs()
+        })
+        .sum();
+    assert!((area - 16.0).abs() < 1e-3, "area {area}");
+    // Concave L shape: n - 2 triangles.
+    let l = vec![
+        Vec2::new(0.0, 0.0),
+        Vec2::new(4.0, 0.0),
+        Vec2::new(4.0, 2.0),
+        Vec2::new(2.0, 2.0),
+        Vec2::new(2.0, 4.0),
+        Vec2::new(0.0, 4.0),
+    ];
+    assert_eq!(triangulate(&l).len(), 4);
+    assert!(point_in_poly(Vec2::new(1.0, 1.0), &l));
+    assert!(point_in_poly(Vec2::new(1.0, 3.0), &l));
+    assert!(!point_in_poly(Vec2::new(3.0, 3.0), &l));
+    assert!(!point_in_poly(Vec2::new(-1.0, 1.0), &l));
+}
