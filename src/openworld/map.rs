@@ -40,7 +40,11 @@ pub struct View {
 
 impl Default for View {
     fn default() -> Self {
-        // Start on Scotland and the north of England.
+        // Open on the area of the last route, so the map starts where the
+        // player is about to drive rather than on a fixed country view.
+        if let Some(v) = crate::openworld::load_last_area() {
+            return v;
+        }
         let (x, y) = lonlat_to_merc(-3.9, 56.05);
         Self {
             center: (x, y),
@@ -89,6 +93,22 @@ pub fn clamp_center(center: (f64, f64), span: f64) -> (f64, f64) {
 }
 
 impl View {
+    /// A view that fits the lon/lat box (two opposite corners) with a small
+    /// margin, so the whole route is on screen.
+    pub fn fit_lonlat(a: LatLon, b: LatLon) -> Self {
+        let (x0, y0) = lonlat_to_merc(a.lon, a.lat);
+        let (x1, y1) = lonlat_to_merc(b.lon, b.lat);
+        let aspect = MAP_H as f64 / MAP_W as f64;
+        let need_w = ((x1 - x0).abs() * 1.20).max(1e-6);
+        let need_h = ((y1 - y0).abs() * 1.20 / aspect).max(1e-6);
+        let span = need_w.max(need_h).max(zoom_to_span(13.0));
+        let zoom = span_to_zoom(span).clamp(7.5, 13.0);
+        Self {
+            center: clamp_center(((x0 + x1) * 0.5, (y0 + y1) * 0.5), zoom_to_span(zoom)),
+            zoom,
+        }
+    }
+
     pub fn span(&self) -> f64 {
         zoom_to_span(self.zoom)
     }
@@ -177,6 +197,8 @@ pub struct OpenWorldUi {
     /// UI text changed; labels need a refresh.
     pub dirty_text: bool,
     pub image_dirty: bool,
+    /// Time of the last map image repaint, to keep dragging smooth.
+    pub last_paint: f64,
     pub image: Option<Handle<Image>>,
     /// Map viewport rectangle in logical window pixels: (x0, y0, x1, y1).
     pub map_rect: Option<(f32, f32, f32, f32)>,
@@ -214,6 +236,7 @@ impl Default for OpenWorldUi {
             status: String::new(),
             dirty_text: true,
             image_dirty: true,
+            last_paint: 0.0,
             image: None,
             map_rect: None,
             dragging: None,
@@ -564,18 +587,76 @@ pub fn paint(ui: &OpenWorldUi, base: Option<&Basemap>, out: &mut [u8]) {
             c.line(pair[0], pair[1], ROUTE, 3.4);
         }
     }
-    // Stations.
+    // Labels: towns and villages first, then stations. A label is skipped
+    // when its box would overlap a label already placed, so the map stays
+    // clear at every zoom. The text scale grows with the zoom in use.
+    let mut placed: Vec<(f32, f32, f32, f32)> = Vec::new();
+    let overlaps = |placed: &Vec<(f32, f32, f32, f32)>, x: f32, y: f32, tw: f32, th: f32| {
+        placed
+            .iter()
+            .any(|b| x < b.2 + 4.0 && x + tw + 4.0 > b.0 && y < b.3 + 3.0 && y + th + 3.0 > b.1)
+    };
+    if zoom >= 6.5 {
+        let mut places: Vec<&crate::openworld::map_data::Place> = ui.rail.places.iter().collect();
+        places.sort_by_key(|p| p.rank);
+        for p in places {
+            let min_zoom = match p.rank {
+                0 => 6.5,
+                1 => 8.5,
+                2 => 11.0,
+                _ => 13.0,
+            };
+            if zoom < min_zoom {
+                continue;
+            }
+            let (x, y) = project(view, (p.pos.lon as f32, p.pos.lat as f32));
+            let scale = if p.rank == 0 { 3 } else { 2 };
+            let (tw, th) = text_size(&p.name, scale);
+            if x < -tw || y < -th || x > w as f32 + tw || y > h as f32 + th {
+                continue;
+            }
+            let lx = x - tw * 0.5;
+            let ly = y - th * 0.5;
+            if overlaps(&placed, lx, ly, tw, th) {
+                continue;
+            }
+            placed.push((lx, ly, lx + tw, ly + th));
+            if p.rank <= 1 {
+                c.disc(x, y, 2.2, [240, 236, 222], 255);
+            }
+            draw_text(&mut c, lx, ly, &p.name, [246, 242, 228], scale, true);
+        }
+    }
     if zoom >= 9.0 {
+        let st_scale = if zoom >= 12.5 { 3 } else { 2 };
         for s in &ui.rail.stations {
             let (x, y) = project(view, (s.pos.lon as f32, s.pos.lat as f32));
             if x < -10.0 || y < -10.0 || x > w as f32 + 10.0 || y > h as f32 + 10.0 {
                 continue;
             }
-            c.disc(x, y, 3.2, [12, 20, 28], 230);
-            c.disc(x, y, 2.2, [250, 250, 250], 255);
-            if zoom >= 12.0 && !s.name.is_empty() {
-                draw_text(&mut c, x + 5.0, y - 4.0, &s.name, [236, 240, 246], 1, true);
+            c.disc(x, y, 3.4, [12, 20, 28], 230);
+            c.disc(x, y, 2.3, [250, 250, 250], 255);
+            if s.name.is_empty() {
+                continue;
             }
+            let (tw, th) = text_size(&s.name, st_scale);
+            let ly = y - th * 0.5;
+            let mut lx = x + 6.0;
+            if overlaps(&placed, lx, ly, tw, th) {
+                lx = x - 6.0 - tw;
+                if overlaps(&placed, lx, ly, tw, th) {
+                    continue;
+                }
+            }
+            placed.push((lx, ly, lx + tw, ly + th));
+            let on_route = matches!(&ui.preview, PreviewState::Ready(plan)
+                if plan.stations.iter().any(|n| n == &s.name));
+            let colour = if on_route {
+                [255, 222, 128]
+            } else {
+                [232, 237, 244]
+            };
+            draw_text(&mut c, lx, ly, &s.name, colour, st_scale, true);
         }
     }
     // Pins.
@@ -600,8 +681,30 @@ pub fn paint(ui: &OpenWorldUi, base: Option<&Basemap>, out: &mut [u8]) {
 
 // --- Tiny 5x7 bitmap font ---------------------------------------------------
 
+/// Width and height in pixels of a label at a text scale.
+pub fn text_size(text: &str, scale: i32) -> (f32, f32) {
+    let n = text.chars().take(48).count() as i32;
+    (((n * 6 - 1).max(0) * scale) as f32, (7 * scale) as f32)
+}
+
 fn glyph(ch: char) -> Option<[u8; 7]> {
-    let g = match ch.to_ascii_uppercase() {
+    // Common accented letters map to their plain capital so place names in
+    // any Latin-script country stay readable.
+    let up = match ch {
+        'À' | 'Á' | 'Â' | 'Ã' | 'Ä' | 'Å' | 'à' | 'á' | 'â' | 'ã' | 'ä' | 'å' => 'A',
+        'Ç' | 'ç' => 'C',
+        'È' | 'É' | 'Ê' | 'Ë' | 'è' | 'é' | 'ê' | 'ë' => 'E',
+        'Ì' | 'Í' | 'Î' | 'Ï' | 'ì' | 'í' | 'î' | 'ï' => 'I',
+        'Ñ' | 'ñ' => 'N',
+        'Ò' | 'Ó' | 'Ô' | 'Õ' | 'Ö' | 'Ø' | 'ò' | 'ó' | 'ô' | 'õ' | 'ö' | 'ø' => 'O',
+        'Ù' | 'Ú' | 'Û' | 'Ü' | 'ù' | 'ú' | 'û' | 'ü' => 'U',
+        'Ý' | 'Ÿ' | 'ý' | 'ÿ' => 'Y',
+        'Ž' | 'ž' => 'Z',
+        'Š' | 'š' => 'S',
+        'Ł' | 'ł' => 'L',
+        other => other.to_ascii_uppercase(),
+    };
+    let g = match up {
         'A' => [0x0E, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11],
         'B' => [0x1E, 0x11, 0x11, 0x1E, 0x11, 0x11, 0x1E],
         'C' => [0x0E, 0x11, 0x10, 0x10, 0x10, 0x11, 0x0E],

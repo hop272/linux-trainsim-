@@ -75,6 +75,42 @@ pub fn data_dir() -> PathBuf {
     base.join("linux-trainsim").join("openworld")
 }
 
+/// File that remembers the start and end of the last route, so the map
+/// opens on the area about to be driven.
+fn last_area_file() -> PathBuf {
+    data_dir().join("map").join("last_area.txt")
+}
+
+/// Remember the area of the route about to be driven.
+pub fn save_last_area(a: LatLon, b: LatLon) {
+    let path = last_area_file();
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let text = format!("{:.5},{:.5},{:.5},{:.5}\n", a.lat, a.lon, b.lat, b.lon);
+    let tmp = path.with_extension(format!("txt.tmp{}", std::process::id()));
+    if std::fs::write(&tmp, text).is_ok() {
+        let _ = std::fs::rename(&tmp, &path);
+    }
+}
+
+/// Map view that fits the area of the last route, if one was saved.
+pub fn load_last_area() -> Option<map::View> {
+    let text = std::fs::read_to_string(last_area_file()).ok()?;
+    let v: Vec<f64> = text
+        .trim()
+        .split(',')
+        .map(|x| x.trim().parse::<f64>().ok())
+        .collect::<Option<Vec<_>>>()?;
+    if v.len() != 4 {
+        return None;
+    }
+    Some(map::View::fit_lonlat(
+        LatLon::new(v[0], v[1]),
+        LatLon::new(v[2], v[3]),
+    ))
+}
+
 /// Find a shipped asset file by relative path, working from the repository
 /// root and from `target/debug` or `target/release`.
 pub fn asset_file(rel: &str) -> Option<PathBuf> {

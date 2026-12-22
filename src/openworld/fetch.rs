@@ -16,7 +16,8 @@ use std::time::Duration;
 use crate::openworld::LatLon;
 use crate::openworld::data_dir;
 use crate::openworld::map_data::{
-    Bbox, RailData, RailTags, RailWay, SearchResult, Station, parse_gauge_mm, parse_maxspeed_kmh,
+    Bbox, Place, RailData, RailTags, RailWay, SearchResult, Station, parse_gauge_mm,
+    parse_maxspeed_kmh,
 };
 
 pub const USER_AGENT: &str =
@@ -154,11 +155,23 @@ pub(crate) fn cache_write(folder: &str, key: &str, body: &str) {
 // --- Overpass --------------------------------------------------------------
 
 /// Overpass QL for the rail overlay and route preview: railway lines with
-/// all tags and geometry, plus stations and halts.
+/// all tags and geometry, stations and halts, and towns and villages for
+/// the map labels.
 pub fn rail_query(bbox: Bbox) -> String {
     format!(
-        "[out:json][timeout:60];(way[\"railway\"~\"^(rail|light_rail|narrow_gauge|tram|subway|disused|abandoned|dismantled|razed|preserved|construction)$\"]({:.5},{:.5},{:.5},{:.5});node[\"railway\"~\"^(station|halt)$\"]({:.5},{:.5},{:.5},{:.5}););out tags geom;",
-        bbox.south, bbox.west, bbox.north, bbox.east, bbox.south, bbox.west, bbox.north, bbox.east
+        "[out:json][timeout:60];(way[\"railway\"~\"^(rail|light_rail|narrow_gauge|tram|subway|disused|abandoned|dismantled|razed|preserved|construction)$\"]({:.5},{:.5},{:.5},{:.5});node[\"railway\"~\"^(station|halt)$\"]({:.5},{:.5},{:.5},{:.5});node[\"place\"~\"^(city|town|village|suburb|hamlet)$\"]({:.5},{:.5},{:.5},{:.5}););out tags geom;",
+        bbox.south,
+        bbox.west,
+        bbox.north,
+        bbox.east,
+        bbox.south,
+        bbox.west,
+        bbox.north,
+        bbox.east,
+        bbox.south,
+        bbox.west,
+        bbox.north,
+        bbox.east
     )
 }
 
@@ -375,23 +388,39 @@ pub fn parse_overpass_rail(json: &str, bbox: Bbox) -> Result<RailData, String> {
             };
             data.ways.push(RailWay { tags: rt, points });
         } else if kind == "node" {
-            let Some(railway) = tag(tags, "railway") else {
-                continue;
-            };
-            if railway != "station" && railway != "halt" {
-                continue;
-            }
             let (Some(lat), Some(lon)) = (
                 el.get("lat").and_then(|v| v.as_f64()),
                 el.get("lon").and_then(|v| v.as_f64()),
             ) else {
                 continue;
             };
-            data.stations.push(Station {
-                name: tag(tags, "name").unwrap_or("Station").to_string(),
-                pos: LatLon::new(lat, lon),
-                kind: railway.to_string(),
-            });
+            if let Some(railway) = tag(tags, "railway") {
+                if railway == "station" || railway == "halt" {
+                    data.stations.push(Station {
+                        name: tag(tags, "name").unwrap_or("Station").to_string(),
+                        pos: LatLon::new(lat, lon),
+                        kind: railway.to_string(),
+                    });
+                }
+                continue;
+            }
+            if let Some(place) = tag(tags, "place") {
+                let rank = match place {
+                    "city" => 0,
+                    "town" => 1,
+                    "village" | "suburb" => 2,
+                    "hamlet" => 3,
+                    _ => continue,
+                };
+                let name = tag(tags, "name").unwrap_or("").trim().to_string();
+                if !name.is_empty() {
+                    data.places.push(Place {
+                        name,
+                        pos: LatLon::new(lat, lon),
+                        rank,
+                    });
+                }
+            }
         }
     }
     data.boxes = vec![bbox];

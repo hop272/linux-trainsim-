@@ -71,6 +71,8 @@ impl Bbox {
 pub struct RailData {
     pub ways: Vec<RailWay>,
     pub stations: Vec<Station>,
+    /// Towns, villages and suburbs shown as labels on the map.
+    pub places: Vec<Place>,
     /// The boxes this data covers, so a new box can be served from memory.
     pub boxes: Vec<Bbox>,
 }
@@ -110,6 +112,16 @@ impl RailData {
         }
         for b in other.boxes {
             self.boxes.push(b);
+        }
+        for place in other.places {
+            let dup = self.places.iter().any(|p| {
+                p.name == place.name
+                    && (p.pos.lat - place.pos.lat).abs() < 1e-6
+                    && (p.pos.lon - place.pos.lon).abs() < 1e-6
+            });
+            if !dup {
+                self.places.push(place);
+            }
         }
     }
 }
@@ -190,6 +202,15 @@ pub struct Station {
     /// `station` or `halt` when from a railway node, `platform` when from a
     /// platform way.
     pub kind: String,
+}
+
+/// A named settlement for the map labels. `rank`: 0 city, 1 town,
+/// 2 village or suburb, 3 hamlet.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Place {
+    pub name: String,
+    pub pos: LatLon,
+    pub rank: u8,
 }
 
 #[derive(Debug, Clone, PartialEq)]

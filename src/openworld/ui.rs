@@ -740,6 +740,9 @@ pub fn on_map_activate(
         MapAction::StartDriving => {
             if ui.can_start(!trains.trains.is_empty()) && DRIVE_READY {
                 ui.fail_start(String::new());
+                if let (Some(a), Some(b)) = (ui.start.as_ref(), ui.end.as_ref()) {
+                    crate::openworld::save_last_area(a.snapped, b.snapped);
+                }
                 *kind = crate::openworld::SessionKind::OpenWorld;
                 *screen = MenuScreen::Main;
                 dirty.0 = true;
@@ -1052,8 +1055,10 @@ pub fn map_frame(
         ui.image_dirty = true;
     }
 
-    // Redraw the map image when something changed.
-    if ui.image_dirty {
+    // Redraw the map image when something changed. While dragging, repaint
+    // at most about twenty times a second so the pan stays smooth; the last
+    // drag position is always drawn once the pointer stops.
+    if ui.image_dirty && (ui.dragging.is_none() || now - ui.last_paint >= 0.05) {
         if let Some(handle) = ui.image.clone() {
             let mut out = vec![0u8; MAP_W * MAP_H * 4];
             crate::openworld::map::paint(&ui, base.0.as_ref(), &mut out);
@@ -1061,6 +1066,7 @@ pub fn map_frame(
                 img.data = Some(out);
             }
             ui.image_dirty = false;
+            ui.last_paint = now;
         }
     }
 }

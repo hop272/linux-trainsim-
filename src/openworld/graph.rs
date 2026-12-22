@@ -583,6 +583,7 @@ mod tests {
                 },
             ],
             boxes: vec![],
+            places: Vec::new(),
         };
         let plan = plan_route(
             &data,
@@ -615,6 +616,7 @@ mod tests {
             ],
             stations: vec![],
             boxes: vec![],
+            places: Vec::new(),
         };
         let err = plan_route(
             &data,
@@ -650,6 +652,7 @@ mod tests {
             ],
             stations: vec![],
             boxes: vec![],
+            places: Vec::new(),
         };
         let err = plan_route(
             &data,
@@ -679,6 +682,7 @@ mod tests {
             ways: vec![way(1, &[(56.0, -3.0), (56.05, -3.0)], a)],
             stations: vec![],
             boxes: vec![],
+            places: Vec::new(),
         };
         let plan = plan_route(
             &data,

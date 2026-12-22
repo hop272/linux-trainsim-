@@ -490,9 +490,17 @@ pub fn auto_shoot(
                     if r.kind != 0 {
                         continue;
                     }
-                    let d = Vec2::new(r.centre.x - target.x, r.centre.z - target.y).length();
-                    if d < (w_radius * 0.6 + 15.0) && best.as_ref().is_none_or(|b| d < b.0) {
-                        best = Some((d, r.centre, r.half_w, r.half_h));
+                    // Only the water body that actually contains the target,
+                    // and of those the smallest, so a big river does not
+                    // swallow a small pond.
+                    let dx = (target.x - r.centre.x).abs();
+                    let dz = (target.y - r.centre.z).abs();
+                    if dx > r.half_w * 0.85 || dz > r.half_h * 0.85 {
+                        continue;
+                    }
+                    let area = r.half_w * r.half_h;
+                    if best.as_ref().is_none_or(|b| area < b.0) {
+                        best = Some((area, r.centre, r.half_w, r.half_h));
                     }
                 }
             }
@@ -512,13 +520,15 @@ pub fn auto_shoot(
                 .as_ref()
                 .map(|s| super::sky::sun_azimuth(s))
                 .unwrap_or(Vec2::Y);
-            let extent = half_w.max(half_h);
-            let back = (extent * 0.50).min(120.0);
-            let eye = Vec3::new(c.x - view_dir.x * back, c.y + 3.0, c.z - view_dir.y * back);
+            let extent = half_w.min(half_h);
+            let back = (extent * 0.60).min(80.0);
+            // Stand a little above the bank so the water is in view even
+            // when the pond sits in a hollow.
+            let eye = Vec3::new(c.x - view_dir.x * back, c.y + 9.0, c.z - view_dir.y * back);
             let look = Vec3::new(
-                c.x + view_dir.x * back * 0.6,
-                c.y + 0.5,
-                c.z + view_dir.y * back * 0.6,
+                c.x + view_dir.x * back * 0.4,
+                c.y,
+                c.z + view_dir.y * back * 0.4,
             );
             let area = half_w * half_h;
             info!(
