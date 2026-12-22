@@ -7,7 +7,10 @@ use super::combo::{
 use super::*;
 use crate::{
     route::{ActivityInfo, RouteCatalog, RouteInfo, RouteSource},
-    settings::{Settings, Weather},
+    settings::{
+        SHARPEN_AMOUNT_DEFAULT, SHARPEN_AMOUNT_MAX, SHARPEN_AMOUNT_MIN, SHARPEN_AMOUNT_STEP,
+        Settings, Weather,
+    },
     trains::TrainCatalog,
 };
 use std::path::PathBuf;
@@ -403,4 +406,82 @@ fn key_list_uses_the_real_bindings() {
         assert!(CONTROLS_TEXT.contains(needle), "missing key help: {needle}");
     }
     assert!(!CONTROLS_TEXT.contains("F4: save"));
+}
+
+#[test]
+fn sharpen_controls_toggle_step_clamp_and_keep_other_settings() {
+    let mut settings = Settings::default();
+    settings.quality = crate::settings::Quality::High;
+    settings.master_volume = 0.3;
+    settings.mouse_sensitivity = 2.5;
+    settings.selected_route = 2;
+    settings.weather = Weather::Snow;
+    settings.fsr = false;
+    assert!(settings.sharpen);
+    assert!((settings.sharpen_amount - SHARPEN_AMOUNT_DEFAULT).abs() < 1e-6);
+
+    // Toggle only flips sharpen.
+    settings.toggle_sharpen();
+    assert!(!settings.sharpen);
+    settings.toggle_sharpen();
+    assert!(settings.sharpen);
+
+    // Steps reach the old 0.15..0.25 range and stop at 0.0.
+    settings.sharpen_amount = 0.0;
+    for _ in 0..3 {
+        settings.step_sharpen_amount(SHARPEN_AMOUNT_STEP);
+    }
+    assert!((settings.sharpen_amount - 0.15).abs() < 1e-5);
+    for _ in 0..20 {
+        settings.step_sharpen_amount(SHARPEN_AMOUNT_STEP);
+    }
+    assert!((settings.sharpen_amount - SHARPEN_AMOUNT_MAX).abs() < 1e-6);
+    for _ in 0..5 {
+        settings.step_sharpen_amount(SHARPEN_AMOUNT_STEP);
+    }
+    assert!((settings.sharpen_amount - SHARPEN_AMOUNT_MAX).abs() < 1e-6);
+    for _ in 0..50 {
+        settings.step_sharpen_amount(-SHARPEN_AMOUNT_STEP);
+    }
+    assert!((settings.sharpen_amount - SHARPEN_AMOUNT_MIN).abs() < 1e-6);
+
+    // A direct out-of-range step also clamps.
+    settings.sharpen_amount = 0.5;
+    settings.step_sharpen_amount(9.0);
+    assert_eq!(settings.sharpen_amount, SHARPEN_AMOUNT_MAX);
+    settings.step_sharpen_amount(-9.0);
+    assert_eq!(settings.sharpen_amount, SHARPEN_AMOUNT_MIN);
+
+    // Toggling and stepping leave every other setting alone.
+    settings.step_sharpen_amount(0.5);
+    settings.toggle_sharpen();
+    assert_eq!(settings.quality, crate::settings::Quality::High);
+    assert!((settings.master_volume - 0.3).abs() < 1e-6);
+    assert!((settings.mouse_sensitivity - 2.5).abs() < 1e-6);
+    assert_eq!(settings.selected_route, 2);
+    assert_eq!(settings.weather, Weather::Snow);
+    assert!(!settings.fsr);
+    assert!(!settings.sharpen);
+}
+
+#[test]
+fn sharpen_settings_round_trip_and_old_files_load() {
+    let mut settings = Settings::default();
+    settings.sharpen = false;
+    settings.sharpen_amount = 0.25;
+    let text = ron::ser::to_string_pretty(&settings, ron::ser::PrettyConfig::default()).unwrap();
+    let back: Settings = ron::from_str(&text).unwrap();
+    assert!(!back.sharpen);
+    assert!((back.sharpen_amount - 0.25).abs() < 1e-6);
+
+    // An old settings file without the sharpen fields uses the defaults and
+    // keeps the other fields from the file.
+    let old = "(quality: Low, fsr: true, master_volume: 0.4, weather: Fog)";
+    let parsed: Settings = ron::from_str(old).unwrap();
+    assert_eq!(parsed.quality, crate::settings::Quality::Low);
+    assert!(parsed.fsr);
+    assert!((parsed.master_volume - 0.4).abs() < 1e-6);
+    assert_eq!(parsed.weather, Weather::Fog);
+    assert!(parsed.sharpen);
+    assert!((parsed.sharpen_amount - SHARPEN_AMOUNT_DEFAULT).abs() < 1e-6);
 }
