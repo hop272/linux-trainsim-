@@ -36,6 +36,8 @@ serde_json = "=1.0.157"
 ureq = { version = "=2.12.1", default-features = false, features = ["tls"] }
 # Copernicus DEM GLO-30 GeoTIFF sub-tiles are deflate compressed.
 flate2 = "=1.1.11"
+# JPEG decode for the Open World texture set (Bevy's image loader has no JPEG).
+image = { version = "=0.25.10", default-features = false, features = ["jpeg"] }
 
 # Keep debug builds fast enough to run smoothly, with small binaries and short link times.
 [profile.dev]

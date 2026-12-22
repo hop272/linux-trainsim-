@@ -1,0 +1,2619 @@
+//! Photoreal chunk geometry builder for Open World.
+//!
+//! The first world build (`mesh.rs`) drew vertex-coloured stand-ins. This
+//! builder emits real textured geometry from the same corridor data:
+//!
+//! - terrain with land-cover weights for the five-layer splat material,
+//! - ballast, sleepers, rails, catenary masts, wires, signals, platforms,
+//! - buildings with material-matched walls, gabled, hipped, flat or skillion
+//!   roofs, window frames and glass, doors and chimneys,
+//! - asphalt, gravel and dirt roads and paths,
+//! - water surfaces, with planar receivers for the ray-traced pass,
+//! - broadleaf and conifer trees with trunks, branches and leaf cards,
+//!   bushes, and grass tufts, all with wind weights in vertex colour alpha.
+//!
+//! Output stays in the local track frame (x east, y up, z north). Every mesh
+//! goes into one batch per material so a 400 m chunk costs only a few draws.
+
+use bevy::asset::RenderAssetUsages;
+use bevy::mesh::{Indices, PrimitiveTopology};
+use bevy::prelude::*;
+
+use super::LatLon;
+use super::corridor::{AreaKind, RoadKind, TreeKind, WaterKind};
+use super::dem::DemCache;
+use super::materials::Surface;
+use super::mesh::{
+    centroid, frame_shift, hash01, nearest_s, point_in_poly, terrain_height, triangulate,
+};
+use super::route_build::Alignment;
+use super::world::{
+    BALLAST_DEPTH_M, BALLAST_HALF_W, CONTACT_WIRE_HEIGHT_M, MESSENGER_WIRE_HEIGHT_M, OwFeatures,
+    RAIL_HALF_SPACING_M, SLEEPER_LEN_M, SLEEPER_SPACING_M, TERRAIN_HALF_WIDTH_M,
+};
+use crate::route::TrackPath;
+use crate::settings::Quality;
+
+/// Planar water or glass receiver for the ray-traced reflection pass.
+/// `right` and `up` span the surface in world space; `normal` is right x up
+/// and points out of the surface towards the viewer side.
+#[derive(Clone, Copy, Debug)]
+pub struct Receiver {
+    pub centre: Vec3,
+    pub right: Vec3,
+    pub up: Vec3,
+    pub half_w: f32,
+    pub half_h: f32,
+    /// 0 = water, 1 = glass.
+    pub kind: u8,
+}
+
+/// One textured mesh buffer (position, normal, uv, colour, indices).
+#[derive(Default, Clone, Debug)]
+pub struct PhotoMesh {
+    pub positions: Vec<[f32; 3]>,
+    pub normals: Vec<[f32; 3]>,
+    pub uvs: Vec<[f32; 2]>,
+    pub colors: Vec<[f32; 4]>,
+    pub indices: Vec<u32>,
+}
+
+pub const WHITE: [f32; 4] = [1.0, 1.0, 1.0, 1.0];
+
+impl PhotoMesh {
+    pub fn is_empty(&self) -> bool {
+        self.indices.is_empty()
+    }
+
+    pub fn tri_count(&self) -> usize {
+        self.indices.len() / 3
+    }
+
+    pub fn vertex(&mut self, pos: Vec3, normal: Vec3, uv: Vec2, colour: [f32; 4]) -> u32 {
+        let i = self.positions.len() as u32;
+        self.positions.push([pos.x, pos.y, pos.z]);
+        self.normals.push([normal.x, normal.y, normal.z]);
+        self.uvs.push([uv.x, uv.y]);
+        self.colors.push(colour);
+        i
+    }
+
+    /// Triangle with an explicit normal.
+    pub fn tri_n(
+        &mut self,
+        a: Vec3,
+        b: Vec3,
+        c: Vec3,
+        uv: [Vec2; 3],
+        normal: Vec3,
+        colour: [f32; 4],
+    ) {
+        let n = normal.normalize_or_zero();
+        let i0 = self.vertex(a, n, uv[0], colour);
+        let i1 = self.vertex(b, n, uv[1], colour);
+        let i2 = self.vertex(c, n, uv[2], colour);
+        self.indices.extend_from_slice(&[i0, i1, i2]);
+    }
+
+    /// Triangle with a flat normal from the winding (counter-clockwise seen
+    /// from the front).
+    pub fn tri(&mut self, a: Vec3, b: Vec3, c: Vec3, uv: [Vec2; 3], colour: [f32; 4]) {
+        let n = (b - a).cross(c - a);
+        if n.length_squared() < 1e-12 {
+            return;
+        }
+        self.tri_n(a, b, c, uv, n, colour);
+    }
+
+    /// Quad with a flat normal from the winding. Corners are in order.
+    pub fn quad(&mut self, p: [Vec3; 4], uv: [Vec2; 4], colour: [f32; 4]) {
+        let n = (p[1] - p[0]).cross(p[3] - p[0]);
+        let n = if n.length_squared() < 1e-12 {
+            (p[2] - p[0]).cross(p[3] - p[0])
+        } else {
+            n
+        };
+        if n.length_squared() < 1e-12 {
+            return;
+        }
+        let n = n.normalize();
+        let i0 = self.vertex(p[0], n, uv[0], colour);
+        let i1 = self.vertex(p[1], n, uv[1], colour);
+        let i2 = self.vertex(p[2], n, uv[2], colour);
+        let i3 = self.vertex(p[3], n, uv[3], colour);
+        self.indices.extend_from_slice(&[i0, i1, i2, i0, i2, i3]);
+    }
+
+    /// Quad with an explicit normal on every corner.
+    pub fn quad_n(&mut self, p: [Vec3; 4], uv: [Vec2; 4], normal: Vec3, colour: [f32; 4]) {
+        let n = normal.normalize_or_zero();
+        let i0 = self.vertex(p[0], n, uv[0], colour);
+        let i1 = self.vertex(p[1], n, uv[1], colour);
+        let i2 = self.vertex(p[2], n, uv[2], colour);
+        let i3 = self.vertex(p[3], n, uv[3], colour);
+        self.indices.extend_from_slice(&[i0, i1, i2, i0, i2, i3]);
+    }
+
+    /// Quad drawn from both sides (for signs and flat details that can be
+    /// seen from behind).
+    pub fn quad_two_sided(&mut self, p: [Vec3; 4], uv: [Vec2; 4], colour: [f32; 4]) {
+        self.quad(p, uv, colour);
+        self.quad(
+            [p[3], p[2], p[1], p[0]],
+            [uv[3], uv[2], uv[1], uv[0]],
+            colour,
+        );
+    }
+
+    /// Axis-aligned-in-yaw box with per-face UVs in metres divided by `tile`.
+    pub fn box_yaw(&mut self, centre: Vec3, half: Vec3, yaw: f32, tile: f32, colour: [f32; 4]) {
+        let (s, c) = yaw.sin_cos();
+        let rot = |x: f32, y: f32, z: f32| -> Vec3 {
+            Vec3::new(
+                centre.x - x * c + z * s,
+                centre.y + y,
+                centre.z + x * s + z * c,
+            )
+        };
+        let (hx, hy, hz) = (half.x, half.y, half.z);
+        let p = [
+            rot(-hx, -hy, -hz),
+            rot(hx, -hy, -hz),
+            rot(hx, -hy, hz),
+            rot(-hx, -hy, hz),
+            rot(-hx, hy, -hz),
+            rot(hx, hy, -hz),
+            rot(hx, hy, hz),
+            rot(-hx, hy, hz),
+        ];
+        let t = tile.max(0.05);
+        let (sx, sy, sz) = ((2.0 * hx) / t, (2.0 * hy) / t, (2.0 * hz) / t);
+        let sq = |t: f32, s: f32| {
+            [
+                Vec2::new(0.0, 0.0),
+                Vec2::new(t, 0.0),
+                Vec2::new(t, s),
+                Vec2::new(0.0, s),
+            ]
+        };
+        // top
+        self.quad([p[7], p[6], p[5], p[4]], sq(sx, sz), colour);
+        // bottom
+        self.quad([p[0], p[1], p[2], p[3]], sq(sx, sz), colour);
+        // +z
+        self.quad([p[3], p[2], p[6], p[7]], sq(sx, sy), colour);
+        // -z
+        self.quad([p[1], p[0], p[4], p[5]], sq(sx, sy), colour);
+        // +x
+        self.quad([p[2], p[1], p[5], p[6]], sq(sz, sy), colour);
+        // -x
+        self.quad([p[0], p[3], p[7], p[4]], sq(sz, sy), colour);
+    }
+
+    pub fn append(&mut self, other: &PhotoMesh) {
+        let base = self.positions.len() as u32;
+        self.positions.extend_from_slice(&other.positions);
+        self.normals.extend_from_slice(&other.normals);
+        self.uvs.extend_from_slice(&other.uvs);
+        self.colors.extend_from_slice(&other.colors);
+        self.indices.extend(other.indices.iter().map(|i| i + base));
+    }
+
+    /// Convert to a Bevy mesh. Tangents are generated when the material has
+    /// a normal map.
+    pub fn into_mesh(self, tangents: bool) -> Option<Mesh> {
+        if self.indices.is_empty() {
+            return None;
+        }
+        let mut mesh = Mesh::new(
+            PrimitiveTopology::TriangleList,
+            RenderAssetUsages::default(),
+        );
+        mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, self.positions);
+        mesh.insert_attribute(Mesh::ATTRIBUTE_NORMAL, self.normals);
+        mesh.insert_attribute(Mesh::ATTRIBUTE_UV_0, self.uvs);
+        mesh.insert_attribute(Mesh::ATTRIBUTE_COLOR, self.colors);
+        mesh.insert_indices(Indices::U32(self.indices));
+        if tangents {
+            let _ = mesh.generate_tangents();
+        }
+        Some(mesh)
+    }
+}
+
+/// All geometry of one chunk, grouped by material.
+#[derive(Default)]
+pub struct PhotoChunk {
+    pub ground: PhotoMesh,
+    pub solid: Vec<(Surface, PhotoMesh)>,
+    pub broad: PhotoMesh,
+    pub conifer: PhotoMesh,
+    pub bush: PhotoMesh,
+    pub grass: PhotoMesh,
+    pub water: PhotoMesh,
+    pub receivers: Vec<Receiver>,
+}
+
+impl PhotoChunk {
+    pub fn solid(&mut self, surface: Surface) -> &mut PhotoMesh {
+        if let Some(i) = self.solid.iter().position(|(s, _)| *s == surface) {
+            return &mut self.solid[i].1;
+        }
+        self.solid.push((surface, PhotoMesh::default()));
+        let last = self.solid.len() - 1;
+        &mut self.solid[last].1
+    }
+
+    /// Total triangles in the chunk (for the log and tests).
+    pub fn triangles(&self) -> usize {
+        self.ground.tri_count()
+            + self.solid.iter().map(|(_, m)| m.tri_count()).sum::<usize>()
+            + self.broad.tri_count()
+            + self.conifer.tri_count()
+            + self.bush.tri_count()
+            + self.grass.tri_count()
+            + self.water.tri_count()
+    }
+}
+
+/// Vegetation density from the quality preset.
+pub fn veg_density(quality: Quality) -> f32 {
+    match quality {
+        Quality::Low => 0.45,
+        Quality::Medium => 0.75,
+        Quality::High => 1.0,
+    }
+}
+
+// --- Terrain -----------------------------------------------------------------
+
+fn land_weights(features: &OwFeatures, p: Vec2) -> [f32; 4] {
+    // (grass, meadow, soil, rock); gravel is the remainder.
+    let mut w = [1.0f32, 0.0, 0.0, 0.0];
+    for area in &features.areas {
+        if p.x < area.bbox.0 || p.x > area.bbox.2 || p.y < area.bbox.1 || p.y > area.bbox.3 {
+            continue;
+        }
+        if !point_in_poly(p, &area.outline) {
+            continue;
+        }
+        w = match area.kind {
+            AreaKind::Wood => [0.10, 0.0, 0.90, 0.0],
+            AreaKind::Scrub => [0.45, 0.25, 0.30, 0.0],
+            AreaKind::Grass | AreaKind::Park | AreaKind::Cemetery => [0.75, 0.25, 0.0, 0.0],
+            AreaKind::Farmland => [0.08, 0.92, 0.0, 0.0],
+            AreaKind::Residential | AreaKind::Industrial => [0.28, 0.04, 0.28, 0.0],
+            AreaKind::Wetland => [0.45, 0.15, 0.40, 0.0],
+            AreaKind::Heath => [0.20, 0.10, 0.35, 0.35],
+            AreaKind::Orchard => [0.45, 0.10, 0.45, 0.0],
+            AreaKind::Other => w,
+        };
+    }
+    w
+}
+
+fn mix_weights(a: [f32; 4], b: [f32; 4], t: f32) -> [f32; 4] {
+    [
+        a[0] + (b[0] - a[0]) * t,
+        a[1] + (b[1] - a[1]) * t,
+        a[2] + (b[2] - a[2]) * t,
+        a[3] + (b[3] - a[3]) * t,
+    ]
+}
+
+fn build_terrain(
+    chunk: &mut PhotoChunk,
+    alignment: &Alignment,
+    features: &OwFeatures,
+    dem: &mut DemCache,
+    track: &TrackPath,
+    s0: f32,
+    s1: f32,
+) {
+    let step = 6.25f32;
+    let cols = (((s1 - s0) / step).ceil() as usize).max(1) + 1;
+    let rows = ((2.0 * TERRAIN_HALF_WIDTH_M) / step).ceil() as usize + 1;
+    let mut grid: Vec<Vec3> = Vec::with_capacity(cols * rows);
+    let mut weights: Vec<[f32; 4]> = Vec::with_capacity(cols * rows);
+    for c in 0..cols {
+        let s = s0 + (s1 - s0) * c as f32 / (cols - 1) as f32;
+        let smp = track.sample(s);
+        let right = smp.right();
+        for r in 0..rows {
+            let off =
+                -TERRAIN_HALF_WIDTH_M + 2.0 * TERRAIN_HALF_WIDTH_M * r as f32 / (rows - 1) as f32;
+            let x = smp.position.x + right.x * off;
+            let z = smp.position.z + right.z * off;
+            let mut y = terrain_height(alignment, dem, Vec2::new(x, z));
+            let rail_bottom = smp.position.y - BALLAST_DEPTH_M - 0.55;
+            let blend = (off.abs() / 16.0).clamp(0.0, 1.0);
+            let blend = blend * blend * (3.0 - 2.0 * blend);
+            y = rail_bottom + (y - rail_bottom) * blend;
+            grid.push(Vec3::new(x, y, z));
+            let mut w = land_weights(features, Vec2::new(x, z));
+            // Lineside shoulder: trackbed soil and gravel close to the ballast.
+            let shoulder = (1.0 - ((off.abs() - 2.2) / 3.2).clamp(0.0, 1.0)).clamp(0.0, 1.0);
+            w = mix_weights(w, [0.12, 0.0, 0.28, 0.0], shoulder * 0.85);
+            weights.push(w);
+        }
+    }
+    // Slope pushes weight to rock and reduces grass on steep banks.
+    let at = |c: usize, r: usize| grid[c * rows + r];
+    for c in 0..cols {
+        for r in 0..rows {
+            let p = at(c, r);
+            let cl = at(c.saturating_sub(1), r);
+            let cr = at((c + 1).min(cols - 1), r);
+            let cd = at(c, r.saturating_sub(1));
+            let cu = at(c, (r + 1).min(rows - 1));
+            let dx = (cr - cl).length() / (2.0 * step);
+            let dz = (cu - cd).length() / (2.0 * step);
+            let slope = (dx * dx + dz * dz).sqrt();
+            // 0.6 ~ 31 degrees, 0.9 ~ 42 degrees.
+            let rock = ((slope - 0.55) / 0.45).clamp(0.0, 1.0);
+            if rock > 0.0 {
+                let w = weights[c * rows + r];
+                let k = 1.0 - rock * 0.92;
+                weights[c * rows + r] = [w[0] * k, w[1] * k, w[2] * k, w[3] * k + rock * 0.92];
+            }
+            // Keep the sum at or below 1 so gravel takes the rest.
+            let w = weights[c * rows + r];
+            let sum = w[0] + w[1] + w[2] + w[3];
+            if sum > 0.999 {
+                let f = 0.999 / sum;
+                weights[c * rows + r] = [w[0] * f, w[1] * f, w[2] * f, w[3] * f];
+            }
+            let _ = p;
+        }
+    }
+    for c in 0..cols {
+        for r in 0..rows {
+            let p = at(c, r);
+            let cl = at(c.saturating_sub(1), r);
+            let cr = at((c + 1).min(cols - 1), r);
+            let cd = at(c, r.saturating_sub(1));
+            let cu = at(c, (r + 1).min(rows - 1));
+            let mut n = (cu - cd).cross(cr - cl).normalize_or_zero();
+            if n.y < 0.0 {
+                n = -n;
+            }
+            let w = weights[c * rows + r];
+            chunk
+                .ground
+                .vertex(p, n, Vec2::new(p.x, p.z), [w[0], w[1], w[2], w[3]]);
+        }
+    }
+    for c in 0..cols - 1 {
+        for r in 0..rows - 1 {
+            let a = (c * rows + r) as u32;
+            let b = a + 1;
+            let d = ((c + 1) * rows + r) as u32;
+            let e = d + 1;
+            // Counter-clockwise seen from above (y up).
+            chunk.ground.indices.extend_from_slice(&[a, b, d, b, e, d]);
+        }
+    }
+}
+
+// --- Track -------------------------------------------------------------------
+
+fn build_track(
+    chunk: &mut PhotoChunk,
+    alignment: &Alignment,
+    features: &OwFeatures,
+    dem: &mut DemCache,
+    track: &TrackPath,
+    s0: f32,
+    s1: f32,
+) {
+    let step = 2.5f32;
+    let n = (((s1 - s0) / step).ceil() as usize).max(1);
+    let drop = Vec3::new(0.0, -BALLAST_DEPTH_M, 0.0);
+    let mut prev: Option<(Vec3, Vec3, f32)> = None;
+    for k in 0..=n {
+        let s = s0 + (s1 - s0) * k as f32 / n as f32;
+        let smp = track.sample(s);
+        let right = smp.right();
+        let p = smp.position;
+        if let Some((pp, pr, ps)) = prev {
+            // Shoulder slope from the ballast shoulder down to the terrain.
+            let v0 = ps / 1.6;
+            let v1 = s / 1.6;
+            let a_hi = pp + pr * -BALLAST_HALF_W + drop;
+            let a_lo = pp + pr * -3.1 + drop + Vec3::new(0.0, -0.5, 0.0);
+            let b_hi = p + right * -BALLAST_HALF_W + drop;
+            let b_lo = p + right * 3.1 * -1.0 + drop + Vec3::new(0.0, -0.5, 0.0);
+            chunk.solid(Surface::Ballast).quad(
+                [a_hi, b_hi, b_lo, a_lo],
+                [
+                    Vec2::new(0.0, v0),
+                    Vec2::new(0.0, v1),
+                    Vec2::new(0.65, v1),
+                    Vec2::new(0.65, v0),
+                ],
+                WHITE,
+            );
+            let c_hi = p + right * BALLAST_HALF_W + drop;
+            let c_lo = p + right * 3.1 + drop + Vec3::new(0.0, -0.5, 0.0);
+            let d_hi = pp + pr * BALLAST_HALF_W + drop;
+            let d_lo = pp + pr * 3.1 + drop + Vec3::new(0.0, -0.5, 0.0);
+            chunk.solid(Surface::Ballast).quad(
+                [d_lo, c_lo, c_hi, d_hi],
+                [
+                    Vec2::new(0.65, v0),
+                    Vec2::new(1.3, v0),
+                    Vec2::new(1.3, v1),
+                    Vec2::new(0.65, v1),
+                ],
+                WHITE,
+            );
+            let e0 = pp + pr * -BALLAST_HALF_W + drop;
+            let e1 = pp + pr * BALLAST_HALF_W + drop;
+            let f0 = p + right * -BALLAST_HALF_W + drop;
+            let f1 = p + right * BALLAST_HALF_W + drop;
+            let w_uv = (2.0 * BALLAST_HALF_W) / 1.6;
+            chunk.solid(Surface::Ballast).quad(
+                [e0, e1, f1, f0],
+                [
+                    Vec2::new(0.0, v0),
+                    Vec2::new(w_uv, v0),
+                    Vec2::new(w_uv, v1),
+                    Vec2::new(0.0, v1),
+                ],
+                WHITE,
+            );
+            // Rail: polished head and rusty web.
+            let v0r = ps / 0.6;
+            let v1r = s / 0.6;
+            for side in [-RAIL_HALF_SPACING_M, RAIL_HALF_SPACING_M] {
+                let r0 = pr * side;
+                let r1 = right * side;
+                let w = 0.036;
+                let rt0 = pp + r0 + pr * -w;
+                let rt1 = pp + r0 + pr * w;
+                let nt0 = p + r1 + right * -w;
+                let nt1 = p + r1 + right * w;
+                let rail_drop = Vec3::new(0.0, -0.16, 0.0);
+                let top = chunk.solid(Surface::RailSteel);
+                top.quad(
+                    [rt0, nt0, nt1, rt1],
+                    [
+                        Vec2::new(0.0, v0r),
+                        Vec2::new(0.0, v1r),
+                        Vec2::new(0.12, v1r),
+                        Vec2::new(0.12, v0r),
+                    ],
+                    WHITE,
+                );
+                let web = chunk.solid(Surface::MastSteel);
+                web.quad(
+                    [nt0 + rail_drop, rt0 + rail_drop, rt0, nt0],
+                    [
+                        Vec2::new(0.0, v0r),
+                        Vec2::new(0.0, v1r),
+                        Vec2::new(0.12, v1r),
+                        Vec2::new(0.12, v0r),
+                    ],
+                    [0.62, 0.52, 0.46, 1.0],
+                );
+                web.quad(
+                    [rt1 + rail_drop, nt1 + rail_drop, nt1, rt1],
+                    [
+                        Vec2::new(0.0, v0r),
+                        Vec2::new(0.0, v1r),
+                        Vec2::new(0.12, v1r),
+                        Vec2::new(0.12, v0r),
+                    ],
+                    [0.62, 0.52, 0.46, 1.0],
+                );
+            }
+        }
+        prev = Some((p, right, s));
+    }
+
+    // Sleepers: creosoted timber blocks.
+    let first = (s0 / SLEEPER_SPACING_M).ceil() as i64;
+    let mut k = first;
+    while (k as f32) * SLEEPER_SPACING_M < s1 {
+        let s = k as f32 * SLEEPER_SPACING_M;
+        let smp = track.sample(s);
+        let shade = 0.82 + hash01(k as i32, 3, 41) * 0.3;
+        chunk.solid(Surface::Sleeper).box_yaw(
+            smp.position + Vec3::new(0.0, -0.18 - 0.075, 0.0),
+            Vec3::new(SLEEPER_LEN_M * 0.5, 0.075, 0.13),
+            smp.heading,
+            0.9,
+            [shade, shade, shade, 1.0],
+        );
+        k += 1;
+    }
+
+    // Signals: a post with a small head next to the line.
+    for sig in &features.signals {
+        let s = nearest_s(alignment, *sig);
+        if s < s0 - 3.0 || s > s1 + 3.0 || s > alignment.length_m {
+            continue;
+        }
+        let shift = frame_shift(alignment, track, s);
+        let p = *sig + shift;
+        let g = terrain_height(alignment, dem, p);
+        let yaw = track.sample(s.clamp(0.0, alignment.length_m)).heading;
+        chunk.solid(Surface::MastSteel).box_yaw(
+            Vec3::new(p.x, g + 2.2, p.y),
+            Vec3::new(0.07, 2.2, 0.07),
+            yaw,
+            1.0,
+            [0.8, 0.82, 0.85, 1.0],
+        );
+        chunk.solid(Surface::Wire).box_yaw(
+            Vec3::new(p.x, g + 4.2, p.y),
+            Vec3::new(0.22, 0.42, 0.14),
+            yaw,
+            1.0,
+            WHITE,
+        );
+    }
+
+    // Electrification: masts and wires where the ways are tagged.
+    if alignment.electrified {
+        let mut mast_s: Vec<f32> = Vec::new();
+        for m in &features.masts {
+            let s = nearest_s(alignment, *m);
+            if s >= s0 - 30.0 && s <= s1 + 30.0 && s <= alignment.length_m {
+                mast_s.push(s);
+            }
+        }
+        let mut s = (s0 / 55.0).ceil() * 55.0;
+        while s < s1 {
+            if !mast_s.iter().any(|m| (m - s).abs() < 27.0) {
+                mast_s.push(s);
+            }
+            s += 55.0;
+        }
+        mast_s.sort_by(f32::total_cmp);
+        for (i, s) in mast_s.iter().enumerate() {
+            let s = s.clamp(0.0, alignment.length_m);
+            let smp = track.sample(s);
+            let right = smp.right();
+            let side = if i % 2 == 0 { -1.0 } else { 1.0 };
+            let base = smp.position + right * (side * 3.35);
+            let ground = terrain_height(alignment, dem, Vec2::new(base.x, base.z));
+            let top_y = smp.position.y + MESSENGER_WIRE_HEIGHT_M + 0.5;
+            let height = (top_y - ground).clamp(4.0, 12.0);
+            chunk.solid(Surface::MastSteel).box_yaw(
+                Vec3::new(base.x, ground + height * 0.5, base.z),
+                Vec3::new(0.13, height * 0.5, 0.13),
+                smp.heading,
+                1.2,
+                [0.9, 0.92, 0.95, 1.0],
+            );
+            // Concrete footing.
+            chunk.solid(Surface::Concrete).box_yaw(
+                Vec3::new(base.x, ground + 0.18, base.z),
+                Vec3::new(0.28, 0.22, 0.28),
+                smp.heading,
+                1.0,
+                WHITE,
+            );
+            let arm_y = smp.position.y + MESSENGER_WIRE_HEIGHT_M;
+            let mid = (base + smp.position) * 0.5;
+            chunk.solid(Surface::MastSteel).box_yaw(
+                Vec3::new(mid.x, arm_y, mid.z),
+                Vec3::new(1.85, 0.055, 0.055),
+                smp.heading,
+                1.0,
+                [0.9, 0.92, 0.95, 1.0],
+            );
+            let mid2 = (base + smp.position) * 0.5 + Vec3::Y * (CONTACT_WIRE_HEIGHT_M - arm_y);
+            chunk.solid(Surface::MastSteel).box_yaw(
+                Vec3::new(mid2.x, mid2.y, mid2.z),
+                Vec3::new(1.85, 0.04, 0.04),
+                smp.heading,
+                1.0,
+                [0.9, 0.92, 0.95, 1.0],
+            );
+        }
+        let mut prev_wire: Option<(Vec3, Vec3, f32, f32)> = None;
+        let wire_n = n.max(1);
+        for k in 0..=wire_n {
+            let s = s0 + (s1 - s0) * k as f32 / wire_n as f32;
+            let smp = track.sample(s);
+            let contact = smp.position + Vec3::Y * CONTACT_WIRE_HEIGHT_M;
+            let messenger = smp.position + Vec3::Y * MESSENGER_WIRE_HEIGHT_M;
+            if let Some((pc, pm, ph, ps)) = prev_wire {
+                let across = smp.right() * 0.014;
+                let across_m = smp.right() * 0.016;
+                let wire = chunk.solid(Surface::Wire);
+                wire.quad_two_sided(
+                    [pc - across, pc + across, contact + across, contact - across],
+                    [Vec2::ZERO; 4],
+                    WHITE,
+                );
+                wire.quad_two_sided(
+                    [
+                        pm - across_m,
+                        pm + across_m,
+                        messenger + across_m,
+                        messenger - across_m,
+                    ],
+                    [Vec2::ZERO; 4],
+                    WHITE,
+                );
+                if k % 2 == 0 {
+                    let m = (pm + messenger) * 0.5;
+                    chunk.solid(Surface::Wire).box_yaw(
+                        m,
+                        Vec3::new(
+                            0.014,
+                            (MESSENGER_WIRE_HEIGHT_M - CONTACT_WIRE_HEIGHT_M) * 0.5,
+                            0.014,
+                        ),
+                        (smp.heading + ph) * 0.5,
+                        1.0,
+                        WHITE,
+                    );
+                }
+                let _ = ps;
+            }
+            prev_wire = Some((contact, messenger, smp.heading, s));
+        }
+        // Droppers between messenger and contact wire.
+        let mut ds = s0;
+        while ds < s1 {
+            let smp = track.sample(ds);
+            let m =
+                smp.position + Vec3::Y * ((MESSENGER_WIRE_HEIGHT_M + CONTACT_WIRE_HEIGHT_M) * 0.5);
+            chunk.solid(Surface::Wire).box_yaw(
+                m,
+                Vec3::new(
+                    0.012,
+                    (MESSENGER_WIRE_HEIGHT_M - CONTACT_WIRE_HEIGHT_M) * 0.5,
+                    0.012,
+                ),
+                smp.heading,
+                1.0,
+                WHITE,
+            );
+            ds += 9.0;
+        }
+    }
+}
+
+// --- Platforms ---------------------------------------------------------------
+
+fn build_platforms(
+    chunk: &mut PhotoChunk,
+    alignment: &Alignment,
+    features: &OwFeatures,
+    track: &TrackPath,
+    s0: f32,
+    s1: f32,
+) {
+    let in_chunk = |s: f32, radius: f32| s + radius >= s0 - 1.0 && s - radius <= s1 + 1.0;
+    for pf in &features.platforms {
+        if !in_chunk(pf.s, pf.radius + 10.0) {
+            continue;
+        }
+        let s_ref = pf.s.clamp(0.0, alignment.length_m);
+        let shift = frame_shift(alignment, track, s_ref);
+        let (_, y_rail) = alignment.local_at(s_ref);
+        let y_top = y_rail + 0.25;
+        if pf.area && pf.outline.len() >= 3 {
+            let pts: Vec<Vec2> = pf.outline.iter().map(|p| *p + shift).collect();
+            let tris = triangulate(&pf.outline);
+            for tri in tris {
+                let a = pts[tri[0] as usize];
+                let b = pts[tri[1] as usize];
+                let c = pts[tri[2] as usize];
+                let (va, vb, vc) = (
+                    Vec3::new(a.x, y_top, a.y),
+                    Vec3::new(b.x, y_top, b.y),
+                    Vec3::new(c.x, y_top, c.y),
+                );
+                // Face up regardless of the triangulation winding.
+                let mut n = (vb - va).cross(vc - va);
+                if n.y < 0.0 {
+                    chunk.solid(Surface::PlatformTop).tri_n(
+                        va,
+                        vc,
+                        vb,
+                        [
+                            Vec2::new(a.x, a.y) / 2.0,
+                            Vec2::new(c.x, c.y) / 2.0,
+                            Vec2::new(b.x, b.y) / 2.0,
+                        ],
+                        Vec3::Y,
+                        WHITE,
+                    );
+                    n = Vec3::Y;
+                } else {
+                    chunk.solid(Surface::PlatformTop).tri_n(
+                        va,
+                        vb,
+                        vc,
+                        [
+                            Vec2::new(a.x, a.y) / 2.0,
+                            Vec2::new(b.x, b.y) / 2.0,
+                            Vec2::new(c.x, c.y) / 2.0,
+                        ],
+                        n,
+                        WHITE,
+                    );
+                }
+            }
+            let n = pts.len();
+            for i in 0..n {
+                let a = pts[i];
+                let b = pts[(i + 1) % n];
+                let len = a.distance(b);
+                let y_low = y_top - 0.9;
+                let out = Vec3::new(b.y - a.y, 0.0, -(b.x - a.x)).normalize_or_zero();
+                chunk.solid(Surface::PlatformTop).quad(
+                    [
+                        Vec3::new(a.x, y_low, a.y),
+                        Vec3::new(a.x, y_top, a.y),
+                        Vec3::new(b.x, y_top, b.y),
+                        Vec3::new(b.x, y_low, b.y),
+                    ],
+                    [
+                        Vec2::new(0.0, 0.0),
+                        Vec2::new(0.0, 0.45),
+                        Vec2::new(len / 2.0, 0.45),
+                        Vec2::new(len / 2.0, 0.0),
+                    ],
+                    WHITE,
+                );
+                let _ = out;
+            }
+        } else if pf.outline.len() >= 2 {
+            for pair in pf.outline.windows(2) {
+                let a = pair[0] + shift;
+                let b = pair[1] + shift;
+                let dir = (b - a).normalize_or_zero();
+                if dir == Vec2::ZERO {
+                    continue;
+                }
+                let nrm = Vec2::new(-dir.y, dir.x);
+                let hw = 1.6;
+                let y_low = y_top - 0.9;
+                let a0 = a + nrm * hw;
+                let a1 = a - nrm * hw;
+                let b0 = b + nrm * hw;
+                let b1 = b - nrm * hw;
+                let len = a.distance(b);
+                let y_surf = y_top + 0.08;
+                let uv = |p: Vec2| Vec2::new(p.x, p.y) / 2.0;
+                chunk.solid(Surface::PlatformEdge).quad(
+                    [
+                        Vec3::new(a0.x, y_surf, a0.y),
+                        Vec3::new(a1.x, y_surf, a1.y),
+                        Vec3::new(b1.x, y_surf, b1.y),
+                        Vec3::new(b0.x, y_surf, b0.y),
+                    ],
+                    [uv(a0), uv(a1), uv(b1), uv(b0)],
+                    WHITE,
+                );
+                for (p, q) in [(a0, b0), (a1, b1)] {
+                    let n_out = Vec3::new(q.x - p.x, 0.0, q.y - p.y)
+                        .cross(Vec3::Y)
+                        .normalize_or_zero();
+                    let _ = n_out;
+                    chunk.solid(Surface::PlatformTop).quad(
+                        [
+                            Vec3::new(p.x, y_low, p.y),
+                            Vec3::new(p.x, y_surf, p.y),
+                            Vec3::new(q.x, y_surf, q.y),
+                            Vec3::new(q.x, y_low, q.y),
+                        ],
+                        [
+                            Vec2::new(0.0, 0.0),
+                            Vec2::new(0.0, 0.5),
+                            Vec2::new(len / 2.0, 0.5),
+                            Vec2::new(len / 2.0, 0.0),
+                        ],
+                        WHITE,
+                    );
+                }
+                // White safety line 0.45 m in from the platform edge.
+                let (e0, e1) = if side_of_track(alignment, track, a) > 0.0 {
+                    (a0, b0)
+                } else {
+                    (a1, b1)
+                };
+                let to_mid = ((a + b) * 0.5 - e0).normalize_or_zero() * 0.45;
+                let l0 = e0 + to_mid;
+                let l1 = e1 + to_mid;
+                chunk.solid(Surface::PlatformLine).quad(
+                    [
+                        Vec3::new(l0.x, y_surf + 0.006, l0.y),
+                        Vec3::new(l1.x, y_surf + 0.006, l1.y),
+                        Vec3::new(l1.x, y_surf + 0.006, l1.y),
+                        Vec3::new(l0.x, y_surf + 0.006, l0.y),
+                    ],
+                    [Vec2::ZERO; 4],
+                    WHITE,
+                );
+                let _ = dir;
+            }
+        }
+    }
+}
+
+/// Which side of the track a point is on (+1 / -1) at its nearest sample.
+fn side_of_track(alignment: &Alignment, track: &TrackPath, p: Vec2) -> f32 {
+    let s = nearest_s(alignment, p).clamp(0.0, alignment.length_m);
+    let smp = track.sample(s);
+    let right = smp.right();
+    let dx = p.x - smp.position.x;
+    let dz = p.y - smp.position.z;
+    if right.x * dx + right.z * dz >= 0.0 {
+        1.0
+    } else {
+        -1.0
+    }
+}
+
+// --- Buildings ---------------------------------------------------------------
+
+/// Minimum-area bounding rectangle of a footprint in xz. Returns centre, unit
+/// along the longest side, half extents along `u` and `v`.
+pub fn oriented_rect(poly: &[Vec2]) -> (Vec2, Vec2, Vec2, f32, f32) {
+    let mut best: Option<(f32, Vec2, Vec2, Vec2, f32, f32)> = None;
+    let n = poly.len();
+    for i in 0..n {
+        let e = poly[(i + 1) % n] - poly[i];
+        if e.length_squared() < 1e-6 {
+            continue;
+        }
+        let u = e.normalize();
+        let v = Vec2::new(-u.y, u.x);
+        let (mut min_u, mut max_u, mut min_v, mut max_v) = (
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+        );
+        for p in poly {
+            let (a, b) = (p.dot(u), p.dot(v));
+            min_u = min_u.min(a);
+            max_u = max_u.max(a);
+            min_v = min_v.min(b);
+            max_v = max_v.max(b);
+        }
+        let area = (max_u - min_u) * (max_v - min_v);
+        let cu = (min_u + max_u) * 0.5;
+        let cv = (min_v + max_v) * 0.5;
+        let centre = u * cu + v * cv;
+        let (hu, hv) = ((max_u - min_u) * 0.5, (max_v - min_v) * 0.5);
+        // Keep `u` along the longest side.
+        let (u, v, hu, hv) = if hu >= hv {
+            (u, v, hu, hv)
+        } else {
+            (v, -u, hv, hu)
+        };
+        if best.as_ref().is_none_or(|b| area < b.0) {
+            best = Some((area, centre, u, v, hu, hv));
+        }
+    }
+    match best {
+        Some((_, c, u, v, hu, hv)) => (c, u, v, hu, hv),
+        None => (Vec2::ZERO, Vec2::X, Vec2::Y, 0.5, 0.5),
+    }
+}
+
+fn pick_wall_surface(kind: &str, h: f32) -> Surface {
+    let house = matches!(
+        kind,
+        "house"
+            | "detached"
+            | "semidetached_house"
+            | "bungalow"
+            | "terrace"
+            | "farmhouse"
+            | "residential"
+    );
+    let flat_kind = matches!(kind, "apartments" | "dormitory");
+    let commercial = matches!(
+        kind,
+        "commercial"
+            | "retail"
+            | "office"
+            | "supermarket"
+            | "school"
+            | "university"
+            | "college"
+            | "hospital"
+    );
+    let industrial = matches!(
+        kind,
+        "industrial"
+            | "warehouse"
+            | "factory"
+            | "hangar"
+            | "garage"
+            | "garages"
+            | "shed"
+            | "hut"
+            | "roof"
+            | "carport"
+    );
+    let station = matches!(kind, "station" | "train_station" | "transportation");
+    let church = matches!(kind, "church" | "cathedral" | "chapel");
+    if station {
+        return if h > 0.5 {
+            Surface::StoneWarm
+        } else {
+            Surface::BrickRed
+        };
+    }
+    if church {
+        return Surface::StoneGrey;
+    }
+    if industrial {
+        return if h < 0.45 {
+            Surface::MetalClad
+        } else if h < 0.78 {
+            Surface::BrickDark
+        } else {
+            Surface::RustClad
+        };
+    }
+    if commercial {
+        return if h < 0.42 {
+            Surface::RenderCream
+        } else if h < 0.74 {
+            Surface::BrickRed
+        } else {
+            Surface::RenderWhite
+        };
+    }
+    if house || flat_kind {
+        return if h < 0.36 {
+            Surface::StoneWarm
+        } else if h < 0.56 {
+            Surface::RenderWhite
+        } else if h < 0.74 {
+            Surface::BrickRed
+        } else if h < 0.90 {
+            Surface::RenderCream
+        } else {
+            Surface::RenderGrey
+        };
+    }
+    if h < 0.5 {
+        Surface::RenderGrey
+    } else {
+        Surface::StoneWarm
+    }
+}
+
+fn wall_tile(surface: Surface) -> f32 {
+    match surface {
+        Surface::StoneWarm | Surface::StoneGrey => 2.6,
+        Surface::BrickRed | Surface::BrickDark => 2.0,
+        Surface::RenderWhite | Surface::RenderCream | Surface::RenderGrey => 2.4,
+        Surface::MetalClad | Surface::RustClad => 1.6,
+        Surface::Door | Surface::DoorGreen | Surface::FrameWhite => 1.4,
+        _ => 2.0,
+    }
+}
+
+fn is_commercial(kind: &str) -> bool {
+    matches!(
+        kind,
+        "commercial" | "retail" | "office" | "supermarket" | "shop" | "bank" | "pub" | "restaurant"
+    )
+}
+
+fn is_house(kind: &str) -> bool {
+    matches!(
+        kind,
+        "house"
+            | "detached"
+            | "semidetached_house"
+            | "bungalow"
+            | "terrace"
+            | "farmhouse"
+            | "residential"
+    )
+}
+
+/// Add one window (frame + glass pane) at a point on a wall.
+/// `origin` is the bottom corner of the wall, `dir` the unit wall direction,
+/// `out` the unit outward normal.
+fn add_window(
+    chunk: &mut PhotoChunk,
+    origin: Vec3,
+    dir: Vec3,
+    out: Vec3,
+    t0: f32,
+    t1: f32,
+    y0: f32,
+    y1: f32,
+    sill: bool,
+) {
+    let border = 0.075;
+    let at = |t: f32, y: f32, push: f32| origin + dir * t + Vec3::Y * y + out * push;
+    // Frame (slightly proud of the wall).
+    let f0 = at(t0 - border, y0 - border, 0.035);
+    let f1 = at(t1 + border, y0 - border, 0.035);
+    let f2 = at(t1 + border, y1 + border, 0.035);
+    let f3 = at(t0 - border, y1 + border, 0.035);
+    let uv = [
+        Vec2::new(0.0, 0.0),
+        Vec2::new(t1 - t0 + 2.0 * border, 0.0),
+        Vec2::new(t1 - t0 + 2.0 * border, y1 - y0 + 2.0 * border),
+        Vec2::new(0.0, y1 - y0 + 2.0 * border),
+    ];
+    chunk
+        .solid(Surface::FrameWhite)
+        .quad_n([f0, f1, f2, f3], uv, out, WHITE);
+    // Glazing bars: a vertical mullion in the middle and a transom.
+    let tm = (t0 + t1) * 0.5;
+    let bar = 0.035;
+    for (a, b, c, d) in [
+        (
+            at(tm - bar, y0, 0.05),
+            at(tm + bar, y0, 0.05),
+            at(tm + bar, y1, 0.05),
+            at(tm - bar, y1, 0.05),
+        ),
+        (
+            at(t0, y1 - 0.25, 0.05),
+            at(t1, y1 - 0.25, 0.05),
+            at(t1, y1, 0.05),
+            at(t0, y1, 0.05),
+        ),
+    ] {
+        let w = (b - a).length();
+        chunk.solid(Surface::FrameWhite).quad_n(
+            [a, b, c, d],
+            [
+                Vec2::new(0.0, 0.0),
+                Vec2::new(w, 0.0),
+                Vec2::new(w, 0.3),
+                Vec2::new(0.0, 0.3),
+            ],
+            out,
+            WHITE,
+        );
+    }
+    // Glass panes (between the bars).
+    let g = 0.02;
+    let pane = |chunk: &mut PhotoChunk, ta: f32, tb: f32| {
+        chunk.solid(Surface::Glass).quad_n(
+            [
+                at(ta + g, y0 + g, 0.055),
+                at(tb - g, y0 + g, 0.055),
+                at(tb - g, y1 - 0.25 - g, 0.055),
+                at(ta + g, y1 - 0.25 - g, 0.055),
+            ],
+            [Vec2::ZERO; 4],
+            out,
+            WHITE,
+        );
+    };
+    pane(chunk, t0, tm - bar);
+    pane(chunk, tm + bar, t1);
+    if sill {
+        // Projecting stone sill.
+        let a = at(t0 - 0.14, y0 - border - 0.07, 0.02);
+        let b = at(t1 + 0.14, y0 - border - 0.07, 0.02);
+        let c = at(t1 + 0.14, y0 - border, 0.14);
+        let d = at(t0 - 0.14, y0 - border, 0.14);
+        chunk
+            .solid(Surface::Concrete)
+            .quad_n([d, c, b, a], [Vec2::ZERO; 4], Vec3::Y, WHITE);
+        chunk
+            .solid(Surface::Concrete)
+            .quad_n([a, b, c, d], [Vec2::ZERO; 4], out, WHITE);
+    }
+    // Glass receiver for the ray-traced pass (one per window).
+    let centre = at(tm, (y0 + y1) * 0.5, 0.06);
+    let half_w = ((t1 - t0) * 0.5).max(0.05);
+    let half_h = ((y1 - y0) * 0.5).max(0.05);
+    // right = dir, up = +Y, normal = dir x Y = -out ... keep normal = out.
+    chunk.receivers.push(Receiver {
+        centre,
+        right: dir,
+        up: Vec3::Y,
+        half_w,
+        half_h,
+        kind: 1,
+    });
+}
+
+fn add_building(
+    chunk: &mut PhotoChunk,
+    alignment: &Alignment,
+    dem: &mut DemCache,
+    track: &TrackPath,
+    b: &super::world::OwBuilding,
+) {
+    if b.outline.len() < 3 {
+        return;
+    }
+    let shift = frame_shift(alignment, track, b.s);
+    let mut poly: Vec<Vec2> = b.outline.iter().map(|p| *p + shift).collect();
+    let centre = centroid(&poly);
+    // Signed area in xz with x east and z north: CCW seen from +y when the
+    // sum of a.x*b.y - b.x*a.y is positive.
+    let area: f32 = (0..poly.len())
+        .map(|i| {
+            let a = poly[i];
+            let c = poly[(i + 1) % poly.len()];
+            a.x * c.y - c.x * a.y
+        })
+        .sum();
+    if area < 0.0 {
+        poly.reverse();
+    }
+    let mut g_min = f32::INFINITY;
+    let mut g_max = f32::NEG_INFINITY;
+    for p in &poly {
+        let g = terrain_height(alignment, dem, *p);
+        g_min = g_min.min(g);
+        g_max = g_max.max(g);
+    }
+    // Sit the walls 0.4 m into the ground so slopes never open a gap.
+    let base = g_min - 0.4;
+    let ground_ref = g_max.min(g_min + 1.2);
+    let eaves = ground_ref + b.height;
+    let seed = (centre.x * 13.0) as i32 + (centre.y * 7.0) as i32 * 31;
+    let h_wall = hash01((centre.x * 3.1) as i32, (centre.y * 1.7) as i32, 91);
+    let wall = pick_wall_surface(&b.kind, h_wall);
+    let wall_t = wall_tile(wall);
+    let flat = matches!(b.roof_shape.as_str(), "flat") || b.roof <= 0.6;
+    let h_roof = hash01((centre.x * 5.3) as i32, (centre.y * 2.9) as i32, 92);
+    let pitched = b.roof > 0.6;
+    let roof = if !pitched {
+        Surface::FlatRoof
+    } else if h_roof < 0.66 {
+        Surface::SlateRoof
+    } else if h_roof < 0.92 {
+        Surface::TileRoof
+    } else {
+        Surface::RustClad
+    };
+    let roof_t = match roof {
+        Surface::SlateRoof => 1.5,
+        Surface::TileRoof => 1.8,
+        Surface::FlatRoof => 2.5,
+        _ => 1.6,
+    };
+
+    // Walls.
+    let n = poly.len();
+    for i in 0..n {
+        let a = poly[i];
+        let c = poly[(i + 1) % n];
+        let e = c - a;
+        let len = e.length();
+        if len < 0.05 {
+            continue;
+        }
+        let dir = e / len;
+        let out = Vec2::new(dir.y, -dir.x); // outward for a CCW footprint
+        let pa = Vec3::new(a.x, base, a.y);
+        let pc = Vec3::new(c.x, base, c.y);
+        let h = eaves - base;
+        let uv = [
+            Vec2::new(0.0, 0.0),
+            Vec2::new(0.0, h / wall_t),
+            Vec2::new(len / wall_t, h / wall_t),
+            Vec2::new(len / wall_t, 0.0),
+        ];
+        chunk.solid(wall).quad_n(
+            [pa, pa + Vec3::Y * h, pc + Vec3::Y * h, pc],
+            uv,
+            Vec3::new(out.x, 0.0, out.y),
+            WHITE,
+        );
+
+        // Windows per storey on this wall.
+        let dir3 = Vec3::new(dir.x, 0.0, dir.y);
+        let out3 = Vec3::new(out.x, 0.0, out.y);
+        let storeys = b.levels.min(6);
+        let bays = (len / 3.3).floor().max(1.0) as usize;
+        let commercial_ground =
+            is_commercial(&b.kind) || b.kind == "station" || b.kind == "train_station";
+        for storey in 0..storeys {
+            let y_floor = ground_ref + storey as f32 * 3.0;
+            if storey == 0 {
+                if commercial_ground {
+                    // Shopfront: wide panes across most of the wall.
+                    let t0 = (len * 0.12).max(0.5);
+                    let t1 = len - t0;
+                    if t1 - t0 > 1.4 && len > 3.0 {
+                        add_window(chunk, pa, dir3, out3, t0, t1, 0.75, 2.55, false);
+                    }
+                } else if is_house(&b.kind) && i == 0 {
+                    // Front door on the first wall of a house.
+                    let t_door = len * 0.5;
+                    let d0 = t_door - 0.5;
+                    let d1 = t_door + 0.5;
+                    let door_mat = if hash01(seed, 7, 5) > 0.6 {
+                        Surface::DoorGreen
+                    } else {
+                        Surface::Door
+                    };
+                    let at = |t: f32, y: f32, push: f32| pa + dir3 * t + Vec3::Y * y + out3 * push;
+                    chunk.solid(Surface::FrameWhite).quad_n(
+                        [
+                            at(d0 - 0.09, 0.0, 0.03),
+                            at(d1 + 0.09, 0.0, 0.03),
+                            at(d1 + 0.09, 2.2 + 0.09, 0.03),
+                            at(d0 - 0.09, 2.2 + 0.09, 0.03),
+                        ],
+                        [Vec2::ZERO; 4],
+                        out3,
+                        WHITE,
+                    );
+                    chunk.solid(door_mat).quad_n(
+                        [
+                            at(d0, 0.0, 0.045),
+                            at(d1, 0.0, 0.045),
+                            at(d1, 2.2, 0.045),
+                            at(d0, 2.2, 0.045),
+                        ],
+                        [
+                            Vec2::new(0.0, 0.0),
+                            Vec2::new(0.7, 0.0),
+                            Vec2::new(0.7, 1.6),
+                            Vec2::new(0.0, 1.6),
+                        ],
+                        out3,
+                        WHITE,
+                    );
+                }
+            }
+            for bay in 0..bays {
+                if commercial_ground && storey == 0 {
+                    continue;
+                }
+                let bay_w = len / bays as f32;
+                let tc = bay_w * (bay as f32 + 0.5);
+                // Keep clear of corners and of the door bay on house fronts.
+                if tc < 1.0 || len - tc < 1.0 {
+                    continue;
+                }
+                if is_house(&b.kind) && i == 0 && (tc - len * 0.5).abs() < 1.1 {
+                    continue;
+                }
+                let (w, hgt, sill) = if commercial_ground {
+                    (1.25, 1.45, false)
+                } else {
+                    (0.95, 1.30, storey > 0)
+                };
+                let y0 = if storey == 0 {
+                    0.95
+                } else {
+                    3.0 * storey as f32 + 0.75
+                };
+                add_window(
+                    chunk,
+                    pa,
+                    dir3,
+                    out3,
+                    tc - w * 0.5,
+                    tc + w * 0.5,
+                    y0,
+                    y0 + hgt,
+                    sill,
+                );
+            }
+        }
+    }
+
+    // Roof from the minimum-area rectangle of the footprint.
+    let (rc, u, v, hu, hv) = oriented_rect(&poly);
+    let u3 = Vec3::new(u.x, 0.0, u.y);
+    let v3 = Vec3::new(v.x, 0.0, v.y);
+    let c3 = Vec3::new(rc.x, 0.0, rc.y);
+    let ov = 0.38;
+    let (eu, ev) = (hu + ov, hv + ov);
+    let slope = if hv > 0.2 { b.roof / hv } else { 0.0 };
+    let pt = |a: f32, b: f32, y: f32| c3 + u3 * a + v3 * b + Vec3::Y * y;
+    let shape = b.roof_shape.as_str();
+    let mut chimneys: Vec<(f32, f32)> = Vec::new();
+    if flat {
+        let y = eaves + 0.16;
+        let p = [
+            pt(-eu, -ev, y),
+            pt(eu, -ev, y),
+            pt(eu, ev, y),
+            pt(-eu, ev, y),
+        ];
+        let n_up = Vec3::Y;
+        chunk.solid(Surface::FlatRoof).quad_n(
+            p,
+            [
+                Vec2::new(0.0, 0.0),
+                Vec2::new(2.0 * eu / roof_t, 0.0),
+                Vec2::new(2.0 * eu / roof_t, 2.0 * ev / roof_t),
+                Vec2::new(0.0, 2.0 * ev / roof_t),
+            ],
+            n_up,
+            WHITE,
+        );
+        // Parapet lip.
+        let lip = 0.28;
+        let faces = [
+            (
+                pt(-eu, -ev, y - 0.05),
+                pt(eu, -ev, y - 0.05),
+                pt(eu, -ev, y + lip),
+                pt(-eu, -ev, y + lip),
+                -v3,
+            ),
+            (
+                pt(eu, ev, y - 0.05),
+                pt(-eu, ev, y - 0.05),
+                pt(-eu, ev, y + lip),
+                pt(eu, ev, y + lip),
+                v3,
+            ),
+            (
+                pt(-eu, ev, y - 0.05),
+                pt(-eu, -ev, y - 0.05),
+                pt(-eu, -ev, y + lip),
+                pt(-eu, ev, y + lip),
+                -u3,
+            ),
+            (
+                pt(eu, -ev, y - 0.05),
+                pt(eu, ev, y - 0.05),
+                pt(eu, ev, y + lip),
+                pt(eu, -ev, y + lip),
+                u3,
+            ),
+        ];
+        for (a, b_, c, d, nrm) in faces {
+            chunk
+                .solid(Surface::Concrete)
+                .quad_n([a, b_, c, d], [Vec2::ZERO; 4], nrm, WHITE);
+        }
+    } else if shape == "skillion" {
+        let y_low = eaves - slope * ov * 0.5;
+        let y_high = eaves + b.roof;
+        let a = pt(-eu, -ev, y_low);
+        let b_ = pt(eu, -ev, y_low);
+        let c = pt(eu, ev, y_high);
+        let d = pt(-eu, ev, y_high);
+        let nrm = (b_ - a).cross(d - a).normalize();
+        let sl = ((2.0 * ev).powi(2) + (y_high - y_low).powi(2)).sqrt();
+        chunk.solid(roof).quad_n(
+            [a, b_, c, d],
+            [
+                Vec2::new(0.0, 0.0),
+                Vec2::new(2.0 * eu / roof_t, 0.0),
+                Vec2::new(2.0 * eu / roof_t, sl / roof_t),
+                Vec2::new(0.0, sl / roof_t),
+            ],
+            if nrm.y < 0.0 { -nrm } else { nrm },
+            WHITE,
+        );
+        // Gable fill on both ends.
+        for side in [-1.0f32, 1.0f32] {
+            let p0 = pt(side * hu, -hv, eaves);
+            let p1 = pt(side * hu, hv, eaves);
+            let p2 = pt(side * hu, hv, y_high - slope * ov);
+            let p3 = pt(side * hu, -hv, y_low);
+            let nrm = if side > 0.0 { u3 } else { -u3 };
+            chunk
+                .solid(wall)
+                .tri_n(p0, p1, p2, [Vec2::ZERO; 3], nrm, WHITE);
+            chunk
+                .solid(wall)
+                .tri_n(p0, p2, p3, [Vec2::ZERO; 3], nrm, WHITE);
+        }
+    } else if shape == "hipped" || shape == "pyramidal" {
+        let y_eave = eaves - slope * ov;
+        let y_ridge = eaves + b.roof;
+        let ridge_half = if shape == "pyramidal" {
+            0.0
+        } else {
+            (eu - ev).max(0.0)
+        };
+        let r0 = pt(-ridge_half, 0.0, y_ridge);
+        let r1 = pt(ridge_half, 0.0, y_ridge);
+        // Long slopes.
+        let e00 = pt(-eu, -ev, y_eave);
+        let e10 = pt(eu, -ev, y_eave);
+        let e01 = pt(-eu, ev, y_eave);
+        let e11 = pt(eu, ev, y_eave);
+        let sl = ((2.0 * ev).powi(2) + (y_ridge - y_eave).powi(2)).sqrt();
+        let l0 = (2.0 * ridge_half) / roof_t;
+        let l1 = (2.0 * eu) / roof_t;
+        let n_front = -v3;
+        chunk.solid(roof).quad(
+            [e00, e10, r1, r0],
+            [
+                Vec2::new(0.0, 0.0),
+                Vec2::new(l1, 0.0),
+                Vec2::new(l1 - (l1 - l0) * 0.5, sl / roof_t),
+                Vec2::new((l1 - l0) * 0.5, sl / roof_t),
+            ],
+            WHITE,
+        );
+        chunk.solid(roof).quad(
+            [e11, e01, r0, r1],
+            [
+                Vec2::new(0.0, 0.0),
+                Vec2::new(l1, 0.0),
+                Vec2::new(l1 - (l1 - l0) * 0.5, sl / roof_t),
+                Vec2::new((l1 - l0) * 0.5, sl / roof_t),
+            ],
+            WHITE,
+        );
+        let _ = n_front;
+        // Hip ends.
+        let sl_end = (eu.powi(2) + (y_ridge - y_eave).powi(2)).sqrt();
+        let n_l = -u3;
+        let n_r = u3;
+        for (e_a, e_b, r, nrm, flip) in [(e01, e00, r0, n_l, false), (e10, e11, r1, n_r, true)] {
+            let uv = if flip {
+                [
+                    Vec2::new(0.0, 0.0),
+                    Vec2::new(l1, 0.0),
+                    Vec2::new(l1 * 0.5, sl_end / roof_t),
+                ]
+            } else {
+                [
+                    Vec2::new(l1, 0.0),
+                    Vec2::new(0.0, 0.0),
+                    Vec2::new(l1 * 0.5, sl_end / roof_t),
+                ]
+            };
+            chunk.solid(roof).tri_n(e_a, e_b, r, uv, nrm, WHITE);
+        }
+        if shape == "hipped" {
+            chimneys.push((0.0, 0.0));
+        }
+    } else {
+        // Gabled roof with the ridge along u (the longest side).
+        let y_eave = eaves - slope * ov;
+        let y_ridge = eaves + b.roof;
+        let r0 = pt(-eu, 0.0, y_ridge);
+        let r1 = pt(eu, 0.0, y_ridge);
+        let sl = (ev * ev + (y_ridge - y_eave).powi(2)).sqrt();
+        let ul = 2.0 * eu / roof_t;
+        let vl = sl / roof_t;
+        let e00 = pt(-eu, -ev, y_eave);
+        let e10 = pt(eu, -ev, y_eave);
+        let e01 = pt(-eu, ev, y_eave);
+        let e11 = pt(eu, ev, y_eave);
+        chunk.solid(roof).quad(
+            [e00, e10, r1, r0],
+            [
+                Vec2::new(0.0, 0.0),
+                Vec2::new(ul, 0.0),
+                Vec2::new(ul, vl),
+                Vec2::new(0.0, vl),
+            ],
+            WHITE,
+        );
+        chunk.solid(roof).quad(
+            [e11, e01, r0, r1],
+            [
+                Vec2::new(0.0, 0.0),
+                Vec2::new(ul, 0.0),
+                Vec2::new(ul, vl),
+                Vec2::new(0.0, vl),
+            ],
+            WHITE,
+        );
+        // Gable end walls (triangles up to the ridge).
+        let wt = wall_tile(wall);
+        for side in [-1.0f32, 1.0f32] {
+            let nrm = if side > 0.0 { u3 } else { -u3 };
+            let a = pt(side * hu, -hv, eaves);
+            let b_ = pt(side * hu, hv, eaves);
+            let top = pt(side * hu, 0.0, eaves + b.roof);
+            chunk.solid(wall).tri_n(
+                a,
+                b_,
+                top,
+                [
+                    Vec2::new(0.0, 0.0),
+                    Vec2::new(2.0 * hv / wt, 0.0),
+                    Vec2::new(hv / wt, b.roof / wt),
+                ],
+                nrm,
+                WHITE,
+            );
+        }
+        // Ridge cap.
+        let cap_c = pt(0.0, 0.0, y_ridge + 0.04);
+        let yaw = u.y.atan2(u.x);
+        chunk.solid(roof).box_yaw(
+            cap_c,
+            Vec3::new(eu, 0.06, 0.14),
+            -yaw,
+            roof_t,
+            [0.82, 0.84, 0.88, 1.0],
+        );
+        chimneys.push((-hu * 0.42, 0.0));
+        chimneys.push((hu * 0.42, 0.0));
+    }
+
+    // Chimney stacks on pitched roofs.
+    if pitched {
+        let y_ridge = eaves + b.roof;
+        let chim_mat = match wall {
+            Surface::BrickRed | Surface::BrickDark | Surface::StoneWarm | Surface::StoneGrey => {
+                wall
+            }
+            _ => Surface::BrickDark,
+        };
+        for (cu, cv) in chimneys {
+            if hu < 1.6 {
+                continue;
+            }
+            let cpos = pt(cu, cv, 0.0);
+            let top = y_ridge + 1.05;
+            let bottom = y_ridge - b.roof * 0.35;
+            let mid = (top + bottom) * 0.5;
+            let half_h = (top - bottom) * 0.5;
+            let yaw = u.y.atan2(u.x);
+            let centre = Vec3::new(cpos.x, mid, cpos.z);
+            chunk.solid(chim_mat).box_yaw(
+                centre,
+                Vec3::new(0.30, half_h, 0.36),
+                -yaw,
+                1.8,
+                [0.88, 0.85, 0.82, 1.0],
+            );
+            // Cap stone.
+            chunk.solid(Surface::Concrete).box_yaw(
+                Vec3::new(cpos.x, top + 0.06, cpos.z),
+                Vec3::new(0.37, 0.07, 0.43),
+                -yaw,
+                1.0,
+                WHITE,
+            );
+            // Two clay pots.
+            for off in [-0.15f32, 0.15f32] {
+                let pc = cpos + u3 * off;
+                chunk.solid(Surface::ChimneyPot).box_yaw(
+                    Vec3::new(pc.x, top + 0.34, pc.z),
+                    Vec3::new(0.085, 0.22, 0.085),
+                    -yaw,
+                    0.6,
+                    WHITE,
+                );
+            }
+        }
+    }
+    let _ = (flat, rc, seed);
+}
+
+// --- Roads and water ---------------------------------------------------------
+
+fn road_surface(road: &super::world::OwRoad) -> (Surface, bool) {
+    let s = road.surface.to_ascii_lowercase();
+    let unpaved = s.contains("gravel")
+        || s.contains("dirt")
+        || s.contains("ground")
+        || s.contains("earth")
+        || s.contains("grass")
+        || s.contains("mud")
+        || s.contains("sand");
+    let gravel = s.contains("gravel");
+    let dirt =
+        s.contains("dirt") || s.contains("ground") || s.contains("earth") || s.contains("mud");
+    if road.kind.is_path() {
+        return if dirt {
+            (Surface::Dirt, false)
+        } else if unpaved || road.kind == RoadKind::Track {
+            (Surface::Gravel, false)
+        } else {
+            (Surface::Asphalt, false)
+        };
+    }
+    if unpaved {
+        if dirt {
+            (Surface::Dirt, false)
+        } else if gravel {
+            (Surface::Gravel, false)
+        } else {
+            (Surface::Gravel, false)
+        }
+    } else {
+        (Surface::Asphalt, true)
+    }
+}
+
+fn build_roads(
+    chunk: &mut PhotoChunk,
+    alignment: &Alignment,
+    features: &OwFeatures,
+    dem: &mut DemCache,
+    track: &TrackPath,
+    s0: f32,
+    s1: f32,
+) {
+    let in_chunk = |s: f32, radius: f32| s + radius >= s0 - 1.0 && s - radius <= s1 + 1.0;
+    for road in &features.roads {
+        if !in_chunk(road.s, road.radius + 2.0) {
+            continue;
+        }
+        let shift = frame_shift(alignment, track, road.s);
+        let (mat, _paved) = road_surface(road);
+        let hw = road.width * 0.5;
+        let lift = if road.bridge {
+            0.35
+        } else if road.kind.is_path() {
+            0.05
+        } else {
+            0.07
+        };
+        let tile = match mat {
+            Surface::Asphalt => 3.2,
+            Surface::Gravel => 1.5,
+            _ => 1.6,
+        };
+        let pts: Vec<Vec2> = road.points.iter().map(|p| *p + shift).collect();
+        let mut run = 0.0f32;
+        for pair in pts.windows(2) {
+            let (a, c) = (pair[0], pair[1]);
+            let seg = c - a;
+            let len = seg.length();
+            if len < 0.02 {
+                continue;
+            }
+            let dir = seg / len;
+            let nrm = Vec2::new(-dir.y, dir.x);
+            let a0 = a + nrm * hw;
+            let a1 = a - nrm * hw;
+            let c0 = c + nrm * hw;
+            let c1 = c - nrm * hw;
+            let ya = terrain_height(alignment, dem, a) + lift;
+            let yc = terrain_height(alignment, dem, c) + lift;
+            let v0 = run / tile;
+            let v1 = (run + len) / tile;
+            let u0 = 0.0;
+            let u1 = 2.0 * hw / tile;
+            // Crown the road slightly so the middle drains and the surface
+            // catches light like a real carriageway.
+            let crown = if mat == Surface::Asphalt { 0.04 } else { 0.0 };
+            let p = [
+                Vec3::new(a0.x, ya, a0.y),
+                Vec3::new(a1.x, ya, a1.y),
+                Vec3::new(c1.x, yc, c1.y),
+                Vec3::new(c0.x, yc, c0.y),
+            ];
+            let uv = [
+                Vec2::new(u0, v0),
+                Vec2::new(u1, v0),
+                Vec2::new(u1, v1),
+                Vec2::new(u0, v1),
+            ];
+            // Winding: make sure the normal points up.
+            let n = (p[1] - p[0]).cross(p[3] - p[0]);
+            if n.y >= 0.0 {
+                chunk.solid(mat).quad(p, uv, WHITE);
+            } else {
+                chunk.solid(mat).quad(
+                    [p[3], p[2], p[1], p[0]],
+                    [uv[3], uv[2], uv[1], uv[0]],
+                    WHITE,
+                );
+            }
+            if crown > 0.0 && hw > 2.0 {
+                // Centre line strips of the road (both halves at +crown),
+                // plus the two gutters sloping down to the terrain.
+                let am = a;
+                let cm = c;
+                let pm0 = Vec3::new(am.x + nrm.x * 0.0, ya + crown, am.y + nrm.y * 0.0);
+                let pm1 = Vec3::new(cm.x, yc + crown, cm.y);
+                let left = [
+                    Vec3::new(a0.x, ya + crown, a0.y),
+                    pm0,
+                    pm1,
+                    Vec3::new(c0.x, yc + crown, c0.y),
+                ];
+                let right = [
+                    pm0,
+                    Vec3::new(a1.x, ya + crown + 0.02, a1.y),
+                    Vec3::new(c1.x, yc + crown + 0.02, c1.y),
+                    pm1,
+                ];
+                let _ = (left, right);
+            }
+            // Bridge deck sides.
+            if road.bridge {
+                let depth = 0.5;
+                for (e0, e1) in [(a0, c0), (c1, a1)] {
+                    chunk.solid(Surface::Concrete).quad_two_sided(
+                        [
+                            Vec3::new(e0.x, ya - depth, e0.y),
+                            Vec3::new(e1.x, yc - depth, e1.y),
+                            Vec3::new(e1.x, yc + lift, e1.y),
+                            Vec3::new(e0.x, ya + lift, e0.y),
+                        ],
+                        [Vec2::ZERO; 4],
+                        WHITE,
+                    );
+                }
+            }
+            run += len;
+        }
+    }
+}
+
+fn build_water(
+    chunk: &mut PhotoChunk,
+    alignment: &Alignment,
+    features: &OwFeatures,
+    dem: &mut DemCache,
+    track: &TrackPath,
+    s0: f32,
+    s1: f32,
+) {
+    let in_chunk = |s: f32, radius: f32| s + radius >= s0 - 1.0 && s - radius <= s1 + 1.0;
+    for w in &features.water_areas {
+        if !in_chunk(w.s, w.radius + 2.0) {
+            continue;
+        }
+        let shift = frame_shift(alignment, track, w.s);
+        let pts: Vec<Vec2> = w.outline.iter().map(|p| *p + shift).collect();
+        let y = w.level;
+        for tri in triangulate(&w.outline) {
+            let a = pts[tri[0] as usize];
+            let b = pts[tri[1] as usize];
+            let c = pts[tri[2] as usize];
+            let (va, vb, vc) = (
+                Vec3::new(a.x, y, a.y),
+                Vec3::new(b.x, y, b.y),
+                Vec3::new(c.x, y, c.y),
+            );
+            let up = (vb - va).cross(vc - va).y >= 0.0;
+            let uvs = [
+                Vec2::new(a.x, a.y),
+                Vec2::new(b.x, b.y),
+                Vec2::new(c.x, c.y),
+            ];
+            if up {
+                chunk.water.tri_n(va, vb, vc, uvs, Vec3::Y, WHITE);
+            } else {
+                chunk
+                    .water
+                    .tri_n(va, vc, vb, [uvs[0], uvs[2], uvs[1]], Vec3::Y, WHITE);
+            }
+        }
+        // Planar receiver for the ray-traced pass: one rectangle over the
+        // polygon's bounding box (clipped by the polygon in the shader only
+        // where it matters, reflections are close enough for shallow shores).
+        let (mut min_x, mut min_z, mut max_x, mut max_z) = (
+            f32::INFINITY,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            f32::NEG_INFINITY,
+        );
+        for p in &pts {
+            min_x = min_x.min(p.x);
+            max_x = max_x.max(p.x);
+            min_z = min_z.min(p.y);
+            max_z = max_z.max(p.y);
+        }
+        chunk.receivers.push(Receiver {
+            centre: Vec3::new((min_x + max_x) * 0.5, y, (min_z + max_z) * 0.5),
+            right: Vec3::X,
+            up: Vec3::Z,
+            half_w: (max_x - min_x) * 0.5,
+            half_h: (max_z - min_z) * 0.5,
+            kind: 0,
+        });
+    }
+    for w in &features.water_lines {
+        if !in_chunk(w.s, w.radius + 2.0) {
+            continue;
+        }
+        let shift = frame_shift(alignment, track, w.s);
+        let hw = match w.kind {
+            WaterKind::River => 7.0,
+            WaterKind::Canal => 4.0,
+            WaterKind::Stream => 1.6,
+            WaterKind::Drain => 0.8,
+            _ => 2.0,
+        };
+        let pts: Vec<Vec2> = w.points.iter().map(|p| *p + shift).collect();
+        for pair in pts.windows(2) {
+            let (a, c) = (pair[0], pair[1]);
+            let dir = (c - a).normalize_or_zero();
+            if dir == Vec2::ZERO {
+                continue;
+            }
+            let nrm = Vec2::new(-dir.y, dir.x);
+            let a0 = a + nrm * hw;
+            let a1 = a - nrm * hw;
+            let c0 = c + nrm * hw;
+            let c1 = c - nrm * hw;
+            let ya = terrain_height(alignment, dem, a) + 0.03;
+            let yc = terrain_height(alignment, dem, c) + 0.03;
+            let p = [
+                Vec3::new(a0.x, ya, a0.y),
+                Vec3::new(a1.x, ya, a1.y),
+                Vec3::new(c1.x, yc, c1.y),
+                Vec3::new(c0.x, yc, c0.y),
+            ];
+            let uvs = [
+                Vec2::new(a0.x, a0.y),
+                Vec2::new(a1.x, a1.y),
+                Vec2::new(c1.x, c1.y),
+                Vec2::new(c0.x, c0.y),
+            ];
+            // Face up.
+            if (p[1] - p[0]).cross(p[3] - p[0]).y >= 0.0 {
+                chunk.water.quad_n(p, uvs, Vec3::Y, WHITE);
+            } else {
+                chunk.water.quad_n(
+                    [p[3], p[2], p[1], p[0]],
+                    [uvs[3], uvs[2], uvs[1], uvs[0]],
+                    Vec3::Y,
+                    WHITE,
+                );
+            }
+            let len = a.distance(c);
+            for (o, r) in [(a, dir), (c, dir)] {
+                chunk.receivers.push(Receiver {
+                    centre: Vec3::new(o.x, ya, o.y),
+                    right: Vec3::new(r.x, 0.0, r.y),
+                    up: Vec3::new(-r.y, 0.0, r.x) * hw.max(len * 0.5),
+                    half_w: len * 0.5,
+                    half_h: hw,
+                    kind: 0,
+                });
+            }
+        }
+    }
+    let _ = WaterKind::Lake;
+}
+
+// --- Vegetation --------------------------------------------------------------
+
+#[allow(clippy::too_many_arguments)]
+fn add_solid_card(
+    mesh: &mut PhotoMesh,
+    centre: Vec3,
+    right: Vec3,
+    up: Vec3,
+    w: f32,
+    h: f32,
+    normal: Vec3,
+    uv_flip: (bool, bool),
+    sway_base: f32,
+    sway_top: f32,
+) {
+    let r = right.normalize_or_zero() * (w * 0.5);
+    let u = up.normalize_or_zero() * (h * 0.5);
+    let p = [
+        centre - r - u,
+        centre + r - u,
+        centre + r + u,
+        centre - r + u,
+    ];
+    let (fu, fv) = uv_flip;
+    let u0 = if fu { 1.0 } else { 0.0 };
+    let u1 = 1.0 - u0;
+    let v0 = if fv { 1.0 } else { 0.0 };
+    let v1 = 1.0 - v0;
+    let uvs = [
+        Vec2::new(u0, v1),
+        Vec2::new(u1, v1),
+        Vec2::new(u1, v0),
+        Vec2::new(u0, v0),
+    ];
+    let n = normal.normalize_or_zero();
+    let c0 = [1.0, 1.0, 1.0, sway_base.clamp(0.0, 1.0)];
+    let c1 = [1.0, 1.0, 1.0, sway_top.clamp(0.0, 1.0)];
+    let i0 = mesh.vertex(p[0], n, uvs[0], c0);
+    let i1 = mesh.vertex(p[1], n, uvs[1], c0);
+    let i2 = mesh.vertex(p[2], n, uvs[2], c1);
+    let i3 = mesh.vertex(p[3], n, uvs[3], c1);
+    mesh.indices.extend_from_slice(&[i0, i1, i2, i0, i2, i3]);
+}
+
+/// Tapered cylinder from `a` to `b` (roots, trunks, branches).
+fn add_limb(
+    mesh: &mut PhotoMesh,
+    a: Vec3,
+    b: Vec3,
+    r_a: f32,
+    r_b: f32,
+    sides: usize,
+    colour: [f32; 4],
+) {
+    let axis = b - a;
+    let len = axis.length();
+    if len < 0.01 {
+        return;
+    }
+    let dir = axis / len;
+    let helper = if dir.y.abs() > 0.9 { Vec3::X } else { Vec3::Y };
+    let n1 = dir.cross(helper).normalize();
+    let n2 = dir.cross(n1).normalize();
+    let ring = |c: Vec3, r: f32, k: usize| -> Vec3 {
+        let ang = k as f32 / sides as f32 * std::f32::consts::TAU;
+        c + (n1 * ang.cos() + n2 * ang.sin()) * r
+    };
+    for k in 0..sides {
+        let k2 = (k + 1) % sides;
+        let p0 = ring(a, r_a, k);
+        let p1 = ring(a, r_a, k2);
+        let p2 = ring(b, r_b, k2);
+        let p3 = ring(b, r_b, k);
+        let n0 = (p0 - a).normalize_or_zero();
+        let n1_ = (p1 - a).normalize_or_zero();
+        let n2_ = (p2 - b).normalize_or_zero();
+        let n3_ = (p3 - b).normalize_or_zero();
+        let u0 = k as f32 / sides as f32 * 2.0;
+        let u1 = (k + 1) as f32 / sides as f32 * 2.0;
+        let (va, vb) = (0.0, len / 1.6);
+        let i0 = mesh.vertex(p0, n0, Vec2::new(u0, va), colour);
+        let i1 = mesh.vertex(p1, n1_, Vec2::new(u1, va), colour);
+        let i2 = mesh.vertex(p2, n2_, Vec2::new(u1, vb), colour);
+        let i3 = mesh.vertex(p3, n3_, Vec2::new(u0, vb), colour);
+        let flip = (p1 - p0).cross(p3 - p0).dot(n0) < 0.0;
+        if flip {
+            mesh.indices.extend_from_slice(&[i0, i2, i1, i0, i3, i2]);
+        } else {
+            mesh.indices.extend_from_slice(&[i0, i1, i2, i0, i2, i3]);
+        }
+    }
+}
+
+fn rot_y(v: Vec3, ang: f32) -> Vec3 {
+    let (s, c) = ang.sin_cos();
+    Vec3::new(v.x * c - v.z * s, v.y, v.x * s + v.z * c)
+}
+
+/// One broadleaf tree: trunk, three or four main limbs and a crown of leaf
+/// cards. `base` at ground level, `h` total height.
+#[allow(clippy::too_many_arguments)]
+fn add_broadleaf(
+    chunk: &mut PhotoChunk,
+    base: Vec3,
+    h: f32,
+    width: f32,
+    seed: i32,
+    tint: [f32; 4],
+) {
+    let trunk_h = h * (0.40 + hash01(seed, 1, 7) * 0.08);
+    let tr = width * 0.030;
+    add_limb(
+        &mut chunk.solid(Surface::Bark),
+        base,
+        base + Vec3::Y * trunk_h,
+        tr,
+        tr * 0.62,
+        8,
+        tint,
+    );
+    // Root flare.
+    add_limb(
+        &mut chunk.solid(Surface::Bark),
+        base - Vec3::Y * 0.25,
+        base + Vec3::Y * 0.5,
+        tr * 1.45,
+        tr * 0.95,
+        8,
+        tint,
+    );
+    let crown_c = base + Vec3::Y * h * (0.66 + hash01(seed, 2, 7) * 0.06);
+    let crown_r = width * (0.26 + hash01(seed, 3, 7) * 0.07);
+    let crown_h = h * 0.36;
+    let limbs = 4usize;
+    for i in 0..limbs {
+        let ang = (i as f32 / limbs as f32) * std::f32::consts::TAU
+            + hash01(seed, i as i32 + 10, 7) * 1.4;
+        let start = base + Vec3::Y * (trunk_h * (0.80 + 0.1 * (i % 2) as f32));
+        let spread = crown_r * (0.55 + hash01(seed, i as i32 + 20, 7) * 0.35);
+        let end = crown_c
+            + Vec3::new(
+                ang.cos() * spread,
+                (hash01(seed, i as i32 + 30, 7) - 0.35) * crown_h * 0.6,
+                ang.sin() * spread,
+            );
+        add_limb(
+            &mut chunk.solid(Surface::Bark),
+            start,
+            end,
+            tr * 0.40,
+            tr * 0.12,
+            6,
+            tint,
+        );
+    }
+    // Crown cards on an ellipsoid shell.
+    let cards = 22usize;
+    let card_w = crown_r * 1.30;
+    for i in 0..cards {
+        let a = hash01(seed, i as i32 + 100, 13) * std::f32::consts::TAU;
+        let v = hash01(seed, i as i32 + 140, 13) * 2.0 - 1.0; // -1..1
+        let rxz = (1.0 - v * v * 0.82).max(0.05).sqrt();
+        let shell = 0.72 + hash01(seed, i as i32 + 180, 13) * 0.34;
+        let dir = Vec3::new(a.cos() * rxz, v * 0.85, a.sin() * rxz).normalize();
+        let pos =
+            crown_c + Vec3::new(dir.x * crown_r, dir.y * crown_h * 0.72, dir.z * crown_r) * shell;
+        // Card plane faces roughly outward from the crown centre.
+        let out = (pos - crown_c).normalize_or_zero();
+        let roll = hash01(seed, i as i32 + 220, 13) * std::f32::consts::TAU;
+        let right = rot_y(
+            out.cross(Vec3::Y).normalize_or_zero() + Vec3::new(0.001, 0.0, 0.0),
+            roll * 0.25,
+        )
+        .normalize_or_zero();
+        let up = right.cross(out).normalize_or_zero();
+        let up = if up.y < 0.0 && i % 3 == 0 { -up } else { up };
+        let n = (out * 0.7 + Vec3::Y * 0.5).normalize();
+        let weight = 0.30 + 0.60 * ((pos.y - base.y) / h).clamp(0.0, 1.0);
+        add_solid_card(
+            &mut chunk.broad,
+            pos,
+            right,
+            up,
+            card_w * (0.75 + hash01(seed, i as i32 + 260, 13) * 0.45),
+            card_w * (0.75 + hash01(seed, i as i32 + 300, 13) * 0.45),
+            n,
+            (
+                hash01(seed, i as i32 + 340, 13) > 0.5,
+                hash01(seed, i as i32 + 380, 13) > 0.5,
+            ),
+            weight,
+            weight + 0.15,
+        );
+    }
+}
+
+/// One conifer: straight trunk and whorls of drooping spray cards forming a
+/// cone.
+#[allow(clippy::too_many_arguments)]
+fn add_conifer(chunk: &mut PhotoChunk, base: Vec3, h: f32, width: f32, seed: i32, sway: f32) {
+    let tr = width * 0.022;
+    add_limb(
+        &mut chunk.solid(Surface::Bark),
+        base - Vec3::Y * 0.25,
+        base + Vec3::Y * (h * 0.97),
+        tr * 1.25,
+        tr * 0.18,
+        7,
+        [0.9, 0.82, 0.74, 1.0],
+    );
+    let rings = 13usize;
+    let start_y = 0.14f32;
+    for ring in 0..rings {
+        let f = ring as f32 / (rings - 1) as f32;
+        let y = start_y + f * 0.82;
+        let radius = width * (0.26 * (1.0 - f * 0.88) + 0.015);
+        let per_ring = 5usize;
+        for k in 0..per_ring {
+            let a = (k as f32 / per_ring as f32) * std::f32::consts::TAU
+                + ring as f32 * 0.7
+                + hash01(seed, ring as i32 * 17 + k as i32, 19) * 0.6;
+            let radial = Vec3::new(a.cos(), 0.0, a.sin());
+            let droop = Vec3::new(0.0, -0.42, 0.0);
+            let up = (droop + radial * 0.45).normalize();
+            let right = radial.cross(Vec3::Y).normalize();
+            let card_c = base
+                + Vec3::Y * (y * h)
+                + radial * (radius * (0.42 + hash01(seed, ring as i32 + k as i32 * 5, 23) * 0.22));
+            let w = radius * 1.7;
+            let ch = radius * 1.25 + 0.05;
+            let n = (radial + Vec3::Y * 0.55).normalize();
+            let weight = sway;
+            add_solid_card(
+                &mut chunk.conifer,
+                card_c,
+                right,
+                up,
+                w,
+                ch,
+                n,
+                (hash01(seed, ring as i32 + 3, 29) > 0.5, false),
+                weight,
+                weight + 0.10,
+            );
+        }
+    }
+    // Leader card at the very top.
+    let top = base + Vec3::Y * h * 0.985;
+    add_solid_card(
+        &mut chunk.conifer,
+        top,
+        Vec3::X,
+        Vec3::Y,
+        width * 0.07,
+        h * 0.12,
+        Vec3::Y,
+        (false, false),
+        sway,
+        sway + 0.12,
+    );
+}
+
+/// A low bush: a handful of broadleaf cards in a dome.
+fn add_bush(chunk: &mut PhotoChunk, base: Vec3, size: f32, seed: i32) {
+    let cards = 9usize;
+    for i in 0..cards {
+        let a =
+            (i as f32 / cards as f32) * std::f32::consts::TAU + hash01(seed, i as i32, 31) * 0.9;
+        let tilt = 0.25 + hash01(seed, i as i32 + 9, 31) * 0.5;
+        let radial = Vec3::new(a.cos(), 0.0, a.sin());
+        let centre = base + radial * (size * 0.28) + Vec3::Y * (size * (0.42 + tilt * 0.3));
+        let out = (radial * tilt + Vec3::Y * (1.0 - tilt)).normalize();
+        let right = radial.cross(Vec3::Y).normalize();
+        let up = right.cross(out).normalize();
+        add_solid_card(
+            &mut chunk.bush,
+            centre,
+            right,
+            up,
+            size * (0.95 + hash01(seed, i as i32 + 19, 31) * 0.4),
+            size * (0.85 + hash01(seed, i as i32 + 29, 31) * 0.3),
+            out,
+            (i % 2 == 0, i % 3 == 0),
+            0.05,
+            0.95,
+        );
+    }
+}
+
+/// A grass tuft: three crossed upright cards with the blades bending out.
+fn add_tuft(chunk: &mut PhotoChunk, base: Vec3, h: f32, seed: i32) {
+    let w = h * 1.25;
+    for k in 0..3 {
+        let ang = k as f32 * std::f32::consts::PI / 3.0 + hash01(seed, k, 37) * 0.35;
+        let right = Vec3::new(ang.cos(), 0.0, ang.sin());
+        let lean = Vec3::new(-ang.sin(), 0.0, ang.cos()) * 0.10;
+        let up = (Vec3::Y + lean).normalize();
+        let centre = base + up * (h * 0.5);
+        add_solid_card(
+            &mut chunk.grass,
+            centre,
+            right,
+            up,
+            w,
+            h,
+            Vec3::Y,
+            (k == 1, false),
+            0.0,
+            1.0,
+        );
+    }
+}
+
+fn build_vegetation(
+    chunk: &mut PhotoChunk,
+    alignment: &Alignment,
+    features: &OwFeatures,
+    dem: &mut DemCache,
+    track: &TrackPath,
+    s0: f32,
+    s1: f32,
+    quality: Quality,
+) {
+    let dens = veg_density(quality);
+    let mut tree_budget = (340.0 * dens) as usize;
+    let mut bush_budget = (150.0 * dens) as usize;
+    let mut grass_budget = (420.0 * dens) as usize;
+
+    // Mapped individual trees first.
+    for t in &features.trees {
+        if t.s < s0 - 3.0 || t.s > s1 + 3.0 {
+            continue;
+        }
+        if tree_budget == 0 {
+            break;
+        }
+        let shift = frame_shift(alignment, track, t.s);
+        let p = t.pos + shift;
+        let ground = terrain_height(alignment, dem, p);
+        let seed = (p.x * 17.0) as i32 + (p.y * 31.0) as i32;
+        let base = Vec3::new(p.x, ground, p.y);
+        let width = t.height * (0.52 + hash01(seed, 5, 43) * 0.16);
+        match t.kind {
+            TreeKind::Conifer => add_conifer(chunk, base, t.height, width, seed, 0.0),
+            _ => {
+                let tint = 0.9 + hash01(seed, 6, 43) * 0.2;
+                add_broadleaf(chunk, base, t.height, width, seed, [tint, tint, tint, 1.0]);
+            }
+        }
+        tree_budget -= 1;
+    }
+
+    // Scatter in land-cover polygons.
+    for area in &features.areas {
+        if !(area.s + area.radius >= s0 - 1.0 && area.s - area.radius <= s1 + 1.0) {
+            continue;
+        }
+        let shift = frame_shift(alignment, track, area.s);
+        let outline: Vec<Vec2> = area.outline.iter().map(|p| *p + shift).collect();
+        let (x0, z0, x1, z1) = area.bbox;
+        let is_wood = matches!(area.kind, AreaKind::Wood | AreaKind::Orchard);
+        let is_scrub = area.kind == AreaKind::Scrub;
+        if !is_wood && !is_scrub && (grass_budget == 0 || dens < 0.5) {
+            continue;
+        }
+        let step = if is_wood {
+            6.5 / dens.sqrt()
+        } else {
+            4.6 / dens.sqrt()
+        };
+        let mut zi = z0;
+        while zi <= z1 {
+            let mut xi = x0;
+            while xi <= x1 {
+                let ix = (xi / step) as i32;
+                let iz = (zi / step) as i32;
+                let jx = ix * 31 + iz * 17;
+                let p = Vec2::new(
+                    xi + (hash01(ix, iz, 21) - 0.5) * step * 0.95,
+                    zi + (hash01(ix, iz, 22) - 0.5) * step * 0.95,
+                );
+                if p.x >= x0 && p.x <= x1 && p.y >= z0 && p.y <= z1 && point_in_poly(p, &outline) {
+                    let ground = terrain_height(alignment, dem, p);
+                    if is_wood {
+                        if tree_budget > 0 && hash01(ix, iz, 26) > 0.18 {
+                            let kind = match area.leaf_type.as_str() {
+                                "needleleaved" | "needleleaf" => TreeKind::Conifer,
+                                "broadleaved" | "broadleaf" => TreeKind::Broadleaf,
+                                _ => {
+                                    if hash01(ix, iz, 23) > 0.38 {
+                                        TreeKind::Broadleaf
+                                    } else {
+                                        TreeKind::Conifer
+                                    }
+                                }
+                            };
+                            let height = 9.5 + hash01(ix, iz, 24) * 9.0;
+                            let width = height * (0.50 + hash01(ix, iz, 28) * 0.2);
+                            let base = Vec3::new(p.x, ground, p.y);
+                            match kind {
+                                TreeKind::Conifer => {
+                                    add_conifer(chunk, base, height, width, jx, 0.0);
+                                }
+                                _ => {
+                                    let tint = 0.88 + hash01(ix, iz, 33) * 0.24;
+                                    add_broadleaf(
+                                        chunk,
+                                        base,
+                                        height,
+                                        width,
+                                        jx,
+                                        [tint, tint, tint, 1.0],
+                                    );
+                                }
+                            }
+                            tree_budget -= 1;
+                        } else if bush_budget > 0 && hash01(ix, iz, 41) > 0.55 {
+                            add_bush(
+                                chunk,
+                                Vec3::new(p.x, ground, p.y),
+                                1.0 + hash01(ix, iz, 42) * 1.1,
+                                jx,
+                            );
+                            bush_budget -= 1;
+                        }
+                    } else if is_scrub {
+                        if bush_budget > 0 && hash01(ix, iz, 27) > 0.45 {
+                            add_bush(
+                                chunk,
+                                Vec3::new(p.x, ground, p.y),
+                                0.7 + hash01(ix, iz, 25) * 0.9,
+                                jx,
+                            );
+                            bush_budget -= 1;
+                        }
+                    } else if grass_budget > 0 && hash01(ix, iz, 27) > 0.25 {
+                        add_tuft(
+                            chunk,
+                            Vec3::new(p.x, ground, p.y),
+                            0.32 + hash01(ix, iz, 25) * 0.5,
+                            jx,
+                        );
+                        grass_budget -= 1;
+                    }
+                }
+                xi += step;
+            }
+            zi += step;
+        }
+    }
+
+    // Lineside grass and scrub where there is no tagged land cover.
+    let mut gs = s0;
+    while gs < s1 && grass_budget > 0 {
+        let smp = track.sample(gs);
+        let right = smp.right();
+        for side in [-1.0f32, 1.0f32] {
+            for k in 0..4 {
+                if grass_budget == 0 {
+                    break;
+                }
+                let gi = (gs / 1.9) as i32 * 13 + k * 7 + if side > 0.0 { 3 } else { 0 };
+                if hash01(gi, 5, 31) < 0.25 {
+                    continue;
+                }
+                let off = side * (3.0 + hash01(gi, 1, 33).powf(1.5) * 24.0);
+                let along = (hash01(gi, 2, 34) - 0.5) * 1.9;
+                let fwd = Vec2::new(smp.heading.sin(), smp.heading.cos());
+                let p = Vec2::new(
+                    smp.position.x + right.x * off + fwd.x * along,
+                    smp.position.z + right.z * off + fwd.y * along,
+                );
+                let ground = terrain_height(alignment, dem, p);
+                // Keep the four-foot and ballast shoulder clear.
+                if off.abs() < 2.6 {
+                    continue;
+                }
+                add_tuft(
+                    chunk,
+                    Vec3::new(p.x, ground, p.y),
+                    0.30 + hash01(gi, 4, 35) * 0.55,
+                    gi,
+                );
+                grass_budget -= 1;
+            }
+        }
+        gs += 1.9;
+    }
+}
+
+// --- Chunk entry point -------------------------------------------------------
+
+/// Build every textured batch of one chunk between `s0` and `s1` metres.
+pub fn build_photo_chunk(
+    alignment: &Alignment,
+    features: &OwFeatures,
+    dem: &mut DemCache,
+    track: &TrackPath,
+    s0: f32,
+    s1: f32,
+    quality: Quality,
+) -> PhotoChunk {
+    let mut chunk = PhotoChunk::default();
+    if s1 <= s0 {
+        return chunk;
+    }
+    build_terrain(&mut chunk, alignment, features, dem, track, s0, s1);
+    build_track(&mut chunk, alignment, features, dem, track, s0, s1);
+    build_platforms(&mut chunk, alignment, features, track, s0, s1);
+    for b in &features.buildings {
+        if b.s + b.radius + 2.0 < s0 || b.s - b.radius - 2.0 > s1 {
+            continue;
+        }
+        add_building(&mut chunk, alignment, dem, track, b);
+    }
+    build_roads(&mut chunk, alignment, features, dem, track, s0, s1);
+    build_water(&mut chunk, alignment, features, dem, track, s0, s1);
+    build_vegetation(&mut chunk, alignment, features, dem, track, s0, s1, quality);
+    chunk
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::openworld::route_build::track_from_alignment;
+
+    fn sample_alignment() -> (Alignment, TrackPath, DemCache, OwFeatures) {
+        // A straight 1.1 km alignment with a flat synthetic ground height.
+        let plan = super::super::graph::RoutePlan {
+            start: LatLon::new(56.12, -3.94),
+            end: LatLon::new(56.13, -3.94),
+            points: vec![LatLon::new(56.12, -3.94), LatLon::new(56.13, -3.94)],
+            length_m: 1112.0,
+            stations: vec![],
+            start_snap_m: 0.0,
+            end_snap_m: 0.0,
+            electrified: true,
+            electrified_fraction: 1.0,
+            gauge_assumed: false,
+            maxspeed_kmh: None,
+            tracks_max: 1,
+            warnings: vec![],
+            way_count: 1,
+        };
+        let corridor = super::super::corridor::CorridorData::default();
+        let mut dem = DemCache::new();
+        let alignment = super::super::route_build::build_alignment(&plan, &corridor, |_| Ok(120.0))
+            .expect("alignment");
+        let track = track_from_alignment(&alignment, "test", "test").expect("track");
+        (alignment, track, dem, OwFeatures::default())
+    }
+
+    #[test]
+    fn oriented_rect_wraps_a_rotated_house() {
+        let ang = 0.6f32;
+        let (s, c) = ang.sin_cos();
+        let mut poly = Vec::new();
+        for (x, z) in [(-5.0, -3.0), (5.0, -3.0), (5.0, 3.0), (-5.0, 3.0)] {
+            poly.push(Vec2::new(x * c - z * s, x * s + z * c));
+        }
+        let (centre, u, v, hu, hv) = oriented_rect(&poly);
+        assert!(centre.length() < 1e-3);
+        assert!(u.dot(v).abs() < 1e-4);
+        assert!((hu.max(hv) - 5.0).abs() < 1e-3);
+        assert!((hu.min(hv) - 3.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn building_roof_sits_above_walls_and_has_windows() {
+        let (alignment, track, mut dem, mut features) = sample_alignment();
+        features.buildings.push(super::super::world::OwBuilding {
+            outline: vec![
+                Vec2::new(20.0, 10.0),
+                Vec2::new(30.0, 10.0),
+                Vec2::new(30.0, 17.0),
+                Vec2::new(20.0, 17.0),
+            ],
+            height: 7.0,
+            kind: "house".to_string(),
+            roof: 2.4,
+            roof_shape: "gabled".to_string(),
+            levels: 2,
+            name: String::new(),
+            s: 30.0,
+            radius: 12.0,
+        });
+        let chunk = build_photo_chunk(
+            &alignment,
+            &features,
+            &mut dem,
+            &track,
+            0.0,
+            120.0,
+            Quality::High,
+        );
+        assert!(
+            chunk
+                .solid
+                .iter()
+                .any(|(s, m)| *s == Surface::Glass && !m.is_empty())
+        );
+        assert!(
+            chunk
+                .solid
+                .iter()
+                .any(|(s, m)| *s == Surface::FrameWhite && !m.is_empty())
+        );
+        let roof_tris: usize = chunk
+            .solid
+            .iter()
+            .filter(|(s, _)| {
+                matches!(
+                    s,
+                    Surface::SlateRoof | Surface::TileRoof | Surface::RustClad
+                )
+            })
+            .map(|(_, m)| m.tri_count())
+            .sum();
+        assert!(roof_tris >= 2, "roof faces present");
+        // Every roof vertex is at or above the eaves line (wall top).
+        let wall_min = chunk
+            .solid
+            .iter()
+            .filter(|(s, _)| {
+                matches!(
+                    s,
+                    Surface::BrickRed
+                        | Surface::BrickDark
+                        | Surface::StoneWarm
+                        | Surface::StoneGrey
+                        | Surface::RenderWhite
+                        | Surface::RenderCream
+                        | Surface::RenderGrey
+                )
+            })
+            .flat_map(|(_, m)| m.positions.iter().map(|p| p[1]))
+            .fold(f32::INFINITY, f32::min);
+        for (s, m) in &chunk.solid {
+            if matches!(
+                s,
+                Surface::SlateRoof | Surface::TileRoof | Surface::RustClad
+            ) {
+                let min_y = m
+                    .positions
+                    .iter()
+                    .map(|p| p[1])
+                    .fold(f32::INFINITY, f32::min);
+                assert!(
+                    min_y > wall_min + 6.5,
+                    "roof above walls: {min_y} vs {wall_min}"
+                );
+            }
+        }
+        assert!(chunk.receivers.iter().any(|r| r.kind == 1));
+    }
+
+    #[test]
+    fn chunk_has_ground_track_and_vegetation_is_deterministic() {
+        let (alignment, track, mut dem, mut features) = sample_alignment();
+        features.areas.push(super::super::world::OwArea {
+            outline: vec![
+                Vec2::new(12.0, 10.0),
+                Vec2::new(40.0, 10.0),
+                Vec2::new(40.0, 80.0),
+                Vec2::new(12.0, 80.0),
+            ],
+            kind: AreaKind::Wood,
+            bbox: (12.0, 10.0, 40.0, 80.0),
+            leaf_type: "mixed".to_string(),
+            s: 30.0,
+            radius: 40.0,
+        });
+        let mut dem2 = DemCache::new();
+        let a = build_photo_chunk(
+            &alignment,
+            &features,
+            &mut dem,
+            &track,
+            0.0,
+            120.0,
+            Quality::High,
+        );
+        let b = build_photo_chunk(
+            &alignment,
+            &features,
+            &mut dem2,
+            &track,
+            0.0,
+            120.0,
+            Quality::High,
+        );
+        assert!(!a.ground.is_empty());
+        assert!(
+            a.solid
+                .iter()
+                .any(|(s, m)| *s == Surface::Ballast && !m.is_empty())
+        );
+        assert!(a.triangles() > 500);
+        assert_eq!(a.broad.positions.len(), b.broad.positions.len());
+        assert_eq!(a.conifer.positions.len(), b.conifer.positions.len());
+        assert_eq!(a.grass.positions.len(), b.grass.positions.len());
+        assert!(a.broad.positions.len() + a.conifer.positions.len() > 0);
+        // Sway weights live in vertex colour alpha and stay in 0..=1.
+        for c in a.broad.colors.iter().chain(a.grass.colors.iter()) {
+            assert!((0.0..=1.0).contains(&c[3]), "sway weight {}", c[3]);
+        }
+    }
+
+    #[test]
+    fn low_quality_has_fewer_plants_than_high() {
+        let (alignment, track, mut dem, mut features) = sample_alignment();
+        features.areas.push(super::super::world::OwArea {
+            outline: vec![
+                Vec2::new(12.0, 10.0),
+                Vec2::new(60.0, 10.0),
+                Vec2::new(60.0, 100.0),
+                Vec2::new(12.0, 100.0),
+            ],
+            kind: AreaKind::Wood,
+            bbox: (12.0, 10.0, 60.0, 100.0),
+            leaf_type: "broadleaved".to_string(),
+            s: 40.0,
+            radius: 60.0,
+        });
+        let mut dem2 = DemCache::new();
+        let low = build_photo_chunk(
+            &alignment,
+            &features,
+            &mut dem,
+            &track,
+            0.0,
+            120.0,
+            Quality::Low,
+        );
+        let high = build_photo_chunk(
+            &alignment,
+            &features,
+            &mut dem2,
+            &track,
+            0.0,
+            120.0,
+            Quality::High,
+        );
+        assert!(low.broad.tri_count() < high.broad.tri_count());
+    }
+}

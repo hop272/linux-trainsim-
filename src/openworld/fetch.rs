@@ -169,6 +169,11 @@ fn rail_cache_key(bbox: Bbox) -> String {
     )
 }
 
+/// Blocking rail fetch for the proof-shot harness.
+pub fn fetch_rail_for_auto(bbox: Bbox, purpose: FetchPurpose) -> (Result<RailData, String>, bool) {
+    fetch_rail(bbox, purpose)
+}
+
 fn fetch_rail(bbox: Bbox, _purpose: FetchPurpose) -> (Result<RailData, String>, bool) {
     let key = rail_cache_key(bbox);
     if let Some(body) = cache_read("rail", &key) {

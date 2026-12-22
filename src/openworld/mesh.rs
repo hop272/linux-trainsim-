@@ -221,7 +221,7 @@ pub fn point_in_poly(p: Vec2, poly: &[Vec2]) -> bool {
     inside
 }
 
-fn centroid(points: &[Vec2]) -> Vec2 {
+pub(crate) fn centroid(points: &[Vec2]) -> Vec2 {
     if points.is_empty() {
         return Vec2::ZERO;
     }
@@ -232,7 +232,7 @@ fn centroid(points: &[Vec2]) -> Vec2 {
     c / points.len() as f32
 }
 
-fn nearest_s(alignment: &Alignment, p: Vec2) -> f32 {
+pub(crate) fn nearest_s(alignment: &Alignment, p: Vec2) -> f32 {
     let mut best = (f32::INFINITY, 0.0f32);
     for sm in &alignment.samples {
         let d = sm.local.distance_squared(p);
@@ -243,7 +243,7 @@ fn nearest_s(alignment: &Alignment, p: Vec2) -> f32 {
     best.1
 }
 
-fn terrain_height(alignment: &Alignment, dem: &mut DemCache, p: Vec2) -> f32 {
+pub(crate) fn terrain_height(alignment: &Alignment, dem: &mut DemCache, p: Vec2) -> f32 {
     let ll = from_local(alignment.origin, p);
     dem.height(ll.lat, ll.lon)
         .map(|h| h - alignment.base_elev_m)
@@ -253,7 +253,7 @@ fn terrain_height(alignment: &Alignment, dem: &mut DemCache, p: Vec2) -> f32 {
 /// Shift from the alignment-local frame to the track sample frame near `s`.
 /// Both frames share the same axes; the track path is baked in f32 and can
 /// differ from the alignment by a few centimetres over long routes.
-fn frame_shift(alignment: &Alignment, track: &TrackPath, s: f32) -> Vec2 {
+pub(crate) fn frame_shift(alignment: &Alignment, track: &TrackPath, s: f32) -> Vec2 {
     let s = s.clamp(0.0, alignment.length_m);
     let smp = track.sample(s);
     let (c_loc, _) = alignment.local_at(s);

@@ -413,6 +413,26 @@ fn main() {
                 }),
         )
         .add_plugins(MaterialPlugin::<terrain_overlay::TerrainMaterial>::default())
+        .init_asset_loader::<openworld::textures::JpegLoader>()
+        .add_plugins((
+            MaterialPlugin::<openworld::materials::OwGroundMaterial>::default(),
+            MaterialPlugin::<openworld::materials::OwFoliageMaterial>::default(),
+            MaterialPlugin::<openworld::water::OwWaterMaterial>::default(),
+            MaterialPlugin::<openworld::sky::OwSkyMaterial>::default(),
+        ))
+        .add_systems(
+            Startup,
+            (
+                openworld::materials::startup_ow_textures,
+                openworld::materials::create_ow_materials,
+            )
+                .chain(),
+        )
+        .add_systems(Update, openworld::textures::finish_ow_texture_mips)
+        .add_systems(
+            Update,
+            openworld::sky::update_ow_sky.run_if(in_state(AppState::Playing)),
+        )
         .add_plugins(upscale::UpscalePlugin)
         .add_systems(Update, openrails::frame::enforce_two_sided_materials)
         .insert_resource(ClearColor(world::sky_color()))
@@ -464,6 +484,7 @@ fn main() {
         .init_resource::<openworld::world::OwPreparedSlot>()
         .init_resource::<openworld::world::OwData>()
         .insert_resource(openworld::fetch::NetClient::start())
+        .insert_resource(openworld::auto::AutoShots::from_env())
         .init_resource::<save::SaveNotice>()
         .insert_resource(track)
         .insert_resource(state)
@@ -472,6 +493,11 @@ fn main() {
         .insert_resource(trains)
         // Menu and pause menus.
         .add_systems(OnEnter(AppState::Menu), menu::enter_menu)
+        .add_systems(Update, openworld::auto::auto_start)
+        .add_systems(
+            Update,
+            openworld::auto::auto_shoot.run_if(in_state(AppState::Playing)),
+        )
         .add_systems(OnExit(AppState::Menu), menu::exit_menu)
         .add_systems(OnEnter(AppState::Restarting), return_to_playing)
         .add_systems(OnEnter(AppState::Loading), start_loading)
@@ -529,12 +555,14 @@ fn main() {
                 (
                     (world::setup_world, upscale::setup_upscale).chain(),
                     openworld::world::setup_openworld,
+                    openworld::sky::setup_ow_sky,
                     train::spawn_train,
                     hud::setup_hud,
                     cab::setup_cab,
                     cabview::setup_cab_view,
                     environment::setup_environment,
-                ),
+                )
+                    .chain(),
                 tag_session_entities,
                 (audio::setup_audio, graphics::setup_effects),
             )

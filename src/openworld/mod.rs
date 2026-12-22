@@ -9,16 +9,22 @@
 //! OpenRails routes and trains live in `crate::openrails` and never use this
 //! module. Open World has its own code path.
 
+pub mod auto;
 pub mod basemap;
+pub mod builder;
 pub mod corridor;
 pub mod dem;
 pub mod fetch;
 pub mod graph;
 pub mod map;
 pub mod map_data;
+pub mod materials;
 pub mod mesh;
 pub mod route_build;
+pub mod sky;
+pub mod textures;
 pub mod ui;
+pub mod water;
 pub mod world;
 
 #[cfg(test)]
@@ -72,7 +78,7 @@ pub fn data_dir() -> PathBuf {
 /// root and from `target/debug` or `target/release`.
 pub fn asset_file(rel: &str) -> Option<PathBuf> {
     let direct = PathBuf::from("assets").join(rel);
-    if direct.is_file() {
+    if direct.exists() {
         return Some(direct);
     }
     let exe = std::env::current_exe().ok()?;

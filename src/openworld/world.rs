@@ -13,19 +13,20 @@
 
 use bevy::light::NotShadowCaster;
 use bevy::prelude::*;
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex};
 
+use super::builder::{Receiver as RtReceiver, build_photo_chunk};
 use super::corridor::{CorridorData, TreeKind};
 use super::dem::DemCache;
 use super::graph::RoutePlan;
 use super::map_data::Bbox;
-use super::mesh::{MatKind, build_chunk_meshes, tree_mesh, tuft_mesh};
+use super::materials::{OwMaterials, Surface};
 use super::route_build::{self, Alignment, dem_height, from_local, to_local};
 use super::{LatLon, SessionKind};
 use crate::route::TrackPath;
-use crate::settings::SessionEntity;
+use crate::settings::{Quality, SessionEntity, Settings};
 
 /// Length of one streamed chunk in metres along the track.
 pub const CHUNK_LEN_M: f32 = 400.0;
@@ -89,6 +90,9 @@ pub struct OwBuilding {
     pub height: f32,
     pub kind: String,
     pub roof: f32,
+    pub roof_shape: String,
+    pub levels: u32,
+    pub name: String,
     /// Centre along the track and reach, for chunk assignment.
     pub s: f32,
     pub radius: f32,
@@ -100,6 +104,7 @@ pub struct OwRoad {
     pub width: f32,
     pub kind: super::corridor::RoadKind,
     pub bridge: bool,
+    pub surface: String,
     pub s: f32,
     pub radius: f32,
 }
@@ -174,14 +179,8 @@ pub struct OwData {
     pub route_name: String,
     pub summary: String,
     pub osm_timestamp: String,
-    pub matte: Handle<StandardMaterial>,
-    pub steel: Handle<StandardMaterial>,
-    pub water: Handle<StandardMaterial>,
-    /// Foliage material for tree canopies and grass tufts (double sided).
-    pub foliage: Handle<StandardMaterial>,
-    pub tree_conifer: Handle<Mesh>,
-    pub tree_broadleaf: Handle<Mesh>,
-    pub tuft: Handle<Mesh>,
+    /// Ray-tracing receivers (water planes and window glass) per chunk.
+    pub receivers: BTreeMap<i32, Vec<RtReceiver>>,
 }
 
 impl Default for OwData {
@@ -196,13 +195,7 @@ impl Default for OwData {
             route_name: String::new(),
             summary: String::new(),
             osm_timestamp: String::new(),
-            matte: Handle::default(),
-            steel: Handle::default(),
-            water: Handle::default(),
-            foliage: Handle::default(),
-            tree_conifer: Handle::default(),
-            tree_broadleaf: Handle::default(),
-            tuft: Handle::default(),
+            receivers: BTreeMap::new(),
         }
     }
 }
@@ -600,11 +593,19 @@ pub fn project_features(
                 0.0
             })
             .clamp(0.0, 8.0);
+        let height = b.estimated_height_m();
+        let levels = b
+            .levels
+            .unwrap_or_else(|| (((height - roof).max(2.6)) / 3.0).floor().max(1.0) as u32)
+            .clamp(1, 20);
         out.buildings.push(OwBuilding {
             outline,
-            height: b.estimated_height_m(),
+            height,
             kind,
             roof,
+            roof_shape: b.roof_shape.clone(),
+            levels,
+            name: b.name.clone(),
             s: nearest_s(alignment, c),
             radius,
         });
@@ -625,6 +626,7 @@ pub fn project_features(
             width: road.width_m(),
             kind: road.kind,
             bridge: road.bridge,
+            surface: road.surface.clone(),
             s: nearest_s(alignment, c),
             radius,
         });
@@ -768,11 +770,16 @@ pub fn setup_openworld(
     state: Res<crate::train::TrainState>,
     track: Res<TrackPath>,
     mut meshes: ResMut<Assets<Mesh>>,
-    mut materials: ResMut<Assets<StandardMaterial>>,
+    mats: Option<Res<OwMaterials>>,
+    settings: Res<Settings>,
 ) {
     if *kind != SessionKind::OpenWorld {
         return;
     }
+    let Some(mats) = mats else {
+        warn!("Open World: materials are not ready");
+        return;
+    };
     let Some(prepared) = data.prepared.take() else {
         warn!("Open World: no prepared route data");
         return;
@@ -817,36 +824,16 @@ pub fn setup_openworld(
     data.summary = summary;
     data.osm_timestamp = osm_timestamp;
     data.chunks.clear();
-    data.matte = materials.add(StandardMaterial {
-        base_color: Color::WHITE,
-        perceptual_roughness: 0.92,
-        metallic: 0.0,
-        ..default()
-    });
-    data.steel = materials.add(StandardMaterial {
-        base_color: Color::WHITE,
-        perceptual_roughness: 0.38,
-        metallic: 0.75,
-        ..default()
-    });
-    data.water = materials.add(StandardMaterial {
-        base_color: Color::WHITE,
-        perceptual_roughness: 0.08,
-        metallic: 0.1,
-        ..default()
-    });
-    data.foliage = materials.add(StandardMaterial {
-        base_color: Color::WHITE,
-        perceptual_roughness: 0.86,
-        metallic: 0.0,
-        double_sided: true,
-        cull_mode: None,
-        ..default()
-    });
-    data.tree_conifer = meshes.add(tree_mesh(TreeKind::Conifer));
-    data.tree_broadleaf = meshes.add(tree_mesh(TreeKind::Broadleaf));
-    data.tuft = meshes.add(tuft_mesh());
-    build_chunks_around(&mut commands, &mut data, &mut meshes, &track, state.s_front);
+    data.receivers.clear();
+    build_chunks_around(
+        &mut commands,
+        &mut data,
+        &mut meshes,
+        &mats,
+        &track,
+        state.s_front,
+        settings.quality,
+    );
 }
 
 fn hash_angle(seed: i32) -> f32 {
@@ -854,17 +841,31 @@ fn hash_angle(seed: i32) -> f32 {
 }
 
 fn chunk_range(centre_s: f32) -> (i32, i32) {
-    let lo = ((centre_s - BEHIND_M).max(0.0) / CHUNK_LEN_M).floor() as i32;
-    let hi = ((centre_s + AHEAD_M) / CHUNK_LEN_M).ceil() as i32;
+    // The proof-shot harness can shorten the range to keep software Vulkan
+    // runs short; normal play keeps the full range.
+    let near = std::env::var_os("OW_AUTO_DIR").is_some();
+    let ahead_env = std::env::var("OW_AUTO_AHEAD")
+        .ok()
+        .and_then(|v| v.parse::<f32>().ok());
+    let (behind, ahead) = if near {
+        (20.0, ahead_env.unwrap_or(1100.0))
+    } else {
+        (BEHIND_M, AHEAD_M)
+    };
+    let lo = ((centre_s - behind).max(0.0) / CHUNK_LEN_M).floor() as i32;
+    let hi = ((centre_s + ahead) / CHUNK_LEN_M).ceil() as i32;
     (lo, hi)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_chunks_around(
     commands: &mut Commands,
     data: &mut OwData,
     meshes: &mut Assets<Mesh>,
+    mats: &OwMaterials,
     track: &TrackPath,
     centre_s: f32,
+    quality: Quality,
 ) {
     let (lo, hi) = chunk_range(centre_s);
     let Some(alignment) = data.alignment.take() else {
@@ -875,7 +876,9 @@ fn build_chunks_around(
         if idx < 0 || data.chunks.contains(&idx) {
             continue;
         }
-        spawn_chunk(commands, data, meshes, track, &alignment, idx);
+        spawn_chunk(
+            commands, data, meshes, mats, track, &alignment, idx, quality,
+        );
         data.chunks.insert(idx);
     }
     data.alignment = Some(alignment);
@@ -883,14 +886,17 @@ fn build_chunks_around(
     data.chunks.retain(|&i| i >= behind);
 }
 
-/// Spawn every mesh of one chunk and tag it with `OwChunk(idx)`.
+/// Spawn every textured batch of one chunk and tag it with `OwChunk(idx)`.
+#[allow(clippy::too_many_arguments)]
 fn spawn_chunk(
     commands: &mut Commands,
     data: &mut OwData,
     meshes: &mut Assets<Mesh>,
+    mats: &OwMaterials,
     track: &TrackPath,
     alignment: &Alignment,
     idx: i32,
+    quality: Quality,
 ) {
     let s0 = idx as f32 * CHUNK_LEN_M;
     let s1 = (s0 + CHUNK_LEN_M).min(alignment.length_m);
@@ -900,62 +906,73 @@ fn spawn_chunk(
     let Some(dem) = data.dem.as_mut() else {
         return;
     };
-    let (parts, trees, grass) = build_chunk_meshes(alignment, &data.features, dem, track, s0, s1);
-    for inst in trees {
-        let (mesh, amp, freq) = match inst.kind {
-            TreeKind::Conifer => (data.tree_conifer.clone(), 0.010, 1.15),
-            _ => (data.tree_broadleaf.clone(), 0.016, 0.95),
-        };
-        let h = inst.height * (0.9 + (inst.seed as f32 * 0.137).sin().abs() * 0.2);
-        let width = h * (0.9 + (inst.seed as f32 * 0.311).sin().abs() * 0.25);
+    let chunk = build_photo_chunk(alignment, &data.features, dem, track, s0, s1, quality);
+    if !chunk.receivers.is_empty() {
+        data.receivers.insert(idx, chunk.receivers);
+    }
+    // Terrain: never a shadow caster.
+    if let Some(mesh) = chunk.ground.into_mesh(false) {
         commands.spawn((
-            Mesh3d(mesh),
-            MeshMaterial3d(data.foliage.clone()),
-            Transform::from_xyz(inst.pos.x, inst.ground - 0.1, inst.pos.y)
-                .with_rotation(Quat::from_rotation_y(hash_angle(inst.seed)))
-                .with_scale(Vec3::new(width, h, width)),
-            OwSway {
-                phase: (inst.seed as f32 * 0.731).fract() * 6.283,
-                freq: freq * (0.85 + (inst.seed as f32 * 0.193).sin().abs() * 0.4),
-                amp,
-                dir: 0.7,
-            },
+            Mesh3d(meshes.add(mesh)),
+            MeshMaterial3d(mats.ground.clone()),
+            Transform::IDENTITY,
             NotShadowCaster,
             OwChunk(idx),
             SessionEntity,
         ));
     }
-    for inst in grass {
-        commands.spawn((
-            Mesh3d(data.tuft.clone()),
-            MeshMaterial3d(data.foliage.clone()),
-            Transform::from_xyz(inst.pos.x, inst.ground - 0.03, inst.pos.y)
-                .with_rotation(Quat::from_rotation_y(hash_angle(inst.seed)))
-                .with_scale(Vec3::new(inst.height * 1.6, inst.height, inst.height * 1.6)),
-            OwSway {
-                phase: (inst.seed as f32 * 0.417).fract() * 6.283,
-                freq: 2.1 + (inst.seed as f32 * 0.271).sin().abs() * 1.4,
-                amp: 0.16,
-                dir: 0.7,
-            },
-            NotShadowCaster,
-            OwChunk(idx),
-            SessionEntity,
-        ));
-    }
-    for (kind, buf) in parts {
-        let Some(mesh) = buf.into_mesh() else {
+    // Solid surfaces: one draw per material.
+    for (surface, buf) in chunk.solid {
+        // Surfaces with a normal map get tangents for normal mapping.
+        let tangents = surface.spec().0.is_some();
+        let Some(mesh) = buf.into_mesh(tangents) else {
             continue;
         };
-        let handle = meshes.add(mesh);
-        let material = match kind {
-            MatKind::Matte => data.matte.clone(),
-            MatKind::Steel => data.steel.clone(),
-            MatKind::Water => data.water.clone(),
+        let mut entity = commands.spawn((
+            Mesh3d(meshes.add(mesh)),
+            MeshMaterial3d(mats.surface(surface)),
+            Transform::IDENTITY,
+            OwChunk(idx),
+            SessionEntity,
+        ));
+        if matches!(
+            surface,
+            Surface::Glass | Surface::Wire | Surface::PlatformLine
+        ) {
+            entity.insert(NotShadowCaster);
+        }
+    }
+    // Vegetation holds the wind sway in its vertex colour alpha.
+    for (buf, material) in [
+        (chunk.broad, mats.foliage_broad.clone()),
+        (chunk.conifer, mats.foliage_conifer.clone()),
+        (chunk.bush, mats.bush.clone()),
+    ] {
+        let Some(mesh) = buf.into_mesh(false) else {
+            continue;
         };
         commands.spawn((
-            Mesh3d(handle),
+            Mesh3d(meshes.add(mesh)),
             MeshMaterial3d(material),
+            Transform::IDENTITY,
+            OwChunk(idx),
+            SessionEntity,
+        ));
+    }
+    if let Some(mesh) = chunk.grass.into_mesh(false) {
+        commands.spawn((
+            Mesh3d(meshes.add(mesh)),
+            MeshMaterial3d(mats.grass.clone()),
+            Transform::IDENTITY,
+            NotShadowCaster,
+            OwChunk(idx),
+            SessionEntity,
+        ));
+    }
+    if let Some(mesh) = chunk.water.into_mesh(false) {
+        commands.spawn((
+            Mesh3d(meshes.add(mesh)),
+            MeshMaterial3d(mats.water.clone()),
             Transform::IDENTITY,
             NotShadowCaster,
             OwChunk(idx),
@@ -971,13 +988,18 @@ pub fn stream_openworld(
     kind: Res<SessionKind>,
     mut data: ResMut<OwData>,
     mut meshes: ResMut<Assets<Mesh>>,
+    mats: Option<Res<OwMaterials>>,
     track: Res<TrackPath>,
     state: Res<crate::train::TrainState>,
+    settings: Res<Settings>,
     chunks: Query<(Entity, &OwChunk)>,
 ) {
     if *kind != SessionKind::OpenWorld || data.alignment.is_none() {
         return;
     }
+    let Some(mats) = mats else {
+        return;
+    };
     let centre = state.s_front;
     let (lo, hi) = chunk_range(centre);
     let behind = lo - 1;
@@ -986,7 +1008,16 @@ pub fn stream_openworld(
             commands.entity(entity).try_despawn();
         }
     }
-    build_chunks_around(&mut commands, &mut data, &mut meshes, &track, centre);
+    data.receivers.retain(|i, _| *i >= behind);
+    build_chunks_around(
+        &mut commands,
+        &mut data,
+        &mut meshes,
+        &mats,
+        &track,
+        centre,
+        settings.quality,
+    );
 }
 
 /// Clear the world state when a session ends.
@@ -996,4 +1027,5 @@ pub fn cleanup_openworld(mut data: ResMut<OwData>) {
     data.features = OwFeatures::default();
     data.corridors = None;
     data.chunks.clear();
+    data.receivers.clear();
 }
