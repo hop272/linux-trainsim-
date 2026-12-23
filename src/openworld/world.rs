@@ -45,6 +45,15 @@ pub const RAIL_HALF_SPACING_M: f32 = GAUGE_M * 0.5 + 0.036;
 pub const SLEEPER_SPACING_M: f32 = 0.65;
 pub const SLEEPER_LEN_M: f32 = 2.6;
 pub const BALLAST_HALF_W: f32 = 2.35;
+/// Default distance between the centres of two tracks of a double line
+/// (UK standard, about 11 ft 4 in). Used only when the data has no mapped
+/// companion line and the way is tagged with more than one track.
+pub const DEFAULT_TRACK_CENTRE_M: f32 = 3.4;
+/// Two ways closer than this are the same centre line, not two tracks.
+const SAME_CENTRELINE_M: f32 = 1.8;
+/// A way with more than this fraction of points on the route centre line is
+/// the route's own way and is not drawn again as another line.
+const SAME_CENTRELINE_FRACTION: f32 = 0.5;
 pub const BALLAST_DEPTH_M: f32 = 0.32;
 pub const CONTACT_WIRE_HEIGHT_M: f32 = 5.3;
 pub const MESSENGER_WIRE_HEIGHT_M: f32 = 6.5;
@@ -176,6 +185,9 @@ pub struct OwRail {
     pub look: u8,
     pub s: f32,
     pub radius: f32,
+    /// A short switch or crossover connector: its rails join the beds, but
+    /// it does not get a separate ballast bed or sleepers of its own.
+    pub connector: bool,
 }
 
 /// Wall, fence or guard-rail polyline near the route.
@@ -1026,6 +1038,144 @@ pub fn poll_openworld_loading(
 
 // --- Projection of corridor features into the local track frame ------------
 
+/// Distance from a point to a polyline (segment distance, not vertex distance).
+fn dist_to_polyline(p: Vec2, pts: &[Vec2]) -> f32 {
+    if pts.is_empty() {
+        return f32::INFINITY;
+    }
+    if pts.len() == 1 {
+        return p.distance(pts[0]);
+    }
+    let mut best = f32::INFINITY;
+    for w in pts.windows(2) {
+        let (a, b) = (w[0], w[1]);
+        let ab = b - a;
+        let l2 = ab.length_squared();
+        let t = if l2 > 1e-12 {
+            ((p - a).dot(ab) / l2).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        best = best.min(p.distance(a + ab * t));
+    }
+    best
+}
+
+/// True when more than half of `pts` lie within `max_d` of `other`, and the
+/// lines are not the same centre line. Used to decide whether a mapped
+/// companion track already exists before adding the default one.
+fn has_parallel_line(pts: &[Vec2], other: &[Vec2], max_d: f32) -> bool {
+    if pts.len() < 2 || other.len() < 2 {
+        return false;
+    }
+    let mut near = 0usize;
+    let mut apart = 0usize;
+    for p in pts {
+        let d = dist_to_polyline(*p, other);
+        if d <= max_d {
+            near += 1;
+            if d >= SAME_CENTRELINE_M {
+                apart += 1;
+            }
+        }
+    }
+    near * 2 > pts.len() && apart * 2 > pts.len()
+}
+
+/// Offset a polyline sideways by `dist` to its right. The sign follows the
+/// project's track frame: for a line heading north (+z) the right side is -x.
+pub(crate) fn offset_polyline_right(pts: &[Vec2], dist: f32) -> Vec<Vec2> {
+    let mut out = Vec::with_capacity(pts.len());
+    for i in 0..pts.len() {
+        let prev = if i > 0 {
+            pts[i] - pts[i - 1]
+        } else {
+            Vec2::ZERO
+        };
+        let next = if i + 1 < pts.len() {
+            pts[i + 1] - pts[i]
+        } else {
+            Vec2::ZERO
+        };
+        let mut n = Vec2::ZERO;
+        for d in [prev, next] {
+            if d.length_squared() > 1e-10 {
+                n += Vec2::new(-d.y, d.x).normalize();
+            }
+        }
+        if n.length_squared() > 1e-10 {
+            n = n.normalize();
+        }
+        out.push(pts[i] + n * dist);
+    }
+    out
+}
+
+/// Add the default companion track where the data says the line is double
+/// (or more) but only one centre line is mapped.
+fn add_default_companions(
+    alignment: &Alignment,
+    live_ways: &[RailWay],
+    route_local: &[Vec2],
+    raw_ways: &[(i64, Vec<Vec2>, u8, bool, bool)],
+    out: &mut OwFeatures,
+) {
+    let way_pts = |w: &RailWay| -> Vec<Vec2> {
+        let local = |p: LatLon| to_local(alignment.origin, p);
+        w.points.iter().map(|p| local(*p)).collect()
+    };
+    let all_pts: Vec<(i64, Vec<Vec2>)> = live_ways
+        .iter()
+        .filter(|w| w.points.len() >= 2)
+        .map(|w| (w.tags.way_id, way_pts(w)))
+        .collect();
+    let max_d = DEFAULT_TRACK_CENTRE_M + 2.0;
+    // The route itself: tagged multi-track on its own way, with no mapped
+    // parallel way alongside it.
+    let route_way = all_pts.iter().find(|(_, pts)| {
+        let near = pts
+            .iter()
+            .filter(|p| dist_to_polyline(**p, route_local) < SAME_CENTRELINE_M)
+            .count();
+        near * 2 > pts.len()
+    });
+    if let Some((route_id, _)) = route_way {
+        let tagged = live_ways
+            .iter()
+            .find(|w| w.tags.way_id == *route_id)
+            .and_then(|w| w.tags.tracks)
+            .unwrap_or(1)
+            >= 2;
+        let has_parallel = all_pts
+            .iter()
+            .any(|(id, pts)| id != route_id && has_parallel_line(pts, route_local, max_d));
+        if tagged && !has_parallel {
+            let pts = offset_polyline_right(route_local, DEFAULT_TRACK_CENTRE_M);
+            add_rail_feature(out, alignment, pts, 0);
+        }
+    }
+    // Other mapped ways tagged as multi-track without a mapped twin.
+    for (way_id, pts, look, is_route, _) in raw_ways {
+        if *is_route || way_id == &route_way.map(|(id, _)| *id).unwrap_or(i64::MIN) {
+            continue;
+        }
+        let Some(w) = live_ways.iter().find(|w| w.tags.way_id == *way_id) else {
+            continue;
+        };
+        if w.tags.tracks.unwrap_or(1) < 2 {
+            continue;
+        }
+        let has_parallel = all_pts
+            .iter()
+            .any(|(id, other)| id != way_id && has_parallel_line(pts, other, max_d))
+            || has_parallel_line(route_local, pts, max_d);
+        if !has_parallel {
+            let hp = offset_polyline_right(pts, DEFAULT_TRACK_CENTRE_M);
+            add_rail_feature(out, alignment, hp, *look);
+        }
+    }
+}
+
 fn dist_to_route(alignment: &Alignment, p: Vec2) -> f32 {
     let mut best = f32::INFINITY;
     for sm in &alignment.samples {
@@ -1085,6 +1235,7 @@ fn add_rail_feature(out: &mut OwFeatures, alignment: &Alignment, points: Vec<Vec
         look,
         s,
         radius,
+        connector: false,
     });
 }
 
@@ -1165,23 +1316,34 @@ pub fn project_features(
         .cloned()
         .collect();
     let plan = super::turnout_world::plan(&live_ways, origin, &route_local);
-    let mut raw_rails: Vec<(i64, Vec<Vec2>, u8)> = Vec::new();
+    let mut raw_rails: Vec<(i64, Vec<Vec2>, u8, bool, bool)> = Vec::new();
     for w in &live_ways {
         if w.points.len() < 2 {
             continue;
         }
         let pts: Vec<Vec2> = w.points.iter().map(|p| local(*p)).collect();
+        // A way is the route's own way only when its centre line follows the
+        // route centre line closely. Parallel tracks are 2.9-4.3 m away on
+        // real double track: they must not be dropped as "on route".
         let on_route = pts
             .iter()
-            .filter(|p| dist_to_route(alignment, **p) < 4.0)
+            .filter(|p| dist_to_polyline(**p, &route_local) < SAME_CENTRELINE_M)
             .count();
-        if on_route * 2 > pts.len() {
+        let own = (on_route as f32) / (pts.len() as f32) > SAME_CENTRELINE_FRACTION;
+        if own {
+            raw_rails.push((w.tags.way_id, pts, 0, true, false));
             continue;
         }
         let look = super::turnout_world::look_for(&w.tags);
-        raw_rails.push((w.tags.way_id, pts, look));
+        let connector = w.tags.service == "crossover";
+        raw_rails.push((w.tags.way_id, pts, look, false, connector));
     }
-    for (way_id, pts, look) in raw_rails {
+    for (way_id, pts, look, is_route, connector) in &raw_rails {
+        if *is_route {
+            continue;
+        }
+        let (way_id, pts, look, connector) = (*way_id, pts.clone(), *look, *connector);
+        let before = out.rails.len();
         let trims: Vec<(Vec2, Vec2)> = plan
             .trims
             .iter()
@@ -1195,6 +1357,11 @@ pub fn project_features(
                 add_rail_feature(&mut out, alignment, piece, look);
             }
         }
+        if connector {
+            for r in &mut out.rails[before..] {
+                r.connector = true;
+            }
+        }
     }
     let curve_count = plan.curves.len();
     let mut curve_s: Vec<i32> = plan
@@ -1205,8 +1372,13 @@ pub fn project_features(
     curve_s.sort();
     curve_s.dedup_by(|a, b| (*a - *b).abs() < 20);
     for curve in plan.curves {
+        let before = out.rails.len();
         add_rail_feature(&mut out, alignment, curve.points, curve.look);
+        for r in &mut out.rails[before..] {
+            r.connector = true;
+        }
     }
+    add_default_companions(alignment, &live_ways, &route_local, &raw_rails, &mut out);
     info!(
         "Open World turnouts: {} junction(s), {} branch turnout(s), {} curve(s), {} missing main line(s), {} raw trim(s), at s = {:?}",
         plan.junctions,
@@ -2131,5 +2303,40 @@ mod stream_tests {
         assert!(in_keep(11, 1, 9));
         assert!(!in_keep(12, 1, 9));
         assert!(!in_keep(-2, 0, 4));
+    }
+
+    #[test]
+    fn own_way_and_parallel_way_are_told_apart_by_centre_distance() {
+        let route = vec![Vec2::new(0.0, 0.0), Vec2::new(0.0, 200.0)];
+        let own = vec![
+            Vec2::new(0.0, 0.0),
+            Vec2::new(0.0, 100.0),
+            Vec2::new(0.0, 200.0),
+        ];
+        let parallel = vec![Vec2::new(3.4, 0.0), Vec2::new(3.4, 200.0)];
+        let own_near = own
+            .iter()
+            .filter(|p| dist_to_polyline(**p, &route) < SAME_CENTRELINE_M)
+            .count();
+        assert!(own_near * 2 > own.len(), "own way skipped");
+        let par_near = parallel
+            .iter()
+            .filter(|p| dist_to_polyline(**p, &route) < SAME_CENTRELINE_M)
+            .count();
+        assert_eq!(par_near, 0, "3.4 m parallel way is kept");
+        assert!(has_parallel_line(
+            &parallel,
+            &route,
+            DEFAULT_TRACK_CENTRE_M + 2.0
+        ));
+        assert!(!has_parallel_line(
+            &own,
+            &route,
+            DEFAULT_TRACK_CENTRE_M + 2.0
+        ));
+        let off = offset_polyline_right(&route, DEFAULT_TRACK_CENTRE_M);
+        for p in off {
+            assert!((dist_to_polyline(p, &route) - DEFAULT_TRACK_CENTRE_M).abs() < 1e-3);
+        }
     }
 }
