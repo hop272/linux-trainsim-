@@ -31,8 +31,13 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
     pbr_input.material.reflectance = vec3<f32>(0.0);
     pbr_input.material.perceptual_roughness = 1.0;
     pbr_input.specular_occlusion = 0.0;
+    // Leaves are translucent: a shaded card must stay green, not take the
+    // pale colour of the sky light. Keep a strong share of the leaf colour
+    // and a smaller share of the full PBR result (sun, shadows, fog stay).
+    let leaf = pbr_input.material.base_color.rgb;
+    let lit = apply_pbr_lighting(pbr_input);
     var out: FragmentOutput;
-    out.color = apply_pbr_lighting(pbr_input);
+    out.color = vec4<f32>(lit.rgb * 0.35 + leaf * 2.0, lit.a);
     out.color = main_pass_post_lighting_processing(pbr_input, out.color);
     return out;
 }

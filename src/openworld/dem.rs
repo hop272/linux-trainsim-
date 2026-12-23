@@ -321,7 +321,9 @@ pub struct DemTile {
     pub header: CogHeader,
     cache: PathBuf,
     url: String,
-    loaded: HashMap<usize, Vec<f32>>,
+    /// Decoded sub-tiles by index. A vector, not a map: `pixel()` looks
+    /// here on every bilinear tap and an array index is much cheaper.
+    loaded: Vec<Option<Vec<f32>>>,
 }
 
 impl DemTile {
@@ -340,13 +342,14 @@ impl DemTile {
             bytes
         };
         let header = parse_header(&head)?;
+        let subtiles = header.tile_count();
         Ok(DemTile {
             north,
             west,
             header,
             cache,
             url,
-            loaded: HashMap::new(),
+            loaded: vec![None; subtiles],
         })
     }
 
@@ -363,7 +366,7 @@ impl DemTile {
 
     /// Make sure a sub-tile is decoded in memory, downloading it on first use.
     fn ensure_subtile(&mut self, index: usize) -> Result<&Vec<f32>, String> {
-        if !self.loaded.contains_key(&index) {
+        if self.loaded.get(index).is_none_or(|v| v.is_none()) {
             let path = self.subtile_path(index);
             let bytes = match fs::read(&path) {
                 Ok(bytes) if !bytes.is_empty() => bytes,
@@ -378,9 +381,9 @@ impl DemTile {
             };
             let h = &self.header;
             let values = decode_tile(&bytes, h.tile_w as usize, h.tile_h as usize, h.predictor)?;
-            self.loaded.insert(index, values);
+            self.loaded[index] = Some(values);
         }
-        Ok(self.loaded.get(&index).unwrap())
+        Ok(self.loaded[index].as_ref().unwrap())
     }
 
     /// Height at one raster column and row of the full tile (0, 0 = north
@@ -434,13 +437,31 @@ impl DemCache {
         Ok(self.tiles.get_mut(&(north, west)).unwrap())
     }
 
+    /// One tile lookup without the header clone: `height` is called tens of
+    /// thousands of times per chunk, and cloning the header (two vectors)
+    /// cost more than the height lookup itself.
+    fn tile_for_height(&mut self, north: i32, west: i32) -> Result<&mut DemTile, String> {
+        if self.tiles.contains_key(&(north, west)) {
+            Ok(self.tiles.get_mut(&(north, west)).unwrap())
+        } else {
+            let tile = DemTile::open(&self.root, north, west)?;
+            self.tiles.insert((north, west), tile);
+            Ok(self.tiles.get_mut(&(north, west)).unwrap())
+        }
+    }
+
     /// Bilinear ground height in metres at a latitude and longitude.
     pub fn height(&mut self, lat: f64, lon: f64) -> Result<f32, String> {
         let (north, west) = Self::tile_key(lat, lon);
-        let tile = self.tile_mut(north, west)?;
-        let h = tile.header.clone();
-        let fx = (lon - h.west) / h.scale_x - 0.5;
-        let fy = (h.north - lat) / h.scale_y - 0.5;
+        let tile = self.tile_for_height(north, west)?;
+        let (west_e, north_e, scale_x, scale_y) = (
+            tile.header.west,
+            tile.header.north,
+            tile.header.scale_x,
+            tile.header.scale_y,
+        );
+        let fx = (lon - west_e) / scale_x - 0.5;
+        let fy = (north_e - lat) / scale_y - 0.5;
         let x0 = fx.floor();
         let y0 = fy.floor();
         let tx = (fx - x0) as f32;

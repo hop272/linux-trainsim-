@@ -408,6 +408,79 @@ fn dist_to_alignment(alignment: &Alignment, p: Vec2) -> f32 {
     best
 }
 
+/// Final ground height at a point, with the same rules as the terrain mesh:
+/// a building pad is level, land under a still-water outline lies below the
+/// water sheet, a flat lip wider than one terrain grid step lies just below
+/// the water surface around the shore, and the bank then rises gently to
+/// the DEM height at the apron edge. Street furniture uses this too, so a
+/// shelter or lamp beside a pond stands on the carved ground and not on the
+/// raw DEM above it.
+fn ground_surface(
+    alignment: &Alignment,
+    dem: &mut DemCache,
+    pads: &[BuildingPad],
+    waters: &[WaterBed],
+    p2: Vec2,
+) -> f32 {
+    let mut y = terrain_height(alignment, dem, p2);
+    for pad in pads {
+        if pad.contains(p2) {
+            return pad.y - 0.03;
+        }
+    }
+    let mut shore_cap = f32::INFINITY;
+    for w in waters {
+        if w.contains(p2) {
+            shore_cap = f32::INFINITY;
+            y = if w.flowing {
+                terrain_height(alignment, dem, p2) - 0.55
+            } else {
+                // Land under the water outline always stays below the
+                // water sheet, so a coarse terrain grid never buries it.
+                w.level - 0.8
+            };
+            break;
+        }
+        if w.flowing {
+            continue;
+        }
+        // Still water is carved by its bounding circle, not only by the
+        // outline: a polygon can slip between the terrain grid vertices.
+        // Every point inside the circle sits below the water sheet, then a
+        // flat lip wider than one grid step (6.25 m) follows, and the bank
+        // rises gently to the DEM height at the apron edge.
+        let c = Vec2::new((w.bbox.0 + w.bbox.2) * 0.5, (w.bbox.1 + w.bbox.3) * 0.5);
+        let r = w
+            .outline
+            .iter()
+            .map(|p| p.distance(c))
+            .fold(0.0f32, f32::max)
+            .max(4.0);
+        const APRON: f32 = 40.0;
+        const LIP: f32 = 6.5;
+        let d = p2.distance(c);
+        if d > r + LIP + APRON {
+            continue;
+        }
+        let v = if d <= r * 0.9 {
+            w.level - 0.8
+        } else if d <= r * 0.9 + LIP {
+            w.level - 0.12
+        } else {
+            let e = d - (r * 0.9 + LIP);
+            let cap = w.level - 0.12 + e * 0.08;
+            let t = (e / APRON).clamp(0.0, 1.0);
+            let t = t * t;
+            if y > cap { cap + (y - cap) * t } else { y }
+        };
+        shore_cap = shore_cap.min(v.min(y));
+    }
+    if shore_cap.is_finite() {
+        y = shore_cap;
+    }
+    y
+}
+
 fn build_terrain(
     chunk: &mut PhotoChunk,
     alignment: &Alignment,
@@ -434,76 +507,7 @@ fn build_terrain(
             let x = smp.position.x + right.x * off;
             let z = smp.position.z + right.z * off;
             let p2 = Vec2::new(x, z);
-            let mut y = terrain_height(alignment, dem, p2);
-            // Level the ground under a building footprint.
-            for pad in pads {
-                if pad.contains(p2) {
-                    y = pad.y - 0.03;
-                    break;
-                }
-            }
-            // Carve the bed of a lake or river below its water surface, so
-            // the water sheet is visible and the banks stand above it. For
-            // still water the ground near the shore is pulled down to the
-            // water level over a 30 m apron: the surface model can stand
-            // 10 m or more above a lake under trees or buildings, and a
-            // hard edge there would make a pit wall instead of a bank.
-            let mut shore = 1.0f32;
-            let mut shore_cap = f32::INFINITY;
-            for w in waters {
-                if w.contains(p2) {
-                    y = if w.flowing {
-                        terrain_height(alignment, dem, p2) - 0.55
-                    } else {
-                        // Deep enough that the coarse terrain grid never
-                        // pokes through the flat water sheet inside a small
-                        // lake or pond.
-                        w.level - 1.0
-                    };
-                    shore = 0.0;
-                    break;
-                }
-                if w.flowing {
-                    continue;
-                }
-                const APRON: f32 = 70.0;
-                if p2.x < w.bbox.0 - APRON
-                    || p2.x > w.bbox.2 + APRON
-                    || p2.y < w.bbox.1 - APRON
-                    || p2.y > w.bbox.3 + APRON
-                {
-                    continue;
-                }
-                let mut d = f32::INFINITY;
-                for k in 0..w.outline.len() {
-                    let a = w.outline[k];
-                    let b = w.outline[(k + 1) % w.outline.len()];
-                    d = d.min(dist_to_segment(p2, a, b));
-                }
-                if d < APRON {
-                    // Bank a little above the water at the shore, rising
-                    // gently toward the DEM height some metres back. The
-                    // bank is wide and gentle because the surface model can
-                    // stand at canopy height far above the water in woods
-                    // and cities; a steep bank there would look like a pit.
-                    // The bank starts just below the water surface at the
-                    // shore, so a coarse terrain grid cannot bury the water
-                    // sheet, then rises at 5% to meet the DEM at the apron
-                    // edge. The blend is squared, so the shore stays low.
-                    let cap = w.level - 0.15 + d * 0.05;
-                    let t = (d / APRON).clamp(0.0, 1.0);
-                    let t = t * t;
-                    if y > cap {
-                        let v = cap + (y - cap) * t;
-                        shore_cap = shore_cap.min(v);
-                    } else {
-                        shore_cap = shore_cap.min(y);
-                    }
-                }
-            }
-            if shore > 0.0 && shore_cap.is_finite() {
-                y = shore_cap;
-            }
+            let y = ground_surface(alignment, dem, pads, waters, p2);
             grid.push(Vec3::new(x, y, z));
             let mut w = land_weights(features, Vec2::new(x, z));
             // Lineside shoulder: trackbed soil and gravel close to the ballast.
@@ -2158,6 +2162,7 @@ fn road_paint_strip(
     );
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_roads(
     chunk: &mut PhotoChunk,
     alignment: &Alignment,
@@ -2166,6 +2171,8 @@ fn build_roads(
     track: &TrackPath,
     s0: f32,
     s1: f32,
+    pads: &[BuildingPad],
+    waters: &[WaterBed],
 ) {
     let in_chunk = |s: f32, radius: f32| s + radius >= s0 - 1.0 && s - radius <= s1 + 1.0;
     for road in &features.roads {
@@ -2202,8 +2209,8 @@ fn build_roads(
             let a1 = a - nrm * hw;
             let c0 = c + nrm * hw;
             let c1 = c - nrm * hw;
-            let ya = terrain_height(alignment, dem, a) + lift;
-            let yc = terrain_height(alignment, dem, c) + lift;
+            let ya = ground_surface(alignment, dem, pads, waters, a) + lift;
+            let yc = ground_surface(alignment, dem, pads, waters, c) + lift;
             let v0 = run / tile;
             let v1 = (run + len) / tile;
             let u0 = 0.0;
@@ -2358,6 +2365,34 @@ fn build_roads(
             }
             run += len;
         }
+        // Bridge abutments: a solid block at each end of a bridge road from
+        // the deck down to the ground, so the deck never hangs in the air
+        // where the ground below has been carved (a shore or a cutting).
+        if road.bridge && pts.len() >= 2 {
+            let ends = [(pts[0], pts[1]), (pts[pts.len() - 1], pts[pts.len() - 2])];
+            for (e, inner) in ends {
+                let dir = (e - inner).normalize_or_zero();
+                if dir == Vec2::ZERO {
+                    continue;
+                }
+                let nrm = Vec2::new(-dir.y, dir.x);
+                let deck = ground_surface(alignment, dem, pads, waters, e) + lift;
+                let bottom = ground_surface(alignment, dem, pads, waters, e + dir * 1.5) - 0.6;
+                let top = deck + 0.05;
+                if top - bottom > 1.2 {
+                    let yaw = dir.x.atan2(dir.y);
+                    let c = Vec3::new(e.x + dir.x * 0.6, (top + bottom) * 0.5, e.y + dir.y * 0.6);
+                    chunk.solid(Surface::Concrete).box_yaw(
+                        c,
+                        Vec3::new(hw + 0.35, (top - bottom) * 0.5, 0.6),
+                        yaw,
+                        1.6,
+                        WHITE,
+                    );
+                    let _ = nrm;
+                }
+            }
+        }
     }
 }
 
@@ -2377,6 +2412,7 @@ fn lateral_side(alignment: &Alignment, s: f32, p: Vec2) -> Option<f32> {
 /// Street lamps, benches, shelters, bins, cycle stands, post boxes, fountains,
 /// walls, fences, guard rails, gantries over the track and level-crossing
 /// decks where a road crosses the line. All of it is streamed with the chunk.
+#[allow(clippy::too_many_arguments)]
 fn build_street_furniture(
     chunk: &mut PhotoChunk,
     alignment: &Alignment,
@@ -2385,6 +2421,8 @@ fn build_street_furniture(
     track: &TrackPath,
     s0: f32,
     s1: f32,
+    pads: &[BuildingPad],
+    waters: &[WaterBed],
 ) {
     let in_chunk = |s: f32| s >= s0 - 1.0 && s <= s1 + 1.0;
     let steel = [0.52, 0.56, 0.60, 1.0];
@@ -2396,7 +2434,7 @@ fn build_street_furniture(
         }
         let shift = frame_shift(alignment, track, l.s);
         let p = l.pos + shift;
-        let g = terrain_height(alignment, dem, p);
+        let g = ground_surface(alignment, dem, pads, waters, p);
         chunk.solid(Surface::MastSteel).box_yaw(
             Vec3::new(p.x, g + 3.6, p.y),
             Vec3::new(0.07, 3.6, 0.07),
@@ -2427,7 +2465,7 @@ fn build_street_furniture(
         }
         let shift = frame_shift(alignment, track, t.s);
         let p = t.pos + shift;
-        let g = terrain_height(alignment, dem, p);
+        let g = ground_surface(alignment, dem, pads, waters, p);
         chunk.solid(Surface::MastSteel).box_yaw(
             Vec3::new(p.x, g + 1.9, p.y),
             Vec3::new(0.055, 1.9, 0.055),
@@ -2468,7 +2506,7 @@ fn build_street_furniture(
         }
         let shift = frame_shift(alignment, track, f.s);
         let p = f.pos + shift;
-        let g = terrain_height(alignment, dem, p);
+        let g = ground_surface(alignment, dem, pads, waters, p);
         match f.kind {
             FurnitureKind::Bench => {
                 let wood = [0.72, 0.56, 0.40, 1.0];
@@ -3639,9 +3677,13 @@ pub fn build_photo_chunk(
         add_building(&mut chunk, alignment, dem, track, b, pad.y);
     }
     let t3 = std::time::Instant::now();
-    build_roads(&mut chunk, alignment, features, dem, track, s0, s1);
+    build_roads(
+        &mut chunk, alignment, features, dem, track, s0, s1, &pads, &waters,
+    );
     let t4 = std::time::Instant::now();
-    build_street_furniture(&mut chunk, alignment, features, dem, track, s0, s1);
+    build_street_furniture(
+        &mut chunk, alignment, features, dem, track, s0, s1, &pads, &waters,
+    );
     build_water(&mut chunk, alignment, features, dem, track, s0, s1);
     let t5 = std::time::Instant::now();
     build_vegetation(&mut chunk, alignment, features, dem, track, s0, s1, quality);
