@@ -445,6 +445,10 @@ fn prepare_openworld(
     }
     let margin = 0.012;
     let bbox = Bbox::new(south - margin, west - margin, north + margin, east + margin);
+    info!(
+        "Open World corridor box {:.4}, {:.4}, {:.4}, {:.4}",
+        bbox.south, bbox.west, bbox.north, bbox.east
+    );
 
     set_progress(
         progress,
@@ -585,6 +589,35 @@ fn centroid(points: &[Vec2]) -> Vec2 {
     c / points.len() as f32
 }
 
+/// Add one track centre line (an OSM way piece or a turnout curve) to the
+/// nearby-rail list when any of its points lies within the feature range.
+fn add_rail_feature(out: &mut OwFeatures, alignment: &Alignment, points: Vec<Vec2>, look: u8) {
+    if points.len() < 2 {
+        return;
+    }
+    let mut best = f32::INFINITY;
+    let mut bi = 0usize;
+    for (i, p) in points.iter().enumerate() {
+        let d = dist_to_route(alignment, *p);
+        if d < best {
+            best = d;
+            bi = i;
+        }
+    }
+    if best > 170.0 {
+        return;
+    }
+    let c = centroid(&points);
+    let radius = points.iter().map(|p| p.distance(c)).fold(0.0f32, f32::max);
+    let s = nearest_s(alignment, points[bi]);
+    out.rails.push(OwRail {
+        points,
+        look,
+        s,
+        radius,
+    });
+}
+
 /// Project every corridor feature into local metres, keeping only what lies
 /// within `FEATURE_RANGE_M` of the railway.
 pub fn project_features(
@@ -644,8 +677,15 @@ pub fn project_features(
         }
     }
 
-    // Every other railway line near the train. The planned route itself is
-    // skipped: it is the drivable track built by `build_track`.
+    // Every other railway line near the train: sidings, yards, loops,
+    // passing lines, branches and other main lines. The planned route itself
+    // is skipped: it is the drivable track built by `build_track`. Turnouts
+    // at detected junctions replace the raw OSM branch arms with real switch
+    // curves, and add the missing main line where the driven route takes a
+    // branch.
+    let route_local: Vec<Vec2> = alignment.samples.iter().map(|s| s.local).collect();
+    let plan = super::turnout_world::plan(&corridor.rail.ways, origin, &route_local);
+    let mut raw_rails: Vec<(i64, Vec<Vec2>, u8)> = Vec::new();
     for w in &corridor.rail.ways {
         if w.points.len() < 2 {
             continue;
@@ -658,40 +698,36 @@ pub fn project_features(
         if on_route * 2 > pts.len() {
             continue;
         }
-        let mut best = f32::INFINITY;
-        let mut bi = 0usize;
-        for (i, p) in pts.iter().enumerate() {
-            let d = dist_to_route(alignment, *p);
-            if d < best {
-                best = d;
-                bi = i;
-            }
-        }
-        if best > 170.0 {
-            continue;
-        }
-        let c = centroid(&pts);
-        let radius = pts.iter().map(|p| p.distance(c)).fold(0.0f32, f32::max);
-        let look = match w.tags.railway.as_str() {
-            "disused" | "abandoned" | "dismantled" | "razed" | "construction" => 2,
-            "rail"
-                if !matches!(
-                    w.tags.service.as_str(),
-                    "spur" | "siding" | "yard" | "crossover"
-                ) =>
-            {
-                0
-            }
-            _ => 1,
-        };
-        let rs = nearest_s(alignment, pts[bi]);
-        out.rails.push(OwRail {
-            points: pts,
-            look,
-            s: rs,
-            radius,
-        });
+        let look = super::turnout_world::look_for(&w.tags);
+        raw_rails.push((w.tags.way_id, pts, look));
     }
+    for (way_id, pts, look) in raw_rails {
+        let trims: Vec<(Vec2, Vec2)> = plan
+            .trims
+            .iter()
+            .filter(|t| t.way_id == way_id)
+            .map(|t| (t.from, t.to))
+            .collect();
+        if trims.is_empty() {
+            add_rail_feature(&mut out, alignment, pts, look);
+        } else {
+            for piece in super::turnout_world::apply_trims(&pts, &trims) {
+                add_rail_feature(&mut out, alignment, piece, look);
+            }
+        }
+    }
+    let curve_count = plan.curves.len();
+    for curve in plan.curves {
+        add_rail_feature(&mut out, alignment, curve.points, curve.look);
+    }
+    info!(
+        "Open World turnouts: {} junction(s), {} branch turnout(s), {} curve(s), {} missing main line(s), {} raw trim(s)",
+        plan.junctions,
+        plan.branch_turnouts,
+        curve_count,
+        plan.missing_main,
+        plan.trims.len()
+    );
 
     for b in &corridor.buildings {
         if !near(b.outline[0]) {

@@ -66,6 +66,8 @@ enum ShotMode {
     /// Driver's eye view just behind the windscreen.
     Driver,
     Chase,
+    /// Free camera at the lineside, looking along the track at `s`.
+    Lineside,
     /// Look at a mapped tree near `s`.
     TreeLine,
     /// Look at a water receiver near `s`.
@@ -122,11 +124,29 @@ impl AutoShots {
         };
         let tree = env_s("OW_AUTO_TREE_S");
         let water = env_s("OW_AUTO_WATER_S");
+        // Proof views at junctions and sidings: comma-separated route
+        // distances in metres. `OW_AUTO_CHASE_S` moves the chase camera (the
+        // first value) and adds a chase view for each further value;
+        // `OW_AUTO_LINESIDE_S` adds a lineside view per value. The side of
+        // the line defaults to the right (1); `OW_AUTO_LINESIDE_SIDE=-1`
+        // takes the left side.
+        let env_list = |key: &str| -> Vec<f32> {
+            std::env::var(key)
+                .ok()
+                .map(|v| {
+                    v.split(',')
+                        .filter_map(|x| x.trim().parse::<f32>().ok())
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        let chase_list = env_list("OW_AUTO_CHASE_S");
+        let lineside_list = env_list("OW_AUTO_LINESIDE_S");
         let mut shots = vec![
             Shot {
                 name: "01_chase".into(),
                 mode: ShotMode::Chase,
-                s: 40.0,
+                s: chase_list.first().copied().unwrap_or(40.0),
                 frac: 0.0,
             },
             Shot {
@@ -148,11 +168,40 @@ impl AutoShots {
                 frac: if water.is_some() { 0.0 } else { 0.62 },
             },
         ];
-        // Optional `OW_AUTO_ONLY=03` keeps one shot by number prefix.
+        let mut extra_no = 5;
+        for (i, s) in lineside_list.iter().enumerate() {
+            let name = if lineside_list.len() > 1 {
+                format!("{:02}_lineside_{}", extra_no, i + 1)
+            } else {
+                format!("{:02}_lineside", extra_no)
+            };
+            shots.push(Shot {
+                name,
+                mode: ShotMode::Lineside,
+                s: *s,
+                frac: 0.0,
+            });
+            extra_no += 1;
+        }
+        for (i, s) in chase_list.iter().skip(1).enumerate() {
+            shots.push(Shot {
+                name: format!("{:02}_chase_{}", extra_no, i + 1),
+                mode: ShotMode::Chase,
+                s: *s,
+                frac: 0.0,
+            });
+            extra_no += 1;
+        }
+        // Optional `OW_AUTO_ONLY=03` keeps one shot by number prefix;
+        // a comma-separated list (`01,05`) keeps several.
         if let Ok(only) = std::env::var("OW_AUTO_ONLY") {
-            let only = only.trim().to_string();
-            if !only.is_empty() {
-                shots.retain(|s| s.name.starts_with(&only));
+            let prefixes: Vec<String> = only
+                .split(',')
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
+            if !prefixes.is_empty() {
+                shots.retain(|s| prefixes.iter().any(|p| s.name.starts_with(p)));
             }
         }
         info!("Open World auto shots: {} view(s) into {dir}", shots.len());
@@ -360,6 +409,39 @@ pub fn auto_shoot(
             rig.chase_yaw = 0.35;
             rig.chase_pitch = 0.12;
             rig.chase_distance = 22.0;
+        }
+        ShotMode::Lineside => {
+            // Lineside view: stand beside the line, a little to the side and
+            // above the rail, looking along the track toward `s`. This shows
+            // a turnout split from the side without using the cab view.
+            state.s_front = s;
+            let len = alignment.length_m;
+            let smp = track.sample(s.clamp(0.0, len));
+            let side = std::env::var("OW_AUTO_LINESIDE_SIDE")
+                .ok()
+                .and_then(|v| v.trim().parse::<f32>().ok())
+                .filter(|v| *v != 0.0)
+                .unwrap_or(1.0)
+                .signum();
+            let right = smp.right();
+            let dist = std::env::var("OW_AUTO_LINESIDE_DIST")
+                .ok()
+                .and_then(|v| v.trim().parse::<f32>().ok())
+                .filter(|v| (1.0..=80.0).contains(v))
+                .unwrap_or(24.0);
+            let height = std::env::var("OW_AUTO_LINESIDE_HEIGHT")
+                .ok()
+                .and_then(|v| v.trim().parse::<f32>().ok())
+                .filter(|v| (1.0..=80.0).contains(v))
+                .unwrap_or(7.5);
+            let eye = smp.position + right * (side * dist) + Vec3::Y * height;
+            let ahead = track.sample((s + 26.0).clamp(0.0, len));
+            let look = ahead.position + Vec3::Y * 0.8;
+            info!(
+                "Open World auto: lineside s {:.0} side {:.0} dist {:.0} height {:.0} eye {:?} look {:?}",
+                s, side, dist, height, eye, look
+            );
+            aim_free(&mut rig, eye, look);
         }
         ShotMode::TreeLine => {
             // Move the train so the streamer loads the chunks around the wood.
