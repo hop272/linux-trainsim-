@@ -180,15 +180,23 @@ software Vulkan proof runs.
   judged from the overhead shot. The dark thin wall slab that floats over
   the grass in that view is not a shelter glass pane; it is built with the
   roads and bridges near the pond and is not fixed yet.
+- A second corridor (Rannoch to Corrour, West Highland line, 11.57 km) was
+  fetched and built; terrain build time there was 46 to 72 ms per chunk.
+  Its largest still water has a 398 m radius. In that run the 04_water
+  view did not save and only the lineside view saved; that overhead view
+  shows a steep dark pit in the grass near the line where the carve meets
+  the water edge, not an open lake sheet in frame. A wider lake view with
+  the eye over the water was not captured before the session ended.
 - Conifer cards still read pale blue-white in shade (the sunlit side is
   green). With a test fragment that outputs one constant colour, part of
   each leaf card takes the foliage shader and part still shows another
   draw, so a second draw of the leaf cards is the likely cause; not found
   yet. Broadleaf trees are green on both sides.
 - The choose-route map was not verified: the map-shot run (`OW_MAP_SHOT`)
-  did not save a shot or write a log line after window creation within
-  280 s on the test machine. Map load time, pan smoothness and label
-  legibility were not measured.
+  did not save a shot or write a log line after window creation in two
+  runs (280 s and 590 s, with and without OW_MAP_ZOOM=13) on the test
+  machine, so the map tile fetch or map screen load stalled there. Map
+  load time, pan smoothness and label legibility were not measured.
 - The Paris Nord shed interior and a shaded London view were not re-shot
   this round: the test machine ran out of time before the fetch and shot.
   Only Stirling to Dunblane was run.
