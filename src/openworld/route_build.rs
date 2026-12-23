@@ -329,13 +329,18 @@ pub fn track_from_alignment(
         });
     }
     let limits: Vec<SpeedLimit> = Vec::new();
-    let mut track = TrackPath::from_parts_profile(
+    // Start the track at the true heading of the line: the alignment, the
+    // terrain heights and the map features all live in that frame, and the
+    // track path starts at heading 0 unless it is told otherwise.
+    let start_heading = alignment.samples.first().map(|s| s.heading).unwrap_or(0.0);
+    let mut track = TrackPath::from_parts_profile_heading(
         name.to_string(),
         description.to_string(),
         segments,
         line_kmh,
         limits,
         stations,
+        start_heading,
     )?;
     track.electrified = alignment.electrified;
     track.max_line_voltage = if alignment.electrified { 25_000.0 } else { 0.0 };

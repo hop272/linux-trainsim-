@@ -20,7 +20,9 @@ use bevy::mesh::{Indices, PrimitiveTopology};
 use bevy::prelude::*;
 
 use super::LatLon;
-use super::corridor::{AreaKind, BarrierKind, FurnitureKind, RoadKind, TreeKind, WaterKind};
+use super::corridor::{
+    AreaKind, BarrierKind, FurnitureKind, RoadKind, Sidewalk, TreeKind, WaterKind,
+};
 use super::dem::DemCache;
 use super::materials::Surface;
 use super::mesh::{
@@ -286,6 +288,8 @@ fn land_weights(features: &OwFeatures, p: Vec2) -> [f32; 4] {
             AreaKind::Wetland => [0.45, 0.15, 0.40, 0.0],
             AreaKind::Heath => [0.20, 0.10, 0.35, 0.35],
             AreaKind::Orchard => [0.45, 0.10, 0.45, 0.0],
+            AreaKind::Sand => [0.08, 0.30, 0.62, 0.0],
+            AreaKind::Rock => [0.0, 0.0, 0.12, 0.88],
             AreaKind::Other => w,
         };
     }
@@ -1527,6 +1531,31 @@ fn add_building(
     let ground_ref = pad_y;
     let eaves = ground_ref + b.height;
     let seed = (centre.x * 13.0) as i32 + (centre.y * 7.0) as i32 * 31;
+    // `building:colour` and `roof:colour` tint the textured wall and roof.
+    // The colour keeps its hue, normalised to a value near the texture so
+    // the photo detail stays visible; `strength` softens the effect.
+    let tint_of = |c: Option<[u8; 3]>, strength: f32| -> [f32; 4] {
+        match c {
+            None => WHITE,
+            Some(rgb) => {
+                let lin = |v: u8| -> f32 {
+                    let s = v as f32 / 255.0;
+                    if s <= 0.04045 {
+                        s / 12.92
+                    } else {
+                        ((s + 0.055) / 1.055).powf(2.4)
+                    }
+                };
+                let (r, g, bl) = (lin(rgb[0]), lin(rgb[1]), lin(rgb[2]));
+                let m = (0.2126 * r + 0.7152 * g + 0.0722 * bl).max(0.02);
+                let k = (0.95 / m).clamp(0.4, 2.4);
+                let mix = |x: f32| (1.0 - strength) + strength * (x * k).clamp(0.25, 1.35);
+                [mix(r), mix(g), mix(bl), 1.0]
+            }
+        }
+    };
+    let wall_tint = tint_of(b.wall_colour, 0.8);
+    let roof_tint = tint_of(b.roof_colour, 0.8);
 
     if b.shed {
         // Over-track shed: a roof over the line, walls only on the sides
@@ -1555,7 +1584,7 @@ fn add_building(
         ];
         chunk
             .solid(Surface::FlatRoof)
-            .quad_n(top, uv, Vec3::Y, WHITE);
+            .quad_n(top, uv, Vec3::Y, roof_tint);
         // Underside, seen from the platforms.
         let under = [
             pt(-eu, ev, roof_y - 0.06),
@@ -1596,7 +1625,7 @@ fn add_building(
                     Vec2::new(len / wall_t, 0.0),
                 ],
                 Vec3::new(out.x, 0.0, out.y),
-                WHITE,
+                wall_tint,
             );
             let bays = (len / 12.0).ceil().max(1.0) as usize;
             for k in 0..=bays {
@@ -1663,7 +1692,7 @@ fn add_building(
             [pa, pa + Vec3::Y * h, pc + Vec3::Y * h, pc],
             uv,
             Vec3::new(out.x, 0.0, out.y),
-            WHITE,
+            wall_tint,
         );
 
         // Windows per storey on this wall.
@@ -1790,7 +1819,7 @@ fn add_building(
                 Vec2::new(0.0, 2.0 * ev / roof_t),
             ],
             n_up,
-            WHITE,
+            roof_tint,
         );
         // Parapet lip.
         let lip = 0.28;
@@ -1847,7 +1876,7 @@ fn add_building(
                 Vec2::new(0.0, sl / roof_t),
             ],
             if nrm.y < 0.0 { -nrm } else { nrm },
-            WHITE,
+            roof_tint,
         );
         // Gable fill on both ends.
         for side in [-1.0f32, 1.0f32] {
@@ -1858,12 +1887,12 @@ fn add_building(
             let nrm = if side > 0.0 { u3 } else { -u3 };
             chunk
                 .solid(wall)
-                .tri_n(p0, p1, p2, [Vec2::ZERO; 3], nrm, WHITE);
+                .tri_n(p0, p1, p2, [Vec2::ZERO; 3], nrm, wall_tint);
             chunk
                 .solid(wall)
-                .tri_n(p0, p2, p3, [Vec2::ZERO; 3], nrm, WHITE);
+                .tri_n(p0, p2, p3, [Vec2::ZERO; 3], nrm, wall_tint);
         }
-    } else if shape == "hipped" || shape == "pyramidal" {
+    } else if shape == "hipped" || shape == "pyramidal" || shape == "half-hipped" {
         let y_eave = eaves - slope * ov;
         let y_ridge = eaves + b.roof;
         let ridge_half = if shape == "pyramidal" {
@@ -1890,7 +1919,7 @@ fn add_building(
                 Vec2::new(l1 - (l1 - l0) * 0.5, sl / roof_t),
                 Vec2::new((l1 - l0) * 0.5, sl / roof_t),
             ],
-            WHITE,
+            roof_tint,
         );
         chunk.solid(roof).quad(
             [e11, e01, r0, r1],
@@ -1900,7 +1929,7 @@ fn add_building(
                 Vec2::new(l1 - (l1 - l0) * 0.5, sl / roof_t),
                 Vec2::new((l1 - l0) * 0.5, sl / roof_t),
             ],
-            WHITE,
+            roof_tint,
         );
         let _ = n_front;
         // Hip ends.
@@ -1921,7 +1950,7 @@ fn add_building(
                     Vec2::new(l1 * 0.5, sl_end / roof_t),
                 ]
             };
-            chunk.solid(roof).tri_n(e_a, e_b, r, uv, nrm, WHITE);
+            chunk.solid(roof).tri_n(e_a, e_b, r, uv, nrm, roof_tint);
         }
         if shape == "hipped" {
             chimneys.push((0.0, 0.0));
@@ -1947,7 +1976,7 @@ fn add_building(
                 Vec2::new(ul, vl),
                 Vec2::new(0.0, vl),
             ],
-            WHITE,
+            roof_tint,
         );
         chunk.solid(roof).quad(
             [e11, e01, r0, r1],
@@ -1957,7 +1986,7 @@ fn add_building(
                 Vec2::new(ul, vl),
                 Vec2::new(0.0, vl),
             ],
-            WHITE,
+            roof_tint,
         );
         // Gable end walls (triangles up to the ridge).
         let wt = wall_tile(wall);
@@ -1976,7 +2005,7 @@ fn add_building(
                     Vec2::new(hv / wt, b.roof / wt),
                 ],
                 nrm,
-                WHITE,
+                wall_tint,
             );
         }
         // Ridge cap.
@@ -2080,6 +2109,43 @@ fn road_surface(road: &super::world::OwRoad) -> (Surface, bool) {
     }
 }
 
+/// One painted road marking strip between `t0` and `t1` metres along a road
+/// segment. `off` is the sideways offset from the centre line in metres and
+/// `w` the half width of the paint.
+#[allow(clippy::too_many_arguments)]
+fn road_paint_strip(
+    chunk: &mut PhotoChunk,
+    a: Vec2,
+    dir: Vec2,
+    nrm: Vec2,
+    ya: f32,
+    yc: f32,
+    len: f32,
+    t0: f32,
+    t1: f32,
+    off: f32,
+    w: f32,
+) {
+    let qa = a + dir * t0;
+    let qb = a + dir * t1;
+    let y0 = ya + (yc - ya) * (t0 / len) + 0.035;
+    let y1 = ya + (yc - ya) * (t1 / len) + 0.035;
+    let r0 = qa + nrm * (off - w);
+    let r1 = qa + nrm * (off + w);
+    let s0 = qb + nrm * (off - w);
+    let s1 = qb + nrm * (off + w);
+    chunk.solid(Surface::PlatformLine).quad_two_sided(
+        [
+            Vec3::new(r0.x, y0, r0.y),
+            Vec3::new(r1.x, y0, r1.y),
+            Vec3::new(s1.x, y1, s1.y),
+            Vec3::new(s0.x, y1, s0.y),
+        ],
+        [Vec2::ZERO; 4],
+        WHITE,
+    );
+}
+
 fn build_roads(
     chunk: &mut PhotoChunk,
     alignment: &Alignment,
@@ -2160,6 +2226,86 @@ fn build_roads(
                 chunk
                     .solid(mat)
                     .quad([p[3], p[2], p[1], p[0]], [uv[3], uv[2], uv[1], uv[0]], tint);
+            }
+            // Road paint from the OSM tags: a dashed centre line on a
+            // two-way road, dashed lane dividers on a one-way road, and
+            // solid edge lines on a fast road.
+            let paved_road = mat == Surface::Asphalt && !road.kind.is_path();
+            if paved_road && hw >= 2.4 {
+                let mut dash = |chunk: &mut PhotoChunk, off: f32, w: f32| {
+                    let mut d = ((run + 4.5) / 9.0).floor() * 9.0;
+                    while d < run + len {
+                        let t0 = (d - run).max(0.0);
+                        let t1 = (d + 4.0 - run).min(len);
+                        if t1 - t0 > 0.2 {
+                            road_paint_strip(chunk, a, dir, nrm, ya, yc, len, t0, t1, off, w);
+                        }
+                        d += 9.0;
+                    }
+                };
+                if road.oneway {
+                    let lanes = road.lanes.unwrap_or(1).clamp(1, 6);
+                    for k in 1..lanes {
+                        let off = -hw + 2.0 * hw * k as f32 / lanes as f32;
+                        dash(chunk, off, 0.07);
+                    }
+                } else {
+                    dash(chunk, 0.0, 0.08);
+                }
+                let fast =
+                    road.kind == RoadKind::Motorway || road.maxspeed_kmh.is_some_and(|v| v >= 70.0);
+                if fast && hw >= 3.0 {
+                    let edge = hw - 0.30;
+                    road_paint_strip(chunk, a, dir, nrm, ya, yc, len, 0.0, len, edge, 0.07);
+                    road_paint_strip(chunk, a, dir, nrm, ya, yc, len, 0.0, len, -edge, 0.07);
+                }
+            }
+            // Raised sidewalks from `sidewalk=both|left|right`.
+            if paved_road && !road.bridge && hw >= 2.0 {
+                let mut walk = |chunk: &mut PhotoChunk, side: f32| {
+                    let w = 1.8f32;
+                    let hi = 0.14f32;
+                    let a_i = a + nrm * (side * hw);
+                    let a_o = a + nrm * (side * (hw + w));
+                    let c_i = c + nrm * (side * hw);
+                    let c_o = c + nrm * (side * (hw + w));
+                    let tile = 1.6f32;
+                    let top = [
+                        Vec3::new(a_i.x, ya + hi, a_i.y),
+                        Vec3::new(a_o.x, ya + hi, a_o.y),
+                        Vec3::new(c_o.x, yc + hi, c_o.y),
+                        Vec3::new(c_i.x, yc + hi, c_i.y),
+                    ];
+                    let uv = [
+                        Vec2::new(0.0, run / tile),
+                        Vec2::new(w / tile, run / tile),
+                        Vec2::new(w / tile, (run + len) / tile),
+                        Vec2::new(0.0, (run + len) / tile),
+                    ];
+                    chunk
+                        .solid(Surface::Concrete)
+                        .quad_two_sided(top, uv, WHITE);
+                    // Kerb face toward the carriageway.
+                    chunk.solid(Surface::Concrete).quad_two_sided(
+                        [
+                            Vec3::new(a_i.x, ya - 0.02, a_i.y),
+                            Vec3::new(c_i.x, yc - 0.02, c_i.y),
+                            Vec3::new(c_i.x, yc + hi, c_i.y),
+                            Vec3::new(a_i.x, ya + hi, a_i.y),
+                        ],
+                        [Vec2::ZERO; 4],
+                        WHITE,
+                    );
+                };
+                match road.sidewalk {
+                    Sidewalk::Both => {
+                        walk(chunk, 1.0);
+                        walk(chunk, -1.0);
+                    }
+                    Sidewalk::Left => walk(chunk, 1.0),
+                    Sidewalk::Right => walk(chunk, -1.0),
+                    Sidewalk::None => {}
+                }
             }
             if crown > 0.0 && hw > 2.0 {
                 // Centre line strips of the road (both halves at +crown),
@@ -2260,6 +2406,46 @@ fn build_street_furniture(
             0.5,
             [1.4, 1.3, 1.05, 1.0],
         );
+    }
+
+    // Road traffic signal poles: a dark pole and head with three lenses.
+    for t in &features.traffic_signals {
+        if !in_chunk(t.s) {
+            continue;
+        }
+        let shift = frame_shift(alignment, track, t.s);
+        let p = t.pos + shift;
+        let g = terrain_height(alignment, dem, p);
+        chunk.solid(Surface::MastSteel).box_yaw(
+            Vec3::new(p.x, g + 1.9, p.y),
+            Vec3::new(0.055, 1.9, 0.055),
+            0.0,
+            1.0,
+            steel,
+        );
+        chunk.solid(Surface::MetalClad).box_yaw(
+            Vec3::new(p.x, g + 3.35, p.y),
+            Vec3::new(0.16, 0.44, 0.12),
+            0.0,
+            1.0,
+            [0.16, 0.17, 0.17, 1.0],
+        );
+        for (i, col) in [
+            [1.4, 0.18, 0.12, 1.0],
+            [1.35, 1.0, 0.16, 1.0],
+            [0.16, 1.25, 0.32, 1.0],
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            chunk.solid(Surface::FrameWhite).box_yaw(
+                Vec3::new(p.x, g + 3.63 - i as f32 * 0.28, p.y + 0.125),
+                Vec3::new(0.09, 0.09, 0.015),
+                0.0,
+                0.5,
+                col,
+            );
+        }
     }
 
     // Small furniture: benches, shelters, bins, cycle stands, post boxes and
@@ -2454,9 +2640,11 @@ fn build_street_furniture(
                         );
                     }
                 }
-                BarrierKind::Wall | BarrierKind::RetainingWall => {
+                BarrierKind::Wall | BarrierKind::RetainingWall | BarrierKind::CityWall => {
                     let (h, thick, mat, col) = if b.kind == BarrierKind::RetainingWall {
                         (2.3f32, 0.30f32, Surface::Concrete, [0.82, 0.82, 0.80, 1.0])
+                    } else if b.kind == BarrierKind::CityWall {
+                        (2.4f32, 0.42f32, Surface::StoneGrey, [0.88, 0.87, 0.84, 1.0])
                     } else {
                         (1.15f32, 0.24f32, Surface::BrickRed, WHITE)
                     };
@@ -3520,6 +3708,8 @@ mod tests {
             kind: "house".to_string(),
             roof: 2.4,
             roof_shape: "gabled".to_string(),
+            wall_colour: None,
+            roof_colour: None,
             levels: 2,
             name: String::new(),
             s: 30.0,

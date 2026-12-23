@@ -395,6 +395,8 @@ fn area_colour(kind: AreaKind, base: [f32; 3]) -> [f32; 3] {
         AreaKind::Heath => [0.39, 0.35, 0.22],
         AreaKind::Orchard => [0.32, 0.42, 0.21],
         AreaKind::Cemetery => [0.29, 0.37, 0.25],
+        AreaKind::Sand => [0.62, 0.55, 0.40],
+        AreaKind::Rock => [0.42, 0.41, 0.40],
         AreaKind::Other => base,
     }
 }

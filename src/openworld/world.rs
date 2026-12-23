@@ -91,6 +91,9 @@ pub struct OwBuilding {
     pub kind: String,
     pub roof: f32,
     pub roof_shape: String,
+    /// `building:colour` / `roof:colour` as sRGB bytes when tagged.
+    pub wall_colour: Option<[u8; 3]>,
+    pub roof_colour: Option<[u8; 3]>,
     pub levels: u32,
     pub name: String,
     /// True when the footprint contains the railway line: an over-track
@@ -109,6 +112,10 @@ pub struct OwRoad {
     pub width: f32,
     pub kind: super::corridor::RoadKind,
     pub bridge: bool,
+    pub lanes: Option<u32>,
+    pub oneway: bool,
+    pub maxspeed_kmh: Option<f32>,
+    pub sidewalk: super::corridor::Sidewalk,
     pub surface: String,
     pub s: f32,
     pub radius: f32,
@@ -225,6 +232,8 @@ pub struct OwFeatures {
     pub furniture: Vec<OwFurniture>,
     /// Street lamps near the route.
     pub lamps: Vec<OwPoint>,
+    /// Road traffic signal poles near the route.
+    pub traffic_signals: Vec<OwPoint>,
     /// Gantries spanning the tracks.
     pub gantries: Vec<OwGantry>,
 }
@@ -717,16 +726,24 @@ pub fn project_features(
         }
     }
     let curve_count = plan.curves.len();
+    let mut curve_s: Vec<i32> = plan
+        .curves
+        .iter()
+        .map(|c| nearest_s(alignment, centroid(&c.points)) as i32)
+        .collect();
+    curve_s.sort();
+    curve_s.dedup_by(|a, b| (*a - *b).abs() < 20);
     for curve in plan.curves {
         add_rail_feature(&mut out, alignment, curve.points, curve.look);
     }
     info!(
-        "Open World turnouts: {} junction(s), {} branch turnout(s), {} curve(s), {} missing main line(s), {} raw trim(s)",
+        "Open World turnouts: {} junction(s), {} branch turnout(s), {} curve(s), {} missing main line(s), {} raw trim(s), at s = {:?}",
         plan.junctions,
         plan.branch_turnouts,
         curve_count,
         plan.missing_main,
-        plan.trims.len()
+        plan.trims.len(),
+        curve_s
     );
 
     for b in &corridor.buildings {
@@ -793,6 +810,8 @@ pub fn project_features(
             kind,
             roof,
             roof_shape: b.roof_shape.clone(),
+            wall_colour: b.wall_colour,
+            roof_colour: b.roof_colour,
             levels,
             name: b.name.clone(),
             shed: contains,
@@ -817,6 +836,10 @@ pub fn project_features(
             width: road.width_m(),
             kind: road.kind,
             bridge: road.bridge,
+            lanes: road.lanes,
+            oneway: road.oneway,
+            maxspeed_kmh: road.maxspeed_kmh,
+            sidewalk: road.sidewalk,
             surface: road.surface.clone(),
             s: nearest_s(alignment, c),
             radius,
@@ -992,6 +1015,15 @@ pub fn project_features(
         let p = local(*l);
         if dist_to_route(alignment, p) <= 90.0 {
             out.lamps.push(OwPoint {
+                pos: p,
+                s: nearest_s(alignment, p),
+            });
+        }
+    }
+    for t in &corridor.traffic_signals {
+        let p = local(*t);
+        if dist_to_route(alignment, p) <= 90.0 {
+            out.traffic_signals.push(OwPoint {
                 pos: p,
                 s: nearest_s(alignment, p),
             });
@@ -1183,8 +1215,6 @@ fn build_chunks_around(
         data.chunks.insert(idx);
     }
     data.alignment = Some(alignment);
-    let behind = lo - 1;
-    data.chunks.retain(|&i| i >= behind);
 }
 
 /// Spawn every textured batch of one chunk and tag it with `OwChunk(idx)`.
@@ -1326,10 +1356,15 @@ pub fn stream_openworld(
     for (entity, chunk) in &chunks {
         if chunk.0 < behind || chunk.0 > hi + 2 {
             commands.entity(entity).try_despawn();
+            // Forget the freed chunk as well, so the streamer builds it
+            // again when the train comes back to it.
+            data.chunks.remove(&chunk.0);
         }
     }
-    data.receivers.retain(|i, _| *i >= behind);
-    data.rt_tris.retain(|i, _| *i >= behind);
+    let keep = |i: &i32| *i >= behind && *i <= hi + 2;
+    data.chunks.retain(keep);
+    data.receivers.retain(|i, _| keep(i));
+    data.rt_tris.retain(|i, _| keep(i));
     build_chunks_around(
         &mut commands,
         &mut data,

@@ -662,12 +662,41 @@ impl TrackPath {
         description: String,
         segments: Vec<(String, f32, f32, f32)>,
         default_limit_kmh: f32,
+        speed_limits: Vec<SpeedLimit>,
+        stations: Vec<Station>,
+    ) -> Result<Self, String> {
+        Self::from_parts_profile_heading(
+            name,
+            description,
+            segments,
+            default_limit_kmh,
+            speed_limits,
+            stations,
+            0.0,
+        )
+    }
+
+    /// Like `from_parts_profile`, with a start heading in radians (0 looks
+    /// to +Z, positive turns toward +X). Open World uses it so the track
+    /// frame keeps the true compass heading of the line start, and stays in
+    /// the same frame as the alignment, terrain and map data.
+    pub fn from_parts_profile_heading(
+        name: String,
+        description: String,
+        segments: Vec<(String, f32, f32, f32)>,
+        default_limit_kmh: f32,
         mut speed_limits: Vec<SpeedLimit>,
         mut stations: Vec<Station>,
+        start_heading: f32,
     ) -> Result<Self, String> {
         if segments.is_empty() {
             return Err("route has no segments".to_string());
         }
+        let start_heading = if start_heading.is_finite() {
+            start_heading
+        } else {
+            0.0
+        };
 
         // Start state of every segment: position, heading, elevation, curvature.
         let mut starts: Vec<(Vec3, f32, f32, f32)> = Vec::with_capacity(segments.len());
@@ -675,7 +704,7 @@ impl TrackPath {
         let mut segment_ends = Vec::with_capacity(segments.len());
         let mut segment_names = Vec::with_capacity(segments.len());
         let mut position = Vec3::ZERO;
-        let mut heading = 0.0;
+        let mut heading = start_heading;
         let mut elevation = 0.0;
         let mut total = 0.0;
 

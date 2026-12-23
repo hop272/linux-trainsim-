@@ -98,6 +98,10 @@ pub struct AutoShots {
     time_last_log_frames: u64,
     /// Frames to wait after a pose change before the grab (OW_AUTO_SETTLE).
     settle: u32,
+    /// Folder for a choose-route map screenshot (OW_MAP_SHOT). Empty = off.
+    map_dir: String,
+    map_frames: u32,
+    map_requested: bool,
 }
 
 const TIME_EVERY: u64 = 20;
@@ -109,6 +113,13 @@ impl AutoShots {
         };
         if dir.trim().is_empty() {
             return Self::default();
+        }
+        let map_dir = std::env::var("OW_MAP_SHOT").unwrap_or_default();
+        if !map_dir.trim().is_empty() {
+            return Self {
+                map_dir,
+                ..default()
+            };
         }
         let from = env_lat_lon("OW_AUTO_FROM", DEFAULT_FROM);
         let to = env_lat_lon("OW_AUTO_TO", DEFAULT_TO);
@@ -220,6 +231,44 @@ impl AutoShots {
             settle,
             ..default()
         }
+    }
+}
+
+/// Proof capture of the choose-route map. Set `OW_MAP_SHOT` to a folder; the
+/// game opens the Open World map screen, waits for the map to settle, writes
+/// `map.png` there and exits. Optional `OW_MAP_ZOOM` sets the map zoom so the
+/// label layout can be checked at a given scale.
+pub fn map_shot_tick(
+    mut auto: ResMut<AutoShots>,
+    mut ui: ResMut<OpenWorldUi>,
+    mut commands: Commands,
+    mut exit: MessageWriter<AppExit>,
+) {
+    if auto.map_dir.is_empty() {
+        return;
+    }
+    auto.map_frames += 1;
+    if let Ok(z) = std::env::var("OW_MAP_ZOOM") {
+        if auto.map_frames == 1 {
+            if let Ok(z) = z.trim().parse::<f64>() {
+                ui.view.zoom = z.clamp(super::map::MIN_ZOOM, super::map::MAX_ZOOM);
+                ui.view.center = super::map::clamp_center(ui.view.center, ui.view.span());
+            }
+        }
+    }
+    if auto.map_frames == 90 && !auto.map_requested {
+        auto.map_requested = true;
+        let path = std::path::PathBuf::from(&auto.map_dir).join("map.png");
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        info!("Open World auto: saving map {}", path.display());
+        commands
+            .spawn(Screenshot::primary_window())
+            .observe(save_to_disk(path));
+    }
+    if auto.map_frames >= 120 {
+        exit.write(AppExit::Success);
     }
 }
 

@@ -497,6 +497,10 @@ fn main() {
         .add_systems(Update, openworld::auto::auto_start)
         .add_systems(
             Update,
+            openworld::auto::map_shot_tick.run_if(in_state(AppState::Menu)),
+        )
+        .add_systems(
+            Update,
             openworld::auto::auto_shoot.run_if(in_state(AppState::Playing)),
         )
         .add_systems(OnExit(AppState::Menu), menu::exit_menu)

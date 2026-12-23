@@ -47,6 +47,8 @@ pub struct CorridorData {
     pub furniture: Vec<Furniture>,
     /// Gantry ways (`man_made=gantry`) that span the tracks.
     pub gantries: Vec<Vec<LatLon>>,
+    /// Road traffic signal nodes (`highway=traffic_signals`).
+    pub traffic_signals: Vec<LatLon>,
 }
 
 /// A fence, wall, retaining wall or guard rail mapped along the line.
@@ -56,6 +58,7 @@ pub enum BarrierKind {
     Wall,
     RetainingWall,
     GuardRail,
+    CityWall,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -145,6 +148,10 @@ pub struct Building {
     pub roof_shape: String,
     pub roof_height_m: Option<f32>,
     pub min_height_m: Option<f32>,
+    /// `building:colour` as sRGB bytes when tagged.
+    pub wall_colour: Option<[u8; 3]>,
+    /// `roof:colour` as sRGB bytes when tagged.
+    pub roof_colour: Option<[u8; 3]>,
     /// A shop, cafe, pub, bank and so on (`shop` or a public `amenity` tag).
     pub shop: bool,
 }
@@ -236,7 +243,35 @@ pub struct Road {
     pub width_m: Option<f32>,
     /// Number of lanes when tagged (`lanes`).
     pub lanes: Option<u32>,
+    /// `oneway=yes` or `oneway=-1` (the way points against the traffic).
+    pub oneway: bool,
+    /// `oneway=-1`: the way direction is the reverse of travel.
+    pub oneway_reverse: bool,
+    /// Speed limit in km/h from `maxspeed` when tagged.
+    pub maxspeed_kmh: Option<f32>,
+    /// Sidewalk strips from `sidewalk` (`both`, `left`, `right`).
+    pub sidewalk: Sidewalk,
     pub surface: String,
+}
+
+/// Which sides of a road have a sidewalk.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Sidewalk {
+    #[default]
+    None,
+    Both,
+    Left,
+    Right,
+}
+
+/// Parse `sidewalk` tag values. Left and right follow the way direction.
+pub fn parse_sidewalk(text: Option<&str>) -> Sidewalk {
+    match text.unwrap_or("").trim().to_ascii_lowercase().as_str() {
+        "both" | "yes" | "left;right" | "right;left" => Sidewalk::Both,
+        "left" => Sidewalk::Left,
+        "right" => Sidewalk::Right,
+        _ => Sidewalk::None,
+    }
 }
 
 impl Road {
@@ -291,6 +326,8 @@ pub enum AreaKind {
     Heath,
     Orchard,
     Cemetery,
+    Sand,
+    Rock,
     Other,
 }
 
@@ -336,13 +373,13 @@ way[\"highway\"]({b});\
 way[\"waterway\"]({b});\
 way[\"natural\"=\"water\"]({b});\
 way[\"landuse\"=\"reservoir\"]({b});\
-way[\"natural\"~\"^(wood|scrub|heath|grassland|wetland|tree_row)$\"]({b});\
-way[\"barrier\"~\"^(hedge|fence|wall|retaining_wall|guard_rail)$\"]({b});\
+way[\"natural\"~\"^(wood|scrub|heath|grassland|wetland|tree_row|sand|beach|bare_rock|scree|shingle)$\"]({b});\
+way[\"barrier\"~\"^(hedge|fence|wall|retaining_wall|guard_rail|city_wall|hedge_bank|ditch)$\"]({b});\
 way[\"man_made\"=\"gantry\"]({b});\
-way[\"landuse\"~\"^(forest|grass|meadow|farmland|farmyard|residential|industrial|commercial|retail|recreation_ground|orchard|village_green|cemetery|quarry|brownfield|greenfield|railway|allotments|construction|landfill)$\"]({b});\
-way[\"leisure\"~\"^(park|garden|pitch|golf_course|nature_reserve)$\"]({b});\
+way[\"landuse\"~\"^(forest|grass|meadow|farmland|farmyard|residential|industrial|commercial|retail|recreation_ground|orchard|vineyard|village_green|cemetery|quarry|brownfield|greenfield|railway|allotments|construction|landfill)$\"]({b});\
+way[\"leisure\"~\"^(park|garden|pitch|golf_course|nature_reserve|common)$\"]({b});\
 node[\"natural\"=\"tree\"]({b});\
-node[\"highway\"=\"street_lamp\"]({b});\
+node[\"highway\"~\"^(street_lamp|traffic_signals)$\"]({b});\
 node[\"power\"=\"catenary_mast\"]({b});\
 node[\"amenity\"~\"^(bench|waste_basket|bins|shelter|shelters|bicycle_parking|post_box|fountain|drinking_water)$\"]({b});\
 node[\"shop\"]({b});\
@@ -491,6 +528,54 @@ fn parse_width_m(text: Option<&str>) -> Option<f32> {
     parse_metres(text).map(|v| v.clamp(0.3, 60.0))
 }
 
+/// Parse an OSM colour tag (`building:colour`, `roof:colour`, ...): `#rgb`,
+/// `#rrggbb` or a common CSS colour name. Returns sRGB bytes.
+pub fn parse_osm_colour(text: Option<&str>) -> Option<[u8; 3]> {
+    let t = text?.trim().to_ascii_lowercase();
+    if let Some(hex) = t.strip_prefix('#') {
+        if hex.len() == 3 && hex.chars().all(|c| c.is_ascii_hexdigit()) {
+            let b = hex.as_bytes();
+            let one = |c: u8| -> Option<u8> {
+                u8::from_str_radix(&(c as char).to_string(), 16)
+                    .ok()
+                    .map(|v| v * 17)
+            };
+            return Some([one(b[0])?, one(b[1])?, one(b[2])?]);
+        }
+        if hex.len() == 6 && hex.chars().all(|c| c.is_ascii_hexdigit()) {
+            return Some([
+                u8::from_str_radix(&hex[0..2], 16).ok()?,
+                u8::from_str_radix(&hex[2..4], 16).ok()?,
+                u8::from_str_radix(&hex[4..6], 16).ok()?,
+            ]);
+        }
+        return None;
+    }
+    let rgb = match t.as_str() {
+        "white" => [240, 240, 236],
+        "black" => [34, 34, 34],
+        "grey" | "gray" => [130, 130, 130],
+        "lightgrey" | "lightgray" | "silver" => [190, 190, 190],
+        "darkgrey" | "darkgray" => [82, 82, 82],
+        "red" => [178, 46, 40],
+        "darkred" | "maroon" => [120, 32, 30],
+        "brown" => [128, 90, 60],
+        "lightbrown" | "tan" | "beige" => [205, 180, 145],
+        "cream" | "ivory" => [238, 228, 198],
+        "yellow" | "gold" => [224, 194, 72],
+        "orange" => [214, 132, 52],
+        "green" | "darkgreen" => [72, 108, 70],
+        "lightgreen" | "olive" => [150, 164, 100],
+        "blue" | "darkblue" | "navy" => [72, 96, 144],
+        "lightblue" | "skyblue" | "cyan" => [150, 190, 214],
+        "purple" | "violet" => [120, 86, 140],
+        "pink" => [214, 170, 176],
+        "terracotta" => [190, 112, 82],
+        _ => return None,
+    };
+    Some(rgb)
+}
+
 fn tree_kind(tags: &serde_json::Map<String, serde_json::Value>) -> TreeKind {
     match tag(tags, "leaf_type") {
         Some("broadleaved") | Some("broadleaf") => TreeKind::Broadleaf,
@@ -543,6 +628,8 @@ fn area_kind(tags: &serde_json::Map<String, serde_json::Value>) -> Option<AreaKi
             "heath" => Some(AreaKind::Heath),
             "grassland" => Some(AreaKind::Grass),
             "wetland" => Some(AreaKind::Wetland),
+            "sand" | "beach" => Some(AreaKind::Sand),
+            "bare_rock" | "scree" | "shingle" => Some(AreaKind::Rock),
             _ => None,
         };
         if k.is_some() {
@@ -553,7 +640,7 @@ fn area_kind(tags: &serde_json::Map<String, serde_json::Value>) -> Option<AreaKi
         let k = match l {
             "forest" => Some(AreaKind::Wood),
             "grass" | "meadow" | "village_green" | "recreation_ground" => Some(AreaKind::Grass),
-            "farmland" | "farmyard" | "orchard" => {
+            "farmland" | "farmyard" | "orchard" | "vineyard" | "plant_nursery" => {
                 if l == "orchard" {
                     Some(AreaKind::Orchard)
                 } else {
@@ -572,7 +659,9 @@ fn area_kind(tags: &serde_json::Map<String, serde_json::Value>) -> Option<AreaKi
     }
     if let Some(l) = tag(tags, "leisure") {
         let k = match l {
-            "park" | "garden" | "golf_course" | "nature_reserve" | "pitch" => Some(AreaKind::Park),
+            "park" | "garden" | "golf_course" | "nature_reserve" | "pitch" | "common" => {
+                Some(AreaKind::Park)
+            }
             _ => None,
         };
         if k.is_some() {
@@ -662,6 +751,9 @@ pub fn parse_overpass_corridor(json: &str, bbox: Bbox) -> Result<CorridorData, S
             }
             if tag(tags, "highway") == Some("street_lamp") {
                 data.lamps.push(pos);
+            }
+            if tag(tags, "highway") == Some("traffic_signals") {
+                data.traffic_signals.push(pos);
             }
             if tag(tags, "power") == Some("catenary_mast") {
                 data.rail_nodes.push(RailNode {
@@ -766,6 +858,8 @@ pub fn parse_overpass_corridor(json: &str, bbox: Bbox) -> Result<CorridorData, S
                         roof_shape: tag(tags, "roof:shape").unwrap_or("").to_string(),
                         roof_height_m: parse_metres(tag(tags, "roof:height")),
                         min_height_m: parse_metres(tag(tags, "min_height")),
+                        wall_colour: parse_osm_colour(tag(tags, "building:colour")),
+                        roof_colour: parse_osm_colour(tag(tags, "roof:colour")),
                         shop: tag(tags, "shop").is_some()
                             || matches!(
                                 tag(tags, "amenity"),
@@ -818,6 +912,15 @@ pub fn parse_overpass_corridor(json: &str, bbox: Bbox) -> Result<CorridorData, S
                             .next()
                             .and_then(|v| v.parse::<u32>().ok())
                     }),
+                    oneway: matches!(tag(tags, "oneway"), Some("yes" | "true" | "1" | "-1")),
+                    oneway_reverse: tag(tags, "oneway") == Some("-1"),
+                    maxspeed_kmh: tag(tags, "maxspeed")
+                        .and_then(parse_maxspeed_kmh)
+                        .map(|v| v as f32),
+                    sidewalk: parse_sidewalk(
+                        tag(tags, "sidewalk")
+                            .or_else(|| tag(tags, "sidewalk:both").map(|_| "both")),
+                    ),
                     surface: tag(tags, "surface").unwrap_or("").to_string(),
                 });
             }
@@ -861,13 +964,14 @@ pub fn parse_overpass_corridor(json: &str, bbox: Bbox) -> Result<CorridorData, S
             let kind = match b {
                 "fence" => Some(BarrierKind::Fence),
                 "guard_rail" => Some(BarrierKind::GuardRail),
-                "wall" | "retaining_wall" => Some(
-                    if b == "retaining_wall" || tag(tags, "wall") == Some("retaining_wall") {
-                        BarrierKind::RetainingWall
-                    } else {
-                        BarrierKind::Wall
-                    },
-                ),
+                "wall" | "retaining_wall" | "city_wall" => Some(if b == "city_wall" {
+                    BarrierKind::CityWall
+                } else if b == "retaining_wall" || tag(tags, "wall") == Some("retaining_wall") {
+                    BarrierKind::RetainingWall
+                } else {
+                    BarrierKind::Wall
+                }),
+                "hedge_bank" | "ditch" => Some(BarrierKind::Fence),
                 _ => None,
             };
             if let Some(kind) = kind {
