@@ -281,6 +281,43 @@ impl RailData {
     }
 }
 
+/// True when an OSM `bridge` tag value marks a bridge structure on a way:
+/// `yes`, `viaduct`, `aqueduct`, `true` or `1`.
+pub fn is_bridge_tag(value: Option<&str>) -> bool {
+    matches!(value, Some(v) if matches!(v.trim().to_ascii_lowercase().as_str(), "yes" | "viaduct" | "aqueduct" | "true" | "1"))
+}
+
+/// True when an OSM `tunnel` tag value marks a tunnel structure on a way:
+/// `yes`, `building_passage`, `covered`, `true` or `1`.
+pub fn is_tunnel_tag(value: Option<&str>) -> bool {
+    matches!(value, Some(v) if matches!(v.trim().to_ascii_lowercase().as_str(), "yes" | "building_passage" | "covered" | "true" | "1"))
+}
+
+/// Parse an OSM length in metres (`height`, `bridge:height`): a plain number,
+/// a number with `m`, or feet with `ft` or a single quote. Values that are
+/// not a positive number give `None`.
+pub fn parse_height_m(text: Option<&str>) -> Option<f32> {
+    let t = text?.trim().to_ascii_lowercase();
+    let mut num = String::new();
+    let mut rest = String::new();
+    for (i, ch) in t.char_indices() {
+        if ch.is_ascii_digit() || (ch == '.' && !num.is_empty()) {
+            if rest.is_empty() {
+                num.push(ch);
+            }
+        } else if !ch.is_whitespace() {
+            rest = t[i..].trim().to_string();
+            break;
+        }
+    }
+    let v: f32 = num.parse().ok()?;
+    if !(v.is_finite() && v > 0.0) {
+        return None;
+    }
+    let feet = rest.starts_with("ft") || rest.starts_with('\'');
+    Some(if feet { v * 0.3048 } else { v })
+}
+
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct RailTags {
     /// `rail`, `light_rail`, `disused`, `tram`, ...
@@ -297,8 +334,18 @@ pub struct RailTags {
     pub maxspeed_kmh: Option<f64>,
     pub usage: String,
     pub service: String,
+    /// A bridge tag form is present (`bridge=yes|viaduct|aqueduct` or
+    /// `man_made=bridge`). Use `is_bridge()` for the full rule.
     pub bridge: bool,
+    /// A tunnel tag form is present (`tunnel=yes|building_passage|covered` or
+    /// `covered=yes`). Use `is_tunnel()` for the full rule.
     pub tunnel: bool,
+    /// True when the way is tagged `cutting=yes`.
+    pub cutting: bool,
+    /// True when the way is tagged `embankment=yes`.
+    pub embankment: bool,
+    /// Tagged structure height in metres (`height` or `bridge:height`).
+    pub height_m: Option<f32>,
     pub layer: i32,
     pub way_id: i64,
 }
@@ -320,6 +367,20 @@ impl RailTags {
     pub fn is_live(&self) -> bool {
         !is_dead_rail_kind(&self.railway)
             && !matches!(self.railway.as_str(), "platform" | "station" | "halt")
+    }
+
+    /// A bridge in use: a bridge tag form on a way whose layer is not below
+    /// ground. The layer must be above 0 when it is tagged; a way with no
+    /// layer tag counts as on the surface.
+    pub fn is_bridge(&self) -> bool {
+        self.bridge && self.layer >= 0
+    }
+
+    /// A tunnel in use: a tunnel (or covered) tag form on a way whose layer is
+    /// not above ground. The layer must be below 0 when it is tagged; a way
+    /// with no layer tag counts as on the surface.
+    pub fn is_tunnel(&self) -> bool {
+        self.tunnel && self.layer <= 0
     }
 
     pub fn is_electrified(&self) -> bool {

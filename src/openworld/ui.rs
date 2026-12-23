@@ -24,7 +24,7 @@ use crate::openworld::map::{
 use crate::openworld::map_data::{Bbox, TILE_DEG, haversine_m};
 use crate::openworld::{
     DEM_CREDIT, LatLon, NATURAL_EARTH_CREDIT, NOMINATIM_CREDIT, OSM_CREDIT, PlacePoint,
-    SHORT_CREDITS,
+    SHORT_CREDITS, WEATHER_CREDIT,
 };
 use crate::settings::Settings;
 use crate::trains::TrainCatalog;
@@ -617,7 +617,7 @@ pub fn build_map_screen(
                         panel,
                         MapLabel::Credits,
                         &format!(
-                            "{OSM_CREDIT}\n{NOMINATIM_CREDIT}  ·  {NATURAL_EARTH_CREDIT}\n{DEM_CREDIT}"
+                            "{OSM_CREDIT}\n{NOMINATIM_CREDIT}  ·  {NATURAL_EARTH_CREDIT}\n{DEM_CREDIT}\n{WEATHER_CREDIT}"
                         ),
                         9.5,
                         TEXT_DIM,

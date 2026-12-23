@@ -223,6 +223,8 @@ fn credits_are_present() {
     assert!(DEM_CREDIT.contains("Copernicus DEM"));
     assert!(SHORT_CREDITS.contains("Nominatim"));
     assert!(SHORT_CREDITS.contains("Natural Earth"));
+    assert!(WEATHER_CREDIT.contains("Open-Meteo"));
+    assert!(SHORT_CREDITS.contains("Open-Meteo"));
 }
 
 #[test]
@@ -461,6 +463,61 @@ fn corridor_live_stirling_dunblane() {
     assert!(!data.roads.is_empty());
     assert!(data.rail.stations.iter().any(|s| s.name == "Stirling"));
     assert!(data.rail.stations.iter().any(|s| s.name == "Dunblane"));
+}
+
+fn live_corridor_case(label: &str, bbox: super::map_data::Bbox, stations: &[&str]) {
+    use super::corridor::fetch_corridor;
+    let started = std::time::Instant::now();
+    let (result, cached) = fetch_corridor(bbox);
+    let data = result.expect("corridor fetch");
+    println!(
+        "corridor {label} ({}, {:.2} s): {} | OSM {}",
+        if cached { "cache" } else { "network" },
+        started.elapsed().as_secs_f32(),
+        data.summary(),
+        data.osm_timestamp
+    );
+    assert!(!data.rail.ways.is_empty());
+    for name in stations {
+        assert!(
+            data.rail.stations.iter().any(|s| s.name == *name),
+            "missing station {name}"
+        );
+    }
+}
+
+#[test]
+fn corridor_stream_rejects_html_and_counts_empty_reply() {
+    use super::corridor::parse_overpass_corridor_reader;
+    let bbox = Bbox::new(56.09, -4.00, 56.12, -3.94);
+    assert!(parse_overpass_corridor_reader(&b"<html>502 Bad Gateway</html>"[..], bbox).is_err());
+    let (data, count) = parse_overpass_corridor_reader(&br#"{"elements":[]}"#[..], bbox).unwrap();
+    assert_eq!(count, 0);
+    assert!(data.is_empty());
+    assert!(parse_overpass_corridor_reader(&br#"{}"#[..], bbox).is_err());
+}
+
+/// Live corridor fetch for Perth to Stirling. Not run by default:
+/// `cargo test corridor_live -- --ignored --nocapture`.
+#[test]
+#[ignore]
+fn corridor_live_perth_stirling() {
+    live_corridor_case(
+        "Perth to Stirling",
+        super::map_data::Bbox::new(56.10765, -3.94630, 56.40370, -3.42230),
+        &["Perth", "Stirling"],
+    );
+}
+
+/// Live corridor fetch outside Scotland: Bristol Temple Meads to Bath Spa.
+#[test]
+#[ignore]
+fn corridor_live_bristol_bath() {
+    live_corridor_case(
+        "Bristol to Bath",
+        super::map_data::Bbox::new(51.36580, -2.59330, 51.39090, -2.34530),
+        &["Bath Spa"],
+    );
 }
 
 fn flat_plan() -> super::graph::RoutePlan {
@@ -913,4 +970,453 @@ fn world_features_have_no_rail_from_a_dead_line() {
     assert_eq!(bad.rails.len(), live.rails.len(), "dead line adds no rail");
     let sum_s = |f: &super::world::OwFeatures| f.rails.iter().map(|r| r.s).sum::<f32>();
     assert!((sum_s(&bad) - sum_s(&live)).abs() < 0.01);
+}
+
+// --- Bridges, tunnels, cuttings and embankments from OSM tags -----------------
+
+fn structures_fixture() -> &'static str {
+    include_str!("testdata/ow_rail_structures.json")
+}
+
+/// Ground for the structure fixture: flat 100 m, a road dip under the short
+/// bridge, a valley under the viaduct and a hill over the tunnel.
+fn structure_ground(lat: f64) -> f32 {
+    if lat > 56.0022 && lat < 56.0028 {
+        94.0
+    } else if lat > 56.0042 && lat < 56.0058 {
+        75.0
+    } else if lat > 56.0068 && lat < 56.0092 {
+        130.0
+    } else {
+        100.0
+    }
+}
+
+fn structures_alignment() -> (super::route_build::Alignment, crate::route::TrackPath) {
+    use super::corridor::parse_overpass_corridor;
+    use super::route_build::{build_alignment, track_from_alignment};
+    let bbox = Bbox::new(56.0, -3.01, 56.02, -2.98);
+    let c = parse_overpass_corridor(structures_fixture(), bbox).unwrap();
+    let plan = plan_route(
+        &c.rail,
+        LatLon::new(56.0000, -3.0),
+        LatLon::new(56.0120, -3.0),
+        "Start",
+        "End",
+    )
+    .unwrap();
+    let alignment =
+        build_alignment(&plan, &c, |p| Ok(structure_ground(p.lat) - 100.0)).expect("alignment");
+    let track = track_from_alignment(&alignment, "test", "test").expect("track");
+    (alignment, track)
+}
+
+/// Every structure tag form parses, the layer rule holds, and dead structure
+/// ways never load in a rail tile or in a corridor.
+#[test]
+fn structure_tags_follow_the_rule_and_the_layer() {
+    use super::corridor::parse_overpass_corridor;
+    use super::fetch::parse_overpass_rail;
+    use super::map_data::parse_height_m;
+    let bbox = Bbox::new(56.0, -3.01, 56.02, -2.98);
+    let d = parse_overpass_rail(structures_fixture(), bbox).unwrap();
+    let by_id = |id: i64| {
+        d.ways
+            .iter()
+            .find(|w| w.tags.way_id == id)
+            .unwrap_or_else(|| panic!("way {id} loaded"))
+            .tags
+            .clone()
+    };
+    let b = by_id(2);
+    assert!(b.bridge && b.is_bridge() && b.layer == 1);
+    assert_eq!(b.height_m, Some(12.0));
+    assert!(!by_id(3).bridge && !by_id(3).is_bridge());
+    let v = by_id(4);
+    assert!(v.bridge && v.is_bridge() && v.height_m == Some(25.0));
+    assert_eq!(v.name, "Test Viaduct");
+    let t = by_id(6);
+    assert!(t.tunnel && t.is_tunnel() && t.layer == -1);
+    assert_eq!(t.name, "Test Tunnel");
+    assert!(by_id(8).cutting && !by_id(8).embankment);
+    assert!(by_id(9).embankment && !by_id(9).cutting);
+    // Layer rule: a bridge below the ground is not a bridge; a tunnel above
+    // the ground is not a tunnel.
+    let low = by_id(42);
+    assert!(low.bridge && !low.is_bridge());
+    let high = by_id(43);
+    assert!(high.tunnel && !high.is_tunnel());
+    // Other tag forms: covered=yes, covered tunnel, building_passage,
+    // aqueduct and man_made=bridge.
+    assert!(by_id(44).is_tunnel() && by_id(44).name == "Covered Way");
+    assert!(by_id(45).is_bridge() && by_id(45).name == "Aqueduct");
+    assert!(by_id(46).is_bridge() && by_id(46).name == "Bridge Way");
+    assert!(by_id(47).is_tunnel() && by_id(47).name == "Passage");
+    assert_eq!(parse_height_m(Some("12")), Some(12.0));
+    assert_eq!(parse_height_m(Some("12 m")), Some(12.0));
+    assert!((parse_height_m(Some("40 ft")).unwrap() - 12.192).abs() < 0.01);
+    assert_eq!(parse_height_m(Some("high")), None);
+    // No dead way loads, in the rail tile or in the corridor.
+    for w in &d.ways {
+        assert!(w.tags.is_live(), "dead way {} loaded", w.tags.way_id);
+    }
+    let c = parse_overpass_corridor(structures_fixture(), bbox).unwrap();
+    let mut ids: Vec<i64> = c.rail.ways.iter().map(|w| w.tags.way_id).collect();
+    ids.sort();
+    assert_eq!(
+        ids,
+        vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 42, 43, 44, 45, 46, 47, 50]
+    );
+}
+
+/// The alignment gets its structures from the tags: a bridge and a viaduct
+/// span the dips (with the tagged height, clamped), the tunnel runs straight
+/// under the hill from portal to portal, and the cutting and embankment spans
+/// are there.
+#[test]
+fn alignment_builds_bridges_tunnels_cuttings_and_embankments_from_tags() {
+    use super::route_build::AlignStructureKind;
+    let (alignment, _track) = structures_alignment();
+    let kinds: Vec<AlignStructureKind> = alignment.structures.iter().map(|s| s.kind).collect();
+    assert_eq!(
+        kinds,
+        vec![
+            AlignStructureKind::Bridge,
+            AlignStructureKind::Bridge,
+            AlignStructureKind::Tunnel,
+            AlignStructureKind::Cutting,
+            AlignStructureKind::Embankment,
+        ]
+    );
+    let st = &alignment.structures;
+    // Short bridge over the road dip: 12 m tagged height lifts the deck.
+    assert!(
+        (st[0].s0 - 221.0).abs() < 12.0 && (st[0].s1 - 331.0).abs() < 12.0,
+        "{:?}",
+        st[0]
+    );
+    // (Without the tag the chord would clear the dip by about 6 m only.)
+    assert!(
+        (12.0..=16.0).contains(&st[0].height_m),
+        "tagged height used: {}",
+        st[0].height_m
+    );
+    // Viaduct over the valley: 25 m tagged height.
+    // (Without the tag the chord would clear the valley by about 18 m only.)
+    assert!(
+        (25.0..=32.0).contains(&st[1].height_m),
+        "viaduct height {}",
+        st[1].height_m
+    );
+    assert_eq!(st[1].name, "Test Viaduct");
+    // Tunnel: portal to portal under the hill; the rail runs straight through
+    // and stays below the hill top.
+    let t = &st[2];
+    assert_eq!(t.name, "Test Tunnel");
+    assert!(
+        (t.s0 - 774.0).abs() < 30.0 && (t.s1 - 995.0).abs() < 30.0,
+        "tunnel span {}..{}",
+        t.s0,
+        t.s1
+    );
+    let e0 = alignment.local_at(t.s0).1;
+    let e1 = alignment.local_at(t.s1).1;
+    let mid = alignment.local_at((t.s0 + t.s1) * 0.5).1;
+    assert!(
+        (mid - (e0 + e1) * 0.5).abs() < 0.05,
+        "tunnel profile is straight: {e0} {mid} {e1}"
+    );
+    assert!(mid < 30.0, "the rail goes under the hill: {mid} m");
+    // Cutting and embankment spans from the tags.
+    assert!((st[3].s0 - 1106.0).abs() < 25.0 && (st[3].s1 - 1216.0).abs() < 25.0);
+    assert!((st[4].s0 - 1216.0).abs() < 25.0 && (st[4].s1 - 1327.0).abs() < 25.0);
+}
+
+/// A tagged bridge height is clamped to a sane range (2.5 to 60 m).
+#[test]
+fn bridge_height_tag_is_clamped() {
+    use super::corridor::parse_overpass_corridor;
+    use super::route_build::build_alignment;
+    let bbox = Bbox::new(56.0, -3.01, 56.02, -2.98);
+    let mut c = parse_overpass_corridor(structures_fixture(), bbox).unwrap();
+    // Way 50 is tagged height=500 m.
+    c.rail.ways.retain(|w| w.tags.way_id == 50);
+    let plan = plan_route(
+        &c.rail,
+        LatLon::new(56.0120, -2.999),
+        LatLon::new(56.0125, -2.999),
+        "Start",
+        "End",
+    )
+    .unwrap();
+    let alignment = build_alignment(&plan, &c, |p| {
+        Ok(if p.lat > 56.01215 && p.lat < 56.01235 {
+            60.0
+        } else {
+            80.0
+        })
+    })
+    .expect("alignment");
+    let st = alignment.structures.first().expect("bridge");
+    assert!(
+        (59.0..=61.5).contains(&st.height_m),
+        "500 m clamps to 60 m: {}",
+        st.height_m
+    );
+}
+
+/// Terrain rules: the ground under a bridge and over a tunnel stays as the
+/// DEM says; a cutting and an embankment have their own side slopes.
+#[test]
+fn terrain_stays_raw_under_a_bridge_and_over_a_tunnel() {
+    use super::dem::DemCache;
+    use super::mesh::terrain_height;
+    use bevy::math::Vec2;
+    let (alignment, _track) = structures_alignment();
+    let mut dem = DemCache::new();
+    // Empty DEM: the raw ground is 0 everywhere (the rail datum).
+    let mut at = |s: f32, d: f32| -> f32 {
+        let s = s.clamp(0.0, alignment.length_m);
+        let (loc, _) = alignment.local_at(s);
+        let (i, _) = alignment.at(s);
+        let sm = alignment.samples[i];
+        let right = Vec2::new(-sm.heading.cos(), sm.heading.sin());
+        terrain_height(&alignment, &mut dem, loc + right * d)
+    };
+    let plain = at(100.0, 10.0);
+    let rail_plain = alignment.local_at(100.0).1;
+    // Plain line: the ground blends from the trackbed toward the raw ground.
+    assert!(
+        plain < rail_plain - 1.0 && plain > -alignment.base_elev_m,
+        "plain ground blends toward the raw ground: {plain} vs rail {rail_plain}"
+    );
+    // Under the bridge and over the tunnel: the raw ground is untouched.
+    // The raw ground in the alignment datum (empty DEM at 0 m).
+    let raw = -alignment.base_elev_m;
+    // Under the bridge and over the tunnel: the raw ground is untouched.
+    let under_bridge = at(275.0, 0.0);
+    assert!(
+        (under_bridge - raw).abs() < 0.01,
+        "no embankment fill under the bridge: {under_bridge} vs raw {raw}"
+    );
+    // Over the tunnel the bore roof is covered: the terrain sits at the
+    // bore apex plus the soil cover when the natural ground is lower.
+    let tunnel = alignment
+        .structures
+        .iter()
+        .find(|s| s.kind == super::route_build::AlignStructureKind::Tunnel)
+        .expect("tunnel");
+    let mid_s = (tunnel.s0 + tunnel.s1) * 0.5;
+    let over_tunnel = at(mid_s, 0.0);
+    let rail_mid = alignment.local_at(mid_s).1;
+    let cover =
+        rail_mid + super::route_build::TUNNEL_BORE_APEX + super::route_build::TUNNEL_ROOF_COVER_M;
+    assert!(
+        (over_tunnel - cover).abs() < 0.05,
+        "terrain covers the bore roof: {over_tunnel} vs cover {cover}"
+    );
+    // The terrain is also raised beside the bore edge inside the tunnel.
+    let beside_bore = at(mid_s, 3.5);
+    assert!(
+        beside_bore >= cover - 0.02,
+        "cover beside bore: {beside_bore}"
+    );
+    // At a tunnel portal the approach is cut down to the trackbed, so the
+    // ground does not cover the mouth, while just inside the hill covers it.
+    let before = at(tunnel.s0 - 4.0, 2.0);
+    assert!(
+        before < alignment.local_at(tunnel.s0 - 4.0).1 + 0.5,
+        "approach cut low at the portal: {before}"
+    );
+    let inside = at(tunnel.s0 + 4.0, 0.0);
+    let rail_in = alignment.local_at(tunnel.s0 + 4.0).1;
+    assert!(
+        inside >= rail_in + super::route_build::TUNNEL_BORE_APEX,
+        "hill covers the bore just inside the portal: {inside} vs rail {rail_in}"
+    );
+    // Cutting and embankment slopes are steeper than the plain blend.
+    let cutting = at(1160.0, 10.0);
+    let embankment = at(1270.0, 10.0);
+    assert!(
+        (cutting - plain).abs() > 0.15,
+        "cutting slope: {cutting} vs {plain}"
+    );
+    assert!(
+        (embankment - plain).abs() > 0.15,
+        "embankment slope: {embankment} vs {plain}"
+    );
+}
+
+/// World geometry: a deck under the rails with parapets and piers; a dark
+/// closed bore with a stone portal at each end.
+#[test]
+fn world_builds_deck_piers_tunnel_bore_and_portals() {
+    use super::builder::build_photo_chunk;
+    use super::dem::DemCache;
+    use super::world::OwFeatures;
+    use crate::settings::Quality;
+    let (alignment, track) = structures_alignment();
+    let features = OwFeatures::default();
+    let mut dem = DemCache::new();
+    let chunk = build_photo_chunk(
+        &alignment,
+        &features,
+        &mut dem,
+        &track,
+        210.0,
+        340.0,
+        Quality::Medium,
+    );
+    let concrete: Vec<&super::builder::PhotoMesh> = chunk
+        .solid
+        .iter()
+        .filter(|(s, _)| *s == super::materials::Surface::Concrete)
+        .map(|(_, m)| m)
+        .collect();
+    assert!(!concrete.is_empty(), "bridge concrete");
+    let smp = track.sample(275.0);
+    let rail_y = smp.position.y;
+    let right = smp.right();
+    let mut deck = false;
+    let mut pier = false;
+    let mut parapet = false;
+    for m in &concrete {
+        for (p, _) in m.positions.iter().zip(&m.colors) {
+            let dx = p[0] - smp.position.x;
+            let dz = p[2] - smp.position.z;
+            let lat = (dx * right.x + dz * right.z).abs();
+            if (p[1] - (rail_y - 0.84)).abs() < 0.3 && lat < 4.2 {
+                deck = true;
+            }
+            if p[1] < rail_y - 2.2 && lat < 2.6 {
+                pier = true;
+            }
+            if p[1] > rail_y + 0.05 && (3.4..=4.1).contains(&lat) {
+                parapet = true;
+            }
+        }
+    }
+    assert!(deck, "deck top sits under the rails");
+    assert!(parapet, "parapets stand on the deck edges");
+    assert!(pier, "piers stand under the deck over the dip");
+
+    // Tunnel: tube (dark soot lining) and the entrance portal (stone).
+    let tube = build_photo_chunk(
+        &alignment,
+        &features,
+        &mut dem,
+        &track,
+        820.0,
+        950.0,
+        Quality::Medium,
+    );
+    let hi_y = track
+        .sample(820.0)
+        .position
+        .y
+        .max(track.sample(950.0).position.y);
+    let mut dark = 0usize;
+    let mut top = f32::NEG_INFINITY;
+    for (s, m) in &tube.solid {
+        if *s != super::materials::Surface::TunnelSooth {
+            continue;
+        }
+        for (p, c) in m.positions.iter().zip(&m.colors) {
+            if c[0] < 0.3 {
+                dark += 1;
+                top = top.max(p[1]);
+            }
+        }
+    }
+    assert!(dark > 80, "dark bore inside the tunnel: {dark} vertices");
+    assert!(
+        top > hi_y + 6.7 && top < hi_y + 7.1,
+        "bore roof apex over the rail: {top} vs rail {hi_y}"
+    );
+    let portal = build_photo_chunk(
+        &alignment,
+        &features,
+        &mut dem,
+        &track,
+        750.0,
+        820.0,
+        Quality::Medium,
+    );
+    let mut stone = 0usize;
+    for (s, m) in &portal.solid {
+        if *s == super::materials::Surface::StoneGrey {
+            stone += m.indices.len() / 3;
+        }
+    }
+    assert!(stone > 40, "stone portal at the tunnel end: {stone} tris");
+}
+
+/// Map paint: a bridge gets a dark casing wider than the rail, and a tunnel
+/// is drawn as a darker dashed line.
+#[test]
+fn map_paint_cases_bridges_and_dashes_tunnels() {
+    use super::fetch::parse_overpass_rail;
+    use super::map::{MAP_H, MAP_W, MapScene, lonlat_to_merc, paint};
+    let bbox = Bbox::new(56.0, -3.01, 56.02, -2.98);
+    let data = parse_overpass_rail(structures_fixture(), bbox).unwrap();
+    let scene = |rail: RailData, lat: f64| MapScene {
+        view: View {
+            center: lonlat_to_merc(-3.0, lat),
+            zoom: 15.0,
+        },
+        base: None,
+        rail: std::sync::Arc::new(rail),
+        preview: None,
+        start: None,
+        end: None,
+        marker: None,
+    };
+    let paint_buf = |s: &MapScene| {
+        let mut out = vec![0u8; MAP_W * MAP_H * 4];
+        paint(s, &mut out);
+        out
+    };
+    let one = |id: i64, edit: &dyn Fn(&mut RailTags)| -> RailData {
+        let mut d = RailData::default();
+        let mut w = data
+            .ways
+            .iter()
+            .find(|w| w.tags.way_id == id)
+            .unwrap()
+            .clone();
+        edit(&mut w.tags);
+        d.ways.push(w);
+        d
+    };
+    let empty = paint_buf(&scene(RailData::default(), 56.0068));
+    let changed =
+        |buf: &Vec<u8>| -> usize { buf.iter().zip(&empty).filter(|(a, b)| a != b).count() };
+    // Bridge over the road dip (view centred on it): the casing under the
+    // rail adds dark pixels on both sides.
+    let road_bridge = changed(&paint_buf(&scene(one(2, &|_| {}), 56.0026)));
+    let plain = changed(&paint_buf(&scene(
+        one(2, &|t| {
+            t.bridge = false;
+        }),
+        56.0026,
+    )));
+    assert!(plain > 100, "the plain rail is drawn: {plain}");
+    assert!(
+        road_bridge > plain + 100,
+        "bridge casing: {road_bridge} vs plain {plain}"
+    );
+    // Tunnel (view centred on it): a dashed dark line covers fewer pixels
+    // than the same line drawn solid.
+    let dashed = changed(&paint_buf(&scene(one(6, &|_| {}), 56.0080)));
+    let solid = changed(&paint_buf(&scene(
+        one(6, &|t| {
+            t.tunnel = false;
+        }),
+        56.0080,
+    )));
+    assert!(solid > 100, "the solid rail is drawn: {solid}");
+    assert!(
+        dashed + 10 < solid && dashed > solid / 3,
+        "tunnel dashes: {dashed} vs solid {solid}"
+    );
 }

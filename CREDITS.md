@@ -103,6 +103,14 @@ OpenStreetMap, elevation, model or texture data is stored in this repository.
   height for the terrain and the rail profile. © DLR e.V. 2010-2014 and ©
   Airbus Defence and Space GmbH 2014-2018, provided under COPERNICUS by the
   European Union and ESA; all rights reserved.
+- **Open-Meteo** (https://open-meteo.com/): live Open World weather
+  (current conditions and hourly forecast: cloud cover, precipitation, rain,
+  showers, snowfall, temperature, visibility, humidity, wind, weather code),
+  fetched on demand by latitude and longitude and cached under the user's
+  data folder. Weather data by Open-Meteo.com, licence CC BY 4.0
+  (https://creativecommons.org/licenses/by/4.0/). Free access is for
+  non-commercial use; the credit line is shown on the map screen and in the
+  content report.
 - **VasTexture PBR materials** (https://sites.google.com/view/infinitexture/home):
   the Open World photoreal textures in `assets/openworld/textures/` are
   optimised copies of real-world photo-derived PBR materials from the

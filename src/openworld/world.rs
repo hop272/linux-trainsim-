@@ -296,21 +296,33 @@ pub struct OwSway {
 
 /// Sway trees and grass in the wind. The wind is steady in direction with a
 /// slow gust envelope, so the whole lineside moves together.
-pub fn sway_vegetation(time: Res<Time>, mut q: Query<(&OwSway, &mut Transform)>) {
+pub fn sway_vegetation(
+    time: Res<Time>,
+    weather: Option<Res<super::weather::OwWeather>>,
+    mut q: Query<(&OwSway, &mut Transform)>,
+) {
     let t = time.elapsed_secs();
     let gust = 0.72 + 0.28 * (t * 0.37).sin() * (t * 0.61 + 1.3).cos();
+    // Live wind speed and direction set the sway strength and axis; the
+    // stored direction is the calm-day default.
+    let (wind_scale, wind_dir) = weather
+        .as_ref()
+        .map(|w| {
+            let s = w.shown;
+            (
+                (0.28 + s.wind_ms * 0.11).clamp(0.15, 2.4),
+                Some(s.wind_dir_deg.to_radians()),
+            )
+        })
+        .unwrap_or((1.0, None));
     for (sway, mut tf) in &mut q {
+        let dir = wind_dir.unwrap_or(sway.dir);
+        let amp = sway.amp * wind_scale;
         let a = (t * sway.freq + sway.phase).sin() * gust
             + (t * sway.freq * 2.17 + sway.phase * 1.7).sin() * 0.32;
         let b = (t * sway.freq * 0.83 + sway.phase * 0.6).cos() * 0.45 * gust;
-        let tilt = Quat::from_axis_angle(
-            Vec3::new(-sway.dir.sin(), 0.0, -sway.dir.cos()),
-            a * sway.amp,
-        );
-        let side = Quat::from_axis_angle(
-            Vec3::new(sway.dir.cos(), 0.0, -sway.dir.sin()),
-            b * sway.amp,
-        );
+        let tilt = Quat::from_axis_angle(Vec3::new(-dir.sin(), 0.0, -dir.cos()), a * amp);
+        let side = Quat::from_axis_angle(Vec3::new(dir.cos(), 0.0, -dir.sin()), b * amp);
         tf.rotation = tilt * side;
     }
 }
@@ -467,7 +479,11 @@ fn prepare_openworld(
         0.12,
         "Fetching street, building and railway map data...",
     );
-    let (corridor_result, corridor_cached) = super::corridor::fetch_corridor(bbox);
+    let (corridor_result, corridor_cached) =
+        super::corridor::fetch_corridor_with_progress(bbox, &|fraction, message| {
+            let overall = 0.12 + 0.33 * fraction.clamp(0.0, 1.0);
+            set_progress(progress, overall, message);
+        });
     let corridor = corridor_result?;
 
     set_progress(
@@ -484,6 +500,12 @@ fn prepare_openworld(
         super::mesh::dem_ground(&mut dem, p.lat, p.lon)
             .ok_or_else(|| format!("DEM height at {:.5}, {:.5}", p.lat, p.lon))
     })?;
+    for st in &alignment.structures {
+        info!(
+            "Open World structure {:?} s {:.0}-{:.0} m, height {:.1} m, name {:?}",
+            st.kind, st.s0, st.s1, st.height_m, st.name
+        );
+    }
     let description = format!(
         "Open World corridor, {:.2} km, built from OpenStreetMap and Copernicus DEM",
         alignment.length_m / 1000.0

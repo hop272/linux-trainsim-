@@ -106,6 +106,9 @@ pub struct AutoShots {
     /// When the rail overlay first arrived; the worker thread needs a moment
     /// to paint the new map image after that.
     map_rail_at: Option<std::time::Instant>,
+    /// `OW_PERF_FRAMES`: exit after this many playing frames and log the
+    /// average frame time (used for weather frame-cost measurements).
+    perf_frames: u32,
     /// With OW_MAP_PICK set the map shot also picks a start and an end
     /// (OW_MAP_FROM_LAT/LON, OW_MAP_TO_LAT/LON) like two clicks, waits for
     /// the route preview and stops when START DRIVING is enabled or the
@@ -175,7 +178,7 @@ impl AutoShots {
             Shot {
                 name: "02_driver_eye".into(),
                 mode: ShotMode::Driver,
-                s: 20.0,
+                s: env_s("OW_AUTO_DRIVER_S").unwrap_or(20.0),
                 frac: 0.0,
             },
             Shot {
@@ -233,6 +236,10 @@ impl AutoShots {
             .and_then(|v| v.trim().parse::<u32>().ok())
             .filter(|v| *v >= 1)
             .unwrap_or(12);
+        let perf_frames = std::env::var("OW_PERF_FRAMES")
+            .ok()
+            .and_then(|v| v.trim().parse::<u32>().ok())
+            .unwrap_or(0);
         Self {
             active: true,
             shots,
@@ -241,6 +248,7 @@ impl AutoShots {
             from_name,
             to_name,
             settle,
+            perf_frames,
             ..default()
         }
     }
@@ -472,6 +480,17 @@ pub fn auto_shoot(
         return;
     }
     auto.playing_frames += 1;
+    // Perf mode: run a fixed number of playing frames, log the average frame
+    // time and exit without taking shots.
+    if auto.perf_frames > 0 && auto.playing_frames >= auto.perf_frames {
+        let avg = auto.time_sum_ms / auto.time_frames.max(1) as f64;
+        info!(
+            "Open World perf: frame avg {:.1} ms over {} frames",
+            avg, auto.time_frames
+        );
+        exit.write(AppExit::Success);
+        return;
+    }
     // Give the streamer and the shaders a moment to settle.
     if auto.playing_frames % 10 == 1 {
         info!("Open World auto: playing frame {}", auto.playing_frames);
@@ -536,11 +555,21 @@ pub fn auto_shoot(
             let height = std::env::var("OW_AUTO_LINESIDE_HEIGHT")
                 .ok()
                 .and_then(|v| v.trim().parse::<f32>().ok())
-                .filter(|v| (1.0..=80.0).contains(v))
+                .filter(|v| (-20.0..=80.0).contains(v))
                 .unwrap_or(7.5);
+            let ahead_m = std::env::var("OW_AUTO_LINESIDE_AHEAD")
+                .ok()
+                .and_then(|v| v.trim().parse::<f32>().ok())
+                .filter(|v| (2.0..=600.0).contains(v))
+                .unwrap_or(26.0);
+            let look_h = std::env::var("OW_AUTO_LINESIDE_LOOK_H")
+                .ok()
+                .and_then(|v| v.trim().parse::<f32>().ok())
+                .filter(|v| (-20.0..=40.0).contains(v))
+                .unwrap_or(0.8);
             let eye = smp.position + right * (side * dist) + Vec3::Y * height;
-            let ahead = track.sample((s + 26.0).clamp(0.0, len));
-            let look = ahead.position + Vec3::Y * 0.8;
+            let ahead = track.sample((s + ahead_m).clamp(0.0, len));
+            let look = ahead.position + Vec3::Y * look_h;
             info!(
                 "Open World auto: lineside s {:.0} side {:.0} dist {:.0} height {:.0} eye {:?} look {:?}",
                 s, side, dist, height, eye, look
