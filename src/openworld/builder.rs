@@ -455,7 +455,10 @@ fn build_terrain(
                     y = if w.flowing {
                         terrain_height(alignment, dem, p2) - 0.55
                     } else {
-                        w.level - 0.5
+                        // Deep enough that the coarse terrain grid never
+                        // pokes through the flat water sheet inside a small
+                        // lake or pond.
+                        w.level - 1.0
                     };
                     shore = 0.0;
                     break;
@@ -483,11 +486,16 @@ fn build_terrain(
                     // bank is wide and gentle because the surface model can
                     // stand at canopy height far above the water in woods
                     // and cities; a steep bank there would look like a pit.
-                    let cap = w.level + 0.10 + d * 0.06;
+                    // The bank starts just below the water surface at the
+                    // shore, so a coarse terrain grid cannot bury the water
+                    // sheet, then rises at 5% to meet the DEM at the apron
+                    // edge. The blend is squared, so the shore stays low.
+                    let cap = w.level - 0.15 + d * 0.05;
                     let t = (d / APRON).clamp(0.0, 1.0);
-                    let t = t * t * (3.0 - 2.0 * t);
+                    let t = t * t;
                     if y > cap {
-                        shore_cap = shore_cap.min(cap + (y - cap) * t);
+                        let v = cap + (y - cap) * t;
+                        shore_cap = shore_cap.min(v);
                     } else {
                         shore_cap = shore_cap.min(y);
                     }
