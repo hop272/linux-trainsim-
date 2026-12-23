@@ -778,6 +778,8 @@ impl OwWeather {
                         self.offline = true;
                         self.snap_to(state);
                         self.status = format!("Injected weather: {name}");
+                        info!("Open World weather: {}", self.status);
+                        crate::content::info("Weather", self.status.clone());
                     }
                     None => {
                         warn!(
@@ -1352,9 +1354,9 @@ pub fn update_ow_weather_fx(
         }
     }
     if raining {
-        let scale = 0.65 + 0.8 * w.rain_intensity;
+        let width = 2.0 + 2.0 * w.rain_intensity;
         for (drop, mut tf) in &mut drops {
-            tf.scale = Vec3::new(scale, scale * (0.8 + 0.6 * w.rain_intensity), scale);
+            tf.scale = Vec3::new(width, 1.1 + 0.9 * w.rain_intensity, width);
             let fall = drop.speed * (0.7 + 0.6 * w.rain_intensity);
             tf.translation.y -= fall * dt;
             tf.translation.x += (wind.x * 0.22 - 0.5) * dt;
@@ -1378,7 +1380,7 @@ pub fn update_ow_weather_fx(
     }
     if snowing {
         let t = time.elapsed_secs();
-        let scale = 0.75 + 1.0 * w.snow_intensity;
+        let scale = 1.0 + 1.35 * w.snow_intensity;
         for (flake, mut tf) in &mut flakes {
             tf.scale = Vec3::splat(scale);
             tf.translation.y -= flake.speed * (0.7 + 0.6 * w.snow_intensity) * dt;

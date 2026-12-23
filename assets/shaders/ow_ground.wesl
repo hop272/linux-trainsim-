@@ -161,8 +161,8 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
     // Settled snow: patchy at first, full cover when snow_cover is high.
     let snow = clamp(ow_weather.x, 0.0, 1.0);
     if (snow > 0.002) {
-        let patch = (m - 0.5) * 0.55 + vnoise(world * 0.045 + 9.3) * 0.35 - 0.12;
-        let sn = clamp(snow * 1.35 + patch, 0.0, 1.0);
+        let patchy = (m - 0.5) * 0.55 + vnoise(world * 0.045 + 9.3) * 0.35 - 0.12;
+        let sn = clamp(snow * 1.35 + patchy, 0.0, 1.0);
         let snow_col = vec3<f32>(0.88, 0.91, 0.96) * (0.86 + m * 0.22);
         albedo = mix(albedo, snow_col, sn);
         rough = mix(rough, 0.92, sn);
