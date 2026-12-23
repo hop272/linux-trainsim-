@@ -6218,7 +6218,8 @@ mod tests {
         }
         for c in 0..cols.len() {
             for r in 0..rows {
-                let w = sample_terrain_weights(&cols, &rows_off, rows, &weights, cols[c], rows_off[r]);
+                let w =
+                    sample_terrain_weights(&cols, &rows_off, rows, &weights, cols[c], rows_off[r]);
                 for k in 0..4 {
                     assert!((w[k] - weights[c * rows + r][k]).abs() < 1e-6);
                 }
