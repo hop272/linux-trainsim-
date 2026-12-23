@@ -609,11 +609,11 @@ pub fn paint(ui: &OpenWorldUi, base: Option<&Basemap>, out: &mut [u8]) {
                 continue;
             }
             let (x, y) = project(view, (p.pos.lon as f32, p.pos.lat as f32));
-            // The map image is shown below 1024 px wide, so the smallest
-            // readable label is scale 3 (21 px tall on the 1024 px canvas).
+            // Town labels: 21 px tall for the main towns (rank 0), 14 px for
+            // the rest, on the 1024 px canvas. Larger labels crowd together
+            // at the corridor zoom and overrun the panel edge.
             let scale = match p.rank {
-                0 => 4,
-                1 | 2 => 3,
+                0 => 3,
                 _ => 2,
             };
             let (tw, th) = text_size(&p.name, scale);
@@ -633,7 +633,7 @@ pub fn paint(ui: &OpenWorldUi, base: Option<&Basemap>, out: &mut [u8]) {
         }
     }
     if zoom >= 9.0 {
-        let st_scale = if zoom >= 12.5 { 4 } else { 3 };
+        let st_scale = if zoom >= 13.0 { 3 } else { 2 };
         for s in &ui.rail.stations {
             let (x, y) = project(view, (s.pos.lon as f32, s.pos.lat as f32));
             if x < -10.0 || y < -10.0 || x > w as f32 + 10.0 || y > h as f32 + 10.0 {

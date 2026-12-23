@@ -198,20 +198,25 @@ software Vulkan proof runs.
   lineside view was the uncarved neighbour terrain over the carved bowl;
   it was not re-shot after the terrain pad/bed overlap fix, so only the
   level lake shot is confirmed.
-- Conifer cards still read pale blue-white on part of each card (the
-  sunlit side is green; broadleaf trees are green on both sides). With a
-  test fragment that outputs one constant colour, part of each card takes
-  the foliage shader and part still shows another colour, so a second
-  path on the leaf cards is still the likely cause; not found yet.
-- The choose-route map: `OW_MAP_SHOT` now opens the map screen itself and
-  the basemap loads on a worker thread; the map image and HUD are saved.
-  The OSM rail overlay and the place labels come from Overpass on a
-  worker thread and had not arrived before the shot on this test machine,
-  so the map shots show the dark land base and the panel only. Label
-  sizes were raised (towns 21 to 28 px tall on the 1024 px canvas,
-  stations 21 to 28 px) with a dark halo. The map image is still painted
-  on the UI thread (up to 20 repaints a second while dragging), so pan
-  smoothness on a real machine was not measured.
+- Conifer cards still read pale blue-white on their shaded half (the
+  sunlit half is green; broadleaf trees are green on both sides). The
+  pale pixels measure the same colour (about 162, 177, 193) over grass
+  and against the sky, so it is a constant sky-light colour, not the leaf
+  colour. With a test fragment that outputs one constant colour, part of
+  each card still showed another colour, so a second path on the leaf
+  cards is the likely cause; not found yet. The foliage fragment's
+  back-face normal flip was tried and made no difference.
+- The choose-route map: `OW_MAP_SHOT` now opens the map screen itself
+  (the old code returned early unless `OW_AUTO_DIR` was set and never
+  opened the map) and the basemap loads on a worker thread. The shot at
+  zoom 12, about 140 s after start while the Overpass rail overlay is
+  still loading, shows the orange main line through Dunblane, Bridge of
+  Allan and Stirling, grey other lines and the town labels. Main-town
+  labels are 21 px and other towns 14 px tall on the 1024 px canvas
+  (station labels 21 px from zoom 13, else 14 px); at zoom 12 a few labels near
+  Stirling touch, and three names at the right edge are cut by the panel. The map image
+  is still painted on the UI thread (up to 20 repaints a second while
+  dragging), so pan smoothness on a real machine was not measured.
 - The Paris Nord shed interior and a shaded London view were not re-shot
   this round: the test machine ran out of time before the fetch and shot.
   Only Stirling to Dunblane and Rannoch to Corrour were run.
