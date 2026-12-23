@@ -52,6 +52,13 @@ const TEXT_ERROR: Color = Color::srgb(1.0, 0.440, 0.400);
 #[derive(Resource, Default)]
 pub struct MapBasemap(pub Option<Basemap>);
 
+/// Basemap load in progress. The file read and parse run on a worker thread
+/// so the map screen never blocks the UI thread when it first opens.
+#[derive(Resource, Default)]
+pub struct MapBasemapLoading(
+    pub std::sync::Mutex<Option<std::sync::mpsc::Receiver<Option<Basemap>>>>,
+);
+
 #[derive(Component)]
 pub struct MapViewport;
 
@@ -541,6 +548,7 @@ pub fn ensure_map_resources(
     mut images: ResMut<Assets<Image>>,
     mut ui: ResMut<OpenWorldUi>,
     mut base: ResMut<MapBasemap>,
+    mut loading: ResMut<MapBasemapLoading>,
 ) {
     if ui.image.is_none() {
         let image = Image::new_fill(
@@ -558,8 +566,28 @@ pub fn ensure_map_resources(
         ui.image_dirty = true;
     }
     if base.0.is_none() {
-        base.0 = Basemap::load();
-        ui.image_dirty = true;
+        let mut slot = loading.0.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(rx) = slot.as_ref() {
+            match rx.try_recv() {
+                Ok(loaded) => {
+                    base.0 = loaded;
+                    *slot = None;
+                    ui.image_dirty = true;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    *slot = None;
+                }
+            }
+        } else {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let _ = std::thread::Builder::new()
+                .name("ow-basemap".into())
+                .spawn(move || {
+                    let _ = tx.send(Basemap::load());
+                });
+            *slot = Some(rx);
+        }
     }
     if ui.pins.is_empty() {
         ui.pins = crate::openworld::builtin_pins();

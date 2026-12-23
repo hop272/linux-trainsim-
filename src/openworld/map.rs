@@ -45,11 +45,13 @@ impl Default for View {
         if let Some(v) = crate::openworld::load_last_area() {
             return v;
         }
-        let (x, y) = lonlat_to_merc(-3.9, 56.05);
-        Self {
-            center: (x, y),
-            zoom: 7.2,
-        }
+        // First launch: fit the default corridor (Stirling to Dunblane) so
+        // the map opens on the line about to be driven, not on a country
+        // view.
+        Self::fit_lonlat(
+            LatLon::new(56.1195, -3.9368),
+            LatLon::new(56.1882, -3.9645),
+        )
     }
 }
 
@@ -610,7 +612,13 @@ pub fn paint(ui: &OpenWorldUi, base: Option<&Basemap>, out: &mut [u8]) {
                 continue;
             }
             let (x, y) = project(view, (p.pos.lon as f32, p.pos.lat as f32));
-            let scale = if p.rank == 0 { 3 } else { 2 };
+            // The map image is shown below 1024 px wide, so the smallest
+            // readable label is scale 3 (21 px tall on the 1024 px canvas).
+            let scale = match p.rank {
+                0 => 4,
+                1 | 2 => 3,
+                _ => 2,
+            };
             let (tw, th) = text_size(&p.name, scale);
             if x < -tw || y < -th || x > w as f32 + tw || y > h as f32 + th {
                 continue;
@@ -628,7 +636,7 @@ pub fn paint(ui: &OpenWorldUi, base: Option<&Basemap>, out: &mut [u8]) {
         }
     }
     if zoom >= 9.0 {
-        let st_scale = if zoom >= 12.5 { 3 } else { 2 };
+        let st_scale = if zoom >= 12.5 { 4 } else { 3 };
         for s in &ui.rail.stations {
             let (x, y) = project(view, (s.pos.lon as f32, s.pos.lat as f32));
             if x < -10.0 || y < -10.0 || x > w as f32 + 10.0 || y > h as f32 + 10.0 {

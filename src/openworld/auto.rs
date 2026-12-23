@@ -102,24 +102,27 @@ pub struct AutoShots {
     map_dir: String,
     map_frames: u32,
     map_requested: bool,
+    map_done: u32,
 }
 
 const TIME_EVERY: u64 = 20;
 
 impl AutoShots {
     pub fn from_env() -> Self {
-        let Ok(dir) = std::env::var("OW_AUTO_DIR") else {
-            return Self::default();
-        };
-        if dir.trim().is_empty() {
-            return Self::default();
-        }
+        // The map shot needs no corridor and no OW_AUTO_DIR: it only opens
+        // the choose-route map, so check it first.
         let map_dir = std::env::var("OW_MAP_SHOT").unwrap_or_default();
         if !map_dir.trim().is_empty() {
             return Self {
                 map_dir,
                 ..default()
             };
+        }
+        let Ok(dir) = std::env::var("OW_AUTO_DIR") else {
+            return Self::default();
+        };
+        if dir.trim().is_empty() {
+            return Self::default();
         }
         let from = env_lat_lon("OW_AUTO_FROM", DEFAULT_FROM);
         let to = env_lat_lon("OW_AUTO_TO", DEFAULT_TO);
@@ -243,8 +246,17 @@ pub fn map_shot_tick(
     mut ui: ResMut<OpenWorldUi>,
     mut commands: Commands,
     mut exit: MessageWriter<AppExit>,
+    mut screen: ResMut<crate::menu::MenuScreen>,
+    mut dirty: ResMut<crate::menu::MenuDirty>,
 ) {
     if auto.map_dir.is_empty() {
+        return;
+    }
+    // Open the choose-route map first, and wait until the menu has rebuilt
+    // the map screen before counting frames for the shot.
+    if *screen != crate::menu::MenuScreen::OpenWorldMap {
+        *screen = crate::menu::MenuScreen::OpenWorldMap;
+        dirty.0 = true;
         return;
     }
     auto.map_frames += 1;
@@ -256,7 +268,10 @@ pub fn map_shot_tick(
             }
         }
     }
-    if auto.map_frames == 90 && !auto.map_requested {
+    // Give the map rail overlay time to arrive from the network (it is
+    // fetched off the UI thread), up to about 100 s at menu frame rate.
+    let rail_waiting = ui.rail.ways.is_empty() && ui.rail_error.is_empty() && auto.map_frames < 1200;
+    if auto.map_frames >= 90 && !rail_waiting && !auto.map_requested {
         auto.map_requested = true;
         let path = std::path::PathBuf::from(&auto.map_dir).join("map.png");
         if let Some(parent) = path.parent() {
@@ -267,8 +282,11 @@ pub fn map_shot_tick(
             .spawn(Screenshot::primary_window())
             .observe(save_to_disk(path));
     }
-    if auto.map_frames >= 120 {
-        exit.write(AppExit::Success);
+    if auto.map_requested {
+        auto.map_done += 1;
+        if auto.map_done >= 8 {
+            exit.write(AppExit::Success);
+        }
     }
 }
 

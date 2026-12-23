@@ -480,6 +480,7 @@ fn main() {
         .init_resource::<openworld::SessionKind>()
         .init_resource::<openworld::map::OpenWorldUi>()
         .init_resource::<openworld::ui::MapBasemap>()
+        .init_resource::<openworld::ui::MapBasemapLoading>()
         .init_resource::<openworld::world::OwLoadingTask>()
         .init_resource::<openworld::world::OwPreparedSlot>()
         .init_resource::<openworld::world::OwData>()

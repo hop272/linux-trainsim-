@@ -308,6 +308,7 @@ fn mix_weights(a: [f32; 4], b: [f32; 4], t: f32) -> [f32; 4] {
 /// Flat ground pad under one building: the terrain is levelled to `y`
 /// inside the footprint and in a 2 m apron around it, so the building
 /// sits flat and no ground pokes into its floor.
+#[derive(Clone)]
 struct BuildingPad {
     outline: Vec<Vec2>,
     bbox: (f32, f32, f32, f32),
@@ -335,6 +336,7 @@ impl BuildingPad {
 
 /// One water body of a chunk: outline shifted to the track frame, water
 /// level and whether it is flowing water (surface follows the valley).
+#[derive(Clone)]
 struct WaterBed {
     outline: Vec<Vec2>,
     bbox: (f32, f32, f32, f32),
@@ -2641,8 +2643,8 @@ fn build_street_furniture(
             }
             let dir = seg / len;
             let yaw = dir.x.atan2(dir.y);
-            let ga = terrain_height(alignment, dem, a);
-            let gc = terrain_height(alignment, dem, c);
+            let ga = ground_surface(alignment, dem, pads, waters, a);
+            let gc = ground_surface(alignment, dem, pads, waters, c);
             let gm = (ga + gc) * 0.5;
             segs_left -= 1;
             match b.kind {
@@ -2702,8 +2704,8 @@ fn build_street_furniture(
                     for k in 0..n {
                         let p0 = a + seg * (k as f32 / n as f32);
                         let p1 = a + seg * ((k + 1) as f32 / n as f32);
-                        let g0 = terrain_height(alignment, dem, p0);
-                        let g1 = terrain_height(alignment, dem, p1);
+                        let g0 = ground_surface(alignment, dem, pads, waters, p0);
+                        let g1 = ground_surface(alignment, dem, pads, waters, p1);
                         let pm = (p0 + p1) * 0.5;
                         let g = (g0 + g1) * 0.5;
                         let l2 = p0.distance(p1).max(0.05);
@@ -2753,8 +2755,8 @@ fn build_street_furniture(
         }
         let dir = (c - a) / best.1;
         let yaw = dir.x.atan2(dir.y);
-        let ga = terrain_height(alignment, dem, a);
-        let gc = terrain_height(alignment, dem, c);
+        let ga = ground_surface(alignment, dem, pads, waters, a);
+        let gc = ground_surface(alignment, dem, pads, waters, c);
         let top = ga.max(gc) + 6.4;
         for (q, gy) in [(a, ga), (c, gc)] {
             chunk.solid(Surface::MastSteel).box_yaw(
@@ -2899,7 +2901,7 @@ fn build_water(
             max_z = max_z.max(p.y);
         }
         // Planar receivers only for still water of a sensible size.
-        if !flowing && w.radius <= 300.0 {
+        if !flowing && w.radius <= 700.0 {
             chunk.receivers.push(Receiver {
                 centre: Vec3::new((min_x + max_x) * 0.5, y, (min_z + max_z) * 0.5),
                 right: Vec3::X,
@@ -3300,6 +3302,8 @@ fn build_vegetation(
     s0: f32,
     s1: f32,
     quality: Quality,
+    pads: &[BuildingPad],
+    waters: &[WaterBed],
 ) {
     let dens = veg_density(quality);
     let mut tree_budget = (650.0 * dens) as usize;
@@ -3317,7 +3321,7 @@ fn build_vegetation(
         }
         let shift = frame_shift(alignment, track, t.s);
         let p = t.pos + shift;
-        let ground = terrain_height(alignment, dem, p);
+        let ground = ground_surface(alignment, dem, pads, waters, p);
         let seed = (p.x * 17.0) as i32 + (p.y * 31.0) as i32;
         let base = Vec3::new(p.x, ground, p.y);
         let width = t.height * (0.52 + hash01(seed, 5, 43) * 0.16);
@@ -3360,7 +3364,7 @@ fn build_vegetation(
                 let seed = (a.x * 53.0) as i32 + (a.y * 29.0) as i32 + k as i32 * 17;
                 let off = (hash01(seed, 1, 61) - 0.5) * 0.9;
                 let p = a.lerp(b, f) + perp * off;
-                let ground = terrain_height(alignment, dem, p);
+                let ground = ground_surface(alignment, dem, pads, waters, p);
                 let size = 1.25 + hash01(seed, 2, 61) * 0.85;
                 add_bush(chunk, Vec3::new(p.x, ground, p.y), size, seed);
                 hedge_budget -= 1;
@@ -3451,7 +3455,7 @@ fn build_vegetation(
                     if cd < if is_wood { 8.0 } else { 3.4 } {
                         continue;
                     }
-                    let ground = terrain_height(alignment, dem, p);
+                    let ground = ground_surface(alignment, dem, pads, waters, p);
                     if is_wood {
                         if tree_budget > 0 && hash01(ix, iz, 26) > 0.18 {
                             let kind = match area.leaf_type.as_str() {
@@ -3563,7 +3567,7 @@ fn build_vegetation(
                     smp.position.x + right.x * off + fwd.x * along,
                     smp.position.z + right.z * off + fwd.y * along,
                 );
-                let ground = terrain_height(alignment, dem, p);
+                let ground = ground_surface(alignment, dem, pads, waters, p);
                 // Keep the four-foot and ballast shoulder clear.
                 if off.abs() < 2.6 {
                     continue;
@@ -3665,8 +3669,70 @@ pub fn build_photo_chunk(
             })
         })
         .collect();
+    // A terrain grid reaches TERRAIN_HALF_WIDTH_M to each side, so near the
+    // ends of a chunk it covers world points that are closer to the next
+    // chunk along the line. That next chunk draws its own ground over the
+    // same world area, so every chunk must carve every pad and every water
+    // body whose world area it covers, or an uncarved neighbour buries a
+    // pond. Select the pads and beds for the terrain by world overlap with
+    // the chunk's terrain rectangle, not by route distance.
+    let (mut cx0, mut cx1, mut cz0, mut cz1) = (
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+    );
+    for sc in [s0, s1] {
+        let smp = track.sample(sc.clamp(0.0, alignment.length_m));
+        let right = smp.right();
+        for side in [-1.0f32, 1.0] {
+            let x = smp.position.x + right.x * side * TERRAIN_HALF_WIDTH_M;
+            let z = smp.position.z + right.z * side * TERRAIN_HALF_WIDTH_M;
+            cx0 = cx0.min(x);
+            cx1 = cx1.max(x);
+            cz0 = cz0.min(z);
+            cz1 = cz1.max(z);
+        }
+    }
+    // One grid step of slack on each side.
+    let (cx0, cx1, cz0, cz1) = (cx0 - 8.0, cx1 + 8.0, cz0 - 8.0, cz1 + 8.0);
+    let terrain_pads: Vec<BuildingPad> = pads
+        .iter()
+        .filter(|p| p.bbox.2 >= cx0 && p.bbox.0 <= cx1 && p.bbox.3 >= cz0 && p.bbox.1 <= cz1)
+        .cloned()
+        .collect();
+    let terrain_waters: Vec<WaterBed> = waters
+        .iter()
+        .filter(|w| {
+            if w.flowing {
+                return true;
+            }
+            let c = Vec2::new((w.bbox.0 + w.bbox.2) * 0.5, (w.bbox.1 + w.bbox.3) * 0.5);
+            let r = w
+                .outline
+                .iter()
+                .map(|p| p.distance(c))
+                .fold(0.0f32, f32::max)
+                .max(4.0);
+            // Carve reach: circle bed, lip and the 40 m apron.
+            let reach = r + 6.5 + 40.0;
+            c.x + reach >= cx0
+                && c.x - reach <= cx1
+                && c.y + reach >= cz0
+                && c.y - reach <= cz1
+        })
+        .cloned()
+        .collect();
     build_terrain(
-        &mut chunk, alignment, features, dem, track, s0, s1, &pads, &waters,
+        &mut chunk,
+        alignment,
+        features,
+        dem,
+        track,
+        s0,
+        s1,
+        &terrain_pads,
+        &terrain_waters,
     );
     let t1 = std::time::Instant::now();
     build_track(&mut chunk, alignment, features, dem, track, s0, s1);
@@ -3686,7 +3752,7 @@ pub fn build_photo_chunk(
     );
     build_water(&mut chunk, alignment, features, dem, track, s0, s1);
     let t5 = std::time::Instant::now();
-    build_vegetation(&mut chunk, alignment, features, dem, track, s0, s1, quality);
+    build_vegetation(&mut chunk, alignment, features, dem, track, s0, s1, quality, &pads, &waters);
     let t6 = std::time::Instant::now();
     bevy::log::info!(
         "Open World chunk {:.0}-{:.0}: terrain {} ms, track {} ms, buildings {} ms, roads {} ms, water {} ms, plants {} ms",

@@ -97,6 +97,11 @@ pub fn make_water_material(
             base_color: Color::WHITE,
             perceptual_roughness: 1.0,
             metallic: 0.0,
+            // Same two-sided pipeline as glass. A flat water sheet is only
+            // seen from above, but the opaque pass then never drops it on
+            // a winding or culling rule.
+            cull_mode: None,
+            double_sided: true,
             ..default()
         },
         extension: OwWaterExt {
@@ -135,6 +140,7 @@ pub fn make_glass_material(
             perceptual_roughness: 1.0,
             metallic: 0.0,
             cull_mode: None,
+            double_sided: true,
             ..default()
         },
         extension: OwWaterExt {
