@@ -180,8 +180,14 @@ pub struct OpenWorldUi {
     pub search_results: Vec<SearchResult>,
     pub search_marker: Option<LatLon>,
     pub search_error: String,
+    /// Note shown under the search box (for example nearest-station fallback).
+    pub search_note: String,
     /// Rail data for the map overlay and preview.
     pub rail: RailData,
+    /// Spatial index for stations and track, rebuilt when `rail` changes.
+    pub rail_index: crate::openworld::map_data::RailIndex,
+    /// View area for which station-only seed data was already requested.
+    pub stations_area: Option<(i64, i64, i64, i64)>,
     pub rail_loading: bool,
     pub rail_error: String,
     pub map_rail_key: Option<(i64, i64, i64, i64)>,
@@ -221,7 +227,10 @@ impl Default for OpenWorldUi {
             search_results: Vec::new(),
             search_marker: None,
             search_error: String::new(),
+            search_note: String::new(),
             rail: RailData::default(),
+            rail_index: crate::openworld::map_data::RailIndex::new(),
+            stations_area: None,
             rail_loading: false,
             rail_error: String::new(),
             map_rail_key: None,
@@ -269,7 +278,21 @@ impl OpenWorldUi {
     /// Set the active start or end point from a map click. The point snaps
     /// to the nearest railway when rail data is loaded.
     pub fn set_point(&mut self, target: PickTarget, picked: LatLon) {
+        let t_click = std::time::Instant::now();
+        if !self.rail_index.matches(&self.rail) {
+            let t_idx = std::time::Instant::now();
+            self.rail_index.rebuild(&self.rail);
+            crate::openworld::map::map_timing(&format!(
+                "rail spatial index rebuilt in {:.2} ms",
+                t_idx.elapsed().as_secs_f32() * 1000.0
+            ));
+        }
         let snapped = self.snap_hint(picked);
+        crate::openworld::map::map_timing(&format!(
+            "set_point {:?} snap {:.2} ms",
+            target,
+            t_click.elapsed().as_secs_f32() * 1000.0
+        ));
         let point = match snapped {
             Some((pos, name, dist)) => PlacePoint {
                 picked,
@@ -295,29 +318,14 @@ impl OpenWorldUi {
     }
 
     fn snap_hint(&self, p: LatLon) -> Option<(LatLon, String, f64)> {
-        use crate::openworld::map_data::haversine_m;
-        let mut station: Option<(LatLon, String, f64)> = None;
-        for s in &self.rail.stations {
-            let d = haversine_m(p, s.pos);
-            if d <= 2000.0 && station.as_ref().map(|b| d < b.2).unwrap_or(true) {
-                station = Some((s.pos, s.name.clone(), d));
-            }
+        // Use the grid spatial index: only stations and ways in nearby cells
+        // are tested, instead of every station and every way in memory.
+        if let Some(station) = self.rail_index.nearest_station(&self.rail, p, 2000.0) {
+            return Some(station);
         }
-        if let Some(s) = station {
-            return Some(s);
-        }
-        let mut best: Option<(LatLon, f64)> = None;
-        for w in &self.rail.ways {
-            if !w.tags.is_drivable() {
-                continue;
-            }
-            let (q, d, _, _) =
-                crate::openworld::map_data::nearest_point_on_polyline_m(p, &w.points);
-            if d <= 500.0 && best.map(|b| d < b.1).unwrap_or(true) {
-                best = Some((q, d));
-            }
-        }
-        best.map(|(pos, d)| (pos, String::new(), d))
+        self.rail_index
+            .nearest_track(&self.rail, p, 500.0)
+            .map(|(pos, d)| (pos, String::new(), d))
     }
 }
 
@@ -375,6 +383,25 @@ impl Canvas<'_> {
             return;
         }
         let steps = steps.min(4096);
+        let r = (width * 0.5).max(0.5);
+        if r < 0.8 {
+            // Thin lines are one pixel wide: step along the segment with a
+            // simple DDA instead of doing a multiply and divide per pixel.
+            let sx = dx / steps as f32;
+            let sy = dy / steps as f32;
+            let mut x = a.0;
+            let mut y = a.1;
+            for i in 0..=steps {
+                if i == steps {
+                    x = b.0;
+                    y = b.1;
+                }
+                self.put(x.round() as i32, y.round() as i32, c, 255);
+                x += sx;
+                y += sy;
+            }
+            return;
+        }
         for i in 0..=steps {
             let t = i as f32 / steps as f32;
             self.stamp(a.0 + dx * t, a.1 + dy * t, c, width);
@@ -414,34 +441,70 @@ impl Canvas<'_> {
         }
     }
 
-    /// Even-odd scanline fill of a polygon (all rings together).
+    /// Even-odd scanline fill of a polygon (all rings together). Edges are
+    /// bucketed by their first row and only active edges are scanned per
+    /// row, so a huge land ring costs roughly its own edges plus the filled
+    /// pixels instead of rows times every edge in the ring.
     fn fill_polygon(&mut self, rings: &[Vec<(f32, f32)>], c: [u8; 3]) {
+        // (y_min, y_max, x at y_min, dx/dy)
+        let mut edges: Vec<(f32, f32, f32, f32)> = Vec::new();
         let mut ymin = f32::INFINITY;
         let mut ymax = f32::NEG_INFINITY;
         for ring in rings {
-            for p in ring {
-                ymin = ymin.min(p.1);
-                ymax = ymax.max(p.1);
+            if ring.len() < 2 {
+                continue;
             }
+            let mut prev = ring[ring.len() - 1];
+            for &p in ring {
+                let (a, b) = (prev, p);
+                prev = p;
+                if a.1 == b.1 {
+                    continue;
+                }
+                let (ya, xa, yb, xb) = if a.1 < b.1 {
+                    (a.1, a.0, b.1, b.0)
+                } else {
+                    (b.1, b.0, a.1, a.0)
+                };
+                ymin = ymin.min(ya);
+                ymax = ymax.max(yb);
+                edges.push((ya, yb, xa, (xb - xa) / (yb - ya)));
+            }
+        }
+        if edges.is_empty() {
+            return;
         }
         let y0 = (ymin.floor().max(0.0)) as i32;
         let y1 = (ymax.ceil().min(self.h as f32)) as i32;
+        if y0 >= y1 {
+            return;
+        }
+        let rows = (y1 - y0) as usize;
+        let mut start_buckets: Vec<Vec<u32>> = vec![Vec::new(); rows];
+        for (i, e) in edges.iter().enumerate() {
+            let start = (e.0 - 0.5).ceil() as i32;
+            let row = start.clamp(y0, y1);
+            if row < y1 {
+                start_buckets[(row - y0) as usize].push(i as u32);
+            }
+        }
+        let mut active: Vec<u32> = Vec::new();
         let mut xs: Vec<f32> = Vec::new();
-        for y in y0..y1 {
-            let sy = y as f32 + 0.5;
+        for row in y0..y1 {
+            let sy = row as f32 + 0.5;
+            active.retain(|&i| edges[i as usize].1 > sy);
+            for &i in &start_buckets[(row - y0) as usize] {
+                if edges[i as usize].1 > sy {
+                    active.push(i);
+                }
+            }
+            if active.is_empty() {
+                continue;
+            }
             xs.clear();
-            for ring in rings {
-                if ring.len() < 2 {
-                    continue;
-                }
-                for i in 0..ring.len() {
-                    let a = ring[i];
-                    let b = ring[(i + 1) % ring.len()];
-                    if (a.1 <= sy && b.1 > sy) || (b.1 <= sy && a.1 > sy) {
-                        let t = (sy - a.1) / (b.1 - a.1);
-                        xs.push(a.0 + t * (b.0 - a.0));
-                    }
-                }
+            for &i in &active {
+                let e = &edges[i as usize];
+                xs.push(e.2 + (sy - e.0) * e.3);
             }
             xs.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
             let mut i = 0;
@@ -449,7 +512,7 @@ impl Canvas<'_> {
                 let xa = xs[i].ceil().max(0.0) as i32;
                 let xb = xs[i + 1].floor().min((self.w - 1) as f32) as i32;
                 for x in xa..=xb {
-                    self.put(x, y, c, 255);
+                    self.put(x, row, c, 255);
                 }
                 i += 2;
             }
@@ -537,6 +600,74 @@ pub struct MapScene {
     pub marker: Option<LatLon>,
 }
 
+#[derive(Clone, Copy)]
+struct Proj {
+    cx: f64,
+    cy: f64,
+    scale: f64,
+}
+
+impl Proj {
+    fn new(view: &View) -> Self {
+        let span = view.span();
+        Self {
+            cx: view.center.0,
+            cy: view.center.1,
+            scale: MAP_W as f64 / span,
+        }
+    }
+
+    #[inline]
+    fn at(&self, lon: f64, lat: f64) -> (f32, f32) {
+        let lat = lat.clamp(-85.05112878, 85.05112878);
+        let x = (lon + 180.0) / 360.0;
+        let sin = lat.to_radians().sin();
+        let y = 0.5 - (((1.0 + sin) / (1.0 - sin)).ln()) / (4.0 * std::f64::consts::PI);
+        (
+            ((x - self.cx) * self.scale + MAP_W as f64 * 0.5) as f32,
+            ((y - self.cy) * self.scale + MAP_H as f64 * 0.5) as f32,
+        )
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Seg {
+    a: (f32, f32),
+    b: (f32, f32),
+}
+
+fn seg_on_canvas(a: (f32, f32), b: (f32, f32), margin: f32) -> bool {
+    let w = MAP_W as f32 + margin;
+    let h = MAP_H as f32 + margin;
+    !((a.0 < -margin && b.0 < -margin)
+        || (a.0 > w && b.0 > w)
+        || (a.1 < -margin && b.1 < -margin)
+        || (a.1 > h && b.1 > h))
+}
+
+fn way_in_view(
+    way: &crate::openworld::map_data::RailWay,
+    west: f32,
+    south: f32,
+    east: f32,
+    north: f32,
+) -> bool {
+    let mut min_lon = f64::INFINITY;
+    let mut max_lon = f64::NEG_INFINITY;
+    let mut min_lat = f64::INFINITY;
+    let mut max_lat = f64::NEG_INFINITY;
+    for p in &way.points {
+        min_lon = min_lon.min(p.lon);
+        max_lon = max_lon.max(p.lon);
+        min_lat = min_lat.min(p.lat);
+        max_lat = max_lat.max(p.lat);
+    }
+    !(max_lon < west as f64
+        || min_lon > east as f64
+        || max_lat < south as f64
+        || min_lat > north as f64)
+}
+
 /// Paint the map into an RGBA8 buffer of `MAP_W * MAP_H` pixels.
 pub fn paint(scene: &MapScene, out: &mut [u8]) {
     let w = MAP_W;
@@ -550,11 +681,28 @@ pub fn paint(scene: &MapScene, out: &mut [u8]) {
         c.px[i * 4 + 3] = 255;
     }
     let view = &scene.view;
+    let proj = Proj::new(view);
+    let mut t_phase = std::time::Instant::now();
+    let vis = view.visible_bbox();
+    let margin_deg = ((vis.north - vis.south).abs() * 0.03).max(0.01);
+    let west = (vis.west - margin_deg) as f32;
+    let south = (vis.south - margin_deg) as f32;
+    let east = (vis.east + margin_deg) as f32;
+    let north = (vis.north + margin_deg) as f32;
     if let Some(base) = &scene.base {
-        for poly in &base.land {
+        for (i, poly) in base.land.iter().enumerate() {
+            if let Some(b) = base.land_bounds.get(i) {
+                if !Basemap::bounds_visible(*b, west, south, east, north) {
+                    continue;
+                }
+            }
             let projected: Vec<Vec<(f32, f32)>> = poly
                 .iter()
-                .map(|ring| ring.iter().map(|p| project(view, *p)).collect())
+                .map(|ring| {
+                    ring.iter()
+                        .map(|p| proj.at(p.0 as f64, p.1 as f64))
+                        .collect()
+                })
                 .collect();
             if projected
                 .first()
@@ -565,10 +713,19 @@ pub fn paint(scene: &MapScene, out: &mut [u8]) {
             }
             c.fill_polygon(&projected, LAND);
         }
-        for poly in &base.lakes {
+        for (i, poly) in base.lakes.iter().enumerate() {
+            if let Some(b) = base.lake_bounds.get(i) {
+                if !Basemap::bounds_visible(*b, west, south, east, north) {
+                    continue;
+                }
+            }
             let projected: Vec<Vec<(f32, f32)>> = poly
                 .iter()
-                .map(|ring| ring.iter().map(|p| project(view, *p)).collect())
+                .map(|ring| {
+                    ring.iter()
+                        .map(|p| proj.at(p.0 as f64, p.1 as f64))
+                        .collect()
+                })
                 .collect();
             if projected
                 .first()
@@ -581,78 +738,128 @@ pub fn paint(scene: &MapScene, out: &mut [u8]) {
         }
         let zoom = view.zoom;
         if zoom >= 2.5 {
-            for line in &base.borders {
-                let pts: Vec<(f32, f32)> = line.iter().map(|p| project(view, *p)).collect();
+            for (i, line) in base.borders.iter().enumerate() {
+                if let Some(b) = base.border_bounds.get(i) {
+                    if !Basemap::bounds_visible(*b, west, south, east, north) {
+                        continue;
+                    }
+                }
+                let pts: Vec<(f32, f32)> = line
+                    .iter()
+                    .map(|p| proj.at(p.0 as f64, p.1 as f64))
+                    .collect();
                 for pair in pts.windows(2) {
                     if (pair[0].0 - pair[1].0).abs() > MAP_W as f32
                         && (pair[0].1 - pair[1].1).abs() > MAP_H as f32
                     {
                         continue; // wrapped around the antimeridian
                     }
+                    if !seg_on_canvas(pair[0], pair[1], 2.0) {
+                        continue;
+                    }
                     c.line(pair[0], pair[1], BORDER, 0.9);
                 }
             }
         }
     }
-    // OSM railway lines.
+    let ms_base = t_phase.elapsed().as_secs_f32() * 1000.0;
+    t_phase = std::time::Instant::now();
+    // OSM railway lines: cull ways by the view, then batch all visible
+    // segments of the same style into one list before drawing.
     let zoom = view.zoom;
     if zoom >= 4.0 {
+        let mut main_segs: Vec<Seg> = Vec::new();
+        let mut light_segs: Vec<Seg> = Vec::new();
+        let mut grey_segs: Vec<Seg> = Vec::new();
+        let mut casing_segs: Vec<Seg> = Vec::new();
+        let mut pts: Vec<(f32, f32)> = Vec::new();
         for way in &scene.rail.ways {
             // Shared filter: a line that is not in use is never drawn, even
             // if it reached the scene from another source.
             if !way.tags.is_live() {
                 continue;
             }
-            let pts: Vec<(f32, f32)> = way
-                .points
-                .iter()
-                .map(|p| project(view, (p.lon as f32, p.lat as f32)))
-                .collect();
-            let (colour, width) = match way.tags.railway.as_str() {
+            if !way_in_view(way, west, south, east, north) {
+                continue;
+            }
+            pts.clear();
+            pts.extend(way.points.iter().map(|p| proj.at(p.lon, p.lat)));
+            let bucket = match way.tags.railway.as_str() {
                 "rail" => {
                     if way.tags.service == "spur"
                         || way.tags.service == "siding"
                         || way.tags.service == "yard"
                     {
-                        (RAIL_GREY, 1.0)
+                        2
                     } else if way.tags.is_drivable() {
-                        (RAIL_MAIN, 1.4)
+                        0
                     } else {
-                        (RAIL_GREY, 1.1)
+                        2
                     }
                 }
-                "light_rail" => (RAIL_LIGHT, 1.3),
-                "tram" | "subway" | "narrow_gauge" => (RAIL_GREY, 0.9),
-                _ => (RAIL_GREY, 0.9),
+                "light_rail" => 1,
+                "tram" | "subway" | "narrow_gauge" => 2,
+                _ => 2,
+            };
+            let width = match bucket {
+                0 => 1.4,
+                1 => 1.3,
+                _ => 1.0,
             };
             let tunnel = way.tags.is_tunnel();
             let bridge = way.tags.is_bridge();
-            if bridge && !tunnel {
-                for pair in pts.windows(2) {
-                    c.line(pair[0], pair[1], RAIL_CASING, width + 3.2);
-                }
-            }
             if tunnel {
                 dashed_polyline(&mut c, &pts, RAIL_TUNNEL, width, 6.0, 4.0);
-            } else {
-                for pair in pts.windows(2) {
-                    c.line(pair[0], pair[1], colour, width);
+                continue;
+            }
+            let target = match bucket {
+                0 => &mut main_segs,
+                1 => &mut light_segs,
+                _ => &mut grey_segs,
+            };
+            for pair in pts.windows(2) {
+                if !seg_on_canvas(pair[0], pair[1], 6.0) {
+                    continue;
                 }
+                if bridge {
+                    casing_segs.push(Seg {
+                        a: pair[0],
+                        b: pair[1],
+                    });
+                }
+                target.push(Seg {
+                    a: pair[0],
+                    b: pair[1],
+                });
             }
         }
+        for s in &casing_segs {
+            c.line(s.a, s.b, RAIL_CASING, 4.4);
+        }
+        for s in &main_segs {
+            c.line(s.a, s.b, RAIL_MAIN, 1.4);
+        }
+        for s in &light_segs {
+            c.line(s.a, s.b, RAIL_LIGHT, 1.3);
+        }
+        for s in &grey_segs {
+            c.line(s.a, s.b, RAIL_GREY, 1.0);
+        }
     }
+    let ms_rail = t_phase.elapsed().as_secs_f32() * 1000.0;
+    t_phase = std::time::Instant::now();
     // Preview route highlight with a dark halo.
     if let Some(plan) = &scene.preview {
-        let pts: Vec<(f32, f32)> = plan
-            .points
-            .iter()
-            .map(|p| project(view, (p.lon as f32, p.lat as f32)))
-            .collect();
+        let pts: Vec<(f32, f32)> = plan.points.iter().map(|p| proj.at(p.lon, p.lat)).collect();
         for pair in pts.windows(2) {
-            c.line(pair[0], pair[1], [8, 20, 30], 6.0);
+            if seg_on_canvas(pair[0], pair[1], 8.0) {
+                c.line(pair[0], pair[1], [8, 20, 30], 6.0);
+            }
         }
         for pair in pts.windows(2) {
-            c.line(pair[0], pair[1], ROUTE, 3.4);
+            if seg_on_canvas(pair[0], pair[1], 8.0) {
+                c.line(pair[0], pair[1], ROUTE, 3.4);
+            }
         }
     }
     // Labels: towns and villages first, then stations. A label is skipped
@@ -664,6 +871,7 @@ pub fn paint(scene: &MapScene, out: &mut [u8]) {
             .iter()
             .any(|b| x < b.2 + 7.0 && x + tw + 7.0 > b.0 && y < b.3 + 5.0 && y + th + 5.0 > b.1)
     };
+    let label_margin = margin_deg;
     if zoom >= 6.5 {
         let mut places: Vec<&crate::openworld::map_data::Place> =
             scene.rail.places.iter().collect();
@@ -678,7 +886,14 @@ pub fn paint(scene: &MapScene, out: &mut [u8]) {
             if zoom < min_zoom {
                 continue;
             }
-            let (x, y) = project(view, (p.pos.lon as f32, p.pos.lat as f32));
+            if p.pos.lon < (vis.west - label_margin)
+                || p.pos.lon > (vis.east + label_margin)
+                || p.pos.lat < (vis.south - label_margin)
+                || p.pos.lat > (vis.north + label_margin)
+            {
+                continue;
+            }
+            let (x, y) = proj.at(p.pos.lon, p.pos.lat);
             // Town labels: 21 px tall for the main towns (rank 0), 14 px for
             // the rest, on the 1024 px canvas. Larger labels crowd together
             // at the corridor zoom and overrun the panel edge.
@@ -707,7 +922,14 @@ pub fn paint(scene: &MapScene, out: &mut [u8]) {
     if zoom >= 9.0 {
         let st_scale = if zoom >= 13.0 { 3 } else { 2 };
         for s in &scene.rail.stations {
-            let (x, y) = project(view, (s.pos.lon as f32, s.pos.lat as f32));
+            if s.pos.lon < (vis.west - label_margin)
+                || s.pos.lon > (vis.east + label_margin)
+                || s.pos.lat < (vis.south - label_margin)
+                || s.pos.lat > (vis.north + label_margin)
+            {
+                continue;
+            }
+            let (x, y) = proj.at(s.pos.lon, s.pos.lat);
             if x < -10.0 || y < -10.0 || x > w as f32 + 10.0 || y > h as f32 + 10.0 {
                 continue;
             }
@@ -746,22 +968,28 @@ pub fn paint(scene: &MapScene, out: &mut [u8]) {
     }
     // Pins.
     if let Some(ll) = &scene.start {
-        let (x, y) = project(view, (ll.lon as f32, ll.lat as f32));
+        let (x, y) = proj.at(ll.lon, ll.lat);
         c.disc(x, y, 7.5, [10, 16, 22], 240);
         c.disc(x, y, 5.5, PIN_START, 255);
         draw_text(&mut c, x - 2.6, y - 3.5, "A", [8, 24, 12], 1, true);
     }
     if let Some(ll) = &scene.end {
-        let (x, y) = project(view, (ll.lon as f32, ll.lat as f32));
+        let (x, y) = proj.at(ll.lon, ll.lat);
         c.disc(x, y, 7.5, [10, 16, 22], 240);
         c.disc(x, y, 5.5, PIN_END, 255);
         draw_text(&mut c, x - 2.6, y - 3.5, "B", [30, 8, 8], 1, true);
     }
     if let Some(m) = scene.marker {
-        let (x, y) = project(view, (m.lon as f32, m.lat as f32));
+        let (x, y) = proj.at(m.lon, m.lat);
         c.disc(x, y, 5.0, MARKER, 230);
         c.disc(x, y, 2.0, [30, 30, 30], 255);
     }
+    map_timing(&format!(
+        "paint split: basemap {:.1} ms, rail {:.1} ms, labels {:.1} ms",
+        ms_base,
+        ms_rail,
+        t_phase.elapsed().as_secs_f32() * 1000.0
+    ));
 }
 
 // --- Tiny 5x7 bitmap font ---------------------------------------------------
@@ -996,4 +1224,19 @@ mod tests {
             true,
         );
     }
+}
+
+/// Timing line for the map screen, on with OW_MAP_TIMING=1. Kept behind an
+/// env hook so the benchmark can be rerun later without touching the code.
+pub fn map_timing(msg: &str) {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var_os("OW_MAP_TIMING").is_some()) {
+        return;
+    }
+    let t = START
+        .get_or_init(std::time::Instant::now)
+        .elapsed()
+        .as_secs_f32();
+    bevy::log::info!("OW map timing: {t:6.2} s  {msg}");
 }

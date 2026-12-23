@@ -3,6 +3,7 @@
 //! whether the data came from the Overpass API or the local cache.
 
 use crate::openworld::LatLon;
+use std::collections::{HashMap, HashSet};
 
 /// Edge of a rail data tile in degrees of latitude and longitude. One tile
 /// is about 28 km east-west and 17 km north-south at mid latitudes: small
@@ -242,42 +243,389 @@ impl RailData {
     }
 
     /// Add a new box of data. Ways already present (same OSM way id) are
-    /// replaced, stations are deduplicated by name and position.
+    /// replaced, stations and places are deduplicated by name and position.
+    /// Uses hash maps so a merge is linear, not quadratic, as tiles pile up.
     pub fn merge(&mut self, other: RailData) {
+        let mut way_at: HashMap<i64, usize> = self
+            .ways
+            .iter()
+            .enumerate()
+            .map(|(i, w)| (w.tags.way_id, i))
+            .collect();
         for way in other.ways {
-            if let Some(existing) = self
-                .ways
-                .iter_mut()
-                .find(|w| w.tags.way_id == way.tags.way_id)
-            {
-                *existing = way;
+            if let Some(&i) = way_at.get(&way.tags.way_id) {
+                self.ways[i] = way;
             } else {
+                way_at.insert(way.tags.way_id, self.ways.len());
                 self.ways.push(way);
             }
         }
+        let mut seen_station: HashSet<(String, i64, i64)> =
+            self.stations.iter().map(|s| station_key(s)).collect();
         for station in other.stations {
-            let dup = self.stations.iter().any(|s| {
-                s.name == station.name
-                    && (s.pos.lat - station.pos.lat).abs() < 1e-6
-                    && (s.pos.lon - station.pos.lon).abs() < 1e-6
-            });
-            if !dup {
+            if seen_station.insert(station_key(&station)) {
                 self.stations.push(station);
             }
         }
         for b in other.boxes {
-            self.boxes.push(b);
+            if !self.boxes.contains(&b) {
+                self.boxes.push(b);
+            }
         }
+        let mut seen_place: HashSet<(String, i64, i64)> = self
+            .places
+            .iter()
+            .map(|p| {
+                (
+                    p.name.clone(),
+                    (p.pos.lat * 1e5).round() as i64,
+                    (p.pos.lon * 1e5).round() as i64,
+                )
+            })
+            .collect();
         for place in other.places {
-            let dup = self.places.iter().any(|p| {
-                p.name == place.name
-                    && (p.pos.lat - place.pos.lat).abs() < 1e-6
-                    && (p.pos.lon - place.pos.lon).abs() < 1e-6
-            });
-            if !dup {
+            let key = (
+                place.name.clone(),
+                (place.pos.lat * 1e5).round() as i64,
+                (place.pos.lon * 1e5).round() as i64,
+            );
+            if seen_place.insert(key) {
                 self.places.push(place);
             }
         }
+    }
+}
+
+fn station_key(s: &Station) -> (String, i64, i64) {
+    (
+        s.name.trim().to_ascii_lowercase(),
+        (s.pos.lat * 1e5).round() as i64,
+        (s.pos.lon * 1e5).round() as i64,
+    )
+}
+
+/// One station in the local search index: name, position, kind and a short
+/// line or area label taken from the rail tile it came from.
+#[derive(Debug, Clone, PartialEq)]
+pub struct StationEntry {
+    pub name: String,
+    pub pos: LatLon,
+    pub kind: String,
+    pub area: String,
+}
+
+/// Station-only search index, built off the UI thread from all rail tiles
+/// already on disk and kept up to date when new rail data arrives.
+#[derive(Debug, Default, Clone)]
+pub struct StationIndex {
+    pub entries: Vec<StationEntry>,
+    seen: HashSet<(String, i64, i64)>,
+}
+
+impl StationIndex {
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Add stations from one rail tile. Stations already in the index are
+    /// skipped. The area label is the nearest named live railway line, else
+    /// the nearest town/village, else the station kind.
+    pub fn insert_from(&mut self, rail: &RailData) {
+        for s in &rail.stations {
+            let name = s.name.trim();
+            if name.is_empty() {
+                continue;
+            }
+            let pos = s.pos;
+            let station = Station {
+                name: name.to_string(),
+                pos,
+                kind: s.kind.clone(),
+            };
+            if !self.seen.insert(station_key(&station)) {
+                continue;
+            }
+            let area = station_area(&station, rail);
+            self.entries.push(StationEntry {
+                name: name.to_string(),
+                pos,
+                kind: s.kind.clone(),
+                area,
+            });
+        }
+    }
+
+    /// Add entries from another index without duplicates.
+    pub fn merge_from(&mut self, other: StationIndex) {
+        for e in other.entries {
+            let key = (
+                e.name.trim().to_ascii_lowercase(),
+                (e.pos.lat * 1e5).round() as i64,
+                (e.pos.lon * 1e5).round() as i64,
+            );
+            if self.seen.insert(key) {
+                self.entries.push(e);
+            }
+        }
+    }
+
+    /// Station-only ranked search. Prefix matches come first, then stations
+    /// that contain the text, both nearest to the view centre first. When no
+    /// station name matches, the nearest stations to the view are returned
+    /// with `fallback = true` so the screen can say why they are shown.
+    pub fn search(&self, query: &str, center: LatLon, limit: usize) -> (Vec<SearchResult>, bool) {
+        let q = query.trim().to_ascii_lowercase();
+        let mut prefix: Vec<(f64, &StationEntry)> = Vec::new();
+        let mut contains: Vec<(f64, &StationEntry)> = Vec::new();
+        if !q.is_empty() {
+            for e in &self.entries {
+                let lower = e.name.to_ascii_lowercase();
+                let d = haversine_m(center, e.pos);
+                if lower.starts_with(&q) {
+                    prefix.push((d, e));
+                } else if lower.contains(&q) {
+                    contains.push((d, e));
+                }
+            }
+        }
+        let by_dist = |a: &(f64, &StationEntry), b: &(f64, &StationEntry)| {
+            a.0.partial_cmp(&b.0)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.1.name.cmp(&b.1.name))
+        };
+        prefix.sort_by(by_dist);
+        contains.sort_by(by_dist);
+        let mut out: Vec<SearchResult> = Vec::new();
+        let mut fallback = false;
+        if !prefix.is_empty() || !contains.is_empty() {
+            for (_, e) in prefix.into_iter().chain(contains.into_iter()) {
+                if out.len() >= limit {
+                    break;
+                }
+                out.push(SearchResult {
+                    name: e.name.clone(),
+                    display_name: e.area.clone(),
+                    pos: e.pos,
+                    kind: e.kind.clone(),
+                });
+            }
+        } else if !q.is_empty() && !self.entries.is_empty() {
+            fallback = true;
+            let mut nearest: Vec<(f64, &StationEntry)> = self
+                .entries
+                .iter()
+                .map(|e| (haversine_m(center, e.pos), e))
+                .collect();
+            nearest.sort_by(by_dist);
+            for (_, e) in nearest.into_iter().take(limit) {
+                out.push(SearchResult {
+                    name: e.name.clone(),
+                    display_name: e.area.clone(),
+                    pos: e.pos,
+                    kind: e.kind.clone(),
+                });
+            }
+        }
+        (out, fallback)
+    }
+}
+
+fn station_area(s: &Station, rail: &RailData) -> String {
+    // Nearest named live railway line within 2 km.
+    let mut best_line: Option<(f64, &str)> = None;
+    for w in &rail.ways {
+        if w.tags.name.trim().is_empty() || !w.tags.is_live() {
+            continue;
+        }
+        let mut near = false;
+        for p in &w.points {
+            if (p.lat - s.pos.lat).abs() < 0.025 && (p.lon - s.pos.lon).abs() < 0.05 {
+                near = true;
+                break;
+            }
+        }
+        if !near {
+            continue;
+        }
+        let d = distance_to_polyline_m(s.pos, &w.points);
+        if d <= 2000.0 && best_line.map(|b| d < b.0).unwrap_or(true) {
+            best_line = Some((d, w.tags.name.trim()));
+        }
+    }
+    if let Some((_, line)) = best_line {
+        return line.to_string();
+    }
+    let mut best_place: Option<(f64, &str)> = None;
+    for p in &rail.places {
+        let d = haversine_m(s.pos, p.pos);
+        if d <= 30_000.0 && best_place.map(|b| d < b.0).unwrap_or(true) {
+            best_place = Some((d, p.name.as_str()));
+        }
+    }
+    if let Some((_, place)) = best_place {
+        return format!("{place} area");
+    }
+    let kind = match s.kind.as_str() {
+        "halt" => "halt",
+        _ => "railway station",
+    };
+    kind.to_string()
+}
+
+/// Grid index for quick clicks: stations and railway track are binned in
+/// small lat/lon cells, so a click only tests nearby objects instead of
+/// scanning every station and every way in memory.
+#[derive(Debug, Default)]
+pub struct RailIndex {
+    cell: f64,
+    stations: HashMap<(i32, i32), Vec<u32>>,
+    ways: HashMap<(i32, i32), Vec<u32>>,
+    large_ways: Vec<u32>,
+    key: (usize, usize, usize),
+    built: bool,
+}
+
+impl RailIndex {
+    pub fn new() -> Self {
+        Self {
+            cell: 0.02,
+            stations: HashMap::new(),
+            ways: HashMap::new(),
+            large_ways: Vec::new(),
+            key: (0, 0, 0),
+            built: false,
+        }
+    }
+
+    pub fn matches(&self, rail: &RailData) -> bool {
+        self.built && self.key == (rail.ways.len(), rail.stations.len(), rail.boxes.len())
+    }
+
+    pub fn rebuild(&mut self, rail: &RailData) {
+        self.stations.clear();
+        self.ways.clear();
+        self.large_ways.clear();
+        self.cell = 0.02;
+        let c = self.cell;
+        let ci = |lat: f64, lon: f64| -> (i32, i32) {
+            ((lat / c).floor() as i32, (lon / c).floor() as i32)
+        };
+        for (i, s) in rail.stations.iter().enumerate() {
+            self.stations
+                .entry(ci(s.pos.lat, s.pos.lon))
+                .or_default()
+                .push(i as u32);
+        }
+        for (i, w) in rail.ways.iter().enumerate() {
+            if !w.tags.is_drivable() || w.points.is_empty() {
+                continue;
+            }
+            let mut min_lat = f64::INFINITY;
+            let mut max_lat = f64::NEG_INFINITY;
+            let mut min_lon = f64::INFINITY;
+            let mut max_lon = f64::NEG_INFINITY;
+            for p in &w.points {
+                min_lat = min_lat.min(p.lat);
+                max_lat = max_lat.max(p.lat);
+                min_lon = min_lon.min(p.lon);
+                max_lon = max_lon.max(p.lon);
+            }
+            let x0 = (min_lon / c).floor() as i32;
+            let x1 = (max_lon / c).floor() as i32;
+            let y0 = (min_lat / c).floor() as i32;
+            let y1 = (max_lat / c).floor() as i32;
+            let cells = ((x1 - x0 + 1) as i64) * ((y1 - y0 + 1) as i64);
+            if !(0..=256).contains(&cells) {
+                self.large_ways.push(i as u32);
+                continue;
+            }
+            for y in y0..=y1 {
+                for x in x0..=x1 {
+                    self.ways.entry((y, x)).or_default().push(i as u32);
+                }
+            }
+        }
+        self.key = (rail.ways.len(), rail.stations.len(), rail.boxes.len());
+        self.built = true;
+    }
+
+    pub fn nearest_station(
+        &self,
+        rail: &RailData,
+        p: LatLon,
+        max_m: f64,
+    ) -> Option<(LatLon, String, f64)> {
+        if !self.built {
+            return None;
+        }
+        let c = self.cell;
+        let dlat = max_m / 110_574.0;
+        let dlon = max_m / (111_320.0 * p.lat.to_radians().cos().max(0.1));
+        let y0 = ((p.lat - dlat) / c).floor() as i32;
+        let y1 = ((p.lat + dlat) / c).floor() as i32;
+        let x0 = ((p.lon - dlon) / c).floor() as i32;
+        let x1 = ((p.lon + dlon) / c).floor() as i32;
+        let mut best: Option<(LatLon, String, f64)> = None;
+        for y in y0..=y1 {
+            for x in x0..=x1 {
+                if let Some(list) = self.stations.get(&(y, x)) {
+                    for &i in list {
+                        let Some(s) = rail.stations.get(i as usize) else {
+                            continue;
+                        };
+                        let d = haversine_m(p, s.pos);
+                        if d <= max_m && best.as_ref().map(|b| d < b.2).unwrap_or(true) {
+                            best = Some((s.pos, s.name.clone(), d));
+                        }
+                    }
+                }
+            }
+        }
+        best
+    }
+
+    pub fn nearest_track(&self, rail: &RailData, p: LatLon, max_m: f64) -> Option<(LatLon, f64)> {
+        if !self.built {
+            return None;
+        }
+        let c = self.cell;
+        let dlat = max_m / 110_574.0;
+        let dlon = max_m / (111_320.0 * p.lat.to_radians().cos().max(0.1));
+        let y0 = ((p.lat - dlat) / c).floor() as i32;
+        let y1 = ((p.lat + dlat) / c).floor() as i32;
+        let x0 = ((p.lon - dlon) / c).floor() as i32;
+        let x1 = ((p.lon + dlon) / c).floor() as i32;
+        let mut seen: HashSet<u32> = HashSet::new();
+        let mut best: Option<(LatLon, f64)> = None;
+        let mut test = |i: u32, seen: &mut HashSet<u32>| {
+            if !seen.insert(i) {
+                return;
+            }
+            let Some(w) = rail.ways.get(i as usize) else {
+                return;
+            };
+            let (q, d, _, _) = nearest_point_on_polyline_m(p, &w.points);
+            if d <= max_m && best.as_ref().map(|b| d < b.1).unwrap_or(true) {
+                best = Some((q, d));
+            }
+        };
+        for y in y0..=y1 {
+            for x in x0..=x1 {
+                if let Some(list) = self.ways.get(&(y, x)) {
+                    for &i in list {
+                        test(i, &mut seen);
+                    }
+                }
+            }
+        }
+        for &i in &self.large_ways {
+            test(i, &mut seen);
+        }
+        best
     }
 }
 
@@ -600,5 +948,149 @@ mod tests {
         let tiles3 = box3.tiles(TILE_DEG);
         assert_eq!(tiles3.len(), 1);
         assert!(tiles3[0].contains_box(&box3));
+    }
+
+    fn test_way(id: i64, name: &str, points: Vec<LatLon>) -> RailWay {
+        RailWay {
+            tags: RailTags {
+                railway: "rail".to_string(),
+                name: name.to_string(),
+                gauge_mm: Some(1435.0),
+                way_id: id,
+                ..Default::default()
+            },
+            points,
+        }
+    }
+
+    #[test]
+    fn merge_is_linear_and_deduplicates_items() {
+        let st = LatLon::new(56.1180, -3.9360);
+        let mut rail = RailData::default();
+        rail.ways
+            .push(test_way(1, "A", vec![st, LatLon::new(56.12, -3.94)]));
+        rail.stations.push(Station {
+            name: "Stirling".to_string(),
+            pos: st,
+            kind: "station".to_string(),
+        });
+        rail.boxes.push(Bbox::new(56.0, -4.0, 56.25, -3.75));
+        let mut other = RailData::default();
+        other.ways.push(test_way(
+            1,
+            "A changed",
+            vec![st, LatLon::new(56.13, -3.95)],
+        ));
+        other.ways.push(test_way(
+            2,
+            "B",
+            vec![LatLon::new(56.2, -3.9), LatLon::new(56.21, -3.91)],
+        ));
+        other.stations.push(Station {
+            name: "Stirling".to_string(),
+            pos: st,
+            kind: "station".to_string(),
+        });
+        other.stations.push(Station {
+            name: "Dunblane".to_string(),
+            pos: LatLon::new(56.188, -3.965),
+            kind: "station".to_string(),
+        });
+        other.boxes.push(Bbox::new(56.0, -4.0, 56.25, -3.75));
+        rail.merge(other);
+        assert_eq!(rail.ways.len(), 2);
+        assert_eq!(rail.ways[0].tags.name, "A changed");
+        assert_eq!(rail.stations.len(), 2);
+        assert_eq!(rail.boxes.len(), 1);
+    }
+
+    #[test]
+    fn station_search_ranks_prefix_then_contains_then_nearest() {
+        let center = LatLon::new(56.1180, -3.9360);
+        let mut rail = RailData::default();
+        rail.ways.push(test_way(
+            1,
+            "Test Line",
+            vec![LatLon::new(56.11, -3.94), LatLon::new(56.19, -3.97)],
+        ));
+        for (name, lat, lon) in [
+            ("Stirling", 56.1180, -3.9360),
+            ("Bridge of Allan", 56.1550, -3.9450),
+            ("Dunblane", 56.1880, -3.9650),
+            ("Stirling Park", 56.1250, -3.9400),
+        ] {
+            rail.stations.push(Station {
+                name: name.to_string(),
+                pos: LatLon::new(lat, lon),
+                kind: "station".to_string(),
+            });
+        }
+        let mut idx = StationIndex::default();
+        idx.insert_from(&rail);
+        // Prefix matches come before contains matches; the nearest to the
+        // view centre comes first inside each group.
+        let (res, fallback) = idx.search("stirling", center, 4);
+        assert!(!fallback);
+        assert_eq!(res.len(), 2);
+        assert_eq!(res[0].name, "Stirling");
+        assert_eq!(res[1].name, "Stirling Park");
+        assert_eq!(res[0].display_name, "Test Line");
+        // A contains match that is not a prefix is found after prefixes.
+        let (res, fallback) = idx.search("allan", center, 4);
+        assert!(!fallback);
+        assert_eq!(res.len(), 1);
+        assert_eq!(res[0].name, "Bridge of Allan");
+        // No name match: nearest stations to the view centre, marked as a
+        // fallback so the screen can explain it.
+        let (res, fallback) = idx.search("zzzz", center, 2);
+        assert!(fallback);
+        assert_eq!(res.len(), 2);
+        assert_eq!(res[0].name, "Stirling");
+        // Empty query and empty index give no results.
+        assert!(idx.search("", center, 4).0.is_empty());
+        assert!(
+            StationIndex::default()
+                .search("stirling", center, 4)
+                .0
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn rail_index_finds_stations_and_track_like_a_full_scan() {
+        let p = LatLon::new(56.1500, -3.9450);
+        let mut rail = RailData::default();
+        rail.stations.push(Station {
+            name: "Near".to_string(),
+            pos: LatLon::new(56.1510, -3.9450),
+            kind: "station".to_string(),
+        });
+        rail.stations.push(Station {
+            name: "Far".to_string(),
+            pos: LatLon::new(56.3000, -3.9450),
+            kind: "station".to_string(),
+        });
+        rail.ways.push(test_way(
+            7,
+            "Line",
+            vec![LatLon::new(56.1480, -3.9460), LatLon::new(56.1520, -3.9440)],
+        ));
+        let mut idx = RailIndex::new();
+        idx.rebuild(&rail);
+        let s = idx.nearest_station(&rail, p, 2000.0).unwrap();
+        assert_eq!(s.1, "Near");
+        assert!((s.2 - 111.0).abs() < 30.0);
+        let t = idx.nearest_track(&rail, p, 500.0).unwrap();
+        let brute = nearest_point_on_polyline_m(p, &rail.ways[0].points).1;
+        assert!((t.1 - brute).abs() < 1e-6);
+        // A click far from every station and track finds nothing.
+        assert!(
+            idx.nearest_station(&rail, LatLon::new(55.0, -2.0), 2000.0)
+                .is_none()
+        );
+        assert!(
+            idx.nearest_track(&rail, LatLon::new(55.0, -2.0), 500.0)
+                .is_none()
+        );
     }
 }

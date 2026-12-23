@@ -16,6 +16,54 @@ pub struct Basemap {
     pub land: Vec<Vec<Ring>>,
     pub lakes: Vec<Vec<Ring>>,
     pub borders: Vec<Ring>,
+    /// Lat/lon bounds per polygon or border ring (min lon, min lat, max lon,
+    /// max lat) so the painter can cull off-screen shapes before projecting.
+    pub land_bounds: Vec<[f32; 4]>,
+    pub lake_bounds: Vec<[f32; 4]>,
+    pub border_bounds: Vec<[f32; 4]>,
+}
+
+fn ring_bounds(ring: &Ring) -> [f32; 4] {
+    let mut b = [
+        f32::INFINITY,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+        f32::NEG_INFINITY,
+    ];
+    for p in ring {
+        b[0] = b[0].min(p.0);
+        b[1] = b[1].min(p.1);
+        b[2] = b[2].max(p.0);
+        b[3] = b[3].max(p.1);
+    }
+    if !b[0].is_finite() { [0.0; 4] } else { b }
+}
+
+fn polygon_bounds(poly: &[Ring]) -> [f32; 4] {
+    let mut b = [
+        f32::INFINITY,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+        f32::NEG_INFINITY,
+    ];
+    for ring in poly {
+        let r = ring_bounds(ring);
+        if r[2] < r[0] {
+            continue;
+        }
+        b[0] = b[0].min(r[0]);
+        b[1] = b[1].min(r[1]);
+        b[2] = b[2].max(r[2]);
+        b[3] = b[3].max(r[3]);
+    }
+    if !b[0].is_finite() { [0.0; 4] } else { b }
+}
+
+impl Basemap {
+    /// Bounds of a shape for view culling: visible lon/lat box intersects it.
+    pub fn bounds_visible(b: [f32; 4], west: f32, south: f32, east: f32, north: f32) -> bool {
+        !(b[2] < west || b[0] > east || b[3] < south || b[1] > north)
+    }
 }
 
 struct Reader<'a> {
@@ -79,18 +127,55 @@ impl Basemap {
         for _ in 0..border_count {
             borders.push(r.ring()?);
         }
+        let land_bounds = land.iter().map(|p| polygon_bounds(p)).collect();
+        let lake_bounds = lakes.iter().map(|p| polygon_bounds(p)).collect();
+        let border_bounds = borders.iter().map(ring_bounds).collect();
         Ok(Self {
             land,
             lakes,
             borders,
+            land_bounds,
+            lake_bounds,
+            border_bounds,
         })
     }
 
     pub fn load() -> Option<Self> {
         let path = asset_file("openworld/basemap.bin")?;
+        // Cache the basemap bytes in the map cache folder keyed by the asset
+        // length and modified time. A stale cache entry never matches, and
+        // the shared cache prune keeps the folder under its size cap.
+        let key = std::fs::metadata(&path)
+            .ok()
+            .and_then(|m| {
+                let modified = m
+                    .modified()
+                    .ok()?
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .ok()?
+                    .as_millis();
+                Some(format!("basemap-{}-{}", m.len(), modified))
+            })
+            .unwrap_or_else(|| "basemap".to_string());
+        if let Some(bytes) = crate::openworld::fetch::cache_read_bytes("basemap", &key) {
+            match Self::parse(&bytes) {
+                Ok(map) => {
+                    crate::openworld::map::map_timing(&format!(
+                        "basemap from disk cache ({} bytes)",
+                        bytes.len()
+                    ));
+                    return Some(map);
+                }
+                Err(_) => { /* bad cache file: read the asset again */ }
+            }
+        }
+        crate::openworld::map::map_timing("basemap read from asset");
         let bytes = std::fs::read(&path).ok()?;
         match Self::parse(&bytes) {
-            Ok(map) => Some(map),
+            Ok(map) => {
+                crate::openworld::fetch::cache_write_bytes("basemap", &key, &bytes);
+                Some(map)
+            }
             Err(error) => {
                 warn!("Could not read {}: {error}", path.display());
                 None

@@ -9,16 +9,16 @@
 use bevy::prelude::Resource;
 use std::io::Read;
 use std::path::PathBuf;
-use std::sync::Mutex;
 use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use crate::openworld::LatLon;
 use crate::openworld::data_dir;
 use crate::openworld::map_data::{
     Bbox, Place, RailData, RailTags, RailWay, STATION_ON_DEAD_LINE_M, SearchResult, Station,
-    TILE_DEG, hangs_only_on_dead_line, is_bridge_tag, is_rail_line_kind, is_tunnel_tag,
-    parse_gauge_mm, parse_height_m, parse_maxspeed_kmh, rail_feature_is_live,
+    StationIndex, TILE_DEG, hangs_only_on_dead_line, is_bridge_tag, is_rail_line_kind,
+    is_tunnel_tag, parse_gauge_mm, parse_height_m, parse_maxspeed_kmh, rail_feature_is_live,
 };
 
 pub const USER_AGENT: &str =
@@ -86,8 +86,18 @@ pub enum FetchPurpose {
 
 #[derive(Debug, Clone)]
 pub enum NetJob {
-    Rail { bbox: Bbox, purpose: FetchPurpose },
-    Search { query: String },
+    Rail {
+        bbox: Bbox,
+        purpose: FetchPurpose,
+    },
+    Search {
+        query: String,
+    },
+    /// Station-only data for the visible map area (stations and place names
+    /// for the area labels; never roads, shops or other places as results).
+    Stations {
+        bbox: Bbox,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -103,6 +113,11 @@ pub enum FetchResult {
         result: Result<Vec<SearchResult>, String>,
         cached: bool,
     },
+    Stations {
+        bbox: Bbox,
+        result: Result<RailData, String>,
+        cached: bool,
+    },
 }
 
 /// The background fetch worker. Route preview and search jobs go on the
@@ -113,6 +128,9 @@ pub struct NetClient {
     jobs: Sender<NetJob>,
     map_jobs: Sender<NetJob>,
     results: Mutex<Receiver<FetchResult>>,
+    /// Station-only search index: built on a worker from cached rail tiles
+    /// and updated by the fetch worker whenever new rail data arrives.
+    stations: Arc<Mutex<StationIndex>>,
 }
 
 impl NetClient {
@@ -120,6 +138,35 @@ impl NetClient {
         let (job_tx, job_rx) = channel::<NetJob>();
         let (map_tx, map_rx) = channel::<NetJob>();
         let (res_tx, res_rx) = channel::<FetchResult>();
+        let stations = Arc::new(Mutex::new(StationIndex::default()));
+        {
+            let index = stations.clone();
+            let _ = std::thread::Builder::new()
+                .name("ow-stations".to_string())
+                .spawn(move || {
+                    let mut loaded = StationIndex::default();
+                    for folder in ["rail", "stations"] {
+                        let Ok(dir) = std::fs::read_dir(cache_root().join(folder)) else {
+                            continue;
+                        };
+                        for entry in dir.flatten() {
+                            let path = entry.path();
+                            if path.extension().and_then(|e| e.to_str()) != Some("json") {
+                                continue;
+                            }
+                            if let Ok(body) = std::fs::read_to_string(&path) {
+                                if let Ok(data) = parse_overpass_rail(&body, Bbox::default()) {
+                                    loaded.insert_from(&data);
+                                }
+                            }
+                        }
+                    }
+                    if let Ok(mut idx) = index.lock() {
+                        idx.merge_from(loaded);
+                    }
+                });
+        }
+        let worker_index = stations.clone();
         std::thread::Builder::new()
             .name("openworld-fetch".to_string())
             .spawn(move || {
@@ -133,6 +180,7 @@ impl NetClient {
                             Err(_) => break,
                         },
                     };
+                    let t_job = std::time::Instant::now();
                     let result = match &job {
                         NetJob::Rail { bbox, purpose } => {
                             let (data, cached) = fetch_rail(*bbox, *purpose);
@@ -151,7 +199,67 @@ impl NetClient {
                                 cached,
                             }
                         }
+                        NetJob::Stations { bbox } => {
+                            let (data, cached) = fetch_stations(*bbox);
+                            FetchResult::Stations {
+                                bbox: *bbox,
+                                result: data,
+                                cached,
+                            }
+                        }
                     };
+                    let ms = t_job.elapsed().as_secs_f32() * 1000.0;
+                    match &result {
+                        FetchResult::Rail {
+                            purpose,
+                            cached,
+                            result: Ok(data),
+                            ..
+                        } => {
+                            if let Ok(mut idx) = worker_index.lock() {
+                                idx.insert_from(data);
+                            }
+                            crate::openworld::map::map_timing(&format!(
+                                "fetch job rail ({:?}) cached={} took {:.1} ms",
+                                purpose, cached, ms
+                            ));
+                        }
+                        FetchResult::Rail {
+                            purpose, cached, ..
+                        } => {
+                            crate::openworld::map::map_timing(&format!(
+                                "fetch job rail ({:?}) cached={} took {:.1} ms",
+                                purpose, cached, ms
+                            ));
+                        }
+                        FetchResult::Search { cached, .. } => {
+                            crate::openworld::map::map_timing(&format!(
+                                "fetch job search cached={} took {:.1} ms",
+                                cached, ms
+                            ));
+                        }
+                        FetchResult::Stations {
+                            cached,
+                            result: Ok(data),
+                            ..
+                        } => {
+                            if let Ok(mut idx) = worker_index.lock() {
+                                idx.insert_from(data);
+                            }
+                            crate::openworld::map::map_timing(&format!(
+                                "fetch job stations cached={} took {:.1} ms (stations {})",
+                                cached,
+                                ms,
+                                data.stations.len()
+                            ));
+                        }
+                        FetchResult::Stations { cached, .. } => {
+                            crate::openworld::map::map_timing(&format!(
+                                "fetch job stations cached={} took {:.1} ms",
+                                cached, ms
+                            ));
+                        }
+                    }
                     if res_tx.send(result).is_err() {
                         break;
                     }
@@ -162,7 +270,23 @@ impl NetClient {
             jobs: job_tx,
             map_jobs: map_tx,
             results: Mutex::new(res_rx),
+            stations,
         }
+    }
+
+    /// Ranked station-only search. Never touches the network: it uses the
+    /// station index built from cached and already loaded rail tiles.
+    /// Returns (results, nearest_fallback, stations_known).
+    pub fn search_stations(
+        &self,
+        query: &str,
+        center: LatLon,
+        limit: usize,
+    ) -> (Vec<SearchResult>, bool, usize) {
+        let idx = self.stations.lock().unwrap_or_else(|e| e.into_inner());
+        let known = idx.len();
+        let (results, fallback) = idx.search(query, center, limit);
+        (results, fallback, known)
     }
 
     pub fn send(&self, job: NetJob) {
@@ -203,7 +327,7 @@ pub fn cache_key(text: &str) -> String {
 /// Small JSON files per area live in the user cache folder
 /// (`~/.cache/linux-trainsim/openworld/map`), so a later launch or an
 /// offline start shows the same rails at once.
-fn cache_root() -> PathBuf {
+pub(crate) fn cache_root() -> PathBuf {
     let base = std::env::var("XDG_CACHE_HOME")
         .map(PathBuf::from)
         .unwrap_or_else(|_| {
@@ -217,6 +341,11 @@ pub(crate) fn cache_read(folder: &str, key: &str) -> Option<String> {
     std::fs::read_to_string(cache_root().join(folder).join(format!("{key}.json"))).ok()
 }
 
+/// Size cap for the whole map cache folder (rail tiles, station data,
+/// basemap and old search files). The oldest files are pruned first.
+pub(crate) const CACHE_MAX_BYTES: u64 = 64 * 1024 * 1024;
+pub(crate) const CACHE_MAX_FILES: usize = 2000;
+
 pub(crate) fn cache_write(folder: &str, key: &str, body: &str) {
     let dir = cache_root().join(folder);
     if std::fs::create_dir_all(&dir).is_err() {
@@ -225,6 +354,84 @@ pub(crate) fn cache_write(folder: &str, key: &str, body: &str) {
     let tmp = dir.join(format!("{key}.json.tmp{}", std::process::id()));
     if std::fs::write(&tmp, body).is_ok() {
         let _ = std::fs::rename(&tmp, dir.join(format!("{key}.json")));
+        prune_cache();
+    }
+}
+
+pub(crate) fn cache_read_bytes(folder: &str, key: &str) -> Option<Vec<u8>> {
+    std::fs::read(cache_root().join(folder).join(format!("{key}.bin"))).ok()
+}
+
+pub(crate) fn cache_write_bytes(folder: &str, key: &str, body: &[u8]) {
+    let dir = cache_root().join(folder);
+    if std::fs::create_dir_all(&dir).is_err() {
+        return;
+    }
+    let tmp = dir.join(format!("{key}.bin.tmp{}", std::process::id()));
+    if std::fs::write(&tmp, body).is_ok() {
+        let _ = std::fs::rename(&tmp, dir.join(format!("{key}.bin")));
+        prune_cache();
+    }
+}
+
+/// How many of the oldest files to remove to bring the cache under both
+/// limits. `files` is newest first or any order; sorting happens here.
+pub(crate) fn files_to_prune(
+    files: &mut Vec<(u64, u64)>,
+    cap_bytes: u64,
+    max_files: usize,
+) -> usize {
+    files.sort_by_key(|f| f.0);
+    let mut total: u64 = files.iter().map(|f| f.1).sum();
+    let mut count = files.len();
+    let mut remove = 0;
+    while (total > cap_bytes || count > max_files) && remove < files.len() {
+        total = total.saturating_sub(files[remove].1);
+        count -= 1;
+        remove += 1;
+    }
+    remove
+}
+
+fn prune_cache() {
+    let root = cache_root();
+    let mut files: Vec<(u64, u64, PathBuf)> = Vec::new();
+    let mut stack = vec![root];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                stack.push(path);
+                continue;
+            }
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if name.contains(".tmp") {
+                continue;
+            }
+            let Ok(meta) = entry.metadata() else {
+                continue;
+            };
+            let modified = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_millis() as u64)
+                .unwrap_or(0);
+            files.push((modified, meta.len(), path));
+        }
+    }
+    let mut summary: Vec<(u64, u64)> = files.iter().map(|f| (f.0, f.1)).collect();
+    let remove = files_to_prune(&mut summary, CACHE_MAX_BYTES, CACHE_MAX_FILES);
+    if remove == 0 {
+        return;
+    }
+    files.sort_by_key(|f| f.0);
+    for (_, _, path) in files.into_iter().take(remove) {
+        let _ = std::fs::remove_file(path);
     }
 }
 
@@ -715,6 +922,45 @@ pub fn parse_overpass_rail(json: &str, bbox: Bbox) -> Result<RailData, String> {
     Ok(data)
 }
 
+/// Overpass query for station-only search seed data: station/halt nodes and
+/// settlement nodes for the area label. No roads, shops or other places.
+pub fn station_query(bbox: Bbox) -> String {
+    format!(
+        "[out:json][timeout:12];(node[\"railway\"~\"^(station|halt)$\"]({:.5},{:.5},{:.5},{:.5});node[\"place\"~\"^(city|town|village|suburb|hamlet)$\"]({:.5},{:.5},{:.5},{:.5}););out;",
+        bbox.south, bbox.west, bbox.north, bbox.east, bbox.south, bbox.west, bbox.north, bbox.east
+    )
+}
+
+fn stations_cache_key(bbox: Bbox) -> String {
+    format!(
+        "stations:{:.2},{:.2},{:.2},{:.2}",
+        bbox.south, bbox.west, bbox.north, bbox.east
+    )
+}
+
+fn fetch_stations(bbox: Bbox) -> (Result<RailData, String>, bool) {
+    let key = stations_cache_key(bbox);
+    if let Some(body) = cache_read("stations", &key) {
+        if let Ok(mut data) = parse_overpass_rail(&body, bbox) {
+            data.boxes = vec![bbox];
+            return (Ok(data), true);
+        }
+    }
+    let query = station_query(bbox);
+    let body = match http_post_overpass(&query) {
+        Ok(b) => b,
+        Err(e) => return (Err(e), false),
+    };
+    match parse_overpass_rail(&body, bbox) {
+        Ok(mut data) => {
+            data.boxes = vec![bbox];
+            cache_write("stations", &key, &body);
+            (Ok(data), false)
+        }
+        Err(e) => (Err(e), false),
+    }
+}
+
 // --- Nominatim search ------------------------------------------------------
 
 fn search_cache_key(query: &str) -> String {
@@ -911,5 +1157,27 @@ mod tests {
         assert!(validate_overpass_reply("{\"elements\":[]}").is_err());
         assert!(validate_overpass_reply("{\"remark\":\"runtime error\"}").is_err());
         assert!(validate_overpass_reply("{\"elements\":[{\"type\":\"node\"}]}").is_ok());
+    }
+
+    #[test]
+    fn station_query_requests_station_nodes_only() {
+        let q = station_query(Bbox::new(56.0, -4.0, 56.3, -3.8));
+        assert!(q.contains("node[\"railway\"~\"^(station|halt)$\"]"));
+        assert!(q.contains("node[\"place\"~\"^(city|town|village|suburb|hamlet)$\"]"));
+        assert!(!q.contains("way["));
+        assert!(!q.contains("shop"));
+        assert!(!q.contains("highway"));
+    }
+
+    #[test]
+    fn cache_prune_removes_oldest_files_over_the_cap() {
+        // Three files: oldest has size 60, newer 30, newest 20.
+        let mut files = vec![(10u64, 60u64), (30, 20), (20, 30)];
+        // Under both limits: nothing is pruned.
+        assert_eq!(files_to_prune(&mut files, 200, 10), 0);
+        // Over the byte cap: the oldest file is removed first.
+        assert_eq!(files_to_prune(&mut files, 60, 10), 1);
+        // Over the file count: the oldest files are removed as well.
+        assert_eq!(files_to_prune(&mut files, 1000, 1), 2);
     }
 }

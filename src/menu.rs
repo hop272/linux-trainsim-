@@ -599,7 +599,7 @@ fn report_max_start(total_lines: usize, visible: usize) -> usize {
 
 pub fn refresh_menu(
     mut commands: Commands,
-    dirty: Res<MenuDirty>,
+    mut dirty: ResMut<MenuDirty>,
     screen: Res<MenuScreen>,
     settings: Res<Settings>,
     routes: Res<RouteCatalog>,
@@ -644,6 +644,10 @@ pub fn refresh_menu(
                 crate::openworld::ui::build_map_screen(root, &open_world, &trains, &settings)
             }
         });
+    // The rebuilt tree stays on screen until something marks it dirty again.
+    // Without this the whole menu (and the map screen) was despawned and
+    // rebuilt every frame, which made the map slow to pan, zoom and click.
+    dirty.0 = false;
 }
 
 impl MenuDirty {
