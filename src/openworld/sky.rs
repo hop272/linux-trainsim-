@@ -46,6 +46,14 @@ pub struct SkyParams {
     pub horizon: Vec4,
     pub ground: Vec4,
     pub cloud: Vec4,
+    /// xyz = direction to the moon, w = moon light visibility (0..1).
+    pub moon_dir: Vec4,
+    /// x = lightning flash brightness, y = bolt azimuth (rad), z = bolt seed,
+    /// w = bolt visible (1) or cloud flash only (0).
+    pub flash: Vec4,
+    /// x = star visibility (0..1), y = moon disc brightness, z = phase
+    /// (0 = new, 1 = full), w = unused.
+    pub night: Vec4,
 }
 
 #[derive(Asset, AsBindGroup, Reflect, Debug, Clone)]
@@ -125,6 +133,41 @@ pub fn sun_direction(pos: SolarPos) -> Vec3 {
     )
 }
 
+/// Approximate position of the moon for a day of year, UTC hour and place.
+/// Low-precision lunar model (good to a few degrees), enough for the moon
+/// disc, moon light direction and star field. The year is taken as 2026.
+pub fn moon_position(doy: f32, hour_utc: f32, lat_deg: f32, lon_deg: f32) -> SolarPos {
+    use std::f32::consts::{PI, TAU};
+    let rad = PI / 180.0;
+    // Days since J2000.0 (1 January 2000, 12:00 UTC) for 1 January 2026.
+    let d = 9497.0 + (doy - 1.0) + (hour_utc - 12.0) / 24.0;
+    let l = (218.316 + 13.176396 * d).rem_euclid(360.0) * rad;
+    let m = (134.963 + 13.064993 * d).rem_euclid(360.0) * rad;
+    let f = (93.272 + 13.229350 * d).rem_euclid(360.0) * rad;
+    let lon = l + 6.289 * rad * m.sin();
+    let lat = 5.128 * rad * f.sin();
+    let eps = 23.439 * rad;
+    let x = lon.cos() * lat.cos();
+    let y = lon.sin() * lat.cos() * eps.cos() - lat.sin() * eps.sin();
+    let z = lon.sin() * lat.cos() * eps.sin() + lat.sin() * eps.cos();
+    let ra = y.atan2(x);
+    let dec = z.asin();
+    let gmst = (280.46061837 + 360.98564736629 * d).rem_euclid(360.0) * rad;
+    let ha = gmst + lon_deg * rad - ra;
+    let latr = lat_deg * rad;
+    let sin_alt = (latr.sin() * dec.sin() + latr.cos() * dec.cos() * ha.cos()).clamp(-1.0, 1.0);
+    let altitude = sin_alt.asin();
+    let az = (ha
+        .sin()
+        .atan2(ha.cos() * latr.sin() - dec.tan() * latr.cos())
+        + PI)
+        .rem_euclid(TAU);
+    SolarPos {
+        altitude,
+        azimuth: az,
+    }
+}
+
 /// Linear sky, sun and ambient colours derived from the sun height.
 #[derive(Clone, Copy, Debug)]
 pub struct SkyLook {
@@ -137,6 +180,14 @@ pub struct SkyLook {
     pub ambient_colour: Vec3,
     pub ambient_brightness: f32,
     pub day: f32,
+    /// Direction to the moon (set from the real moon position in the world).
+    pub moon_to: Vec3,
+    /// Moon light visibility, 0 below the horizon to 1 high in the sky.
+    pub moon_visible: f32,
+    /// Clear night star visibility, 0 by day to 1 on a dark clear night.
+    pub stars: f32,
+    /// Sunrise and sunset strength, 1 when the sun is near the horizon.
+    pub twilight: f32,
 }
 
 /// Horizontal unit vector pointing toward the sun (x = east, y = north)
@@ -168,13 +219,23 @@ pub fn sky_look(pos: SolarPos) -> SkyLook {
     let d_zen = Vec3::new(0.11, 0.27, 0.62);
     let d_hor = Vec3::new(0.58, 0.72, 0.92);
     let zenith = n_zen.lerp(d_zen, day);
-    // Warm haze near the horizon when the sun is low.
-    let warm = Vec3::new(0.95, 0.62, 0.42);
-    let horizon = n_hor
-        .lerp(d_hor, day)
-        .lerp(warm * 0.9, (1.0 - k) * 0.55 * day);
+    // Sunrise and sunset: a warm orange band at the horizon and a rose tint
+    // higher up while the sun is within about 16 degrees of the horizon.
+    let twilight = (1.0 - (sin_alt.abs() / 0.30)).clamp(0.0, 1.0);
+    let warm = Vec3::new(1.0, 0.46, 0.20);
+    let rose = Vec3::new(0.62, 0.34, 0.46);
+    let mut horizon = n_hor.lerp(d_hor, day).lerp(warm, (1.0 - k) * 0.72 * day);
+    horizon = horizon.lerp(warm, twilight * 0.45 * day.max(0.25));
+    let zenith = zenith.lerp(rose * 0.55, twilight * 0.35 * day);
     let ground = horizon * 0.50 + Vec3::new(0.02, 0.03, 0.02) * day;
-    let ambient_colour = Vec3::new(0.55, 0.68, 0.95).lerp(Vec3::splat(0.35), 1.0 - day);
+    let ambient_colour = Vec3::new(0.55, 0.68, 0.95)
+        .lerp(Vec3::new(0.85, 0.62, 0.52), twilight * 0.25 * day)
+        .lerp(Vec3::splat(0.35), 1.0 - day);
+    // Stars appear once the sun is more than a few degrees below the horizon.
+    let stars = ((0.02 - sin_alt) / 0.22).clamp(0.0, 1.0);
+    // Default moon direction (opposite the sun, tilted up); the world update
+    // replaces it with the real moon position for the place and time.
+    let moon_to = Vec3::new(-sun_to.x, 0.55, -sun_to.z).normalize_or(Vec3::Y);
     SkyLook {
         sun_to,
         sun_colour,
@@ -187,6 +248,10 @@ pub fn sky_look(pos: SolarPos) -> SkyLook {
         // shaded walls, roofs and the inside of station sheds readable.
         ambient_brightness: sun_illuminance * 0.09 + 60.0 * (1.0 - day) + 20.0,
         day,
+        moon_to,
+        moon_visible: 1.0 - day,
+        stars,
+        twilight,
     }
 }
 
@@ -339,6 +404,9 @@ pub fn setup_ow_sky(
         horizon: look.horizon.extend(0.0),
         ground: look.ground.extend(0.0),
         cloud: Vec4::new(0.46, 0.012, 1.05, 0.0),
+        moon_dir: look.moon_to.extend(look.moon_visible),
+        flash: Vec4::ZERO,
+        night: Vec4::new(look.stars, 0.0, 0.5, 0.0),
     };
     let material = sky_mats.add(ExtendedMaterial {
         base: StandardMaterial {
@@ -447,20 +515,45 @@ pub fn update_ow_sky(
     // sky tint, fog distance and wetness. `WeatherState` is plain data, so a
     // test can set it directly.
     let wstate = weather.as_ref().map(|w| w.shown).unwrap_or_default();
-    let wl = super::weather::weather_look(base_look, &wstate);
+    let mut base_look = base_look;
+    // Real moon position for the place and time: moon disc, moon light and
+    // the phase that sets how much of the disc is lit.
+    let moon_pos = super::sky::moon_position(state.doy, state.hour_utc, state.lat, state.lon);
+    let moon_to = sun_direction(moon_pos);
+    let moon_hi = moon_pos.altitude.sin();
+    base_look.moon_to = moon_to;
+    base_look.moon_visible = ((moon_hi + 0.02) / 0.14).clamp(0.0, 1.0);
+    let sun_pos = solar_position(state.doy, state.hour_utc, state.lat, state.lon);
+    let moon_phase = ((1.0 - sun_direction(sun_pos).dot(moon_to)) * 0.5).clamp(0.0, 1.0);
+    let mut wl = super::weather::weather_look(base_look, &wstate);
+    // Moon light direction follows the moon; overcast cloud hides the disc
+    // and cuts the moon light.
+    wl.sky.moon_to = moon_to;
+    wl.sky.moon_visible =
+        (base_look.moon_visible * (1.0 - 0.92 * wstate.cloud.clamp(0.0, 1.0))).clamp(0.0, 1.0);
     let look = wl.sky;
+    // Lightning: a short flash lights the sky, clouds and ground. The sky
+    // shader also draws the bolt at the strike azimuth.
+    let (flash_amt, bolt_az, bolt_seed, bolt_on) = weather
+        .as_ref()
+        .map(|w| w.thunder_visual())
+        .unwrap_or((0.0, 0.0, 0.0, 0.0));
     for (mut light, mut tf) in &mut suns {
         tf.translation = Vec3::ZERO;
         *tf = Transform::from_translation(Vec3::ZERO).looking_to(-look.sun_to, Vec3::Y);
-        light.color = Color::srgb(look.sun_colour.x, look.sun_colour.y, look.sun_colour.z);
-        light.illuminance = look.sun_illuminance;
+        light.color = Color::srgb(
+            (look.sun_colour.x + 0.55 * flash_amt).min(1.0),
+            (look.sun_colour.y + 0.62 * flash_amt).min(1.0),
+            (look.sun_colour.z + 0.85 * flash_amt).min(1.0),
+        );
+        light.illuminance = look.sun_illuminance + flash_amt * 9_000.0;
     }
     ambient.color = Color::srgb(
         look.ambient_colour.x,
         look.ambient_colour.y,
         look.ambient_colour.z,
     );
-    ambient.brightness = look.ambient_brightness;
+    ambient.brightness = look.ambient_brightness + flash_amt * 190.0;
     // Camera exposure: EV 12.1 on a bright day, less at night. `apply_exposure`
     // copies this value to the camera each frame.
     visuals.ev100 = 12.1 - 1.15 * (1.0 - look.day) + wl.ev_adjust;
@@ -486,6 +579,14 @@ pub fn update_ow_sky(
                 wl.cloud_speed,
                 (0.35 + 0.75 * look.day) * wl.cloud_brightness,
                 time.elapsed_secs(),
+            ),
+            moon_dir: look.moon_to.extend(look.moon_visible),
+            flash: Vec4::new(flash_amt, bolt_az, bolt_seed, bolt_on),
+            night: Vec4::new(
+                wl.stars,
+                look.moon_visible * (0.35 + 0.65 * moon_phase) * 1.35,
+                moon_phase,
+                0.0,
             ),
         };
     }
@@ -543,6 +644,39 @@ mod tests {
         let lr = low.sun_colour.x / low.sun_colour.z;
         assert!(lr > hr, "low sun ratio {lr} vs high {hr}");
         assert!(high.day > 0.99);
+    }
+
+    #[test]
+    fn night_sky_has_stars_and_a_moon_direction() {
+        let night = sky_look(solar_position(355.0, 1.0, STIRLING_LAT, STIRLING_LON));
+        let day = sky_look(solar_position(172.0, 13.0, STIRLING_LAT, STIRLING_LON));
+        assert!(night.stars > 0.95, "stars {} at night", night.stars);
+        assert!(day.stars < 0.01, "stars {} by day", day.stars);
+        assert!(night.moon_to.length() > 0.99);
+        let m = moon_position(355.0, 1.0, STIRLING_LAT, STIRLING_LON);
+        assert!(m.altitude.to_degrees() >= -90.0 && m.altitude.to_degrees() <= 90.0);
+        assert!(m.azimuth >= 0.0 && m.azimuth < std::f32::consts::TAU);
+        let dir = sun_direction(m);
+        assert!((dir.length() - 1.0).abs() < 0.01);
+        // The moon moves against the stars from hour to hour.
+        let later = moon_position(355.0, 4.0, STIRLING_LAT, STIRLING_LON);
+        assert!(
+            (later.azimuth - m.azimuth).abs() > 0.1 || (later.altitude - m.altitude).abs() > 0.01
+        );
+    }
+
+    #[test]
+    fn sunset_is_warmer_than_high_noon() {
+        let noon = sky_look(solar_position(172.0, 13.0, STIRLING_LAT, STIRLING_LON));
+        let dusk = sky_look(solar_position(172.0, 21.3, STIRLING_LAT, STIRLING_LON));
+        assert!(
+            dusk.twilight > noon.twilight + 0.5,
+            "twilight {}",
+            dusk.twilight
+        );
+        let nr = noon.horizon.x / noon.horizon.z;
+        let dr = dusk.horizon.x / dusk.horizon.z;
+        assert!(dr > nr * 1.3, "horizon ratio dusk {dr} vs noon {nr}");
     }
 
     #[test]

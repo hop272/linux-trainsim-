@@ -24,6 +24,8 @@ struct WindParams {
 @group(3) @binding(100) var<uniform> wind: WindParams;
 // x = time in seconds (same value in the main and prepass stages).
 @group(3) @binding(101) var<uniform> clock: vec4<f32>;
+// x = settled snow, y = rain wetness, z = fog, w = wind gust amount (0..1.25).
+@group(3) @binding(102) var<uniform> ow_weather: vec4<f32>;
 
 @vertex
 fn vertex(input: Vertex) -> VertexOutput {
@@ -48,7 +50,13 @@ fn vertex(input: Vertex) -> VertexOutput {
         let t = clock.x * wind.speed;
         // Travelling gust wave across the lineside, plus per-plant phase.
         let phase = p.x * 0.21 + p.z * 0.17;
-        let gust = 0.65 + 0.35 * sin(t * 0.37 + phase * 0.4) * cos(t * 0.19 + 1.3);
+        let gust_wave = 0.65 + 0.35 * sin(t * 0.37 + phase * 0.4) * cos(t * 0.19 + 1.3);
+        // Live wind gusts: wind strength comes from the report, and a slow
+        // travelling gust wave (time from the shared clock) makes calm spells
+        // and stronger gusts across the lineside.
+        let gust_cycle = 0.62
+            + 0.38 * sin(clock.x * 0.83 + phase * 0.9) * cos(clock.x * 0.37 + phase * 0.2 + 1.7);
+        let gust = gust_wave * gust_cycle * (0.30 + 1.25 * clamp(ow_weather.w, 0.0, 1.3));
         let dir = vec2<f32>(cos(wind.dir), sin(wind.dir));
         let side = vec2<f32>(-dir.y, dir.x);
         let sway = sin(t + phase) + 0.42 * sin(t * 2.13 + phase * 1.7 + p.y * 0.6);

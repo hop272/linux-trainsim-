@@ -319,6 +319,8 @@ pub struct RainRoot;
 #[derive(Component)]
 pub struct RainDrop {
     pub speed: f32,
+    /// Fixed rank 0..1: a share of the drops shows in light rain, all in heavy.
+    pub ord: f32,
 }
 
 /// Low mist sheet shown in fog weather.
@@ -333,6 +335,8 @@ pub struct SnowRoot;
 pub struct SnowFlake {
     pub speed: f32,
     pub drift: f32,
+    /// Fixed rank 0..1 for the share of flakes shown at a given snowfall rate.
+    pub ord: f32,
 }
 
 /// Build the rain and mist objects for the session. They are shown only in
@@ -379,10 +383,12 @@ pub fn setup_environment(
                 root.spawn((
                     RainDrop {
                         speed: 11.0 + next() * 5.0,
+                        ord: next(),
                     },
                     Mesh3d(streak.clone()),
                     MeshMaterial3d(drop_mat.clone()),
                     Transform::from_xyz(x, y, z).with_rotation(Quat::from_rotation_z(0.12)),
+                    Visibility::Inherited,
                     NotShadowCaster,
                 ));
             }
@@ -429,6 +435,49 @@ pub fn setup_environment(
             .wrapping_add(1_442_695_040_888_963_407);
         ((seed >> 40) as u32) as f32 / ((1_u32 << 24) as f32)
     };
+    // Diesel smoke trail for Open World: short soft grey puffs that the
+    // weather system moves with the wind and gusts. Hidden in OpenRails.
+    let puff_count = match settings.quality {
+        Quality::Low => 8,
+        Quality::Medium => 14,
+        Quality::High => 20,
+    };
+    let puff_mesh = meshes.add(Sphere::new(0.42).mesh().uv(8, 5));
+    let puff_mat = materials.add(StandardMaterial {
+        base_color: Color::srgba(0.24, 0.24, 0.25, 0.42),
+        alpha_mode: AlphaMode::Blend,
+        unlit: true,
+        fog_enabled: true,
+        ..default()
+    });
+    let mut seed = 0x7C3D_91A5u64;
+    let mut next = move || {
+        seed = seed
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        ((seed >> 40) as u32) as f32 / ((1_u32 << 24) as f32)
+    };
+    commands
+        .spawn((
+            SessionEntity,
+            crate::openworld::weather::SmokeRoot,
+            Transform::default(),
+            Visibility::Hidden,
+        ))
+        .with_children(|root| {
+            for _ in 0..puff_count {
+                root.spawn((
+                    crate::openworld::weather::SmokePuff {
+                        phase: next(),
+                        seed: next(),
+                    },
+                    Mesh3d(puff_mesh.clone()),
+                    MeshMaterial3d(puff_mat.clone()),
+                    Transform::from_xyz(0.0, 0.0, 0.0).with_scale(Vec3::splat(0.01)),
+                    NotShadowCaster,
+                ));
+            }
+        });
     commands
         .spawn((
             SessionEntity,
@@ -445,10 +494,12 @@ pub fn setup_environment(
                     SnowFlake {
                         speed: 1.2 + next() * 1.8,
                         drift: next() * 2.0 - 1.0,
+                        ord: next(),
                     },
                     Mesh3d(flake.clone()),
                     MeshMaterial3d(flake_mat.clone()),
                     Transform::from_xyz(x, y, z),
+                    Visibility::Inherited,
                     NotShadowCaster,
                 ));
             }

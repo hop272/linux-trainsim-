@@ -170,8 +170,8 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
     // Rain wetness darkens the ground and makes it glossier.
     let wet = clamp(ow_weather.y, 0.0, 1.0) * (1.0 - snow);
     if (wet > 0.002) {
-        albedo *= mix(1.0, 0.58, wet);
-        rough = mix(rough, 0.34, wet * 0.65);
+        albedo *= mix(1.0, 0.66, wet);
+        rough = mix(rough, 0.78, wet * 0.45);
     }
 
     pbr_input.material.base_color = vec4<f32>(albedo, 1.0);

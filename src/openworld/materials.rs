@@ -282,6 +282,106 @@ impl Surface {
     }
 }
 
+/// Wet and snow look for one solid surface: `(roughness, sRGB tint)`.
+/// Wet surfaces darken and get smoother; rail heads get a mirror shine.
+/// Snow settles on up-facing surfaces (ballast, platforms, roads, roofs).
+pub fn surface_weather_look(surface: Surface, wet: f32, snow: f32) -> (f32, [f32; 3]) {
+    let (_, tint, rough, _, _) = surface.spec();
+    let wet = wet.clamp(0.0, 1.0);
+    let snow = snow.clamp(0.0, 1.0);
+    // How much each surface soaks and shines in rain.
+    let soak = match surface {
+        Surface::Ballast | Surface::Gravel | Surface::Dirt | Surface::Asphalt => 0.95,
+        Surface::Sleeper => 0.90,
+        Surface::RailSteel => 1.0,
+        Surface::MastSteel | Surface::MetalClad | Surface::RustClad => 0.85,
+        Surface::Wire => 0.70,
+        Surface::Concrete
+        | Surface::PlatformTop
+        | Surface::PlatformEdge
+        | Surface::PlatformLine
+        | Surface::StoneWarm
+        | Surface::StoneGrey
+        | Surface::BrickRed
+        | Surface::BrickDark
+        | Surface::RenderWhite
+        | Surface::RenderCream
+        | Surface::RenderGrey
+        | Surface::ChimneyPot => 0.80,
+        Surface::SlateRoof | Surface::TileRoof | Surface::FlatRoof => 0.90,
+        Surface::FrameWhite | Surface::Door | Surface::DoorGreen | Surface::Bark => 0.60,
+        Surface::Glass | Surface::HillWater => 0.30,
+    };
+    let w = wet * soak;
+    let darken = match surface {
+        Surface::RailSteel => 1.0 + 0.12 * w,
+        Surface::SlateRoof | Surface::TileRoof => 1.0 - 0.46 * w,
+        Surface::Ballast | Surface::Gravel | Surface::Dirt | Surface::Asphalt => 1.0 - 0.44 * w,
+        Surface::Glass | Surface::HillWater => 1.0,
+        _ => 1.0 - 0.36 * w,
+    };
+    let rough_scale = match surface {
+        Surface::RailSteel => 1.0 - 0.82 * w,
+        Surface::SlateRoof | Surface::TileRoof | Surface::FlatRoof => 1.0 - 0.24 * w,
+        Surface::Glass | Surface::HillWater => 1.0 - 0.20 * w,
+        Surface::Asphalt
+        | Surface::Concrete
+        | Surface::PlatformTop
+        | Surface::PlatformEdge
+        | Surface::PlatformLine => 1.0 - 0.28 * w,
+        _ => 1.0 - 0.18 * w,
+    };
+    let mut out_tint = [tint[0] * darken, tint[1] * darken, tint[2] * darken];
+    let mut out_rough = rough * rough_scale;
+    let catches_snow = matches!(
+        surface,
+        Surface::Ballast
+            | Surface::Sleeper
+            | Surface::PlatformTop
+            | Surface::PlatformEdge
+            | Surface::PlatformLine
+            | Surface::Asphalt
+            | Surface::Gravel
+            | Surface::Dirt
+            | Surface::SlateRoof
+            | Surface::TileRoof
+            | Surface::FlatRoof
+            | Surface::Concrete
+            | Surface::Glass
+            | Surface::HillWater
+    );
+    if catches_snow && snow > 0.002 {
+        let sn = (snow * 0.96).clamp(0.0, 1.0);
+        out_tint = [
+            out_tint[0] * (1.0 - sn) + 0.90 * sn,
+            out_tint[1] * (1.0 - sn) + 0.93 * sn,
+            out_tint[2] * (1.0 - sn) + 0.97 * sn,
+        ];
+        out_rough = out_rough * (1.0 - sn) + 0.92 * sn;
+    }
+    (out_rough.clamp(0.04, 1.0), out_tint)
+}
+
+/// Push wetness and snow into every solid surface material. The handles are
+/// shared by every chunk of the world, so all chunks change together.
+pub fn apply_surface_weather(
+    standard: &mut Assets<StandardMaterial>,
+    mats: &OwMaterials,
+    wet: f32,
+    snow: f32,
+) {
+    for surface in Surface::all() {
+        let Some(handle) = mats.surfaces.get(surface.index()) else {
+            continue;
+        };
+        let (new_rough, new_tint) = surface_weather_look(surface, wet, snow);
+        if let Some(mut m) = standard.get_mut(handle) {
+            m.perceptual_roughness = new_rough;
+            m.base_color = Color::srgb(new_tint[0], new_tint[1], new_tint[2]);
+        }
+    }
+}
+
 // --- Material registry ------------------------------------------------------
 
 #[derive(Resource, Default)]
@@ -453,6 +553,40 @@ mod tests {
         for (i, s) in Surface::all().iter().enumerate() {
             assert_eq!(s.index(), i, "{s:?}");
         }
+    }
+
+    #[test]
+    fn wet_surfaces_darken_and_shine_and_snow_covers_roofs() {
+        let (dry_ballast, dry_tint) = surface_weather_look(Surface::Ballast, 0.0, 0.0);
+        let (wet_ballast, wet_tint) = surface_weather_look(Surface::Ballast, 1.0, 0.0);
+        assert!(
+            wet_ballast < dry_ballast - 0.10,
+            "ballast wet rough {wet_ballast} dry {dry_ballast}"
+        );
+        assert!(wet_tint[0] < dry_tint[0] * 0.8, "wet ballast must darken");
+        let (dry_rail, _) = surface_weather_look(Surface::RailSteel, 0.0, 0.0);
+        let (wet_rail, wet_rail_tint) = surface_weather_look(Surface::RailSteel, 1.0, 0.0);
+        assert!(
+            wet_rail < 0.10 && wet_rail < dry_rail * 0.4,
+            "wet rail {wet_rail}"
+        );
+        assert!(wet_rail_tint[0] > 0.62, "wet rail stays bright");
+        let (dry_roof, dry_roof_tint) = surface_weather_look(Surface::SlateRoof, 0.0, 0.0);
+        let (wet_roof, wet_roof_tint) = surface_weather_look(Surface::SlateRoof, 1.0, 0.0);
+        assert!(wet_roof < dry_roof * 0.85);
+        assert!(wet_roof_tint[0] < dry_roof_tint[0] * 0.8);
+        let (snow_roof, snow_tint) = surface_weather_look(Surface::SlateRoof, 0.0, 1.0);
+        assert!(snow_roof > 0.85, "snow roof rough {snow_roof}");
+        assert!(
+            snow_tint[0] > 0.85 && snow_tint[2] > 0.90,
+            "snow roof must turn white"
+        );
+        let (dry_platform, _) = surface_weather_look(Surface::PlatformTop, 0.0, 0.0);
+        let (wet_platform, _) = surface_weather_look(Surface::PlatformTop, 1.0, 0.0);
+        assert!(
+            wet_platform < dry_platform * 0.85,
+            "wet platform must shine"
+        );
     }
 
     #[test]
