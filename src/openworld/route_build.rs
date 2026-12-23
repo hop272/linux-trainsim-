@@ -214,6 +214,18 @@ pub fn resample_polyline(
 pub fn build_alignment(
     plan: &RoutePlan,
     corridor: &CorridorData,
+    ground_height: impl FnMut(LatLon) -> Result<f32, String>,
+) -> Result<Alignment, String> {
+    build_alignment_with_os(plan, corridor, None, ground_height)
+}
+
+/// Build the alignment with optional OS rail lines. When OS rail data is
+/// present the route follows the real OS rail line and its station
+/// positions come from the OS Railway Stations layer.
+pub fn build_alignment_with_os(
+    plan: &RoutePlan,
+    corridor: &CorridorData,
+    os_rail: Option<&[super::os::OsLine]>,
     mut ground_height: impl FnMut(LatLon) -> Result<f32, String>,
 ) -> Result<Alignment, String> {
     // Automatic junction detection on the corridor rail ways, then turnout
@@ -227,11 +239,33 @@ pub fn build_alignment(
         .filter(|w| w.tags.is_live())
         .cloned()
         .collect();
-    let route_points: Vec<LatLon> = if live.is_empty() {
-        plan.points.clone()
+    // OSM ways keep the bridge and tunnel tags even when OS or the Network
+    // Rail Track Model supplies the track geometry.
+    let structure_sources: Vec<super::map_data::RailWay> = if corridor.osm_live_ways.is_empty() {
+        live.clone()
     } else {
-        let detection = super::junction::detect(&live);
-        super::turnout::apply_detection_to_route(&plan.points, &detection)
+        corridor.osm_live_ways.clone()
+    };
+    let base_points: Vec<LatLon> =
+        match os_rail.and_then(|lines| super::os::snap_route_to_rail(&plan.points, lines)) {
+            Some(points) => points,
+            None => plan.points.clone(),
+        };
+    let route_points: Vec<LatLon> = if live.is_empty() {
+        base_points
+    } else {
+        let mut detection = super::junction::detect(&live);
+        // A 4-link NWR node is a diamond crossing: the links join there
+        // without a switch curve.
+        if !corridor.nwr_diamonds.is_empty() {
+            detection.junctions.retain(|j| {
+                corridor
+                    .nwr_diamonds
+                    .iter()
+                    .all(|d| haversine_m(j.node, *d) > 2.0)
+            });
+        }
+        super::turnout::apply_detection_to_route(&base_points, &detection)
     };
     let (points, _, total) = resample_polyline(&route_points, ALIGN_STEP_M)?;
     let step = total / (points.len() - 1) as f64;
@@ -279,7 +313,7 @@ pub fn build_alignment(
     // following the valley or the hill, and a tagged bridge height lifts the
     // deck to at least that height above the lowest ground under it, with a
     // ramp at the safe gradient on each approach.
-    let structures = apply_structures(&points, &live, &raw_g, &mut elev, step, max_dy);
+    let structures = apply_structures(&points, &structure_sources, &raw_g, &mut elev, step, max_dy);
 
     let origin = points[0];
     // The track path starts at height zero and integrates the grade, so

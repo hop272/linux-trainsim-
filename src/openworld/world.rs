@@ -45,6 +45,15 @@ pub const RAIL_HALF_SPACING_M: f32 = GAUGE_M * 0.5 + 0.036;
 pub const SLEEPER_SPACING_M: f32 = 0.65;
 pub const SLEEPER_LEN_M: f32 = 2.6;
 pub const BALLAST_HALF_W: f32 = 2.35;
+/// Default distance between the centres of two tracks of a double line
+/// (UK standard, about 11 ft 4 in). Used only when the data has no mapped
+/// companion line and the way is tagged with more than one track.
+pub const DEFAULT_TRACK_CENTRE_M: f32 = 3.4;
+/// Two ways closer than this are the same centre line, not two tracks.
+const SAME_CENTRELINE_M: f32 = 1.8;
+/// A way with more than this fraction of points on the route centre line is
+/// the route's own way and is not drawn again as another line.
+const SAME_CENTRELINE_FRACTION: f32 = 0.5;
 pub const BALLAST_DEPTH_M: f32 = 0.32;
 pub const CONTACT_WIRE_HEIGHT_M: f32 = 5.3;
 pub const MESSENGER_WIRE_HEIGHT_M: f32 = 6.5;
@@ -176,6 +185,9 @@ pub struct OwRail {
     pub look: u8,
     pub s: f32,
     pub radius: f32,
+    /// A short switch or crossover connector: its rails join the beds, but
+    /// it does not get a separate ballast bed or sleepers of its own.
+    pub connector: bool,
 }
 
 /// Wall, fence or guard-rail polyline near the route.
@@ -920,11 +932,133 @@ fn prepare_openworld(
             let overall = 0.12 + 0.33 * fraction.clamp(0.0, 1.0);
             set_progress(progress, overall, message);
         });
-    let corridor = corridor_result?;
+    let mut corridor = corridor_result?;
+    // Keep the live OSM ways: they carry the bridge and tunnel tags when OS
+    // maps or the Network Rail Track Model supply the track geometry.
+    corridor.osm_live_ways = corridor
+        .rail
+        .ways
+        .iter()
+        .filter(|w| w.tags.is_live())
+        .cloned()
+        .collect();
+
+    // OS Open Zoomstack, when the player has installed it. The file is read
+    // read-only in this loading thread; when it is absent the corridor stays
+    // exactly as fetched from OpenStreetMap.
+    let os_corridor: Option<super::os::OsCorridor> = match super::os::OsStore::open_if_present() {
+        None => {
+            info!(
+                "OS maps data: no OS GeoPackage was found in {}; using OpenStreetMap only",
+                super::os::os_data_dir().display()
+            );
+            None
+        }
+        Some(Err(error)) => {
+            crate::content::problem("OS maps", format!("{error}; using OpenStreetMap only"));
+            None
+        }
+        Some(Ok(store)) => {
+            set_progress(progress, 0.45, "Reading OS maps data...");
+            match store.read_corridor(bbox) {
+                Ok(os) => {
+                    let summary = super::os::apply_os_to_corridor(&mut corridor, &os);
+                    info!("Open World OS maps: {summary}");
+                    Some(os)
+                }
+                Err(error) => {
+                    crate::content::problem(
+                        "OS maps",
+                        format!("{error}; using OpenStreetMap only"),
+                    );
+                    None
+                }
+            }
+        }
+    };
+
+    // Network Rail Track Model, when the player has installed it. The zip is
+    // read straight from disk near the corridor box, read-only. NWR links
+    // are the top track source when links lie near the planned route; when
+    // the file is missing or no link is near, the OS/OSM route stays.
+    let mut plan = plan.clone();
+    let nwr_model: Option<super::nwr::NwrTrackModel> = match super::nwr::find_nwr_zip() {
+        None => {
+            info!(
+                "Network Rail Track Model: no zip was found in {}; using OS/OpenStreetMap rail",
+                super::nwr::nwr_data_dir().display()
+            );
+            None
+        }
+        Some(path) => {
+            let started = std::time::Instant::now();
+            match super::nwr::read_zip_near(&path, bbox) {
+                Ok(model) => {
+                    info!(
+                        "Network Rail Track Model: read {} in {:.2} s: {}",
+                        path.display(),
+                        started.elapsed().as_secs_f32(),
+                        model.summary()
+                    );
+                    Some(model)
+                }
+                Err(error) => {
+                    crate::content::problem(
+                        "Network Rail",
+                        format!("{error}; using OS/OpenStreetMap rail"),
+                    );
+                    None
+                }
+            }
+        }
+    };
+    let mut nwr_active = false;
+    if let Some(model) = &nwr_model {
+        if model.has_links_near(&plan.points, 250.0) {
+            let start = plan.points[0];
+            let end = *plan.points.last().unwrap_or(&start);
+            match model.plan_route(
+                corridor.rail.stations.clone(),
+                start,
+                end,
+                route_name,
+                route_name,
+            ) {
+                Ok(nwr_plan) => {
+                    info!(
+                        "Open World route follows {} NWR link(s), {:.0} m",
+                        nwr_plan.way_count, nwr_plan.length_m
+                    );
+                    plan = nwr_plan;
+                    nwr_active = true;
+                }
+                Err(error) => {
+                    crate::content::problem(
+                        "Network Rail",
+                        format!(
+                            "NWR route plan failed ({}); using OS/OpenStreetMap rail",
+                            error.message(route_name, route_name)
+                        ),
+                    );
+                }
+            }
+        } else {
+            info!(
+                "Network Rail Track Model: no NWR link lies near this route; using OS/OpenStreetMap rail"
+            );
+        }
+    }
+    let nwr_summary = if nwr_active {
+        nwr_model
+            .as_ref()
+            .map(|model| model.apply_to_corridor(&mut corridor))
+    } else {
+        None
+    };
 
     set_progress(
         progress,
-        0.45,
+        0.48,
         "Fetching ground height from Copernicus DEM...",
     );
     let mut dem = DemCache::new();
@@ -932,25 +1066,49 @@ fn prepare_openworld(
         .map_err(|e| format!("ground height: {e}"))?;
 
     set_progress(progress, 0.65, "Building the rail profile on the ground...");
-    let alignment = route_build::build_alignment(plan, &corridor, |p| {
-        super::mesh::dem_ground(&mut dem, p.lat, p.lon)
-            .ok_or_else(|| format!("DEM height at {:.5}, {:.5}", p.lat, p.lon))
-    })?;
+    let os_ref = os_corridor.as_ref();
+    let alignment = route_build::build_alignment_with_os(
+        &plan,
+        &corridor,
+        os_ref.map(|os| os.rail.as_slice()),
+        |p| {
+            let h = super::mesh::dem_ground(&mut dem, p.lat, p.lon)
+                .ok_or_else(|| format!("DEM height at {:.5}, {:.5}", p.lat, p.lon))?;
+            Ok(os_ref.and_then(|os| os.steady_height(p, h)).unwrap_or(h))
+        },
+    )?;
     for st in &alignment.structures {
         info!(
             "Open World structure {:?} s {:.0}-{:.0} m, height {:.1} m, name {:?}",
             st.kind, st.s0, st.s1, st.height_m, st.name
         );
     }
+    let source = match (nwr_active, os_corridor.is_some()) {
+        (true, true) => {
+            "Network Rail Track Model, OS Open Zoomstack, OpenStreetMap and Copernicus DEM"
+        }
+        (true, false) => "Network Rail Track Model, OpenStreetMap and Copernicus DEM",
+        (false, true) => "OpenStreetMap, OS Open Zoomstack and Copernicus DEM",
+        (false, false) => "OpenStreetMap and Copernicus DEM",
+    };
     let description = format!(
-        "Open World corridor, {:.2} km, built from OpenStreetMap and Copernicus DEM",
+        "Open World corridor, {:.2} km, built from {source}",
         alignment.length_m / 1000.0
     );
+    let mut summary = corridor.summary();
+    if let Some(os) = &os_corridor {
+        summary.push_str("; ");
+        summary.push_str(&os.summary());
+    }
+    if let Some(nwr) = &nwr_summary {
+        summary.push_str("; ");
+        summary.push_str(nwr);
+    }
     let track = route_build::track_from_alignment(&alignment, route_name, &description)?;
     set_progress(progress, 0.95, "World data ready.");
     Ok(OwPrepared {
         route_name: route_name.to_string(),
-        summary: corridor.summary(),
+        summary,
         osm_timestamp: corridor.osm_timestamp.clone(),
         corridor_cached,
         alignment,
@@ -1026,6 +1184,144 @@ pub fn poll_openworld_loading(
 
 // --- Projection of corridor features into the local track frame ------------
 
+/// Distance from a point to a polyline (segment distance, not vertex distance).
+fn dist_to_polyline(p: Vec2, pts: &[Vec2]) -> f32 {
+    if pts.is_empty() {
+        return f32::INFINITY;
+    }
+    if pts.len() == 1 {
+        return p.distance(pts[0]);
+    }
+    let mut best = f32::INFINITY;
+    for w in pts.windows(2) {
+        let (a, b) = (w[0], w[1]);
+        let ab = b - a;
+        let l2 = ab.length_squared();
+        let t = if l2 > 1e-12 {
+            ((p - a).dot(ab) / l2).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        best = best.min(p.distance(a + ab * t));
+    }
+    best
+}
+
+/// True when more than half of `pts` lie within `max_d` of `other`, and the
+/// lines are not the same centre line. Used to decide whether a mapped
+/// companion track already exists before adding the default one.
+fn has_parallel_line(pts: &[Vec2], other: &[Vec2], max_d: f32) -> bool {
+    if pts.len() < 2 || other.len() < 2 {
+        return false;
+    }
+    let mut near = 0usize;
+    let mut apart = 0usize;
+    for p in pts {
+        let d = dist_to_polyline(*p, other);
+        if d <= max_d {
+            near += 1;
+            if d >= SAME_CENTRELINE_M {
+                apart += 1;
+            }
+        }
+    }
+    near * 2 > pts.len() && apart * 2 > pts.len()
+}
+
+/// Offset a polyline sideways by `dist` to its right. The sign follows the
+/// project's track frame: for a line heading north (+z) the right side is -x.
+pub(crate) fn offset_polyline_right(pts: &[Vec2], dist: f32) -> Vec<Vec2> {
+    let mut out = Vec::with_capacity(pts.len());
+    for i in 0..pts.len() {
+        let prev = if i > 0 {
+            pts[i] - pts[i - 1]
+        } else {
+            Vec2::ZERO
+        };
+        let next = if i + 1 < pts.len() {
+            pts[i + 1] - pts[i]
+        } else {
+            Vec2::ZERO
+        };
+        let mut n = Vec2::ZERO;
+        for d in [prev, next] {
+            if d.length_squared() > 1e-10 {
+                n += Vec2::new(-d.y, d.x).normalize();
+            }
+        }
+        if n.length_squared() > 1e-10 {
+            n = n.normalize();
+        }
+        out.push(pts[i] + n * dist);
+    }
+    out
+}
+
+/// Add the default companion track where the data says the line is double
+/// (or more) but only one centre line is mapped.
+fn add_default_companions(
+    alignment: &Alignment,
+    live_ways: &[RailWay],
+    route_local: &[Vec2],
+    raw_ways: &[(i64, Vec<Vec2>, u8, bool, bool)],
+    out: &mut OwFeatures,
+) {
+    let way_pts = |w: &RailWay| -> Vec<Vec2> {
+        let local = |p: LatLon| to_local(alignment.origin, p);
+        w.points.iter().map(|p| local(*p)).collect()
+    };
+    let all_pts: Vec<(i64, Vec<Vec2>)> = live_ways
+        .iter()
+        .filter(|w| w.points.len() >= 2)
+        .map(|w| (w.tags.way_id, way_pts(w)))
+        .collect();
+    let max_d = DEFAULT_TRACK_CENTRE_M + 2.0;
+    // The route itself: tagged multi-track on its own way, with no mapped
+    // parallel way alongside it.
+    let route_way = all_pts.iter().find(|(_, pts)| {
+        let near = pts
+            .iter()
+            .filter(|p| dist_to_polyline(**p, route_local) < SAME_CENTRELINE_M)
+            .count();
+        near * 2 > pts.len()
+    });
+    if let Some((route_id, _)) = route_way {
+        let tagged = live_ways
+            .iter()
+            .find(|w| w.tags.way_id == *route_id)
+            .and_then(|w| w.tags.tracks)
+            .unwrap_or(1)
+            >= 2;
+        let has_parallel = all_pts
+            .iter()
+            .any(|(id, pts)| id != route_id && has_parallel_line(pts, route_local, max_d));
+        if tagged && !has_parallel {
+            let pts = offset_polyline_right(route_local, DEFAULT_TRACK_CENTRE_M);
+            add_rail_feature(out, alignment, pts, 0);
+        }
+    }
+    // Other mapped ways tagged as multi-track without a mapped twin.
+    for (way_id, pts, look, is_route, _) in raw_ways {
+        if *is_route || way_id == &route_way.map(|(id, _)| *id).unwrap_or(i64::MIN) {
+            continue;
+        }
+        let Some(w) = live_ways.iter().find(|w| w.tags.way_id == *way_id) else {
+            continue;
+        };
+        if w.tags.tracks.unwrap_or(1) < 2 {
+            continue;
+        }
+        let has_parallel = all_pts
+            .iter()
+            .any(|(id, other)| id != way_id && has_parallel_line(pts, other, max_d))
+            || has_parallel_line(route_local, pts, max_d);
+        if !has_parallel {
+            let hp = offset_polyline_right(pts, DEFAULT_TRACK_CENTRE_M);
+            add_rail_feature(out, alignment, hp, *look);
+        }
+    }
+}
+
 fn dist_to_route(alignment: &Alignment, p: Vec2) -> f32 {
     let mut best = f32::INFINITY;
     for sm in &alignment.samples {
@@ -1035,6 +1331,56 @@ fn dist_to_route(alignment: &Alignment, p: Vec2) -> f32 {
         }
     }
     best
+}
+
+/// True when a rail way is the route's own centre line. A way that follows
+/// the route for most of its length counts, and so does a way that carries
+/// most of the route (for example a long NWR link with the route ends inside
+/// it). Parallel tracks and diamond crossings do not count.
+fn way_is_route(way_pts: &[Vec2], route_local: &[Vec2]) -> bool {
+    if way_pts.len() < 2 || route_local.is_empty() {
+        return false;
+    }
+    let mut total = 0.0f32;
+    let mut near = 0.0f32;
+    for w in way_pts.windows(2) {
+        let len = w[0].distance(w[1]);
+        if len < 1e-3 {
+            continue;
+        }
+        let n = (len / 5.0).ceil().max(1.0) as usize;
+        let piece = len / n as f32;
+        for k in 0..n {
+            let t = (k as f32 + 0.5) / n as f32;
+            let p = w[0].lerp(w[1], t);
+            total += piece;
+            if dist_to_polyline(p, route_local) < SAME_CENTRELINE_M {
+                near += piece;
+            }
+        }
+    }
+    if total <= 0.0 {
+        return false;
+    }
+    if near >= 15.0 && near * 2.0 >= total {
+        return true;
+    }
+    if near <= 0.0 {
+        return false;
+    }
+    // A long way that carries most of the route is still the route way.
+    let stride = (route_local.len() / 64).max(1);
+    let mut tested = 0usize;
+    let mut covered = 0usize;
+    let mut i = 0usize;
+    while i < route_local.len() {
+        tested += 1;
+        if dist_to_polyline(route_local[i], way_pts) < SAME_CENTRELINE_M {
+            covered += 1;
+        }
+        i += stride;
+    }
+    tested > 0 && covered * 2 >= tested
 }
 
 fn nearest_s(alignment: &Alignment, p: Vec2) -> f32 {
@@ -1085,6 +1431,7 @@ fn add_rail_feature(out: &mut OwFeatures, alignment: &Alignment, points: Vec<Vec
         look,
         s,
         radius,
+        connector: false,
     });
 }
 
@@ -1164,24 +1511,32 @@ pub fn project_features(
         .filter(|w| w.tags.is_live())
         .cloned()
         .collect();
-    let plan = super::turnout_world::plan(&live_ways, origin, &route_local);
-    let mut raw_rails: Vec<(i64, Vec<Vec2>, u8)> = Vec::new();
+    let nwr_diamonds_local: Vec<Vec2> = corridor.nwr_diamonds.iter().map(|p| local(*p)).collect();
+    let plan =
+        super::turnout_world::plan_skipping(&live_ways, origin, &route_local, &nwr_diamonds_local);
+    let mut raw_rails: Vec<(i64, Vec<Vec2>, u8, bool, bool)> = Vec::new();
     for w in &live_ways {
         if w.points.len() < 2 {
             continue;
         }
         let pts: Vec<Vec2> = w.points.iter().map(|p| local(*p)).collect();
-        let on_route = pts
-            .iter()
-            .filter(|p| dist_to_route(alignment, **p) < 4.0)
-            .count();
-        if on_route * 2 > pts.len() {
+        // A way is the route's own way only when its centre line follows the
+        // route centre line closely. Parallel tracks are 2.9-4.3 m away on
+        // real double track: they must not be dropped as "on route".
+        if way_is_route(&pts, &route_local) {
+            raw_rails.push((w.tags.way_id, pts, 0, true, false));
             continue;
         }
         let look = super::turnout_world::look_for(&w.tags);
-        raw_rails.push((w.tags.way_id, pts, look));
+        let connector = w.tags.service == "crossover";
+        raw_rails.push((w.tags.way_id, pts, look, false, connector));
     }
-    for (way_id, pts, look) in raw_rails {
+    for (way_id, pts, look, is_route, connector) in &raw_rails {
+        if *is_route {
+            continue;
+        }
+        let (way_id, pts, look, connector) = (*way_id, pts.clone(), *look, *connector);
+        let before = out.rails.len();
         let trims: Vec<(Vec2, Vec2)> = plan
             .trims
             .iter()
@@ -1195,6 +1550,11 @@ pub fn project_features(
                 add_rail_feature(&mut out, alignment, piece, look);
             }
         }
+        if connector {
+            for r in &mut out.rails[before..] {
+                r.connector = true;
+            }
+        }
     }
     let curve_count = plan.curves.len();
     let mut curve_s: Vec<i32> = plan
@@ -1205,8 +1565,13 @@ pub fn project_features(
     curve_s.sort();
     curve_s.dedup_by(|a, b| (*a - *b).abs() < 20);
     for curve in plan.curves {
+        let before = out.rails.len();
         add_rail_feature(&mut out, alignment, curve.points, curve.look);
+        for r in &mut out.rails[before..] {
+            r.connector = true;
+        }
     }
+    add_default_companions(alignment, &live_ways, &route_local, &raw_rails, &mut out);
     info!(
         "Open World turnouts: {} junction(s), {} branch turnout(s), {} curve(s), {} missing main line(s), {} raw trim(s), at s = {:?}",
         plan.junctions,
@@ -2131,5 +2496,40 @@ mod stream_tests {
         assert!(in_keep(11, 1, 9));
         assert!(!in_keep(12, 1, 9));
         assert!(!in_keep(-2, 0, 4));
+    }
+
+    #[test]
+    fn own_way_and_parallel_way_are_told_apart_by_centre_distance() {
+        let route = vec![Vec2::new(0.0, 0.0), Vec2::new(0.0, 200.0)];
+        let own = vec![
+            Vec2::new(0.0, 0.0),
+            Vec2::new(0.0, 100.0),
+            Vec2::new(0.0, 200.0),
+        ];
+        let parallel = vec![Vec2::new(3.4, 0.0), Vec2::new(3.4, 200.0)];
+        let own_near = own
+            .iter()
+            .filter(|p| dist_to_polyline(**p, &route) < SAME_CENTRELINE_M)
+            .count();
+        assert!(own_near * 2 > own.len(), "own way skipped");
+        let par_near = parallel
+            .iter()
+            .filter(|p| dist_to_polyline(**p, &route) < SAME_CENTRELINE_M)
+            .count();
+        assert_eq!(par_near, 0, "3.4 m parallel way is kept");
+        assert!(has_parallel_line(
+            &parallel,
+            &route,
+            DEFAULT_TRACK_CENTRE_M + 2.0
+        ));
+        assert!(!has_parallel_line(
+            &own,
+            &route,
+            DEFAULT_TRACK_CENTRE_M + 2.0
+        ));
+        let off = offset_polyline_right(&route, DEFAULT_TRACK_CENTRE_M);
+        for p in off {
+            assert!((dist_to_polyline(p, &route) - DEFAULT_TRACK_CENTRE_M).abs() < 1e-3);
+        }
     }
 }

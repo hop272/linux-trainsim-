@@ -1420,3 +1420,36 @@ fn map_paint_cases_bridges_and_dashes_tunnels() {
         "tunnel dashes: {dashed} vs solid {solid}"
     );
 }
+
+#[test]
+fn route_starting_on_the_second_line_drives_on_it() {
+    // Two parallel ways 3.4 m apart: a route picked on the second way follows
+    // that way's centre line, not the first.
+    let mut data = RailData::default();
+    let a = way(
+        201,
+        &[(56.1200, -3.940000), (56.1300, -3.940000)],
+        "contact_line",
+    );
+    let b = way(
+        202,
+        &[(56.1200, -3.939945), (56.1300, -3.939945)],
+        "contact_line",
+    );
+    let b_start = b.points[0];
+    let b_end = *b.points.last().unwrap();
+    data.ways.push(a);
+    data.ways.push(b);
+    data.boxes.push(Bbox::new(56.0, -4.1, 56.3, -3.8));
+    let plan = plan_route(&data, b_start, b_end, "Start", "End").unwrap();
+    assert!(plan.points.len() >= 2);
+    let mid = plan.points[plan.points.len() / 2];
+    let d_to_first = haversine_m(
+        LatLon::new(mid.lat, -3.940000),
+        LatLon::new(mid.lat, mid.lon),
+    );
+    assert!(
+        d_to_first > 3.0 && d_to_first < 3.8,
+        "second line offset: {d_to_first} m"
+    );
+}
