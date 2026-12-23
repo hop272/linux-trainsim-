@@ -109,6 +109,20 @@ pub struct AutoShots {
     /// `OW_PERF_FRAMES`: exit after this many playing frames and log the
     /// average frame time (used for weather frame-cost measurements).
     perf_frames: u32,
+    /// `OW_PERF_SECONDS`: drive the line at line speed for this many seconds,
+    /// log every frame time and exit with avg, worst, p95 and slow-frame count.
+    perf_seconds: f32,
+    perf_kmh: f32,
+    perf_start_s: f32,
+    perf_started: bool,
+    perf_elapsed: f32,
+    perf_prev: Option<std::time::Instant>,
+    perf_times: Vec<f64>,
+    perf_speed: f32,
+    /// Optional proof screenshots during a drive-perf run (seconds, folder).
+    perf_shot_at: Vec<f32>,
+    perf_shot_dir: String,
+    perf_shot_next: usize,
     /// With OW_MAP_PICK set the map shot also picks a start and an end
     /// (OW_MAP_FROM_LAT/LON, OW_MAP_TO_LAT/LON) like two clicks, waits for
     /// the route preview and stops when START DRIVING is enabled or the
@@ -240,6 +254,20 @@ impl AutoShots {
             .ok()
             .and_then(|v| v.trim().parse::<u32>().ok())
             .unwrap_or(0);
+        let perf_seconds = std::env::var("OW_PERF_SECONDS")
+            .ok()
+            .and_then(|v| v.trim().parse::<f32>().ok())
+            .unwrap_or(0.0);
+        let perf_kmh = std::env::var("OW_PERF_KMH")
+            .ok()
+            .and_then(|v| v.trim().parse::<f32>().ok())
+            .unwrap_or(0.0);
+        let perf_start_s = std::env::var("OW_PERF_START_S")
+            .ok()
+            .and_then(|v| v.trim().parse::<f32>().ok())
+            .unwrap_or(50.0);
+        let perf_shot_at = env_list("OW_PERF_SHOT_AT");
+        let perf_shot_dir = std::env::var("OW_PERF_SHOT_DIR").unwrap_or_else(|_| dir.clone());
         Self {
             active: true,
             shots,
@@ -249,6 +277,11 @@ impl AutoShots {
             to_name,
             settle,
             perf_frames,
+            perf_seconds,
+            perf_kmh,
+            perf_start_s,
+            perf_shot_at,
+            perf_shot_dir,
             ..default()
         }
     }
@@ -438,6 +471,110 @@ pub fn auto_shoot(
     sky: Option<Res<super::sky::OwSkyState>>,
     mut exit: MessageWriter<AppExit>,
 ) {
+    // Drive-perf mode: move the train at line speed for a fixed time, pose a
+    // moving driver's-eye camera, log every frame time and print the summary.
+    if auto.active && auto.perf_seconds > 0.0 {
+        let Some(alignment) = data.alignment.as_ref() else {
+            return;
+        };
+        let now = std::time::Instant::now();
+        if !auto.perf_started {
+            state.s_front = auto
+                .perf_start_s
+                .clamp(1.0, (alignment.length_m - 5.0).max(1.0));
+            let smp = track.sample(state.s_front);
+            let look = track.sample((state.s_front + 140.0).clamp(0.0, alignment.length_m));
+            let eye = smp.position + Vec3::new(0.0, 3.0, 0.0) - smp.right() * 0.62;
+            aim_free(&mut rig, eye, look.position + Vec3::new(0.0, 2.6, 0.0));
+            auto.playing_frames += 1;
+            if auto.playing_frames >= 20 {
+                auto.perf_started = true;
+                auto.perf_prev = Some(now);
+                auto.perf_speed = if auto.perf_kmh > 1.0 {
+                    auto.perf_kmh / 3.6
+                } else {
+                    (alignment.maxspeed_kmh.unwrap_or(120.0) as f32).clamp(20.0, 200.0) / 3.6
+                };
+                state.speed_mps = auto.perf_speed;
+                info!(
+                    "Open World perf start: s {:.0} km/h {:.0} seconds {:.0}",
+                    state.s_front,
+                    auto.perf_speed * 3.6,
+                    auto.perf_seconds
+                );
+            }
+            auto.last_frame = Some(now);
+            return;
+        }
+        if let Some(prev) = auto.perf_prev {
+            let ms = prev.elapsed().as_secs_f64() * 1000.0;
+            let dt = ms / 1000.0;
+            auto.perf_elapsed += dt as f32;
+            state.s_front += auto.perf_speed * dt as f32;
+            state.speed_mps = auto.perf_speed;
+            let len = alignment.length_m;
+            auto.perf_times.push(ms);
+            let n = auto.perf_times.len();
+            info!(
+                "Open World perf frame {} {:.2} ms s {:.0} stream {:.2} ms pieces {}",
+                n, ms, state.s_front, data.stream_ms, data.stream_pieces
+            );
+            let s = state.s_front.clamp(1.0, (len - 5.0).max(1.0));
+            let smp = track.sample(s);
+            let look = track.sample((s + 140.0).clamp(0.0, len));
+            let eye = smp.position + Vec3::new(0.0, 3.0, 0.0) - smp.right() * 0.62;
+            aim_free(&mut rig, eye, look.position + Vec3::new(0.0, 2.6, 0.0));
+            while auto.perf_shot_next < auto.perf_shot_at.len()
+                && auto.perf_elapsed >= auto.perf_shot_at[auto.perf_shot_next]
+            {
+                let at = auto.perf_shot_at[auto.perf_shot_next];
+                let path = std::path::PathBuf::from(&auto.perf_shot_dir)
+                    .join(format!("perf_{:03}s.png", at as u32));
+                if let Some(parent) = path.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                info!("Open World perf: saving shot {}", path.display());
+                commands
+                    .spawn(Screenshot::primary_window())
+                    .observe(save_to_disk(path));
+                auto.perf_shot_next += 1;
+            }
+            let extra = if auto.perf_shot_at.is_empty() {
+                0.0
+            } else {
+                4.0
+            };
+            let done =
+                auto.perf_elapsed >= auto.perf_seconds + extra || state.s_front >= len - 20.0;
+            auto.perf_prev = Some(now);
+            if done {
+                let mut sorted = auto.perf_times.clone();
+                sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+                let n = sorted.len().max(1);
+                let avg: f64 = sorted.iter().sum::<f64>() / n as f64;
+                let worst = sorted[n - 1];
+                let p95_idx = (((n as f64 * 0.95).ceil() as usize).saturating_sub(1)).min(n - 1);
+                let p95 = sorted[p95_idx];
+                let over33 = sorted.iter().filter(|v| **v > 33.0).count();
+                let over50 = sorted.iter().filter(|v| **v > 50.0).count();
+                info!(
+                    "Open World perf result: frames {} avg {:.2} ms worst {:.2} ms p95 {:.2} ms over33 {} over50 {} s {:.0}..{:.0} km/h {:.0}",
+                    n,
+                    avg,
+                    worst,
+                    p95,
+                    over33,
+                    over50,
+                    auto.perf_start_s,
+                    state.s_front,
+                    auto.perf_speed * 3.6
+                );
+                exit.write(AppExit::Success);
+            }
+        }
+        auto.last_frame = Some(now);
+        return;
+    }
     if auto.active {
         // Frame-time measurement: milliseconds between Update calls.
         if let Some(t) = auto.last_frame {

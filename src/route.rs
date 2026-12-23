@@ -412,7 +412,7 @@ pub struct ExactPiece {
 }
 
 /// The baked track centre line of the route.
-#[derive(Debug, Resource)]
+#[derive(Debug, Resource, Clone)]
 pub struct TrackPath {
     pub name: String,
     pub description: String,
