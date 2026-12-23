@@ -21,8 +21,7 @@ fn reverse_start_places_cars_behind_the_loco_in_order_for_all_trains() {
             state.s_front
         );
         assert!(
-            (state.runtime.cars[0].s_m - (state.s_front - state.loco_center_offset)).abs()
-                < 0.05,
+            (state.runtime.cars[0].s_m - (state.s_front - state.loco_center_offset)).abs() < 0.05,
             "train {index} lead car centre {} vs front {}",
             state.runtime.cars[0].s_m,
             state.s_front
@@ -39,7 +38,10 @@ fn reverse_start_places_cars_behind_the_loco_in_order_for_all_trains() {
             prev = car.s_m;
         }
         let rear = state.runtime.cars.last().unwrap().s_m
-            - state.train.vehicle_coupler_face_length_m(state.runtime.cars.len() - 1) * 0.5;
+            - state
+                .train
+                .vehicle_coupler_face_length_m(state.runtime.cars.len() - 1)
+                * 0.5;
         assert!(rear >= -0.05, "train {index} rear face off route: {rear}");
         assert!(
             state.runtime.cars.iter().all(|c| c.frame.is_some()),

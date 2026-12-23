@@ -98,7 +98,11 @@ fn styled_button(
                 } else {
                     text_font(text_size)
                 },
-                TextColor(if selected { Color::srgb(1.0, 1.0, 1.0) } else { TEXT_MAIN }),
+                TextColor(if selected {
+                    Color::srgb(1.0, 1.0, 1.0)
+                } else {
+                    TEXT_MAIN
+                }),
                 if style == ButtonStyle::Row {
                     Node {
                         margin: UiRect::left(px(6)),
@@ -406,10 +410,7 @@ pub(super) fn truncate(text: &str, max_chars: usize) -> String {
     if text.chars().count() <= max_chars {
         text.to_string()
     } else {
-        let mut out: String = text
-            .chars()
-            .take(max_chars.saturating_sub(1))
-            .collect();
+        let mut out: String = text.chars().take(max_chars.saturating_sub(1)).collect();
         out.push('…');
         out
     }
@@ -633,6 +634,7 @@ pub(super) fn build_main(
                 false,
             );
             plain_button(bar, "Resume/ Replay...", MenuAction::ResumeSaved, false);
+            plain_button(bar, "Open World Mode", MenuAction::OpenWorldMap, false);
             plain_button(bar, "Start", MenuAction::Start, true);
         });
 

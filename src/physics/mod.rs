@@ -224,10 +224,7 @@ impl CouplerSpec {
                 10.0 * self.tension_stiffness_1_np_m,
             )
         } else {
-            (
-                self.tension_stiffness_1_np_m,
-                self.tension_stiffness_2_np_m,
-            )
+            (self.tension_stiffness_1_np_m, self.tension_stiffness_2_np_m)
         }
     }
 
@@ -382,8 +379,12 @@ impl VehiclePhysics {
         let axles = default_axle_offsets(bogie_centre, rigid_wheelbase, 2, 2);
         let axle_count = axles.len() as f32;
         let davis_a_n = davis_a_value(BearingType::Friction, mass_kg, axle_count as usize);
-        let davis_b_n_per_ms =
-            davis_b_value(BearingType::Friction, mass_kg, axle_count as usize, WagonType::Freight);
+        let davis_b_n_per_ms = davis_b_value(
+            BearingType::Friction,
+            mass_kg,
+            axle_count as usize,
+            WagonType::Freight,
+        );
         let frontal_area = 2.9 * 3.4;
         let drag_constant = 0.0005;
         let davis_c = davis_c_value(frontal_area, drag_constant);
@@ -459,7 +460,10 @@ impl VehiclePhysics {
             0 => vec![0.0],
             1 => vec![0.0],
             n => (0..n)
-                .map(|i| -self.bogie_centre_length_m * 0.5 + self.bogie_centre_length_m * i as f32 / (n - 1) as f32)
+                .map(|i| {
+                    -self.bogie_centre_length_m * 0.5
+                        + self.bogie_centre_length_m * i as f32 / (n - 1) as f32
+                })
                 .collect(),
         }
     }
@@ -480,7 +484,9 @@ pub fn default_axle_offsets(
     let offsets: Vec<f32> = match bogie_count {
         1 => vec![0.0],
         n => (0..n)
-            .map(|i| -bogie_centre_length_m * 0.5 + bogie_centre_length_m * i as f32 / (n - 1) as f32)
+            .map(|i| {
+                -bogie_centre_length_m * 0.5 + bogie_centre_length_m * i as f32 / (n - 1) as f32
+            })
             .collect(),
     };
     let per_axle: Vec<f32> = match axles_per_bogie {

@@ -79,7 +79,8 @@ pub fn resolve_bindings(names: &[Option<String>], parents: &[i32]) -> Vec<ShapeP
         if !stack.contains(&i) && names.get(i).and_then(|n| n.as_deref()) == None {
             if let Some(parent) = parents.get(i).copied() {
                 if parent >= 0 && (parent as usize) < names.len() && parent as usize != i {
-                    let parent_binding = resolve_one(parent as usize, names, parents, out, seen, stack);
+                    let parent_binding =
+                        resolve_one(parent as usize, names, parents, out, seen, stack);
                     if parent_binding != ShapePartBinding::Body {
                         return parent_binding;
                     }
@@ -99,7 +100,8 @@ pub fn resolve_bindings(names: &[Option<String>], parents: &[i32]) -> Vec<ShapeP
                 stack.push(i);
                 let pb = resolve_one(parent as usize, names, parents, out, seen, stack);
                 stack.pop();
-                if pb != ShapePartBinding::Body && names.get(i).and_then(|n| n.as_deref()).is_none() {
+                if pb != ShapePartBinding::Body && names.get(i).and_then(|n| n.as_deref()).is_none()
+                {
                     return pb;
                 }
             }
@@ -130,10 +132,7 @@ pub fn is_bogie_root_name(name: &str) -> bool {
 /// For every matrix, find the nearest matrix in its hierarchy chain that is
 /// a bogie root. Geometry of that matrix and its children moves with the
 /// bogie frame, as OpenRails does when it animates the bogie matrix.
-pub fn animated_bogie_roots(
-    names: &[Option<String>],
-    parents: &[i32],
-) -> Vec<Option<usize>> {
+pub fn animated_bogie_roots(names: &[Option<String>], parents: &[i32]) -> Vec<Option<usize>> {
     let mut out = vec![None; names.len()];
     for i in 0..names.len() {
         let mut at = i as i32;
@@ -162,7 +161,11 @@ pub fn animated_bogie_roots(
 pub fn group_triangles(
     indices: &[u32],
     triangle_binding: &[ShapePartBinding],
-) -> (Vec<u32>, Vec<(usize, Vec<u32>)>, Vec<(usize, usize, Vec<u32>)>) {
+) -> (
+    Vec<u32>,
+    Vec<(usize, Vec<u32>)>,
+    Vec<(usize, usize, Vec<u32>)>,
+) {
     let mut body = Vec::new();
     let mut bogies: Vec<(usize, Vec<u32>)> = Vec::new();
     let mut wheels: Vec<(usize, usize, Vec<u32>)> = Vec::new();
@@ -181,8 +184,9 @@ pub fn group_triangles(
                 }
             }
             ShapePartBinding::Wheel { bogie, axle } => {
-                if let Some((_, _, list)) =
-                    wheels.iter_mut().find(|(b, a, _)| *b == bogie && *a == axle)
+                if let Some((_, _, list)) = wheels
+                    .iter_mut()
+                    .find(|(b, a, _)| *b == bogie && *a == axle)
                 {
                     list.extend_from_slice(tri);
                 } else {
@@ -202,9 +206,18 @@ mod tests {
 
     #[test]
     fn classifies_openrails_matrix_names() {
-        assert_eq!(classify_matrix_name("BOGIE"), Some(ShapePartBinding::Bogie(0)));
-        assert_eq!(classify_matrix_name("BOGIE1"), Some(ShapePartBinding::Bogie(0)));
-        assert_eq!(classify_matrix_name("bogie4"), Some(ShapePartBinding::Bogie(3)));
+        assert_eq!(
+            classify_matrix_name("BOGIE"),
+            Some(ShapePartBinding::Bogie(0))
+        );
+        assert_eq!(
+            classify_matrix_name("BOGIE1"),
+            Some(ShapePartBinding::Bogie(0))
+        );
+        assert_eq!(
+            classify_matrix_name("bogie4"),
+            Some(ShapePartBinding::Bogie(3))
+        );
         assert_eq!(
             classify_matrix_name("WHEELS11"),
             Some(ShapePartBinding::Wheel { bogie: 0, axle: 0 })

@@ -11,28 +11,22 @@ mod cab;
 mod cabview;
 mod camera;
 mod content;
-mod cvf;
 mod drive;
 mod environment;
 mod graphics;
 mod hud;
 mod menu;
 mod openrails;
-mod openrails_frame;
+mod openworld;
 mod physics;
 mod route;
-mod route_sky;
 mod save;
 mod settings;
 mod shape_parts;
-mod shapes;
 mod signals;
-mod simisa;
-mod sms;
 mod sound_engine;
 mod terrain_overlay;
 mod texture_util;
-mod topology;
 mod train;
 mod trains;
 mod ui_theme;
@@ -86,11 +80,11 @@ impl Default for LoadingTask {
 }
 
 #[derive(Component)]
-struct LoadingRoot;
+pub(crate) struct LoadingRoot;
 #[derive(Component)]
-struct LoadingText;
+pub(crate) struct LoadingText;
 #[derive(Component)]
-struct LoadingFill;
+pub(crate) struct LoadingFill;
 
 /// True when the selected train has no cab vehicle, so the cab view is not
 /// available and the session starts in the chase camera.
@@ -144,7 +138,15 @@ fn start_loading(
     settings: Res<Settings>,
     routes: Res<RouteCatalog>,
     task: Res<LoadingTask>,
+    kind: Res<openworld::SessionKind>,
+    ow_ui: Res<openworld::map::OpenWorldUi>,
+    ow_task: Res<openworld::world::OwLoadingTask>,
+    roots: Query<Entity, With<LoadingRoot>>,
 ) {
+    if *kind == openworld::SessionKind::OpenWorld {
+        openworld::world::start_openworld_loading(&mut commands, &ow_ui, &ow_task, &roots);
+        return;
+    }
     let route_index = settings.selected_route;
     let route_name = routes
         .routes
@@ -308,11 +310,15 @@ fn start_loading(
 /// the route is ready.
 fn poll_loading(
     task: Res<LoadingTask>,
+    kind: Res<openworld::SessionKind>,
     mut preloaded: ResMut<PreloadedRouteSlot>,
     mut next: ResMut<NextState<AppState>>,
     mut labels: Query<&mut Text, With<LoadingText>>,
     mut fills: Query<&mut Node, With<LoadingFill>>,
 ) {
+    if *kind == openworld::SessionKind::OpenWorld {
+        return;
+    }
     if let Ok(p) = task.progress.lock() {
         let (fraction, ref message) = *p;
         set_loading_ui(fraction, message, &mut labels, &mut fills);
@@ -357,6 +363,11 @@ fn main() {
     });
     let mut settings = Settings::load();
     content::clear_all();
+    content::info("Open World", openworld::OSM_CREDIT);
+    content::info("Open World", openworld::NOMINATIM_CREDIT);
+    content::info("Open World", openworld::NATURAL_EARTH_CREDIT);
+    content::info("Open World", openworld::DEM_CREDIT);
+    content::info("Open World", openworld::TEXTURE_CREDIT);
     content::info(
         "Session",
         format!(
@@ -402,8 +413,35 @@ fn main() {
                 }),
         )
         .add_plugins(MaterialPlugin::<terrain_overlay::TerrainMaterial>::default())
+        .init_asset_loader::<openworld::textures::JpegLoader>()
+        .add_plugins((
+            MaterialPlugin::<openworld::materials::OwGroundMaterial>::default(),
+            MaterialPlugin::<openworld::materials::OwFoliageMaterial>::default(),
+            MaterialPlugin::<openworld::water::OwWaterMaterial>::default(),
+            MaterialPlugin::<openworld::sky::OwSkyMaterial>::default(),
+        ))
+        .add_systems(
+            Startup,
+            (
+                openworld::materials::startup_ow_textures,
+                openworld::materials::create_ow_materials,
+            )
+                .chain(),
+        )
+        .add_systems(
+            Update,
+            (
+                openworld::textures::finish_ow_texture_mips,
+                openworld::world::sync_eye_blockers,
+                openworld::materials::wind_clock,
+            ),
+        )
+        .add_systems(
+            Update,
+            openworld::sky::update_ow_sky.run_if(in_state(AppState::Playing)),
+        )
         .add_plugins(upscale::UpscalePlugin)
-        .add_systems(Update, openrails_frame::enforce_two_sided_materials)
+        .add_systems(Update, openrails::frame::enforce_two_sided_materials)
         .insert_resource(ClearColor(world::sky_color()))
         .insert_resource(GlobalAmbientLight {
             color: Color::srgb(0.72, 0.80, 0.95),
@@ -417,6 +455,7 @@ fn main() {
         .init_resource::<hud::MessageLine>()
         .init_resource::<CabMissing>()
         .init_resource::<CameraRig>()
+        .init_resource::<camera::EyeBlockers>()
         .init_resource::<menu::MenuScreen>()
         .init_resource::<menu::MenuDirty>()
         .init_resource::<menu::OpenRailsScan>()
@@ -446,6 +485,17 @@ fn main() {
         .init_resource::<world::WorldStream>()
         .init_resource::<PreloadedRouteSlot>()
         .init_resource::<LoadingTask>()
+        .init_resource::<openworld::SessionKind>()
+        .init_resource::<openworld::map::OpenWorldUi>()
+        .init_resource::<openworld::ui::MapBasemap>()
+        .init_resource::<openworld::ui::MapBasemapLoading>()
+        .init_resource::<openworld::ui::MapPainter>()
+        .init_resource::<openworld::world::OwLoadingTask>()
+        .init_resource::<openworld::world::OwPreparedSlot>()
+        .init_resource::<openworld::world::OwData>()
+        .insert_resource(openworld::fetch::NetClient::start())
+        .insert_resource(openworld::auto::AutoShots::from_env())
+        .add_plugins(openworld::rt::ow_rt_plugins)
         .init_resource::<save::SaveNotice>()
         .insert_resource(track)
         .insert_resource(state)
@@ -454,11 +504,24 @@ fn main() {
         .insert_resource(trains)
         // Menu and pause menus.
         .add_systems(OnEnter(AppState::Menu), menu::enter_menu)
+        .add_systems(Update, openworld::auto::auto_start)
+        .add_systems(
+            Update,
+            openworld::auto::map_shot_tick.run_if(in_state(AppState::Menu)),
+        )
+        .add_systems(
+            Update,
+            openworld::auto::auto_shoot.run_if(in_state(AppState::Playing)),
+        )
         .add_systems(OnExit(AppState::Menu), menu::exit_menu)
         .add_systems(OnEnter(AppState::Restarting), return_to_playing)
         .add_systems(OnEnter(AppState::Loading), start_loading)
         .add_systems(OnExit(AppState::Preparing), cleanup_loading)
         .add_systems(Update, poll_loading.run_if(in_state(AppState::Loading)))
+        .add_systems(
+            Update,
+            openworld::world::poll_openworld_loading.run_if(in_state(AppState::Loading)),
+        )
         .add_systems(
             Update,
             (
@@ -481,7 +544,9 @@ fn main() {
                 menu::pause_keys.run_if(in_state(AppState::Playing)),
                 menu::sync_pause_ui.run_if(in_state(AppState::Playing)),
                 menu::menu_keyboard.run_if(in_state(AppState::Menu)),
+                openworld::ui::ensure_map_resources.run_if(in_state(AppState::Menu)),
                 menu::refresh_menu.run_if(in_state(AppState::Menu)),
+                openworld::ui::update_map_labels.run_if(in_state(AppState::Menu)),
                 menu::update_menu_labels.run_if(menu::labels_visible),
             )
                 .chain(),
@@ -491,6 +556,11 @@ fn main() {
             menu::driving_keys.run_if(in_state(AppState::Playing)),
         )
         .add_observer(menu::on_menu_activate)
+        .add_observer(openworld::ui::on_map_activate)
+        .add_systems(
+            Update,
+            openworld::ui::map_frame.run_if(in_state(AppState::Menu)),
+        )
         // Session build. The loading screen stays up while the first world
         // tiles stream in one at a time.
         .add_systems(
@@ -499,12 +569,15 @@ fn main() {
                 prepare_session,
                 (
                     (world::setup_world, upscale::setup_upscale).chain(),
+                    openworld::world::setup_openworld,
+                    openworld::sky::setup_ow_sky,
                     train::spawn_train,
                     hud::setup_hud,
                     cab::setup_cab,
                     cabview::setup_cab_view,
                     environment::setup_environment,
-                ),
+                )
+                    .chain(),
                 tag_session_entities,
                 (audio::setup_audio, graphics::setup_effects),
             )
@@ -522,6 +595,8 @@ fn main() {
                     world::stream_world_window,
                     world::stream_world_scenery,
                     world::stream_openrails_world,
+                    openworld::world::stream_openworld,
+                    openworld::world::sway_vegetation,
                 )
                     .chain(),
                 (
@@ -540,14 +615,14 @@ fn main() {
                 )
                     .chain(),
                 (
-                    route_sky::refresh_route_sky_weather,
+                    openrails::route_sky::refresh_route_sky_weather,
                     environment::update_environment,
                     world::update_terrain_snow,
                     environment::apply_exposure,
                     graphics::update_track_weather,
                     world::animate_water,
                     world::follow_sky,
-                    route_sky::update_route_sky_visuals,
+                    openrails::route_sky::update_route_sky_visuals,
                 )
                     .chain(),
                 (
@@ -580,6 +655,9 @@ fn prepare_session(
     mut reload: ResMut<train::ReloadKeep>,
     mut preloaded: ResMut<PreloadedRouteSlot>,
     mut start_notice: StartNoticeRefs,
+    mut ow_slot: ResMut<openworld::world::OwPreparedSlot>,
+    mut ow_data: ResMut<openworld::world::OwData>,
+    kind: Res<openworld::SessionKind>,
 ) {
     let scenery = &mut session_world.scenery;
     let folder = &mut session_world.folder;
@@ -607,6 +685,45 @@ fn prepare_session(
     content::clear("Shapes");
     content::clear("Textures");
     content::clear("Terrain");
+    if *kind == openworld::SessionKind::OpenWorld {
+        // Open World session: the route and the prepared corridor data come
+        // from the map screen's Start Driving, not from the route catalog.
+        if let Some(mut data) = ow_slot.0.take() {
+            if let Some(loaded_track) = data.track.take() {
+                *track = loaded_track;
+            }
+            folder.0 = None;
+            **scenery = openrails::SceneryItems(Vec::new());
+            terrain_tiles.0 = None;
+            **world_index = world::RouteWorldIndex::default();
+            sigcfg.0 = None;
+            reload.0 = None;
+            let train = &trains
+                .trains
+                .get(settings.selected_train)
+                .unwrap_or(&trains.trains[0])
+                .spec;
+            info!(
+                "Open World session: {} ({}) by {} - {} train(s) on route, {}",
+                track.name,
+                track.description,
+                data.route_name,
+                trains.trains.len(),
+                train.name
+            );
+            content::info(
+                "Session",
+                format!("start route: {} (Open World)", track.name),
+            );
+            ow_data.prepared = Some(data);
+            *state = TrainState::new(track.length, train.clone());
+            *rig = CameraRig::default();
+            rig.mode = camera::CameraMode::Cab;
+            state.s_front = (30.0_f32).clamp(state.lower_bound().min(track.length), track.length);
+            return;
+        }
+        warn!("Open World: no prepared route data at session start");
+    }
     let use_preloaded = preloaded
         .0
         .as_ref()
@@ -796,10 +913,12 @@ fn cleanup_session(
     mut paused: ResMut<Paused>,
     mut clock: ResMut<save::SessionClock>,
     mut hud: ResMut<hud::HudState>,
+    mut ow_data: ResMut<openworld::world::OwData>,
 ) {
     for entity in &entities {
         commands.entity(entity).try_despawn();
     }
+    openworld::world::cleanup_openworld(ow_data);
     commands.remove_resource::<cab::CabScene>();
     commands.remove_resource::<cabview::OpenRailsCab>();
     commands.remove_resource::<signals::SignalMaterials>();
@@ -817,9 +936,13 @@ fn return_to_playing(mut next: ResMut<NextState<AppState>>) {
 /// Refresh the loading screen text and bar from the shared progress value.
 fn update_loading_label(
     task: Res<LoadingTask>,
+    kind: Res<openworld::SessionKind>,
     mut labels: Query<&mut Text, With<LoadingText>>,
     mut fills: Query<&mut Node, With<LoadingFill>>,
 ) {
+    if *kind == openworld::SessionKind::OpenWorld {
+        return;
+    }
     if let Ok(p) = task.progress.lock() {
         let (fraction, ref message) = *p;
         set_loading_ui(fraction, message, &mut labels, &mut fills);
@@ -830,6 +953,7 @@ fn update_loading_label(
 /// session only when those tiles are spawned and the first frame is ready.
 fn finish_preparing(
     stream: Res<world::WorldStream>,
+    kind: Res<openworld::SessionKind>,
     task: Res<LoadingTask>,
     cab_missing: Res<CabMissing>,
     mut message_line: ResMut<hud::MessageLine>,
@@ -851,8 +975,10 @@ fn finish_preparing(
         set_loading_ui(fraction, &message, &mut labels, &mut fills);
         return;
     }
-    if let Ok(mut p) = task.progress.lock() {
-        *p = (1.0, "Ready".to_string());
+    if *kind != openworld::SessionKind::OpenWorld {
+        if let Ok(mut p) = task.progress.lock() {
+            *p = (1.0, "Ready".to_string());
+        }
     }
     set_loading_ui(1.0, "Ready", &mut labels, &mut fills);
     if cab_missing.0 {
@@ -911,7 +1037,6 @@ fn drive_train(
         settings::Weather::Snow => physics::Weather::Snow,
     };
     state.runtime.weather = weather;
-    state.runtime.wagon_friction =
-        physics::wagon_friction_coefficient(state.speed_mps, weather);
+    state.runtime.wagon_friction = physics::wagon_friction_coefficient(state.speed_mps, weather);
     step_physics_on_track(&mut state, &track, dt);
 }

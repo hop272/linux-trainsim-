@@ -16,9 +16,9 @@ use std::collections::HashMap;
 use std::path::Path;
 
 use crate::content;
+use crate::openrails::shapes::{self, ShapeData};
 use crate::physics::{TrainRuntime, Weather};
 use crate::route::TrackPath;
-use crate::shapes::{self, ShapeData};
 use crate::trains::{Livery, TrainSpec, VehicleKind};
 
 pub const MAX_THROTTLE: i32 = 8;
@@ -178,7 +178,12 @@ pub fn step_physics(state: &mut TrainState, grade_percent: f32, route_length: f3
     let track = TrackPath::from_parts(
         "legacy-step".to_string(),
         String::new(),
-        vec![("line".to_string(), route_length.max(1.0), 0.0, grade_percent)],
+        vec![(
+            "line".to_string(),
+            route_length.max(1.0),
+            0.0,
+            grade_percent,
+        )],
     );
     if let Ok(track) = track {
         step_physics_on_track(state, &track, dt);
@@ -199,7 +204,9 @@ pub fn step_physics_on_track(state: &mut TrainState, track: &TrackPath, dt: f32)
     // Keep the runtime in step with externally changed saved/explore state.
     if state.runtime.car_count() != state.train.vehicles.len() {
         state.runtime = TrainRuntime::new(state.train.vehicle_physics_list());
-        state.runtime.set_positions(state.s_front - state.loco_center_offset);
+        state
+            .runtime
+            .set_positions(state.s_front - state.loco_center_offset);
     }
     if let Some(lead) = state.runtime.cars.first() {
         let lead_s = lead.s_m;
@@ -219,9 +226,7 @@ pub fn step_physics_on_track(state: &mut TrainState, track: &TrackPath, dt: f32)
     let throttle = state.throttle_fraction();
     let brake = state.brake_fraction();
     let direction = state.reverser.sign();
-    state
-        .runtime
-        .step(dt, track, throttle, direction, brake);
+    state.runtime.step(dt, track, throttle, direction, brake);
 
     // Keep the whole train on the route: clamp the leading position to the
     // old bounds and stop the train if it touches an end.
@@ -331,11 +336,7 @@ pub fn update_vehicle_transforms(
         let body_rot = frame.body_rotation();
         let root_origin = frame.position - frame.up * REFERENCE_HEIGHT_M;
         if let Some(pivot) = part.root_pivot {
-            let Some(bogie) = frame
-                .bogies
-                .get(part.bogie)
-                .or_else(|| frame.bogies.last())
-            else {
+            let Some(bogie) = frame.bogies.get(part.bogie).or_else(|| frame.bogies.last()) else {
                 continue;
             };
             let bogie_rot = Quat::from_mat4(&Mat4::from_cols(
@@ -358,15 +359,10 @@ pub fn update_vehicle_transforms(
             let Some(axle) = frame.axles.get(axle_index) else {
                 continue;
             };
-            let rot = Quat::from_rotation_y(axle.heading)
-                * Quat::from_rotation_z(-axle.roll_rad);
+            let rot = Quat::from_rotation_y(axle.heading) * Quat::from_rotation_z(-axle.roll_rad);
             (axle.position, rot)
         } else {
-            let Some(bogie) = frame
-                .bogies
-                .get(part.bogie)
-                .or_else(|| frame.bogies.last())
-            else {
+            let Some(bogie) = frame.bogies.get(part.bogie).or_else(|| frame.bogies.last()) else {
                 continue;
             };
             let rot = Quat::from_mat4(&Mat4::from_cols(
@@ -632,7 +628,11 @@ fn wheels(
                     [side * 0.92, 0.46, z + axle.signum() * 0.42],
                     Quat::IDENTITY,
                     RollingPart {
-                        local_offset: Vec3::new(side * 0.92, 0.46 - REFERENCE_HEIGHT_M, axle.signum() * 0.42),
+                        local_offset: Vec3::new(
+                            side * 0.92,
+                            0.46 - REFERENCE_HEIGHT_M,
+                            axle.signum() * 0.42,
+                        ),
                         ..wheel_part
                     },
                 );
@@ -730,10 +730,10 @@ fn window_band(
 mod build_a;
 #[path = "train_build_b.rs"]
 mod build_b;
-#[path = "train_parts.rs"]
-mod parts;
 #[path = "train_mesh.rs"]
 mod mesh;
+#[path = "train_parts.rs"]
+mod parts;
 #[path = "train_shape.rs"]
 mod shape;
 

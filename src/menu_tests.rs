@@ -1,8 +1,6 @@
 //! Menu unit tests (included as the `tests` child module of menu.rs).
 use super::actions::{apply_activity, cycle_activity, cycle_route, cycle_train};
-use super::combo::{
-    COMBO_ROWS, ComboField, ComboState, ComboValue, apply_combo_pick,
-};
+use super::combo::{COMBO_ROWS, ComboField, ComboState, ComboValue, apply_combo_pick};
 #[allow(unused_imports)]
 use super::*;
 use crate::{
@@ -122,7 +120,10 @@ fn activity_cycles_between_explore_and_route_activities() {
     assert_eq!(settings.selected_activity, 1);
     assert!((settings.time_of_day - 6.5).abs() < 0.01);
     assert_eq!(settings.weather, Weather::Rain);
-    assert_eq!(trains.trains[settings.selected_train].name, "InterCity 125 HST");
+    assert_eq!(
+        trains.trains[settings.selected_train].name,
+        "InterCity 125 HST"
+    );
     cycle_activity(&mut settings, &routes, &trains, 1);
     assert_eq!(settings.selected_activity, 0);
     settings.selected_activity = 9;

@@ -662,12 +662,41 @@ impl TrackPath {
         description: String,
         segments: Vec<(String, f32, f32, f32)>,
         default_limit_kmh: f32,
+        speed_limits: Vec<SpeedLimit>,
+        stations: Vec<Station>,
+    ) -> Result<Self, String> {
+        Self::from_parts_profile_heading(
+            name,
+            description,
+            segments,
+            default_limit_kmh,
+            speed_limits,
+            stations,
+            0.0,
+        )
+    }
+
+    /// Like `from_parts_profile`, with a start heading in radians (0 looks
+    /// to +Z, positive turns toward +X). Open World uses it so the track
+    /// frame keeps the true compass heading of the line start, and stays in
+    /// the same frame as the alignment, terrain and map data.
+    pub fn from_parts_profile_heading(
+        name: String,
+        description: String,
+        segments: Vec<(String, f32, f32, f32)>,
+        default_limit_kmh: f32,
         mut speed_limits: Vec<SpeedLimit>,
         mut stations: Vec<Station>,
+        start_heading: f32,
     ) -> Result<Self, String> {
         if segments.is_empty() {
             return Err("route has no segments".to_string());
         }
+        let start_heading = if start_heading.is_finite() {
+            start_heading
+        } else {
+            0.0
+        };
 
         // Start state of every segment: position, heading, elevation, curvature.
         let mut starts: Vec<(Vec3, f32, f32, f32)> = Vec::with_capacity(segments.len());
@@ -675,7 +704,7 @@ impl TrackPath {
         let mut segment_ends = Vec::with_capacity(segments.len());
         let mut segment_names = Vec::with_capacity(segments.len());
         let mut position = Vec3::ZERO;
-        let mut heading = 0.0;
+        let mut heading = start_heading;
         let mut elevation = 0.0;
         let mut total = 0.0;
 
@@ -999,7 +1028,9 @@ impl TrackPath {
         self.default_limit_kmh = default_limit_kmh.max(1.0);
         self.electrified = electrified;
         self.max_line_voltage = max_line_voltage.max(0.0);
-        limits.retain(|l| l.at_m.is_finite() && l.at_m >= 0.0 && l.limit_kmh.is_finite() && l.limit_kmh > 0.0);
+        limits.retain(|l| {
+            l.at_m.is_finite() && l.at_m >= 0.0 && l.limit_kmh.is_finite() && l.limit_kmh > 0.0
+        });
         limits.sort_by(|a, b| a.at_m.total_cmp(&b.at_m));
         let mut merged: Vec<SpeedLimit> = Vec::new();
         for limit in limits {
@@ -1089,7 +1120,11 @@ impl TrackPath {
                 .map(|l| {
                     (
                         l.at_m - s_front,
-                        if l.resume { self.default_limit_kmh } else { l.limit_kmh },
+                        if l.resume {
+                            self.default_limit_kmh
+                        } else {
+                            l.limit_kmh
+                        },
                         l.label.clone(),
                     )
                 })
@@ -1103,7 +1138,11 @@ impl TrackPath {
                 .map(|l| {
                     (
                         leading - l.at_m,
-                        if l.resume { self.default_limit_kmh } else { l.limit_kmh },
+                        if l.resume {
+                            self.default_limit_kmh
+                        } else {
+                            l.limit_kmh
+                        },
                         l.label.clone(),
                     )
                 })
@@ -1567,10 +1606,10 @@ mod tests {
         track.set_openrails_speed_limits(
             100.0,
             vec![
-                post(200.0, 50.0, 1, false),   // forward lower limit
-                post(500.0, 80.0, 1, false),   // forward higher limit
-                post(700.0, 40.0, -1, false),  // reverse only: ignored forward
-                post(900.0, 100.0, 1, true),   // forward resume to line limit
+                post(200.0, 50.0, 1, false),  // forward lower limit
+                post(500.0, 80.0, 1, false),  // forward higher limit
+                post(700.0, 40.0, -1, false), // reverse only: ignored forward
+                post(900.0, 100.0, 1, true),  // forward resume to line limit
             ],
             false,
             0.0,
@@ -1625,7 +1664,8 @@ mod smooth_path_tests {
         // not cut a straight chord between 2 m samples.
         let curve_start = 220.0_f32;
         let start = track.sample(curve_start);
-        let center = start.position + Vec3::new(start.heading.cos(), 0.0, -start.heading.sin()) * 300.0;
+        let center =
+            start.position + Vec3::new(start.heading.cos(), 0.0, -start.heading.sin()) * 300.0;
         for u in [0.37_f32, 1.1, 37.4, 99.9, 173.2] {
             let sample = track.sample(curve_start + u);
             let radius = ((sample.position.x - center.x).powi(2)

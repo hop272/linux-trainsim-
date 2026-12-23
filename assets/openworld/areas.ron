@@ -1,0 +1,17 @@
+// Open World Mode shortcut pins. A shortcut only moves the map pins; the
+// route preview, train choice and Start Driving gate are the same as for a
+// point picked by hand. No route or OSM geometry is stored here.
+// Start/end are (latitude, longitude) in degrees.
+(
+    pins: [
+        (
+            id: "stirling_dunblane",
+            name: "Stirling – Dunblane",
+            start: (56.11965, -3.93430),
+            end: (56.18584, -3.96571),
+            start_name: "Stirling",
+            end_name: "Dunblane",
+            description: "Real electrified standard gauge line in Scotland, about 10 km. Generated from OpenStreetMap; no route file is stored.",
+        ),
+    ],
+)

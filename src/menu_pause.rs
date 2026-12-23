@@ -523,11 +523,7 @@ pub(super) fn build_report_panel(overlay: &mut ChildSpawnerCommands) {
 /// Hover/press colours for the black OpenRails pause rows.
 pub fn update_pause_button_colors(
     mut buttons: Query<
-        (
-            &mut BackgroundColor,
-            Option<&Hovered>,
-            Option<&Pressed>,
-        ),
+        (&mut BackgroundColor, Option<&Hovered>, Option<&Pressed>),
         With<PauseButton>,
     >,
 ) {

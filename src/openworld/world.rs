@@ -1,0 +1,1417 @@
+//! Open World world builder and streamer.
+//!
+//! Builds the 3D world along a planned corridor from live data: rail profile
+//! on the Copernicus DEM, real track (ballast, sleepers, rails, and masts
+//! and wires where the ways are tagged electrified), the terrain around the
+//! corridor, station platforms, buildings from footprints with real roofs,
+//! roads, water, woodland and trees. The corridor is built in chunks. Only
+//! chunks a few kilometres ahead of the train are kept in the scene; chunks
+//! behind the train are freed.
+//!
+//! This is the first build of the world (stage c). Textured PBR materials,
+//! wind sway and the photoreal look follow in the renderer stages.
+
+use bevy::light::NotShadowCaster;
+use bevy::prelude::*;
+use std::collections::{BTreeMap, HashSet};
+use std::sync::mpsc::Receiver;
+use std::sync::{Arc, Mutex};
+
+use super::builder::{Receiver as RtReceiver, build_photo_chunk};
+use super::corridor::{CorridorData, TreeKind};
+use super::dem::DemCache;
+use super::graph::RoutePlan;
+use super::map_data::{Bbox, RailWay};
+use super::materials::{OwMaterials, Surface};
+use super::route_build::{self, Alignment, dem_height, from_local, to_local};
+use super::{LatLon, SessionKind};
+use crate::route::TrackPath;
+use crate::settings::{Quality, SessionEntity, Settings};
+
+/// Length of one streamed chunk in metres along the track.
+pub const CHUNK_LEN_M: f32 = 400.0;
+/// How far ahead of the train chunks are kept built.
+pub const AHEAD_M: f32 = 2600.0;
+/// How far behind the train a chunk stays.
+pub const BEHIND_M: f32 = 300.0;
+/// Half width of the terrain built around the track.
+pub const TERRAIN_HALF_WIDTH_M: f32 = 360.0;
+/// Lateral distance from the track within which OSM features are built.
+pub const FEATURE_RANGE_M: f32 = 225.0;
+/// Standard gauge in metres (1435 mm).
+pub const GAUGE_M: f32 = 1.435;
+pub const RAIL_HALF_SPACING_M: f32 = GAUGE_M * 0.5 + 0.036;
+pub const SLEEPER_SPACING_M: f32 = 0.65;
+pub const SLEEPER_LEN_M: f32 = 2.6;
+pub const BALLAST_HALF_W: f32 = 2.35;
+pub const BALLAST_DEPTH_M: f32 = 0.32;
+pub const CONTACT_WIRE_HEIGHT_M: f32 = 5.3;
+pub const MESSENGER_WIRE_HEIGHT_M: f32 = 6.5;
+
+// --- Prepared session data --------------------------------------------------
+
+/// Everything the loading thread prepared for an Open World session.
+pub struct OwPrepared {
+    pub route_name: String,
+    pub alignment: Alignment,
+    pub track: Option<TrackPath>,
+    pub corridor: CorridorData,
+    pub dem: DemCache,
+    pub bbox: Bbox,
+    pub summary: String,
+    pub osm_timestamp: String,
+    pub corridor_cached: bool,
+}
+
+#[derive(Resource, Default)]
+pub struct OwPreparedSlot(pub Option<OwPrepared>);
+
+/// Channel and progress shared with the Open World loading thread.
+#[derive(Resource)]
+pub struct OwLoadingTask {
+    pub receiver: Mutex<Option<Receiver<Result<OwPrepared, String>>>>,
+    pub progress: Arc<Mutex<(f32, String)>>,
+}
+
+impl Default for OwLoadingTask {
+    fn default() -> Self {
+        Self {
+            receiver: Mutex::new(None),
+            progress: Arc::new(Mutex::new((0.0, "Waiting...".to_string()))),
+        }
+    }
+}
+
+// --- Local features ---------------------------------------------------------
+
+#[derive(Debug, Clone)]
+pub struct OwBuilding {
+    pub outline: Vec<Vec2>,
+    pub height: f32,
+    pub kind: String,
+    pub roof: f32,
+    pub roof_shape: String,
+    /// `building:colour` / `roof:colour` as sRGB bytes when tagged.
+    pub wall_colour: Option<[u8; 3]>,
+    pub roof_colour: Option<[u8; 3]>,
+    pub levels: u32,
+    pub name: String,
+    /// True when the footprint contains the railway line: an over-track
+    /// shed (built with its ends open toward the platforms).
+    pub shed: bool,
+    /// A shop, cafe, pub or other public building (`shop`/`amenity` tag).
+    pub shop: bool,
+    /// Centre along the track and reach, for chunk assignment.
+    pub s: f32,
+    pub radius: f32,
+}
+
+#[derive(Debug, Clone)]
+pub struct OwRoad {
+    pub points: Vec<Vec2>,
+    pub width: f32,
+    pub kind: super::corridor::RoadKind,
+    pub bridge: bool,
+    pub lanes: Option<u32>,
+    pub oneway: bool,
+    pub maxspeed_kmh: Option<f32>,
+    pub sidewalk: super::corridor::Sidewalk,
+    pub surface: String,
+    pub s: f32,
+    pub radius: f32,
+}
+
+#[derive(Debug, Clone)]
+pub struct OwWaterLine {
+    pub points: Vec<Vec2>,
+    pub kind: super::corridor::WaterKind,
+    pub s: f32,
+    pub radius: f32,
+}
+
+#[derive(Debug, Clone)]
+pub struct OwWaterArea {
+    pub outline: Vec<Vec2>,
+    /// River, stream, canal or drain: the surface follows the valley slope.
+    pub kind: super::corridor::WaterKind,
+    pub level: f32,
+    pub s: f32,
+    pub radius: f32,
+}
+
+#[derive(Debug, Clone)]
+pub struct OwArea {
+    pub outline: Vec<Vec2>,
+    pub kind: super::corridor::AreaKind,
+    pub bbox: (f32, f32, f32, f32),
+    pub leaf_type: String,
+    pub s: f32,
+    pub radius: f32,
+}
+
+#[derive(Debug, Clone)]
+pub struct OwTree {
+    pub pos: Vec2,
+    pub kind: super::corridor::TreeKind,
+    pub height: f32,
+    pub s: f32,
+}
+
+#[derive(Debug, Clone)]
+pub struct OwPlatform {
+    pub outline: Vec<Vec2>,
+    pub area: bool,
+    pub s: f32,
+    pub radius: f32,
+}
+
+/// Another railway line near the train: a loop, a siding, a branch, a
+/// preserved or light line, or another main line. The planned route is
+/// built as the drivable track and is not repeated here.
+#[derive(Debug, Clone)]
+pub struct OwRail {
+    pub points: Vec<Vec2>,
+    /// 0 = main line (clean), 1 = siding or minor line, 2 = disused (rusty).
+    pub look: u8,
+    pub s: f32,
+    pub radius: f32,
+}
+
+/// Wall, fence or guard-rail polyline near the route.
+#[derive(Debug, Clone)]
+pub struct OwBarrier {
+    pub kind: super::corridor::BarrierKind,
+    pub points: Vec<Vec2>,
+    pub s: f32,
+    pub radius: f32,
+}
+
+/// A bench, shelter, bin or other piece of street furniture.
+#[derive(Debug, Clone)]
+pub struct OwFurniture {
+    pub kind: super::corridor::FurnitureKind,
+    pub pos: Vec2,
+    pub s: f32,
+}
+
+/// A street lamp or other single point prop.
+#[derive(Debug, Clone)]
+pub struct OwPoint {
+    pub pos: Vec2,
+    pub s: f32,
+}
+
+/// A gantry way crossing the tracks.
+#[derive(Debug, Clone)]
+pub struct OwGantry {
+    pub points: Vec<Vec2>,
+    pub s: f32,
+    pub radius: f32,
+}
+
+/// Corridor features projected into the local track frame (x east, z north).
+#[derive(Debug, Clone, Default)]
+pub struct OwFeatures {
+    pub buildings: Vec<OwBuilding>,
+    pub roads: Vec<OwRoad>,
+    pub water_lines: Vec<OwWaterLine>,
+    pub water_areas: Vec<OwWaterArea>,
+    pub areas: Vec<OwArea>,
+    pub trees: Vec<OwTree>,
+    /// Hedgerows as local polylines (planted as dense bush rows).
+    pub hedges: Vec<Vec<Vec2>>,
+    pub platforms: Vec<OwPlatform>,
+    pub masts: Vec<Vec2>,
+    pub signals: Vec<Vec2>,
+    /// Every other railway line near the route (screened, sidings, loops,
+    /// branches and other main lines).
+    pub rails: Vec<OwRail>,
+    /// Wall, fence and guard-rail lines near the route.
+    pub barriers: Vec<OwBarrier>,
+    /// Small street furniture near the route: benches, shelters, bins...
+    pub furniture: Vec<OwFurniture>,
+    /// Street lamps near the route.
+    pub lamps: Vec<OwPoint>,
+    /// Road traffic signal poles near the route.
+    pub traffic_signals: Vec<OwPoint>,
+    /// Gantries spanning the tracks.
+    pub gantries: Vec<OwGantry>,
+}
+
+/// Session state of the Open World world: prepared route, features and the
+/// chunks that are currently in the scene.
+#[derive(Resource)]
+pub struct OwData {
+    /// Prepared session data handed over by `prepare_session`.
+    pub prepared: Option<OwPrepared>,
+    pub alignment: Option<Alignment>,
+    pub features: OwFeatures,
+    pub corridors: Option<CorridorData>,
+    pub dem: Option<DemCache>,
+    pub chunks: HashSet<i32>,
+    pub route_name: String,
+    pub summary: String,
+    pub osm_timestamp: String,
+    /// Ray-tracing receivers (water planes and window glass) per chunk.
+    pub receivers: BTreeMap<i32, Vec<RtReceiver>>,
+    /// Ray-tracing triangles of the spawned chunks (BVH source).
+    pub rt_tris: BTreeMap<i32, Vec<super::rt::RtTri>>,
+    /// Camera blocker boxes (world-axis min, max) of the spawned chunks.
+    pub cam_boxes: BTreeMap<i32, Vec<(Vec3, Vec3)>>,
+}
+
+impl Default for OwData {
+    fn default() -> Self {
+        Self {
+            prepared: None,
+            alignment: None,
+            features: OwFeatures::default(),
+            corridors: None,
+            dem: None,
+            chunks: HashSet::new(),
+            route_name: String::new(),
+            summary: String::new(),
+            osm_timestamp: String::new(),
+            receivers: BTreeMap::new(),
+            rt_tris: BTreeMap::new(),
+            cam_boxes: BTreeMap::new(),
+        }
+    }
+}
+
+/// Marks every entity that belongs to a built chunk.
+#[derive(Component)]
+pub struct OwChunk(pub i32);
+
+/// Wind sway for a tree or a grass tuft. The entity's origin is at its base,
+/// so a small rotation about the base makes the top move in the wind.
+#[derive(Component)]
+pub struct OwSway {
+    pub phase: f32,
+    pub freq: f32,
+    pub amp: f32,
+    /// Wind direction in radians in the ground plane.
+    pub dir: f32,
+}
+
+/// Sway trees and grass in the wind. The wind is steady in direction with a
+/// slow gust envelope, so the whole lineside moves together.
+pub fn sway_vegetation(time: Res<Time>, mut q: Query<(&OwSway, &mut Transform)>) {
+    let t = time.elapsed_secs();
+    let gust = 0.72 + 0.28 * (t * 0.37).sin() * (t * 0.61 + 1.3).cos();
+    for (sway, mut tf) in &mut q {
+        let a = (t * sway.freq + sway.phase).sin() * gust
+            + (t * sway.freq * 2.17 + sway.phase * 1.7).sin() * 0.32;
+        let b = (t * sway.freq * 0.83 + sway.phase * 0.6).cos() * 0.45 * gust;
+        let tilt = Quat::from_axis_angle(
+            Vec3::new(-sway.dir.sin(), 0.0, -sway.dir.cos()),
+            a * sway.amp,
+        );
+        let side = Quat::from_axis_angle(
+            Vec3::new(sway.dir.cos(), 0.0, -sway.dir.sin()),
+            b * sway.amp,
+        );
+        tf.rotation = tilt * side;
+    }
+}
+
+// --- Loading -----------------------------------------------------------------
+
+fn set_progress(progress: &Arc<Mutex<(f32, String)>>, fraction: f32, message: &str) {
+    if let Ok(mut p) = progress.lock() {
+        *p = (fraction, message.to_string());
+    }
+}
+
+/// Start the background Open World build for the route in the map preview.
+pub fn start_openworld_loading(
+    commands: &mut Commands,
+    ui: &super::map::OpenWorldUi,
+    task: &OwLoadingTask,
+    existing: &Query<Entity, With<crate::LoadingRoot>>,
+) {
+    let Some(plan) = ui.preview.plan().cloned() else {
+        return;
+    };
+    let start_name = ui
+        .start
+        .as_ref()
+        .map(|p| super::ui::display_name(p, "Start"))
+        .unwrap_or_else(|| "Start".to_string());
+    let end_name = ui
+        .end
+        .as_ref()
+        .map(|p| super::ui::display_name(p, "End"))
+        .unwrap_or_else(|| "End".to_string());
+    let route_name = format!("{start_name} to {end_name}");
+    let thread_name = route_name.clone();
+    let progress = task.progress.clone();
+    set_progress(&progress, 0.03, "Reading the route...");
+    let (tx, rx) = std::sync::mpsc::channel();
+    if let Ok(mut slot) = task.receiver.lock() {
+        *slot = Some(rx);
+    }
+    std::thread::Builder::new()
+        .name("openworld-build".to_string())
+        .spawn(move || {
+            let result = prepare_openworld(&plan, &thread_name, &progress);
+            let _ = tx.send(result);
+        })
+        .expect("openworld build thread");
+    spawn_loading_screen(commands, existing, route_name);
+}
+
+fn spawn_loading_screen(
+    commands: &mut Commands,
+    existing: &Query<Entity, With<crate::LoadingRoot>>,
+    route_name: String,
+) {
+    for entity in existing {
+        commands.entity(entity).try_despawn();
+    }
+    commands
+        .spawn((
+            crate::LoadingRoot,
+            Camera2d,
+            Node {
+                position_type: PositionType::Absolute,
+                left: Val::Px(0.0),
+                top: Val::Px(0.0),
+                width: Val::Percent(100.0),
+                height: Val::Percent(100.0),
+                flex_direction: FlexDirection::Column,
+                justify_content: JustifyContent::Center,
+                align_items: AlignItems::Center,
+                ..default()
+            },
+            BackgroundColor(Color::srgb(0.02, 0.03, 0.05)),
+        ))
+        .with_children(|root| {
+            root.spawn((
+                Text::new("OPEN WORLD MODE"),
+                crate::ui_theme::text_font(12.0),
+                TextColor(Color::srgb(0.62, 0.70, 0.80)),
+            ));
+            root.spawn((
+                Text::new(route_name),
+                crate::ui_theme::bold_font(26.0),
+                TextColor(Color::srgb(1.0, 1.0, 1.0)),
+                Node {
+                    margin: UiRect::top(Val::Px(6.0)),
+                    ..default()
+                },
+            ));
+            root.spawn((
+                crate::LoadingText,
+                Text::new("Building the world...  (3%)"),
+                crate::ui_theme::text_font(13.0),
+                TextColor(Color::srgb(0.78, 0.82, 0.88)),
+                Node {
+                    margin: UiRect::top(Val::Px(8.0)),
+                    ..default()
+                },
+            ));
+            root.spawn((
+                Node {
+                    position_type: PositionType::Absolute,
+                    left: Val::Px(0.0),
+                    right: Val::Px(0.0),
+                    bottom: Val::Px(0.0),
+                    height: Val::Px(10.0),
+                    ..default()
+                },
+                BackgroundColor(Color::srgb(0.14, 0.17, 0.22)),
+            ))
+            .with_children(|bar| {
+                bar.spawn((
+                    crate::LoadingFill,
+                    Node {
+                        width: Val::Percent(3.0),
+                        height: Val::Percent(100.0),
+                        ..default()
+                    },
+                    BackgroundColor(Color::srgb(0.35, 0.72, 1.0)),
+                ));
+            });
+        });
+}
+
+/// Off-thread build: corridor OSM data, DEM ground height, rail profile and
+/// the game track path. Runs on the Open World loading thread only.
+fn prepare_openworld(
+    plan: &RoutePlan,
+    route_name: &str,
+    progress: &Arc<Mutex<(f32, String)>>,
+) -> Result<OwPrepared, String> {
+    let (mut south, mut north, mut west, mut east) = (
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+    );
+    for p in &plan.points {
+        south = south.min(p.lat);
+        north = north.max(p.lat);
+        west = west.min(p.lon);
+        east = east.max(p.lon);
+    }
+    let margin = 0.012;
+    let bbox = Bbox::new(south - margin, west - margin, north + margin, east + margin);
+    info!(
+        "Open World corridor box {:.4}, {:.4}, {:.4}, {:.4}",
+        bbox.south, bbox.west, bbox.north, bbox.east
+    );
+
+    set_progress(
+        progress,
+        0.12,
+        "Fetching street, building and railway map data...",
+    );
+    let (corridor_result, corridor_cached) = super::corridor::fetch_corridor(bbox);
+    let corridor = corridor_result?;
+
+    set_progress(
+        progress,
+        0.45,
+        "Fetching ground height from Copernicus DEM...",
+    );
+    let mut dem = DemCache::new();
+    dem.warm_bbox(bbox.south, bbox.west, bbox.north, bbox.east)
+        .map_err(|e| format!("ground height: {e}"))?;
+
+    set_progress(progress, 0.65, "Building the rail profile on the ground...");
+    let alignment = route_build::build_alignment(plan, &corridor, |p| {
+        super::mesh::dem_ground(&mut dem, p.lat, p.lon)
+            .ok_or_else(|| format!("DEM height at {:.5}, {:.5}", p.lat, p.lon))
+    })?;
+    let description = format!(
+        "Open World corridor, {:.2} km, built from OpenStreetMap and Copernicus DEM",
+        alignment.length_m / 1000.0
+    );
+    let track = route_build::track_from_alignment(&alignment, route_name, &description)?;
+    set_progress(progress, 0.95, "World data ready.");
+    Ok(OwPrepared {
+        route_name: route_name.to_string(),
+        summary: corridor.summary(),
+        osm_timestamp: corridor.osm_timestamp.clone(),
+        corridor_cached,
+        alignment,
+        track: Some(track),
+        corridor,
+        dem,
+        bbox,
+    })
+}
+
+/// Poll the Open World loading thread. On success move to Preparing, on
+/// error go back to the map screen with a clear message.
+#[allow(clippy::too_many_arguments)]
+pub fn poll_openworld_loading(
+    task: Res<OwLoadingTask>,
+    mut slot: ResMut<OwPreparedSlot>,
+    mut next: ResMut<NextState<crate::AppState>>,
+    mut labels: Query<&mut Text, With<crate::LoadingText>>,
+    mut fills: Query<&mut Node, With<crate::LoadingFill>>,
+    mut ui: ResMut<super::map::OpenWorldUi>,
+    mut screen: ResMut<crate::menu::MenuScreen>,
+    mut dirty: ResMut<crate::menu::MenuDirty>,
+) {
+    if let Ok(p) = task.progress.lock() {
+        let (fraction, ref message) = *p;
+        let pct = (fraction.clamp(0.0, 1.0) * 100.0).round() as u32;
+        for mut text in &mut labels {
+            text.0 = format!("{message}  ({pct}%)");
+        }
+        for mut node in &mut fills {
+            node.width = Val::Percent(fraction.clamp(0.0, 1.0) * 100.0);
+        }
+    }
+    let received = task
+        .receiver
+        .lock()
+        .ok()
+        .and_then(|slot| slot.as_ref().map(|rx| rx.try_recv()));
+    match received {
+        Some(Ok(Ok(data))) => {
+            slot.0 = Some(data);
+            if let Ok(mut s) = task.receiver.lock() {
+                *s = None;
+            }
+            if let Ok(mut p) = task.progress.lock() {
+                *p = (0.98, "Preparing the world...".to_string());
+            }
+            next.set(crate::AppState::Preparing);
+        }
+        Some(Ok(Err(error))) => {
+            error!("Open World build failed: {error}");
+            if let Ok(mut s) = task.receiver.lock() {
+                *s = None;
+            }
+            ui.fail_start(format!("Could not start driving: {error}"));
+            *screen = crate::menu::MenuScreen::OpenWorldMap;
+            dirty.0 = true;
+            next.set(crate::AppState::Menu);
+        }
+        Some(Err(std::sync::mpsc::TryRecvError::Disconnected)) => {
+            warn!("Open World build thread stopped early");
+            if let Ok(mut s) = task.receiver.lock() {
+                *s = None;
+            }
+            ui.fail_start("Could not start driving: the world builder stopped early.".to_string());
+            *screen = crate::menu::MenuScreen::OpenWorldMap;
+            dirty.0 = true;
+            next.set(crate::AppState::Menu);
+        }
+        _ => {}
+    }
+}
+
+// --- Projection of corridor features into the local track frame ------------
+
+fn dist_to_route(alignment: &Alignment, p: Vec2) -> f32 {
+    let mut best = f32::INFINITY;
+    for sm in &alignment.samples {
+        let d = sm.local.distance(p);
+        if d < best {
+            best = d;
+        }
+    }
+    best
+}
+
+fn nearest_s(alignment: &Alignment, p: Vec2) -> f32 {
+    let mut best = (f32::INFINITY, 0.0f32);
+    for sm in &alignment.samples {
+        let d = sm.local.distance_squared(p);
+        if d < best.0 {
+            best = (d, sm.s_m);
+        }
+    }
+    best.1
+}
+
+fn centroid(points: &[Vec2]) -> Vec2 {
+    if points.is_empty() {
+        return Vec2::ZERO;
+    }
+    let mut c = Vec2::ZERO;
+    for p in points {
+        c += *p;
+    }
+    c / points.len() as f32
+}
+
+/// Add one track centre line (an OSM way piece or a turnout curve) to the
+/// nearby-rail list when any of its points lies within the feature range.
+fn add_rail_feature(out: &mut OwFeatures, alignment: &Alignment, points: Vec<Vec2>, look: u8) {
+    if points.len() < 2 {
+        return;
+    }
+    let mut best = f32::INFINITY;
+    let mut bi = 0usize;
+    for (i, p) in points.iter().enumerate() {
+        let d = dist_to_route(alignment, *p);
+        if d < best {
+            best = d;
+            bi = i;
+        }
+    }
+    if best > 170.0 {
+        return;
+    }
+    let c = centroid(&points);
+    let radius = points.iter().map(|p| p.distance(c)).fold(0.0f32, f32::max);
+    let s = nearest_s(alignment, points[bi]);
+    out.rails.push(OwRail {
+        points,
+        look,
+        s,
+        radius,
+    });
+}
+
+/// Project every corridor feature into local metres, keeping only what lies
+/// within `FEATURE_RANGE_M` of the railway.
+pub fn project_features(
+    alignment: &Alignment,
+    corridor: &CorridorData,
+    dem: &mut DemCache,
+) -> OwFeatures {
+    let origin = alignment.origin;
+    let local = |p: LatLon| to_local(origin, p);
+    let route_bbox_pad = 0.02_f64;
+    let mut out = OwFeatures::default();
+    let mut r = (
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+    );
+    for sm in &alignment.samples {
+        r.0 = r.0.min(sm.pos.lat);
+        r.1 = r.1.max(sm.pos.lat);
+        r.2 = r.2.min(sm.pos.lon);
+        r.3 = r.3.max(sm.pos.lon);
+    }
+    let near = |p: LatLon| {
+        p.lat > r.0 - route_bbox_pad
+            && p.lat < r.1 + route_bbox_pad
+            && p.lon > r.2 - route_bbox_pad
+            && p.lon < r.3 + route_bbox_pad
+    };
+
+    // Platforms sit on the track: always kept.
+    for pf in &corridor.platforms {
+        let pts: Vec<Vec2> = pf.points.iter().map(|p| local(*p)).collect();
+        if pts.len() < 2 {
+            continue;
+        }
+        let c = centroid(&pts);
+        let radius = pts.iter().map(|p| p.distance(c)).fold(0.0f32, f32::max);
+        out.platforms.push(OwPlatform {
+            outline: pts,
+            area: pf.area,
+            s: nearest_s(alignment, c),
+            radius,
+        });
+    }
+
+    // Rail nodes: masts and signals next to the line.
+    for n in &corridor.rail_nodes {
+        let l = local(n.pos);
+        if dist_to_route(alignment, l) > 9.0 {
+            continue;
+        }
+        match n.kind.as_str() {
+            "catenary_mast" | "pole" => out.masts.push(l),
+            "signal" => out.signals.push(l),
+            _ => {}
+        }
+    }
+
+    // Every other railway line near the train: sidings, yards, loops,
+    // passing lines, branches and other main lines. The planned route itself
+    // is skipped: it is the drivable track built by `build_track`. Turnouts
+    // at detected junctions replace the raw OSM branch arms with real switch
+    // curves, and add the missing main line where the driven route takes a
+    // branch.
+    let route_local: Vec<Vec2> = alignment.samples.iter().map(|s| s.local).collect();
+    // Shared filter again: only lines in use reach the world. Dead lines
+    // are already dropped at parse time; this keeps any other source of
+    // rail ways safe too (no ballast, rails or sleepers for a dead line).
+    let live_ways: Vec<RailWay> = corridor
+        .rail
+        .ways
+        .iter()
+        .filter(|w| w.tags.is_live())
+        .cloned()
+        .collect();
+    let plan = super::turnout_world::plan(&live_ways, origin, &route_local);
+    let mut raw_rails: Vec<(i64, Vec<Vec2>, u8)> = Vec::new();
+    for w in &live_ways {
+        if w.points.len() < 2 {
+            continue;
+        }
+        let pts: Vec<Vec2> = w.points.iter().map(|p| local(*p)).collect();
+        let on_route = pts
+            .iter()
+            .filter(|p| dist_to_route(alignment, **p) < 4.0)
+            .count();
+        if on_route * 2 > pts.len() {
+            continue;
+        }
+        let look = super::turnout_world::look_for(&w.tags);
+        raw_rails.push((w.tags.way_id, pts, look));
+    }
+    for (way_id, pts, look) in raw_rails {
+        let trims: Vec<(Vec2, Vec2)> = plan
+            .trims
+            .iter()
+            .filter(|t| t.way_id == way_id)
+            .map(|t| (t.from, t.to))
+            .collect();
+        if trims.is_empty() {
+            add_rail_feature(&mut out, alignment, pts, look);
+        } else {
+            for piece in super::turnout_world::apply_trims(&pts, &trims) {
+                add_rail_feature(&mut out, alignment, piece, look);
+            }
+        }
+    }
+    let curve_count = plan.curves.len();
+    let mut curve_s: Vec<i32> = plan
+        .curves
+        .iter()
+        .map(|c| nearest_s(alignment, centroid(&c.points)) as i32)
+        .collect();
+    curve_s.sort();
+    curve_s.dedup_by(|a, b| (*a - *b).abs() < 20);
+    for curve in plan.curves {
+        add_rail_feature(&mut out, alignment, curve.points, curve.look);
+    }
+    info!(
+        "Open World turnouts: {} junction(s), {} branch turnout(s), {} curve(s), {} missing main line(s), {} raw trim(s), at s = {:?}",
+        plan.junctions,
+        plan.branch_turnouts,
+        curve_count,
+        plan.missing_main,
+        plan.trims.len(),
+        curve_s
+    );
+
+    for b in &corridor.buildings {
+        if !near(b.outline[0]) {
+            continue;
+        }
+        let outline: Vec<Vec2> = b.outline.iter().map(|p| local(*p)).collect();
+        let c = centroid(&outline);
+        if dist_to_route(alignment, c) > FEATURE_RANGE_M {
+            continue;
+        }
+        let radius = outline.iter().map(|p| p.distance(c)).fold(0.0f32, f32::max);
+        // How the footprint meets the railway line:
+        //  - it contains the line: an over-track shed (roof over the line,
+        //    ends open toward the platforms);
+        //  - it only comes within 2.5 m of the line: a shed wall or a wall
+        //    mapped beside the track; skip it so it cannot hug the trains.
+        let mut contains = false;
+        let mut hugs = false;
+        if outline.len() >= 3 && radius > 4.0 {
+            let reach = radius + 3.0;
+            for sm in &alignment.samples {
+                let p = local(sm.pos);
+                if (p.x - c.x).abs() > reach || (p.y - c.y).abs() > reach {
+                    continue;
+                }
+                if point_in_outline(p, &outline) {
+                    contains = true;
+                    break;
+                }
+                let mut j = outline.len() - 1;
+                for i in 0..outline.len() {
+                    if dist_point_segment(p, outline[j], outline[i]) < 2.5 {
+                        hugs = true;
+                        break;
+                    }
+                    j = i;
+                }
+                if hugs {
+                    break;
+                }
+            }
+        }
+        if hugs && !contains {
+            continue;
+        }
+        let kind = b.kind.clone();
+        let roof = b
+            .roof_height_m
+            .unwrap_or(if is_pitched_roof_kind(&kind) {
+                2.4
+            } else {
+                0.0
+            })
+            .clamp(0.0, 8.0);
+        let height = b.estimated_height_m();
+        let levels = b
+            .levels
+            .unwrap_or_else(|| (((height - roof).max(2.6)) / 3.0).floor().max(1.0) as u32)
+            .clamp(1, 20);
+        out.buildings.push(OwBuilding {
+            outline,
+            height,
+            kind,
+            roof,
+            roof_shape: b.roof_shape.clone(),
+            wall_colour: b.wall_colour,
+            roof_colour: b.roof_colour,
+            levels,
+            name: b.name.clone(),
+            shed: contains,
+            shop: b.shop,
+            s: nearest_s(alignment, c),
+            radius,
+        });
+    }
+
+    for road in &corridor.roads {
+        if road.tunnel {
+            continue;
+        }
+        let pts: Vec<Vec2> = road.points.iter().map(|p| local(*p)).collect();
+        let c = centroid(&pts);
+        if dist_to_route(alignment, c) > FEATURE_RANGE_M + road.width_m() {
+            continue;
+        }
+        let radius = pts.iter().map(|p| p.distance(c)).fold(0.0f32, f32::max);
+        out.roads.push(OwRoad {
+            points: pts,
+            width: road.width_m(),
+            kind: road.kind,
+            bridge: road.bridge,
+            lanes: road.lanes,
+            oneway: road.oneway,
+            maxspeed_kmh: road.maxspeed_kmh,
+            sidewalk: road.sidewalk,
+            surface: road.surface.clone(),
+            s: nearest_s(alignment, c),
+            radius,
+        });
+    }
+
+    let spot = |l: Vec2, dem: &mut DemCache| -> f32 {
+        let ll = from_local(origin, l);
+        super::mesh::dem_ground(dem, ll.lat, ll.lon).unwrap_or(alignment.base_elev_m)
+            - alignment.base_elev_m
+    };
+
+    for w in &corridor.water {
+        let pts: Vec<Vec2> = w.points.iter().map(|p| local(*p)).collect();
+        let c = centroid(&pts);
+        if dist_to_route(alignment, c) > FEATURE_RANGE_M + 15.0 {
+            continue;
+        }
+        let radius = pts.iter().map(|p| p.distance(c)).fold(0.0f32, f32::max);
+        let s = nearest_s(alignment, c);
+        if w.area && pts.len() >= 3 {
+            // Standing water lies at the water surface in the DEM. The DEM
+            // pixels over a lake or pond are flat at the water level, while
+            // the filtered ground around them can stand several metres
+            // higher (tree canopy, buildings); the terrain is pulled down
+            // to the shore in build_terrain. The lowest of five samples
+            // inside the outline is the surface.
+            let mut level = f32::INFINITY;
+            for (fx, fy) in [
+                (0.0, 0.0),
+                (0.45, 0.0),
+                (-0.45, 0.0),
+                (0.0, 0.45),
+                (0.0, -0.45),
+            ] {
+                let ll = from_local(alignment.origin, c + Vec2::new(fx, fy) * radius);
+                if let Ok(h) = dem.height(ll.lat, ll.lon) {
+                    level = level.min(h - alignment.base_elev_m);
+                }
+            }
+            if !level.is_finite() {
+                level = 0.0;
+            }
+            let level = level - 0.05;
+            out.water_areas.push(OwWaterArea {
+                outline: pts,
+                kind: w.kind,
+                // Sit the surface just below the banks so the shore stays dry.
+                level: level - 0.12,
+                s,
+                radius,
+            });
+        } else if pts.len() >= 2 {
+            out.water_lines.push(OwWaterLine {
+                points: pts,
+                kind: w.kind,
+                s,
+                radius,
+            });
+        }
+    }
+
+    for a in &corridor.areas {
+        let pts: Vec<Vec2> = a.outline.iter().map(|p| local(*p)).collect();
+        let c = centroid(&pts);
+        if dist_to_route(alignment, c) > FEATURE_RANGE_M + 40.0 {
+            continue;
+        }
+        let mut bbox = (
+            f32::INFINITY,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            f32::NEG_INFINITY,
+        );
+        for p in &pts {
+            bbox.0 = bbox.0.min(p.x);
+            bbox.1 = bbox.1.min(p.y);
+            bbox.2 = bbox.2.max(p.x);
+            bbox.3 = bbox.3.max(p.y);
+        }
+        let radius = pts.iter().map(|p| p.distance(c)).fold(0.0f32, f32::max);
+        out.areas.push(OwArea {
+            outline: pts,
+            kind: a.kind,
+            bbox,
+            leaf_type: a.leaf_type.clone(),
+            s: nearest_s(alignment, c),
+            radius,
+        });
+    }
+
+    for t in &corridor.trees {
+        let l = local(t.pos);
+        if dist_to_route(alignment, l) > FEATURE_RANGE_M {
+            continue;
+        }
+        out.trees.push(OwTree {
+            pos: l,
+            kind: t.kind,
+            height: t.height_m.unwrap_or(11.0).clamp(3.0, 30.0),
+            s: nearest_s(alignment, l),
+        });
+    }
+    // Tree rows: plant a tree every 6 m along each row.
+    for row in &corridor.tree_rows {
+        for pair in row.windows(2) {
+            let a = local(pair[0]);
+            let b = local(pair[1]);
+            let len = a.distance(b);
+            if len < 1.0 {
+                continue;
+            }
+            let n = (len / 6.0).floor().max(1.0) as usize;
+            for k in 0..=n {
+                let p = a.lerp(b, k as f32 / n as f32);
+                if dist_to_route(alignment, p) > FEATURE_RANGE_M {
+                    continue;
+                }
+                out.trees.push(OwTree {
+                    pos: p,
+                    kind: super::corridor::TreeKind::Broadleaf,
+                    height: 9.0,
+                    s: nearest_s(alignment, p),
+                });
+            }
+        }
+    }
+    // Hedges: keep the vertices near the route, as local polylines.
+    for row in &corridor.hedges {
+        let mut line: Vec<Vec2> = Vec::new();
+        for p in row {
+            let l = local(*p);
+            if dist_to_route(alignment, l) <= FEATURE_RANGE_M + 30.0 {
+                line.push(l);
+            } else if line.len() >= 2 {
+                out.hedges.push(std::mem::take(&mut line));
+            } else {
+                line.clear();
+            }
+        }
+        if line.len() >= 2 {
+            out.hedges.push(line);
+        }
+    }
+    // Walls, fences, guard rails, street lamps, furniture and gantries near
+    // the line. Each is kept only when it is close to the route and is
+    // streamed with the chunk it belongs to.
+    let mut keep_line = |pts: &[LatLon]| -> Option<(Vec<Vec2>, f32, f32)> {
+        let l: Vec<Vec2> = pts.iter().map(|p| local(*p)).collect();
+        let c = centroid(&l);
+        if dist_to_route(alignment, c) > FEATURE_RANGE_M {
+            return None;
+        }
+        let radius = l.iter().map(|p| p.distance(c)).fold(0.0f32, f32::max);
+        Some((l, nearest_s(alignment, c), radius))
+    };
+    for b in &corridor.barriers {
+        if let Some((points, s, radius)) = keep_line(&b.points) {
+            out.barriers.push(OwBarrier {
+                kind: b.kind,
+                points,
+                s,
+                radius,
+            });
+        }
+    }
+    for g in &corridor.gantries {
+        if let Some((points, s, radius)) = keep_line(g) {
+            out.gantries.push(OwGantry { points, s, radius });
+        }
+    }
+    for l in &corridor.lamps {
+        let p = local(*l);
+        if dist_to_route(alignment, p) <= 90.0 {
+            out.lamps.push(OwPoint {
+                pos: p,
+                s: nearest_s(alignment, p),
+            });
+        }
+    }
+    for t in &corridor.traffic_signals {
+        let p = local(*t);
+        if dist_to_route(alignment, p) <= 90.0 {
+            out.traffic_signals.push(OwPoint {
+                pos: p,
+                s: nearest_s(alignment, p),
+            });
+        }
+    }
+    for f in &corridor.furniture {
+        let p = local(f.pos);
+        if dist_to_route(alignment, p) <= 90.0 {
+            out.furniture.push(OwFurniture {
+                kind: f.kind,
+                pos: p,
+                s: nearest_s(alignment, p),
+            });
+        }
+    }
+    out
+}
+
+/// Distance from a point to a line segment.
+fn dist_point_segment(p: Vec2, a: Vec2, b: Vec2) -> f32 {
+    let ab = b - a;
+    let len2 = ab.length_squared();
+    let t = if len2 > 1e-9 {
+        ((p - a).dot(ab) / len2).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    p.distance(a + ab * t)
+}
+
+/// Point-in-polygon test (ray casting) for a building outline.
+fn point_in_outline(p: Vec2, outline: &[Vec2]) -> bool {
+    let mut inside = false;
+    let n = outline.len();
+    let mut j = n - 1;
+    for i in 0..n {
+        let a = outline[i];
+        let b = outline[j];
+        if (a.y > p.y) != (b.y > p.y) && p.x < (b.x - a.x) * (p.y - a.y) / (b.y - a.y) + a.x {
+            inside = !inside;
+        }
+        j = i;
+    }
+    inside
+}
+
+fn is_pitched_roof_kind(kind: &str) -> bool {
+    matches!(
+        kind,
+        "house"
+            | "detached"
+            | "semidetached_house"
+            | "bungalow"
+            | "terrace"
+            | "residential"
+            | "farmhouse"
+            | "church"
+            | "chapel"
+            | "cathedral"
+            | "cabin"
+            | "hut"
+            | "garage"
+            | "garages"
+            | "roof"
+    )
+}
+
+// --- World setup and chunk streaming ---------------------------------------
+
+/// Create the Open World materials and build the first chunks around the
+/// train. Runs on OnEnter(Preparing) after `world::setup_world`.
+#[allow(clippy::too_many_arguments)]
+pub fn setup_openworld(
+    mut commands: Commands,
+    mut data: ResMut<OwData>,
+    kind: Res<SessionKind>,
+    state: Res<crate::train::TrainState>,
+    track: Res<TrackPath>,
+    mut meshes: ResMut<Assets<Mesh>>,
+    mats: Option<Res<OwMaterials>>,
+    settings: Res<Settings>,
+) {
+    if *kind != SessionKind::OpenWorld {
+        return;
+    }
+    let Some(mats) = mats else {
+        warn!("Open World: materials are not ready");
+        return;
+    };
+    let Some(prepared) = data.prepared.take() else {
+        warn!("Open World: no prepared route data");
+        return;
+    };
+    let OwPrepared {
+        route_name,
+        alignment,
+        corridor,
+        mut dem,
+        summary,
+        osm_timestamp,
+        corridor_cached,
+        bbox,
+        ..
+    } = prepared;
+    info!(
+        "Open World: {} | corridor {} ({:.4}, {:.4}, {:.4}, {:.4}) {} | OSM {}",
+        route_name,
+        if corridor_cached { "cache" } else { "network" },
+        bbox.south,
+        bbox.west,
+        bbox.north,
+        bbox.east,
+        summary,
+        osm_timestamp
+    );
+    let features = project_features(&alignment, &corridor, &mut dem);
+    info!(
+        "Open World local features: {} building(s), {} road(s), {} tree(s), {} platform(s), {} area(s), {} mast(s)",
+        features.buildings.len(),
+        features.roads.len(),
+        features.trees.len(),
+        features.platforms.len(),
+        features.areas.len(),
+        features.masts.len()
+    );
+    data.alignment = Some(alignment);
+    data.features = features;
+    data.corridors = Some(corridor);
+    data.dem = Some(dem);
+    data.route_name = route_name;
+    data.summary = summary;
+    data.osm_timestamp = osm_timestamp;
+    data.chunks.clear();
+    data.receivers.clear();
+    build_chunks_around(
+        &mut commands,
+        &mut data,
+        &mut meshes,
+        &mats,
+        &track,
+        state.s_front,
+        settings.quality,
+    );
+}
+
+fn hash_angle(seed: i32) -> f32 {
+    ((seed as f32 * 0.618_034).fract()) * std::f32::consts::TAU
+}
+
+fn chunk_range(centre_s: f32) -> (i32, i32) {
+    // The proof-shot harness can shorten the range to keep software Vulkan
+    // runs short; normal play keeps the full range.
+    let near = std::env::var_os("OW_AUTO_DIR").is_some();
+    let ahead_env = std::env::var("OW_AUTO_AHEAD")
+        .ok()
+        .and_then(|v| v.parse::<f32>().ok());
+    let (behind, ahead) = if near {
+        (20.0, ahead_env.unwrap_or(1100.0))
+    } else {
+        (BEHIND_M, AHEAD_M)
+    };
+    let lo = ((centre_s - behind).max(0.0) / CHUNK_LEN_M).floor() as i32;
+    let hi = ((centre_s + ahead) / CHUNK_LEN_M).ceil() as i32;
+    (lo, hi)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_chunks_around(
+    commands: &mut Commands,
+    data: &mut OwData,
+    meshes: &mut Assets<Mesh>,
+    mats: &OwMaterials,
+    track: &TrackPath,
+    centre_s: f32,
+    quality: Quality,
+) {
+    let (lo, hi) = chunk_range(centre_s);
+    let Some(alignment) = data.alignment.take() else {
+        return;
+    };
+    let max_idx = (alignment.length_m / CHUNK_LEN_M).ceil() as i32;
+    for idx in lo..=hi.min(max_idx) {
+        if idx < 0 || data.chunks.contains(&idx) {
+            continue;
+        }
+        spawn_chunk(
+            commands, data, meshes, mats, track, &alignment, idx, quality,
+        );
+        data.chunks.insert(idx);
+    }
+    data.alignment = Some(alignment);
+}
+
+/// Spawn every textured batch of one chunk and tag it with `OwChunk(idx)`.
+#[allow(clippy::too_many_arguments)]
+fn spawn_chunk(
+    commands: &mut Commands,
+    data: &mut OwData,
+    meshes: &mut Assets<Mesh>,
+    mats: &OwMaterials,
+    track: &TrackPath,
+    alignment: &Alignment,
+    idx: i32,
+    quality: Quality,
+) {
+    let s0 = idx as f32 * CHUNK_LEN_M;
+    let s1 = (s0 + CHUNK_LEN_M).min(alignment.length_m);
+    if s1 <= s0 {
+        return;
+    }
+    let Some(dem) = data.dem.as_mut() else {
+        return;
+    };
+    let mut chunk = build_photo_chunk(alignment, &data.features, dem, track, s0, s1, quality);
+    // Triangles for the ray-tracing BVH (moved, not cloned, later).
+    let mut rt_tris = Vec::new();
+    super::rt::collect_chunk_tris(&chunk, &mut rt_tris);
+    if !rt_tris.is_empty() {
+        data.rt_tris.insert(idx, rt_tris);
+    }
+    if !chunk.obstacles.is_empty() {
+        data.cam_boxes
+            .insert(idx, std::mem::take(&mut chunk.obstacles));
+    }
+    if !chunk.receivers.is_empty() {
+        data.receivers
+            .insert(idx, std::mem::take(&mut chunk.receivers));
+    }
+    // Terrain: never a shadow caster.
+    if let Some(mesh) = chunk.ground.into_mesh(false) {
+        commands.spawn((
+            Mesh3d(meshes.add(mesh)),
+            MeshMaterial3d(mats.ground.clone()),
+            Transform::IDENTITY,
+            NotShadowCaster,
+            OwChunk(idx),
+            SessionEntity,
+        ));
+    }
+    // Solid surfaces: one draw per material.
+    for (surface, buf) in chunk.solid {
+        // Surfaces with a normal map get tangents for normal mapping.
+        let tangents = surface.spec().0.is_some() && surface != Surface::Glass;
+        let Some(mesh) = buf.into_mesh(tangents) else {
+            continue;
+        };
+        // Glass uses the water-style material so it gets ray-traced
+        // reflection and refraction from the compute pass.
+        if surface == Surface::Glass {
+            commands.spawn((
+                Mesh3d(meshes.add(mesh)),
+                MeshMaterial3d(mats.glass.clone()),
+                Transform::IDENTITY,
+                OwChunk(idx),
+                SessionEntity,
+            ));
+            continue;
+        }
+        let mut entity = commands.spawn((
+            Mesh3d(meshes.add(mesh)),
+            MeshMaterial3d(mats.surface(surface)),
+            Transform::IDENTITY,
+            OwChunk(idx),
+            SessionEntity,
+        ));
+        if matches!(
+            surface,
+            Surface::Glass | Surface::Wire | Surface::PlatformLine
+        ) {
+            entity.insert(NotShadowCaster);
+        }
+    }
+    // Vegetation holds the wind sway in its vertex colour alpha.
+    for (buf, material) in [
+        (chunk.broad, mats.foliage_broad.clone()),
+        (chunk.conifer, mats.foliage_conifer.clone()),
+        (chunk.bush, mats.bush.clone()),
+    ] {
+        let Some(mesh) = buf.into_mesh(false) else {
+            continue;
+        };
+        commands.spawn((
+            Mesh3d(meshes.add(mesh)),
+            MeshMaterial3d(material),
+            Transform::IDENTITY,
+            OwChunk(idx),
+            SessionEntity,
+        ));
+    }
+    if let Some(mesh) = chunk.grass.into_mesh(false) {
+        commands.spawn((
+            Mesh3d(meshes.add(mesh)),
+            MeshMaterial3d(mats.grass.clone()),
+            Transform::IDENTITY,
+            NotShadowCaster,
+            OwChunk(idx),
+            SessionEntity,
+        ));
+    }
+    if let Some(mesh) = chunk.water.into_mesh(false) {
+        commands.spawn((
+            Mesh3d(meshes.add(mesh)),
+            MeshMaterial3d(mats.water.clone()),
+            Transform::IDENTITY,
+            NotShadowCaster,
+            OwChunk(idx),
+            SessionEntity,
+        ));
+    }
+}
+
+/// Stream chunks as the train moves, and free the chunks behind it.
+#[allow(clippy::too_many_arguments)]
+pub fn stream_openworld(
+    mut commands: Commands,
+    kind: Res<SessionKind>,
+    mut data: ResMut<OwData>,
+    mut meshes: ResMut<Assets<Mesh>>,
+    mats: Option<Res<OwMaterials>>,
+    track: Res<TrackPath>,
+    state: Res<crate::train::TrainState>,
+    settings: Res<Settings>,
+    chunks: Query<(Entity, &OwChunk)>,
+) {
+    if *kind != SessionKind::OpenWorld || data.alignment.is_none() {
+        return;
+    }
+    let Some(mats) = mats else {
+        return;
+    };
+    let centre = state.s_front;
+    let (lo, hi) = chunk_range(centre);
+    let behind = lo - 1;
+    for (entity, chunk) in &chunks {
+        if chunk.0 < behind || chunk.0 > hi + 2 {
+            commands.entity(entity).try_despawn();
+            // Forget the freed chunk as well, so the streamer builds it
+            // again when the train comes back to it.
+            data.chunks.remove(&chunk.0);
+        }
+    }
+    let keep = |i: &i32| *i >= behind && *i <= hi + 2;
+    data.chunks.retain(keep);
+    data.receivers.retain(|i, _| keep(i));
+    data.rt_tris.retain(|i, _| keep(i));
+    data.cam_boxes.retain(|i, _| keep(i));
+    build_chunks_around(
+        &mut commands,
+        &mut data,
+        &mut meshes,
+        &mats,
+        &track,
+        centre,
+        settings.quality,
+    );
+}
+
+/// Clear the world state when a session ends.
+pub fn cleanup_openworld(mut data: ResMut<OwData>) {
+    data.prepared = None;
+    data.alignment = None;
+    data.features = OwFeatures::default();
+    data.corridors = None;
+    data.chunks.clear();
+    data.receivers.clear();
+    data.rt_tris.clear();
+    data.cam_boxes.clear();
+}
+
+/// Hand the camera blocker boxes of the built chunks to the camera.
+pub fn sync_eye_blockers(data: Res<OwData>, mut blockers: ResMut<crate::camera::EyeBlockers>) {
+    let count: usize = data.cam_boxes.values().map(|v| v.len()).sum();
+    if blockers.signature() == (data.cam_boxes.len(), count) {
+        return;
+    }
+    let all: Vec<(Vec3, Vec3)> = data.cam_boxes.values().flatten().copied().collect();
+    blockers.set(all, (data.cam_boxes.len(), count));
+}

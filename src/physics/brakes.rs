@@ -78,11 +78,7 @@ pub fn skid_limited_force(
 }
 
 fn admit_non_negative(v: f32) -> f32 {
-    if v.is_finite() {
-        v.max(0.0)
-    } else {
-        0.0
-    }
+    if v.is_finite() { v.max(0.0) } else { 0.0 }
 }
 
 /// Air brake pipe propagation for a train.
@@ -206,8 +202,7 @@ impl AirBrakeState {
 
             // Brake cylinder pressure from the local pipe reduction.
             let reduction = initial - self.pipe_psi[i];
-            let reduction_frac =
-                (reduction / Self::FULL_SERVICE_REDUCTION_PSI).clamp(0.0, 1.0);
+            let reduction_frac = (reduction / Self::FULL_SERVICE_REDUCTION_PSI).clamp(0.0, 1.0);
             let target_cyl = self.max_cylinder_psi[i] * reduction_frac;
             let alpha = if dt > 0.0 && self.cylinder_tau_s > 0.0 {
                 1.0 - (-dt / self.cylinder_tau_s).exp()

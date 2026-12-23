@@ -1,0 +1,507 @@
+//! Open World photoreal materials.
+//!
+//! - `OwGroundMaterial`: five-layer photo splat terrain (custom fragment).
+//! - `OwFoliageMaterial`: alpha-masked leaf and grass cards with a vertex
+//!   wind sway (custom vertex, standard PBR fragment).
+//! - `Surface`: every solid material of the world (track, ballast, roads,
+//!   walls, roofs, frames) built from the curated VasTexture sets.
+//! - `OwWaterMaterial`: river, loch and glass surfaces (see `water.rs`).
+
+use bevy::asset::Asset;
+use bevy::pbr::{ExtendedMaterial, MaterialExtension};
+use bevy::prelude::*;
+use bevy::render::render_resource::AsBindGroup;
+use bevy::shader::ShaderRef;
+
+use super::textures::{OwTextures, TexSet};
+
+// --- Terrain splat material -------------------------------------------------
+
+pub type OwGroundMaterial = ExtendedMaterial<StandardMaterial, OwGroundExt>;
+
+/// Five blended photo layers: grass, meadow, soil, rock, gravel.
+#[derive(Asset, AsBindGroup, Reflect, Debug, Clone)]
+pub struct OwGroundExt {
+    /// tile_m, normal_strength, macro, rough_scale
+    #[uniform(100)]
+    pub params: Vec4,
+    #[texture(101)]
+    #[sampler(102)]
+    pub grass_a: Handle<Image>,
+    #[texture(103)]
+    #[sampler(104)]
+    pub grass_n: Handle<Image>,
+    #[texture(105)]
+    #[sampler(106)]
+    pub meadow_a: Handle<Image>,
+    #[texture(107)]
+    #[sampler(108)]
+    pub meadow_n: Handle<Image>,
+    #[texture(109)]
+    #[sampler(110)]
+    pub soil_a: Handle<Image>,
+    #[texture(111)]
+    #[sampler(112)]
+    pub soil_n: Handle<Image>,
+    #[texture(113)]
+    #[sampler(114)]
+    pub rock_a: Handle<Image>,
+    #[texture(115)]
+    #[sampler(116)]
+    pub rock_n: Handle<Image>,
+    #[texture(117)]
+    #[sampler(118)]
+    pub gravel_a: Handle<Image>,
+    #[texture(119)]
+    #[sampler(120)]
+    pub gravel_n: Handle<Image>,
+}
+
+impl MaterialExtension for OwGroundExt {
+    fn fragment_shader() -> ShaderRef {
+        "shaders/ow_ground.wesl".into()
+    }
+}
+
+// --- Wind-swayed foliage material -------------------------------------------
+
+pub type OwFoliageMaterial = ExtendedMaterial<StandardMaterial, OwWindExt>;
+
+/// speed, strength (m), flutter (m), wind direction (radians).
+#[derive(Asset, AsBindGroup, Reflect, Debug, Clone)]
+pub struct OwWindExt {
+    #[uniform(100)]
+    pub wind: Vec4,
+    /// x = time in seconds, wrapped to one hour like Bevy's own time
+    /// uniform. The shadow map (a prepass stage) cannot read Bevy's time
+    /// uniform, so the same clock rides in the material for every stage.
+    #[uniform(101)]
+    pub clock: Vec4,
+}
+
+impl MaterialExtension for OwWindExt {
+    // Wind sway vertex stage shared by the main pass, the shadow map and
+    // any depth prepass; the foliage fragment below keeps the leaf colour.
+    fn vertex_shader() -> ShaderRef {
+        "shaders/ow_wind.wesl".into()
+    }
+
+    // The shadow map and any depth prepass use the same wind offset as the
+    // main pass, so a swaying crown also casts its shadow from the swayed
+    // position and both stages put every card at the same place.
+    fn prepass_vertex_shader() -> ShaderRef {
+        "shaders/ow_wind_prepass.wesl".into()
+    }
+
+    fn fragment_shader() -> ShaderRef {
+        "shaders/ow_foliage.wesl".into()
+    }
+}
+
+/// Give the foliage materials the current clock. Run every frame so the
+/// shadow map and the main pass sway on the same time value.
+pub fn wind_clock(
+    time: Res<Time>,
+    materials: Option<Res<OwMaterials>>,
+    mut foliage: ResMut<Assets<OwFoliageMaterial>>,
+) {
+    let Some(materials) = materials else {
+        return;
+    };
+    let now = time.elapsed_secs() % 3600.0;
+    for handle in [
+        &materials.foliage_broad,
+        &materials.foliage_conifer,
+        &materials.bush,
+        &materials.grass,
+    ] {
+        if let Some(mut m) = foliage.get_mut(handle) {
+            m.extension.clock.x = now;
+        }
+    }
+}
+
+/// Wind presets for the vegetation kinds.
+pub const WIND_BROADLEAF: Vec4 = Vec4::new(0.75, 0.22, 0.035, 0.62);
+pub const WIND_CONIFER: Vec4 = Vec4::new(0.60, 0.16, 0.025, 0.62);
+pub const WIND_BUSH: Vec4 = Vec4::new(1.25, 0.09, 0.02, 0.62);
+pub const WIND_GRASS: Vec4 = Vec4::new(2.30, 0.11, 0.03, 0.62);
+
+fn foliage_material(
+    card: Handle<Image>,
+    wind: Vec4,
+    tint: [f32; 3],
+    roughness: f32,
+) -> OwFoliageMaterial {
+    ExtendedMaterial {
+        base: StandardMaterial {
+            base_color: Color::srgb(tint[0], tint[1], tint[2]),
+            base_color_texture: Some(card),
+            perceptual_roughness: roughness,
+            metallic: 0.0,
+            reflectance: 0.12,
+            // A touch of self-light keeps shaded leaf cards from reading as
+            // black, especially when seen from above against the sky.
+            emissive: LinearRgba::rgb(tint[0] * 0.020, tint[1] * 0.032, tint[2] * 0.014),
+            alpha_mode: AlphaMode::Mask(0.40),
+            double_sided: true,
+            cull_mode: None,
+            ..default()
+        },
+        extension: OwWindExt {
+            wind,
+            clock: Vec4::ZERO,
+        },
+    }
+}
+
+// --- Solid surfaces ---------------------------------------------------------
+
+/// Every solid textured material of the Open World scene.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum Surface {
+    Ballast,
+    Sleeper,
+    RailSteel,
+    MastSteel,
+    Wire,
+    Concrete,
+    PlatformTop,
+    PlatformEdge,
+    PlatformLine,
+    Asphalt,
+    Gravel,
+    Dirt,
+    StoneWarm,
+    StoneGrey,
+    BrickRed,
+    BrickDark,
+    RenderWhite,
+    RenderCream,
+    RenderGrey,
+    MetalClad,
+    RustClad,
+    SlateRoof,
+    TileRoof,
+    FlatRoof,
+    FrameWhite,
+    Door,
+    DoorGreen,
+    ChimneyPot,
+    Bark,
+    Glass,
+    HillWater,
+}
+
+pub const SURFACE_COUNT: usize = 31;
+
+impl Surface {
+    pub fn index(self) -> usize {
+        self as usize
+    }
+
+    /// All surfaces in index order.
+    pub fn all() -> [Surface; SURFACE_COUNT] {
+        [
+            Surface::Ballast,
+            Surface::Sleeper,
+            Surface::RailSteel,
+            Surface::MastSteel,
+            Surface::Wire,
+            Surface::Concrete,
+            Surface::PlatformTop,
+            Surface::PlatformEdge,
+            Surface::PlatformLine,
+            Surface::Asphalt,
+            Surface::Gravel,
+            Surface::Dirt,
+            Surface::StoneWarm,
+            Surface::StoneGrey,
+            Surface::BrickRed,
+            Surface::BrickDark,
+            Surface::RenderWhite,
+            Surface::RenderCream,
+            Surface::RenderGrey,
+            Surface::MetalClad,
+            Surface::RustClad,
+            Surface::SlateRoof,
+            Surface::TileRoof,
+            Surface::FlatRoof,
+            Surface::FrameWhite,
+            Surface::Door,
+            Surface::DoorGreen,
+            Surface::ChimneyPot,
+            Surface::Bark,
+            Surface::Glass,
+            Surface::HillWater,
+        ]
+    }
+
+    /// Texture set name, sRGB tint, roughness, metallic, reflectance.
+    pub fn spec(self) -> (Option<&'static str>, [f32; 3], f32, f32, f32) {
+        match self {
+            Surface::Ballast => (Some("ballast"), [0.72, 0.68, 0.64], 0.95, 0.0, 0.35),
+            Surface::Sleeper => (Some("wood"), [0.44, 0.38, 0.33], 0.90, 0.0, 0.35),
+            Surface::RailSteel => (None, [0.62, 0.63, 0.66], 0.28, 0.88, 0.55),
+            Surface::MastSteel => (Some("metal"), [0.40, 0.42, 0.44], 0.58, 0.35, 0.5),
+            Surface::Wire => (None, [0.52, 0.53, 0.56], 0.50, 0.15, 0.5),
+            Surface::Concrete => (Some("concrete"), [0.86, 0.85, 0.82], 0.90, 0.0, 0.4),
+            Surface::PlatformTop => (Some("concrete"), [0.76, 0.74, 0.70], 0.88, 0.0, 0.4),
+            Surface::PlatformEdge => (Some("concrete"), [0.95, 0.93, 0.88], 0.85, 0.0, 0.4),
+            Surface::PlatformLine => (None, [0.93, 0.88, 0.62], 0.75, 0.0, 0.4),
+            Surface::Asphalt => (Some("asphalt"), [0.88, 0.88, 0.90], 0.84, 0.0, 0.45),
+            Surface::Gravel => (Some("gravel"), [0.78, 0.74, 0.68], 0.92, 0.0, 0.35),
+            Surface::Dirt => (Some("dirt"), [0.80, 0.74, 0.68], 0.94, 0.0, 0.35),
+            Surface::StoneWarm => (Some("stone"), [1.0, 0.86, 0.68], 0.88, 0.0, 0.4),
+            Surface::StoneGrey => (Some("stone"), [0.78, 0.78, 0.80], 0.88, 0.0, 0.4),
+            Surface::BrickRed => (Some("brick"), [0.82, 0.70, 0.64], 0.88, 0.0, 0.4),
+            Surface::BrickDark => (Some("brick"), [0.50, 0.42, 0.40], 0.88, 0.0, 0.4),
+            Surface::RenderWhite => (Some("render"), [0.97, 0.96, 0.93], 0.90, 0.0, 0.35),
+            Surface::RenderCream => (Some("render"), [0.97, 0.88, 0.70], 0.90, 0.0, 0.35),
+            Surface::RenderGrey => (Some("render"), [0.70, 0.73, 0.76], 0.90, 0.0, 0.35),
+            Surface::MetalClad => (Some("metal"), [0.72, 0.76, 0.80], 0.52, 0.25, 0.5),
+            Surface::RustClad => (Some("rust"), [0.82, 0.72, 0.66], 0.72, 0.1, 0.4),
+            Surface::SlateRoof => (Some("slate"), [1.78, 1.72, 1.74], 0.72, 0.0, 0.45),
+            Surface::TileRoof => (Some("rooftile"), [1.25, 0.94, 0.74], 0.80, 0.0, 0.4),
+            Surface::FlatRoof => (Some("concrete"), [1.12, 1.10, 1.06], 0.92, 0.0, 0.35),
+            Surface::FrameWhite => (Some("render"), [0.98, 0.98, 0.96], 0.62, 0.0, 0.45),
+            Surface::Door => (Some("wood"), [0.42, 0.30, 0.24], 0.70, 0.0, 0.4),
+            Surface::DoorGreen => (Some("wood"), [0.26, 0.40, 0.32], 0.70, 0.0, 0.4),
+            Surface::ChimneyPot => (Some("rooftile"), [0.72, 0.46, 0.34], 0.82, 0.0, 0.4),
+            Surface::Bark => (Some("bark"), [0.52, 0.45, 0.38], 0.94, 0.0, 0.3),
+            Surface::Glass => (None, [0.035, 0.05, 0.06], 0.07, 0.55, 0.75),
+            Surface::HillWater => (None, [0.05, 0.12, 0.16], 0.06, 0.15, 0.6),
+        }
+    }
+}
+
+// --- Material registry ------------------------------------------------------
+
+#[derive(Resource, Default)]
+pub struct OwMaterials {
+    pub ground: Handle<OwGroundMaterial>,
+    pub foliage_broad: Handle<OwFoliageMaterial>,
+    pub foliage_conifer: Handle<OwFoliageMaterial>,
+    pub bush: Handle<OwFoliageMaterial>,
+    pub grass: Handle<OwFoliageMaterial>,
+    pub surfaces: Vec<Handle<StandardMaterial>>,
+    pub water: Handle<super::water::OwWaterMaterial>,
+    /// Reflective glass for building windows (ray-traced reflection).
+    pub glass: Handle<super::water::OwWaterMaterial>,
+}
+
+impl OwMaterials {
+    pub fn surface(&self, surface: Surface) -> Handle<StandardMaterial> {
+        self.surfaces
+            .get(surface.index())
+            .cloned()
+            .unwrap_or_default()
+    }
+}
+
+fn set(textures: &OwTextures, name: &str) -> TexSet {
+    textures.set(name).cloned().unwrap_or_else(|| TexSet {
+        albedo: Handle::default(),
+        normal: Handle::default(),
+        rough: Handle::default(),
+    })
+}
+
+/// Build the ground, foliage and surface materials from the loaded textures.
+pub fn create_materials(
+    textures: &OwTextures,
+    ground_mats: &mut Assets<OwGroundMaterial>,
+    foliage_mats: &mut Assets<OwFoliageMaterial>,
+    water_mats: &mut Assets<super::water::OwWaterMaterial>,
+    standard: &mut Assets<StandardMaterial>,
+    reflection_map: Handle<Image>,
+    refraction_map: Handle<Image>,
+    rt_on: bool,
+) -> OwMaterials {
+    let mut out = OwMaterials::default();
+
+    // Ground: 5 layers of albedo + normal.
+    let l = |name: &str| (set(textures, name).albedo, set(textures, name).normal);
+    let (grass_a, grass_n) = l("grass");
+    let (meadow_a, meadow_n) = l("meadow");
+    let (soil_a, soil_n) = l("soil");
+    let (rock_a, rock_n) = l("rock");
+    let (gravel_a, gravel_n) = l("gravel");
+    out.ground = ground_mats.add(ExtendedMaterial {
+        base: StandardMaterial {
+            base_color: Color::WHITE,
+            perceptual_roughness: 1.0,
+            metallic: 0.0,
+            cull_mode: None,
+            double_sided: false,
+            ..default()
+        },
+        extension: OwGroundExt {
+            // 4.6 m photo tile, normal strength, macro variation, roughness scale.
+            params: Vec4::new(5.5, 0.8, 1.0, 1.0),
+            grass_a,
+            grass_n,
+            meadow_a,
+            meadow_n,
+            soil_a,
+            soil_n,
+            rock_a,
+            rock_n,
+            gravel_a,
+            gravel_n,
+        },
+    });
+
+    // Vegetation cards.
+    out.foliage_broad = foliage_mats.add(foliage_material(
+        textures.foliage_broad.clone(),
+        WIND_BROADLEAF,
+        [0.62, 0.78, 0.44],
+        0.82,
+    ));
+    // The conifer sprays use the broadleaf leaf card. Under the foliage
+    // material the old conifer card rendered pale grey-blue in the field
+    // (proof shots), while the same card in true green reads as a conifer.
+    out.foliage_conifer = foliage_mats.add(foliage_material(
+        textures.foliage_broad.clone(),
+        WIND_CONIFER,
+        [0.46, 0.64, 0.44],
+        0.84,
+    ));
+    out.bush = foliage_mats.add(foliage_material(
+        textures.foliage_broad.clone(),
+        WIND_BUSH,
+        [0.58, 0.74, 0.42],
+        0.84,
+    ));
+    out.grass = foliage_mats.add(foliage_material(
+        textures.grass_card.clone(),
+        WIND_GRASS,
+        // The grass photo is pale and dry: a deeper green tint reads as
+        // lineside grass instead of pale specks on the ground.
+        [0.62, 0.74, 0.44],
+        0.86,
+    ));
+
+    // Solid surfaces.
+    for surface in Surface::all() {
+        let (tex, tint, rough, metallic, reflectance) = surface.spec();
+        let mut material = StandardMaterial {
+            base_color: Color::srgb(tint[0], tint[1], tint[2]),
+            perceptual_roughness: rough,
+            metallic,
+            reflectance,
+            ..default()
+        };
+        if let Some(name) = tex {
+            let s = set(textures, name);
+            material.base_color_texture = Some(s.albedo);
+            material.normal_map_texture = Some(s.normal);
+            // Grayscale roughness map: Bevy reads roughness from green and
+            // metallic from blue, so both channels hold the roughness value.
+            material.metallic_roughness_texture = Some(s.rough);
+            material.metallic = 0.0;
+        }
+        if surface == Surface::Glass {
+            material.cull_mode = None;
+        }
+        out.surfaces.push(standard.add(material));
+    }
+
+    let mut water = super::water::make_water_material(
+        textures.water_normal.clone(),
+        reflection_map.clone(),
+        refraction_map.clone(),
+    );
+    let mut glass = super::water::make_glass_material(
+        textures.water_normal.clone(),
+        reflection_map.clone(),
+        refraction_map.clone(),
+    );
+    if !rt_on {
+        // Analytic sky reflection fallback only.
+        water.extension.water.look.y = 0.0;
+        glass.extension.water.look.y = 0.0;
+    }
+    out.water = water_mats.add(water);
+    out.glass = water_mats.add(glass);
+    out
+}
+
+// Re-export for the plugin registration in main.
+pub fn plugins(app: &mut App) {
+    app.add_plugins(bevy::pbr::MaterialPlugin::<OwGroundMaterial>::default())
+        .add_plugins(bevy::pbr::MaterialPlugin::<OwFoliageMaterial>::default())
+        .add_plugins(bevy::pbr::MaterialPlugin::<super::water::OwWaterMaterial>::default());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn surface_indices_match_table() {
+        assert_eq!(Surface::all().len(), SURFACE_COUNT);
+        for (i, s) in Surface::all().iter().enumerate() {
+            assert_eq!(s.index(), i, "{s:?}");
+        }
+    }
+
+    #[test]
+    fn textured_surfaces_name_a_known_set() {
+        for s in Surface::all() {
+            if let Some(name) = s.spec().0 {
+                assert!(
+                    super::super::textures::OW_TEXTURE_SETS.contains(&name),
+                    "{s:?} uses unknown set {name}"
+                );
+            }
+        }
+    }
+}
+
+/// Startup: load the curated texture sets and our own water normal map.
+pub fn startup_ow_textures(
+    mut commands: Commands,
+    asset_server: Res<AssetServer>,
+    mut images: ResMut<Assets<Image>>,
+) {
+    let water_normal = images.add(super::water::make_water_normal_image());
+    let textures = OwTextures::load(&asset_server, water_normal);
+    commands.insert_resource(textures);
+}
+
+/// Startup (chained after `startup_ow_textures`): create every Open World
+/// material and store the handles in the `OwMaterials` resource.
+pub fn create_ow_materials(
+    mut commands: Commands,
+    textures: Option<Res<OwTextures>>,
+    mut images: ResMut<Assets<Image>>,
+    mut ground_mats: ResMut<Assets<OwGroundMaterial>>,
+    mut foliage_mats: ResMut<Assets<OwFoliageMaterial>>,
+    mut water_mats: ResMut<Assets<super::water::OwWaterMaterial>>,
+    mut standard: ResMut<Assets<StandardMaterial>>,
+) {
+    let Some(textures) = textures else {
+        return;
+    };
+    let cfg = super::rt::RtConfig::from_env();
+    let reflection = images.add(super::rt::atlas_image(&cfg));
+    let refraction = images.add(super::rt::atlas_image(&cfg));
+    commands.insert_resource(super::rt::OwRtAtlas {
+        reflection: reflection.clone(),
+        refraction: refraction.clone(),
+        config: cfg,
+    });
+    let mats = create_materials(
+        &textures,
+        &mut ground_mats,
+        &mut foliage_mats,
+        &mut water_mats,
+        &mut standard,
+        reflection,
+        refraction,
+        cfg.enabled,
+    );
+    commands.insert_resource(mats);
+}
