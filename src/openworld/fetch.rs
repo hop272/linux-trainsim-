@@ -238,11 +238,22 @@ pub(crate) fn http_post_overpass(query: &str) -> Result<String, String> {
                     // Some public mirrors answer 200 with an HTML error page.
                     // Only a JSON body with `elements` counts as success.
                     if let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) {
-                        if value.get("elements").is_some() {
+                        // An empty `elements` list is not a valid answer for
+                        // our queries (they always ask for rail ways and
+                        // places), so a mirror that sends one is unhealthy:
+                        // try the next mirror instead of caching the nothing.
+                        let empty = value
+                            .get("elements")
+                            .and_then(|e| e.as_array())
+                            .map(|a| a.is_empty())
+                            .unwrap_or(true);
+                        if !empty {
                             return Ok(text);
                         }
+                        last_error = "empty Overpass reply".to_string();
+                    } else {
+                        last_error = "reply was not an Overpass JSON result".to_string();
                     }
-                    last_error = "reply was not an Overpass JSON result".to_string();
                 }
                 Err((code, message)) => {
                     last_error = message;

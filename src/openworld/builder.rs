@@ -1626,6 +1626,17 @@ fn add_building(
         let u3 = Vec3::new(u.x, 0.0, u.y);
         let v3 = Vec3::new(v.x, 0.0, v.y);
         let c3 = Vec3::new(rc.x, 0.0, rc.y);
+        // Camera blocker for the shed: the roof slab only. The air under the
+        // roof (the platforms and the line) is open, so a chase camera under
+        // the shed stays under it, while an eye inside the slab slides out.
+        let (ex, ez) = (
+            u.x.abs() * hu + v.x.abs() * hv + 0.3,
+            u.y.abs() * hu + v.y.abs() * hv + 0.3,
+        );
+        chunk.obstacles.push((
+            Vec3::new(rc.x - ex, roof_y - 0.6, rc.y - ez),
+            Vec3::new(rc.x + ex, roof_y + 0.35, rc.y + ez),
+        ));
         let ov = 0.25;
         let (eu, ev) = (hu + ov, hv + ov);
         let pt = |a: f32, b: f32, y: f32| c3 + u3 * a + v3 * b + Vec3::Y * y;
