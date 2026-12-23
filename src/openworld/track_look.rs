@@ -96,6 +96,9 @@ pub struct TrackBedSample {
     pub nb_r: f32,
     pub join_l: bool,
     pub join_r: bool,
+    /// False where this path lies inside an existing track bed: rails are
+    /// drawn, but ballast and sleepers are not, so no double layer shows.
+    pub bed: bool,
 }
 
 impl TrackBedSample {
@@ -111,6 +114,7 @@ impl TrackBedSample {
             nb_r: 0.0,
             join_l: false,
             join_r: false,
+            bed: true,
         }
     }
 }
@@ -146,98 +150,103 @@ pub fn emit_track_bed(chunk: &mut PhotoChunk, samples: &[TrackBedSample]) {
         let v1 = s / BALLAST_UV_TILE_M;
         let bedv = |lateral: f32, arc: f32| track_uv(lateral, arc, BALLAST_UV_TILE_M);
 
-        // Outer shoulders only on sides that are not joined to another bed.
-        if !(a.join_l && b.join_l) {
-            let a_hi = pp + pr * -a.edge_l + drop;
-            let a_lo = pp
-                + pr * -BALLAST_BED_EDGE_M
-                + drop
-                + Vec3::new(0.0, -BALLAST_SHOULDER_DROP_M, 0.0);
-            let b_hi = p + right * -b.edge_l + drop;
-            let b_lo = p
-                + right * -BALLAST_BED_EDGE_M
-                + drop
-                + Vec3::new(0.0, -BALLAST_SHOULDER_DROP_M, 0.0);
+        let has_bed = a.bed && b.bed;
+        if has_bed {
+            // Outer shoulders only on sides that are not joined to another bed.
+            if !(a.join_l && b.join_l) {
+                let a_hi = pp + pr * -a.edge_l + drop;
+                let a_lo = pp
+                    + pr * -BALLAST_BED_EDGE_M
+                    + drop
+                    + Vec3::new(0.0, -BALLAST_SHOULDER_DROP_M, 0.0);
+                let b_hi = p + right * -b.edge_l + drop;
+                let b_lo = p
+                    + right * -BALLAST_BED_EDGE_M
+                    + drop
+                    + Vec3::new(0.0, -BALLAST_SHOULDER_DROP_M, 0.0);
+                chunk.solid(look.ballast).quad(
+                    [a_hi, b_hi, b_lo, a_lo],
+                    [
+                        bedv(-a.edge_l, ps),
+                        bedv(-b.edge_l, s),
+                        bedv(-BALLAST_BED_EDGE_M, s),
+                        bedv(-BALLAST_BED_EDGE_M, ps),
+                    ],
+                    look.ballast_colour,
+                );
+            }
+            if !(a.join_r && b.join_r) {
+                let d_hi = pp + pr * a.edge_r + drop;
+                let d_lo = pp
+                    + pr * BALLAST_BED_EDGE_M
+                    + drop
+                    + Vec3::new(0.0, -BALLAST_SHOULDER_DROP_M, 0.0);
+                let c_hi = p + right * b.edge_r + drop;
+                let c_lo = p
+                    + right * BALLAST_BED_EDGE_M
+                    + drop
+                    + Vec3::new(0.0, -BALLAST_SHOULDER_DROP_M, 0.0);
+                chunk.solid(look.ballast).quad(
+                    [d_lo, c_lo, c_hi, d_hi],
+                    [
+                        bedv(BALLAST_BED_EDGE_M, ps),
+                        bedv(BALLAST_BED_EDGE_M, s),
+                        bedv(b.edge_r, s),
+                        bedv(a.edge_r, ps),
+                    ],
+                    look.ballast_colour,
+                );
+            }
+            // Ballast top between the two bed edges.
+            let e0 = pp + pr * -a.edge_l + drop;
+            let e1 = pp + pr * a.edge_r + drop;
+            let f0 = p + right * -b.edge_l + drop;
+            let f1 = p + right * b.edge_r + drop;
             chunk.solid(look.ballast).quad(
-                [a_hi, b_hi, b_lo, a_lo],
+                [e0, e1, f1, f0],
                 [
                     bedv(-a.edge_l, ps),
-                    bedv(-b.edge_l, s),
-                    bedv(-BALLAST_BED_EDGE_M, s),
-                    bedv(-BALLAST_BED_EDGE_M, ps),
-                ],
-                look.ballast_colour,
-            );
-        }
-        if !(a.join_r && b.join_r) {
-            let d_hi = pp + pr * a.edge_r + drop;
-            let d_lo =
-                pp + pr * BALLAST_BED_EDGE_M + drop + Vec3::new(0.0, -BALLAST_SHOULDER_DROP_M, 0.0);
-            let c_hi = p + right * b.edge_r + drop;
-            let c_lo = p
-                + right * BALLAST_BED_EDGE_M
-                + drop
-                + Vec3::new(0.0, -BALLAST_SHOULDER_DROP_M, 0.0);
-            chunk.solid(look.ballast).quad(
-                [d_lo, c_lo, c_hi, d_hi],
-                [
-                    bedv(BALLAST_BED_EDGE_M, ps),
-                    bedv(BALLAST_BED_EDGE_M, s),
-                    bedv(b.edge_r, s),
                     bedv(a.edge_r, ps),
-                ],
-                look.ballast_colour,
-            );
-        }
-        // Ballast top between the two bed edges.
-        let e0 = pp + pr * -a.edge_l + drop;
-        let e1 = pp + pr * a.edge_r + drop;
-        let f0 = p + right * -b.edge_l + drop;
-        let f1 = p + right * b.edge_r + drop;
-        chunk.solid(look.ballast).quad(
-            [e0, e1, f1, f0],
-            [
-                bedv(-a.edge_l, ps),
-                bedv(a.edge_r, ps),
-                bedv(b.edge_r, s),
-                bedv(-b.edge_l, s),
-            ],
-            look.ballast_colour,
-        );
-        // Small trough joining two beds when a parallel neighbour is present.
-        if a.join_r && b.join_r {
-            let g0 = pp + pr * a.edge_r + drop;
-            let g1 = pp + pr * (a.nb_r * 0.5) + drop + Vec3::new(0.0, -BED_GAP_DEPTH_M, 0.0);
-            let h0 = p + right * b.edge_r + drop;
-            let h1 = p + right * (b.nb_r * 0.5) + drop + Vec3::new(0.0, -BED_GAP_DEPTH_M, 0.0);
-            chunk.solid(look.ballast).quad_n(
-                [g0, g1, h1, h0],
-                [
-                    bedv(a.edge_r, ps),
-                    bedv(a.nb_r * 0.5, ps),
-                    bedv(b.nb_r * 0.5, s),
                     bedv(b.edge_r, s),
-                ],
-                Vec3::Y,
-                look.ballast_colour,
-            );
-        }
-        if a.join_l && b.join_l {
-            let g1 = pp + pr * (-a.nb_l * 0.5) + drop + Vec3::new(0.0, -BED_GAP_DEPTH_M, 0.0);
-            let g0 = pp + pr * -a.edge_l + drop;
-            let h1 = p + right * (-b.nb_l * 0.5) + drop + Vec3::new(0.0, -BED_GAP_DEPTH_M, 0.0);
-            let h0 = p + right * -b.edge_l + drop;
-            chunk.solid(look.ballast).quad_n(
-                [g1, g0, h0, h1],
-                [
-                    bedv(-a.nb_l * 0.5, ps),
-                    bedv(-a.edge_l, ps),
                     bedv(-b.edge_l, s),
-                    bedv(-b.nb_l * 0.5, s),
                 ],
-                Vec3::Y,
                 look.ballast_colour,
             );
+            // Small trough joining two beds when a parallel neighbour is present.
+            if a.join_r && b.join_r {
+                let g0 = pp + pr * a.edge_r + drop;
+                let g1 = pp + pr * (a.nb_r * 0.5) + drop + Vec3::new(0.0, -BED_GAP_DEPTH_M, 0.0);
+                let h0 = p + right * b.edge_r + drop;
+                let h1 = p + right * (b.nb_r * 0.5) + drop + Vec3::new(0.0, -BED_GAP_DEPTH_M, 0.0);
+                chunk.solid(look.ballast).quad_n(
+                    [g0, g1, h1, h0],
+                    [
+                        bedv(a.edge_r, ps),
+                        bedv(a.nb_r * 0.5, ps),
+                        bedv(b.nb_r * 0.5, s),
+                        bedv(b.edge_r, s),
+                    ],
+                    Vec3::Y,
+                    look.ballast_colour,
+                );
+            }
+            if a.join_l && b.join_l {
+                let g1 = pp + pr * (-a.nb_l * 0.5) + drop + Vec3::new(0.0, -BED_GAP_DEPTH_M, 0.0);
+                let g0 = pp + pr * -a.edge_l + drop;
+                let h1 = p + right * (-b.nb_l * 0.5) + drop + Vec3::new(0.0, -BED_GAP_DEPTH_M, 0.0);
+                let h0 = p + right * -b.edge_l + drop;
+                chunk.solid(look.ballast).quad_n(
+                    [g1, g0, h0, h1],
+                    [
+                        bedv(-a.nb_l * 0.5, ps),
+                        bedv(-a.edge_l, ps),
+                        bedv(-b.edge_l, s),
+                        bedv(-b.nb_l * 0.5, s),
+                    ],
+                    Vec3::Y,
+                    look.ballast_colour,
+                );
+            }
         }
 
         // Rails: polished head and rusty web, at the one real gauge offset.
@@ -284,31 +293,33 @@ pub fn emit_track_bed(chunk: &mut PhotoChunk, samples: &[TrackBedSample]) {
             );
         }
 
-        // Sleepers: the same timber block, spacing and shade rule everywhere.
-        let seg = s - ps;
-        if seg > 1e-4 {
-            let delta = Vec3::new(p.x - pp.x, 0.0, p.z - pp.z);
-            let yaw = delta.x.atan2(delta.z);
-            let mut k = (ps / SLEEPER_SPACING_M).ceil() as i64;
-            while (k as f32) * SLEEPER_SPACING_M < s - 1e-4 {
-                let d = k as f32 * SLEEPER_SPACING_M;
-                let t = ((d - ps) / seg).clamp(0.0, 1.0);
-                let q = pp.lerp(p, t);
-                let shade = sleeper_shade_at(q.x, q.z);
-                let c = [
-                    look.sleeper_colour[0] * shade,
-                    look.sleeper_colour[1] * shade,
-                    look.sleeper_colour[2] * shade,
-                    1.0,
-                ];
-                chunk.solid(look.sleeper).box_yaw(
-                    Vec3::new(q.x, q.y - SLEEPER_TOP_DROP_M - SLEEPER_HALF_H_M, q.z),
-                    Vec3::new(SLEEPER_LEN_M * 0.5, SLEEPER_HALF_H_M, SLEEPER_HALF_W_M),
-                    yaw,
-                    1.0,
-                    c,
-                );
-                k += 1;
+        if has_bed {
+            // Sleepers: the same timber block, spacing and shade rule everywhere.
+            let seg = s - ps;
+            if seg > 1e-4 {
+                let delta = Vec3::new(p.x - pp.x, 0.0, p.z - pp.z);
+                let yaw = delta.x.atan2(delta.z);
+                let mut k = (ps / SLEEPER_SPACING_M).ceil() as i64;
+                while (k as f32) * SLEEPER_SPACING_M < s - 1e-4 {
+                    let d = k as f32 * SLEEPER_SPACING_M;
+                    let t = ((d - ps) / seg).clamp(0.0, 1.0);
+                    let q = pp.lerp(p, t);
+                    let shade = sleeper_shade_at(q.x, q.z);
+                    let c = [
+                        look.sleeper_colour[0] * shade,
+                        look.sleeper_colour[1] * shade,
+                        look.sleeper_colour[2] * shade,
+                        1.0,
+                    ];
+                    chunk.solid(look.sleeper).box_yaw(
+                        Vec3::new(q.x, q.y - SLEEPER_TOP_DROP_M - SLEEPER_HALF_H_M, q.z),
+                        Vec3::new(SLEEPER_LEN_M * 0.5, SLEEPER_HALF_H_M, SLEEPER_HALF_W_M),
+                        yaw,
+                        1.0,
+                        c,
+                    );
+                    k += 1;
+                }
             }
         }
     }
