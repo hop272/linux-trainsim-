@@ -295,6 +295,16 @@ def main(argv=None):
     ap.add_argument("--auto-ahead", default="")
     ap.add_argument("--timeout", type=int, default=280)
     args = ap.parse_args(argv)
+    # On a bare machine there is no DISPLAY. Re-run inside proof_display.sh,
+    # which starts Xvfb and software Vulkan and removes its temp root.
+    if os.environ.get("DISPLAY") is None and os.environ.get("OW_PROOF_DISPLAY") != "1":
+        script = Path(__file__).with_name("proof_display.sh")
+        env = dict(os.environ)
+        env["OW_PROOF_DISPLAY"] = "1"
+        return subprocess.call(
+            ["bash", str(script), sys.executable, str(Path(__file__).resolve()), *(argv or sys.argv[1:])],
+            env=env,
+        )
     f_lat, f_lon, t_lat, t_lon = ROUTES[args.route]
     f_lat = args.from_lat if args.from_lat is not None else f_lat
     f_lon = args.from_lon if args.from_lon is not None else f_lon

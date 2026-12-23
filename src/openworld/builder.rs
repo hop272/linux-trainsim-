@@ -761,7 +761,47 @@ fn build_terrain(
             chunk.ground.indices.extend_from_slice(&[a, b, d, b, e, d]);
         }
     }
-    build_rail_ground_ribbons(chunk, alignment, features, dem, track, s0, s1, pads, waters);
+    build_rail_ground_ribbons(
+        chunk, alignment, features, dem, track, s0, s1, pads, waters, &cols_s, &row_off, &weights,
+    );
+}
+
+/// Terrain surface weights at route coordinates (s, lateral offset), taken
+/// by bilinear interpolation from the coarse terrain grid weights. A refined
+/// strip vertex at the same place gets exactly the coarse ground blend.
+fn sample_terrain_weights(
+    cols_s: &[f32],
+    row_off: &[f32],
+    rows: usize,
+    weights: &[[f32; 4]],
+    s: f32,
+    lat: f32,
+) -> [f32; 4] {
+    if cols_s.len() < 2 || rows < 2 || weights.len() < cols_s.len() * rows {
+        return [0.0; 4];
+    }
+    let ci = cols_s
+        .windows(2)
+        .position(|w| s <= w[1])
+        .unwrap_or(cols_s.len() - 2);
+    let tx = ((s - cols_s[ci]) / (cols_s[ci + 1] - cols_s[ci]).max(1e-6)).clamp(0.0, 1.0);
+    let ri = row_off
+        .windows(2)
+        .position(|w| lat <= w[1])
+        .unwrap_or(rows - 2);
+    let ty = ((lat - row_off[ri]) / (row_off[ri + 1] - row_off[ri]).max(1e-6)).clamp(0.0, 1.0);
+    let a = weights[ci * rows + ri];
+    let b = weights[(ci + 1) * rows + ri];
+    let c = weights[ci * rows + ri + 1];
+    let d = weights[(ci + 1) * rows + ri + 1];
+    let mix = |x: f32, y: f32, t: f32| x + (y - x) * t;
+    let mut out = [0.0f32; 4];
+    for k in 0..4 {
+        let top = mix(a[k], b[k], tx);
+        let bot = mix(c[k], d[k], tx);
+        out[k] = mix(top, bot, ty);
+    }
+    out
 }
 
 /// Refined ground strip along every non-route track: extra vertices at the
@@ -780,8 +820,12 @@ fn build_rail_ground_ribbons(
     s1: f32,
     pads: &[BuildingPad],
     waters: &[WaterBed],
+    cols_s: &[f32],
+    row_off: &[f32],
+    weights: &[[f32; 4]],
 ) {
     let len = alignment.length_m;
+    let rows = row_off.len();
     for r in &features.rails {
         if r.points.len() < 2 || r.s + r.radius + 12.0 < s0 || r.s - r.radius - 12.0 > s1 {
             continue;
@@ -828,7 +872,7 @@ fn build_rail_ground_ribbons(
         let mut pos: Vec<Vec3> = Vec::with_capacity(nc * nr);
         let mut wts: Vec<[f32; 4]> = Vec::with_capacity(nc * nr);
         let mut shifts: Vec<Vec2> = Vec::with_capacity(nc);
-        for (p, right, _, _, _, outer) in &samples {
+        for (p, right, _arc, _a, _b, outer) in &samples {
             let (cs, _) = nearest_sd(alignment, *p);
             let shift = frame_shift(alignment, track, cs.clamp(0.0, len));
             shifts.push(shift);
@@ -839,10 +883,12 @@ fn build_rail_ground_ribbons(
                 let qp = q + rg * lateral;
                 let y = ground_surface(alignment, dem, &features.rails, pads, waters, qp, shift);
                 pos.push(Vec3::new(qp.x, y, qp.y));
-                let mut w = land_weights(features, *p + rg * lateral);
-                let shoulder =
-                    (1.0 - ((lateral.abs() - 2.2) / 3.2).clamp(0.0, 1.0)).clamp(0.0, 1.0);
-                w = mix_weights(w, [0.12, 0.0, 0.28, 0.0], shoulder * 0.85);
+                // Use the same coarse terrain weights as the ground around the
+                // strip, interpolated at this point's route coordinates. This
+                // keeps the surface blend identical, so no separate green or
+                // differently coloured band can appear beside the track.
+                let (cs_r, lat_r, _) = clearance::nearest_lateral(alignment, qp - shift);
+                let w = sample_terrain_weights(cols_s, row_off, rows, weights, cs_r, lat_r);
                 wts.push(w);
             }
         }
@@ -6156,6 +6202,32 @@ mod tests {
             let g = ground_surface(&alignment, &mut dem, &[], &[pad.clone()], &[], *p, shift);
             assert!((g - natural).abs() < 1e-3, "pad must follow sampled ground");
             assert!(natural >= gmin && natural <= gmax);
+        }
+    }
+
+    #[test]
+    fn refined_strip_vertex_has_same_surface_weight_as_coarse_ground() {
+        let cols = [0.0f32, 5.0, 10.0];
+        let rows_off = [-4.0f32, 0.0, 4.0];
+        let rows = rows_off.len();
+        let mut weights = vec![[0.0f32; 4]; cols.len() * rows];
+        for c in 0..cols.len() {
+            for r in 0..rows {
+                weights[c * rows + r] = [0.2 + 0.1 * c as f32, 0.1 * r as f32, 0.3, 0.1];
+            }
+        }
+        for c in 0..cols.len() {
+            for r in 0..rows {
+                let w = sample_terrain_weights(&cols, &rows_off, rows, &weights, cols[c], rows_off[r]);
+                for k in 0..4 {
+                    assert!((w[k] - weights[c * rows + r][k]).abs() < 1e-6);
+                }
+            }
+        }
+        let mid = sample_terrain_weights(&cols, &rows_off, rows, &weights, 2.5, 2.0);
+        let expect = [0.25, 0.15, 0.3, 0.1];
+        for k in 0..4 {
+            assert!((mid[k] - expect[k]).abs() < 1e-6);
         }
     }
 }
