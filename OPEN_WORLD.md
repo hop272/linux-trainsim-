@@ -31,7 +31,8 @@ passes it.
 
 Data sources: OpenStreetMap (Overpass API) for the line, buildings, roads
 and land cover; OpenStreetMap Nominatim for the search; Natural Earth for
-the map background; Copernicus DEM GLO-30 for ground heights.
+the map background; Copernicus DEM GLO-30 for ground heights; Open-Meteo for
+live weather.
 
 ## Controls
 
@@ -61,7 +62,55 @@ being picked; `Enter` in the search box runs the search.
   the drive again after a change. `OW_RT=0` turns the pass off for a run
   and `OW_RT=1` forces it on; with the pass off the water uses a plain sky
   reflection.
-- **Weather**: `Y` shows the next weather state.
+- **Weather**: live weather comes from Open-Meteo for the place and time
+  you drive. `Y` cycles live, clear, cloudy, rain, fog, snow, then back to
+  live. A manual state blends in over 8 seconds, as does a new live report.
+  The engine asks Open-Meteo at route start, every 12 minutes, and when the
+  train moves more than 15 km from the last request. The request carries the
+  player's latitude and longitude and asks for current conditions plus the
+  hourly forecast: cloud cover, precipitation, rain, showers, snowfall,
+  temperature, visibility, humidity, wind speed, wind direction and the WMO
+  weather code. The request runs on one worker thread (`ow-weather`), so the
+  frame and the UI never wait for it. The last good report is kept in memory
+  and in `<cache>/weather/last.json`; a failed or offline fetch keeps the
+  weather on screen. The engine turns the weather code into one of eight
+  types (clear, cloud, drizzle, rain, showers, snow, thunder, fog).
+  - **Wetness and snow**: rain wets and darkens ballast, soil, platforms,
+    concrete, roads and roofs, and makes rail heads and metal shine. The
+    wetness builds over about 30 seconds in heavy rain, then dries over a
+    few minutes after rain stops (faster in warm wind). Snow settles while
+    it falls in cold air and melts when the temperature rises. Ground snow
+    is drawn by the terrain shader and catches on ballast, platforms, roads
+    and roofs; the material handles are shared by every chunk, so all
+    chunks change together.
+  - **Wind**: wind speed and direction from the report set the sway of
+    trees, bushes and grass, and a gust envelope moves them in calm spells
+    and gusts. The same wind and gusts push rain streaks, falling snow and
+    the short diesel smoke trail behind the train.
+  - **Thunder**: a storm code makes lightning strikes: the sky, clouds and
+    ground flash, a jagged bolt is drawn in the sky, and a generated thunder
+    clap plays after the delay that fits the strike distance (about 3
+    seconds per kilometre). Strikes come every few seconds while the storm
+    lasts.
+  - **Sky and light**: night skies show stars on clear nights; the moon disc
+    with its phase, moon light and shadows follow the real moon position for
+    the report time and place. Sunrise and sunset add a warm horizon and a
+    rose upper sky. Cloud cover, rain and fog dim and tint the light.
+  - **Rain and snow strength**: the reported mm/h and cm/h rates set the
+    drop and flake sizes, fall speeds and how many are shown. Heavy rain
+    adds splash ripples on the ground near the camera.
+  - **Cost**: all network work is on the worker thread. Material uniforms
+    are quantised and only uploaded when they change, so steady weather
+    leaves the material assets alone.
+  The traction weather enum and the HUD follow the displayed weather.
+  Open-Meteo data credit: **Weather data by Open-Meteo.com (CC BY 4.0)**.
+  Test hooks: `OW_WEATHER=clear|cloudy|drizzle|rain|showers|thunder|fog|snow`
+  injects a fixed state and skips the network; `OW_WEATHER_OFFLINE=1` skips
+  the network and keeps the last cached report; `OW_WEATHER_REFRESH=<secs>`
+  sets the refresh period (clamped to 600 to 900 s); `OW_WEATHER_THUNDER_SECS`
+  sets the longest gap between storm strikes (0.8 to 20 s);
+  `OW_WEATHER_FLASH=1` holds a full lightning flash and bolt for storm proof
+  shots; `OW_WEATHER_BOLT_AZ=<deg>` aims that bolt. `OW_TIME` forces the local date and time.
 - **Graphics quality**: Options menu, `G`; sharpening `S`, strength `Z`/`X`.
 
 Other environment variables: `OW_RT_TILES` and `OW_RT_PX` set the ray
@@ -133,6 +182,8 @@ tracing tile grid; `LINUX_TRAINSIM_OPENWORLD_DIR` moves the cache folder.
 - Search: OpenStreetMap Nominatim.
 - Elevation: Copernicus DEM GLO-30 © DLR e.V. 2010-2014, Airbus DS GmbH,
   ESA.
+- Weather: **Open-Meteo.com** (https://open-meteo.com/), CC BY 4.0. Data
+  credit: "Weather data by Open-Meteo.com".
 
 See `CREDITS.md` for the libraries, shaders and fonts.
 
@@ -160,7 +211,12 @@ start the game. It plans the route given by `OW_AUTO_FROM_LAT/LON` and
 `OW_AUTO_LINESIDE_DIST=25` and `OW_AUTO_LINESIDE_HEIGHT=8` (lineside views),
 `OW_AUTO_ONLY=01,05` (prefix list of views to keep), `OW_AUTO_SETTLE=3`
 (frames to wait per view) and `OW_AUTO_AHEAD=1500` (metres of chunks
-ahead). `OW_MAP_SHOT=<dir>` with optional `OW_MAP_ZOOM=13` opens the map,
+ahead). Add `OW_WEATHER=clear|cloudy|rain|fog|snow|thunder` (with
+`OW_WEATHER_FLASH=1` for a held bolt) and `OW_TIME` to make weather proof
+shots repeatable at any corridor. `OW_WINDOW=1920x1080` sets the window size,
+and `OW_PERF_FRAMES=14` runs that many playing frames, logs the average frame
+time (`Open World perf: frame avg ... ms`) and exits; both are for frame-cost
+measurements. `OW_MAP_SHOT=<dir>` with optional `OW_MAP_ZOOM=13` opens the map,
 saves `map.png` and exits. `OW_NO_MIPS=1` and `OW_ANISO=1` shorten
 software Vulkan proof runs.
 
@@ -365,5 +421,19 @@ software Vulkan proof runs.
 - The ray tracing pass only reflects the screen scene in coarse tiles on
   the graphics card; the CPU software renderer used for the proof shots
   cannot run it, so the shots show the plain sky reflection.
-- The proof shots were made with a software Vulkan renderer (llvmpipe).
-  Frame times on a real graphics card were not measured.
+- Live weather limits: Open-Meteo gives forecast model data on a grid
+  (about 11 km), not a station observation. `visibility` is an hourly field,
+  not a current field, and Open-Meteo has no `fog` field: fog is worked out
+  from visibility and humidity. Rain and snow strength are derived from the
+  mm/h and cm/h rates. The snow layer starts from snowfall in the past 24
+  hours and the air temperature, then builds while snow falls and melts when
+  it is warm; it is remembered only for the current drive, not across
+  sessions. Thunder uses the weather code: strike distance, azimuth and
+  timing are generated, not detected. The moon uses a low-precision lunar
+  model (good to a few degrees); the model year is 2026. Open-Meteo free
+  access is for non-commercial use and needs the credit line, which is on
+  the map screen, in the content report and in `CREDITS.md`.
+- Frame-cost numbers for the weather system were measured on the CPU
+  software Vulkan renderer (llvmpipe), not on a graphics card. They show
+  the relative cost of the weather changes, not expected frame rates on an
+  RX 7600.
