@@ -7,12 +7,18 @@
 //! Nothing here is stored in the repository.
 
 use std::collections::HashSet;
-use std::io::{Read, Write};
+use std::fmt;
+use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::PathBuf;
+
+use serde::Deserialize;
+use serde::de::{DeserializeSeed, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 
 use super::LatLon;
 use super::data_dir;
-use super::fetch::{http_post_overpass, is_yes, parse_layer, tag};
+use super::fetch::{
+    CORRIDOR_OVERPASS_LIMITS, DownloadProgress, is_yes, overpass_attempts, parse_layer, tag,
+};
 use super::map_data::{
     Bbox, PLATFORM_ON_DEAD_LINE_M, RAIL_NODE_ON_DEAD_LINE_M, RailData, RailTags, RailWay,
     STATION_ON_DEAD_LINE_M, Station, hangs_only_on_dead_line, has_dead_rail_key, near_lines_m,
@@ -400,34 +406,104 @@ fn corridor_cache_file(bbox: Bbox) -> PathBuf {
     ))
 }
 
-/// Write the Overpass reply zlib compressed. A full corridor reply is mostly
-/// coordinate text; zlib shrinks it about six to eight times.
-fn cache_write_corridor(path: &PathBuf, body: &str) {
-    let dir = corridor_cache_dir();
-    if std::fs::create_dir_all(&dir).is_err() {
-        return;
+/// Streams the Overpass reply into the compressed corridor cache file while
+/// it is parsed. Only a finished, valid reply is renamed into place.
+struct CorridorCacheWriter {
+    encoder: Option<flate2::write::ZlibEncoder<BufWriter<std::fs::File>>>,
+    tmp: PathBuf,
+    final_path: PathBuf,
+}
+
+impl CorridorCacheWriter {
+    fn new(final_path: &PathBuf) -> Option<Self> {
+        let dir = corridor_cache_dir();
+        if std::fs::create_dir_all(&dir).is_err() {
+            return None;
+        }
+        let tmp = final_path.with_extension(format!("zjson.tmp{}", std::process::id()));
+        let file = std::fs::File::create(&tmp).ok()?;
+        let encoder =
+            flate2::write::ZlibEncoder::new(BufWriter::new(file), flate2::Compression::default());
+        Some(Self {
+            encoder: Some(encoder),
+            tmp,
+            final_path: final_path.clone(),
+        })
     }
-    let mut enc = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
-    if enc.write_all(body.as_bytes()).is_err() {
-        return;
+
+    fn write(&mut self, bytes: &[u8]) {
+        if let Some(enc) = self.encoder.as_mut() {
+            if enc.write_all(bytes).is_err() {
+                self.encoder = None;
+                let _ = std::fs::remove_file(&self.tmp);
+            }
+        }
     }
-    let Ok(bytes) = enc.finish() else {
-        return;
-    };
-    let tmp = path.with_extension(format!("zjson.tmp{}", std::process::id()));
-    if std::fs::write(&tmp, &bytes).is_ok() {
-        let _ = std::fs::rename(&tmp, path);
+
+    /// Finish the compressed file and move it into place. Returns its size.
+    fn finish(mut self) -> Option<u64> {
+        let enc = self.encoder.take()?;
+        let mut out = match enc.finish() {
+            Ok(w) => w,
+            Err(_) => {
+                let _ = std::fs::remove_file(&self.tmp);
+                return None;
+            }
+        };
+        let _ = out.flush();
+        drop(out);
+        let size = std::fs::metadata(&self.tmp)
+            .ok()
+            .map(|m| m.len())
+            .unwrap_or(0);
+        if std::fs::rename(&self.tmp, &self.final_path).is_err() {
+            let _ = std::fs::remove_file(&self.tmp);
+            return None;
+        }
+        Some(size)
     }
 }
 
-fn cache_read_corridor(path: &PathBuf) -> Option<String> {
-    let bytes = std::fs::read(path).ok()?;
-    let mut out = String::new();
-    flate2::read::ZlibDecoder::new(&bytes[..])
-        .take(64 * 1024 * 1024)
-        .read_to_string(&mut out)
-        .ok()?;
-    Some(out)
+impl Drop for CorridorCacheWriter {
+    fn drop(&mut self) {
+        if self.encoder.is_some() {
+            let _ = std::fs::remove_file(&self.tmp);
+        }
+    }
+}
+
+/// Read wrapper that tees the reply into the corridor cache file.
+struct CacheTee<'a> {
+    inner: &'a mut dyn Read,
+    cache: &'a mut Option<CorridorCacheWriter>,
+}
+
+impl Read for CacheTee<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        if n > 0 {
+            if let Some(writer) = self.cache.as_mut() {
+                writer.write(&buf[..n]);
+                if writer.encoder.is_none() {
+                    *self.cache = None;
+                }
+            }
+        }
+        Ok(n)
+    }
+}
+
+/// Parse a cached corridor reply from its compressed file, streaming.
+fn cache_parse_corridor(path: &PathBuf, bbox: Bbox) -> Option<CorridorData> {
+    let file = std::fs::File::open(path).ok()?;
+    let reader = BufReader::new(file);
+    let decoder = flate2::read::ZlibDecoder::new(reader);
+    let mut limited = decoder.take(256 * 1024 * 1024);
+    let (parsed, elements) = parse_overpass_corridor_reader(&mut limited, bbox).ok()?;
+    if elements == 0 {
+        return None;
+    }
+    Some(parsed)
 }
 
 /// Keep only the newest `keep` corridor files so the cache stays small.
@@ -453,42 +529,183 @@ pub fn prune_corridor_cache(keep: usize) {
 /// Fetch corridor data for a box: from the local cache when present, else
 /// from Overpass. Returns the data and whether it came from the cache.
 pub fn fetch_corridor(bbox: Bbox) -> (Result<CorridorData, String>, bool) {
+    fetch_corridor_with_progress(bbox, &|_, _| {})
+}
+
+/// Same as `fetch_corridor`, but reports download progress and which mirror
+/// is being tried or failed to the loading screen.
+pub fn fetch_corridor_with_progress(
+    bbox: Bbox,
+    progress: DownloadProgress<'_>,
+) -> (Result<CorridorData, String>, bool) {
     let path = corridor_cache_file(bbox);
-    if let Some(body) = cache_read_corridor(&path) {
-        if let Ok(data) = parse_overpass_corridor(&body, bbox) {
-            // Touch the file so pruning keeps the corridors in recent use.
-            let _ = std::fs::OpenOptions::new().write(true).open(&path);
-            return (Ok(data), true);
-        }
+    if let Some(parsed) = cache_parse_corridor(&path, bbox) {
+        // Touch the file so pruning keeps the corridors in recent use.
+        let _ = std::fs::OpenOptions::new().write(true).open(&path);
+        return (Ok(parsed), true);
     }
     let query = corridor_query(bbox);
-    let body = match http_post_overpass(&query) {
-        Ok(b) => b,
-        Err(e) => return (Err(e), false),
-    };
-    match parse_overpass_corridor(&body, bbox) {
-        Ok(data) => {
-            cache_write_corridor(&path, &body);
-            prune_corridor_cache(4);
-            (Ok(data), false)
+    let result = overpass_attempts(
+        &query,
+        CORRIDOR_OVERPASS_LIMITS,
+        progress,
+        |reader, _total| {
+            let mut cache = CorridorCacheWriter::new(&path);
+            let (parsed, elements) = {
+                let mut tee = CacheTee {
+                    inner: reader,
+                    cache: &mut cache,
+                };
+                parse_overpass_corridor_reader(&mut tee, bbox)?
+            };
+            if elements == 0 {
+                return Err("empty Overpass reply".to_string());
+            }
+            if let Some(writer) = cache {
+                if let Some(size) = writer.finish() {
+                    if std::env::var_os("OPENWORLD_HTTP_DEBUG").is_some() {
+                        eprintln!(
+                            "[http] corridor cache: {size} bytes compressed ({:.1} MB)",
+                            size as f64 / 1_048_576.0
+                        );
+                    }
+                    prune_corridor_cache(4);
+                }
+            }
+            Ok(parsed)
+        },
+    );
+    match result {
+        Ok(parsed) => {
+            (progress)(1.0, "Map data ready.");
+            (Ok(parsed), false)
         }
-        Err(e) => (Err(e), false),
+        Err(error) => {
+            (progress)(1.0, "Map data download failed.");
+            (Err(error), false)
+        }
     }
 }
 
-fn geometry_points(el: &serde_json::Value) -> Vec<LatLon> {
-    let mut points = Vec::new();
-    if let Some(geometry) = el.get("geometry").and_then(|g| g.as_array()) {
-        for p in geometry {
-            if let (Some(lat), Some(lon)) = (
-                p.get("lat").and_then(|v| v.as_f64()),
-                p.get("lon").and_then(|v| v.as_f64()),
-            ) {
-                points.push(LatLon::new(lat, lon));
+#[derive(Deserialize)]
+struct GeoPoint {
+    #[serde(default)]
+    lat: Option<f64>,
+    #[serde(default)]
+    lon: Option<f64>,
+}
+
+/// One Overpass element with typed geometry. Tags stay a small JSON map.
+#[derive(Deserialize)]
+struct RawElement {
+    #[serde(rename = "type", default)]
+    kind: String,
+    #[serde(default)]
+    id: i64,
+    #[serde(default)]
+    lat: Option<f64>,
+    #[serde(default)]
+    lon: Option<f64>,
+    #[serde(default)]
+    tags: Option<serde_json::Map<String, serde_json::Value>>,
+    #[serde(default)]
+    geometry: Option<Vec<GeoPoint>>,
+}
+
+impl RawElement {
+    fn points(&self) -> Vec<LatLon> {
+        let mut points = Vec::new();
+        if let Some(geometry) = &self.geometry {
+            for p in geometry {
+                if let (Some(lat), Some(lon)) = (p.lat, p.lon) {
+                    points.push(LatLon::new(lat, lon));
+                }
             }
         }
+        points
     }
-    points
+}
+
+#[derive(Deserialize, Default)]
+struct Osm3s {
+    #[serde(default)]
+    timestamp_osm_base: Option<String>,
+}
+
+struct RootSeed<'a> {
+    parser: &'a mut CorridorParser,
+}
+
+impl<'de> DeserializeSeed<'de> for RootSeed<'_> {
+    type Value = ();
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
+        deserializer.deserialize_map(RootVisitor {
+            parser: self.parser,
+        })
+    }
+}
+
+struct RootVisitor<'a> {
+    parser: &'a mut CorridorParser,
+}
+
+impl<'de> Visitor<'de> for RootVisitor<'_> {
+    type Value = ();
+    fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str("an Overpass JSON object")
+    }
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+        while let Some(key) = map.next_key::<String>()? {
+            match key.as_str() {
+                "osm3s" => {
+                    let osm: Osm3s = map.next_value()?;
+                    if let Some(t) = osm.timestamp_osm_base {
+                        self.parser.data.osm_timestamp = t;
+                    }
+                }
+                "elements" => {
+                    self.parser.saw_elements = true;
+                    map.next_value_seed(ElementsSeed {
+                        parser: self.parser,
+                    })?;
+                }
+                _ => {
+                    map.next_value::<IgnoredAny>()?;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+struct ElementsSeed<'a> {
+    parser: &'a mut CorridorParser,
+}
+
+impl<'de> DeserializeSeed<'de> for ElementsSeed<'_> {
+    type Value = ();
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
+        deserializer.deserialize_seq(ElementsVisitor {
+            parser: self.parser,
+        })
+    }
+}
+
+struct ElementsVisitor<'a> {
+    parser: &'a mut CorridorParser,
+}
+
+impl<'de> Visitor<'de> for ElementsVisitor<'_> {
+    type Value = ();
+    fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str("a list of Overpass elements")
+    }
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
+        while let Some(el) = seq.next_element::<RawElement>()? {
+            self.parser.push(el);
+        }
+        Ok(())
+    }
 }
 
 /// Drop the repeated closing point of a closed outline.
@@ -673,44 +890,71 @@ fn area_kind(tags: &serde_json::Map<String, serde_json::Value>) -> Option<AreaKi
     None
 }
 
+/// Parse an Overpass `out tags geom` reply for a corridor box from a
+/// reader. Elements are parsed one at a time and dropped, so a 55 MB reply
+/// does not build a full JSON tree in memory. Returns the data and the
+/// element count (0 means an empty reply).
+pub fn parse_overpass_corridor_reader<R: Read>(
+    reader: R,
+    bbox: Bbox,
+) -> Result<(CorridorData, usize), String> {
+    let mut parser = CorridorParser::new(bbox);
+    let mut de = serde_json::Deserializer::from_reader(reader);
+    RootSeed {
+        parser: &mut parser,
+    }
+    .deserialize(&mut de)
+    .map_err(|e| format!("bad Overpass JSON: {e}"))?;
+    de.end().map_err(|e| format!("bad Overpass JSON: {e}"))?;
+    if !parser.saw_elements {
+        return Err("Overpass response has no elements".to_string());
+    }
+    let count = parser.elements;
+    Ok((parser.finish(), count))
+}
+
 /// Parse an Overpass `out tags geom` reply for a corridor box.
 pub fn parse_overpass_corridor(json: &str, bbox: Bbox) -> Result<CorridorData, String> {
-    let root: serde_json::Value =
-        serde_json::from_str(json).map_err(|e| format!("bad Overpass JSON: {e}"))?;
-    let elements = root
-        .get("elements")
-        .and_then(|e| e.as_array())
-        .ok_or_else(|| "Overpass response has no elements".to_string())?;
-    let mut data = CorridorData {
-        bbox,
-        osm_timestamp: root
-            .get("osm3s")
-            .and_then(|o| o.get("timestamp_osm_base"))
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string(),
-        ..Default::default()
-    };
-    let mut seen_rail: HashSet<i64> = HashSet::new();
-    let mut seen_station: HashSet<(String, i64, i64)> = HashSet::new();
-    // Geometry of every dead line that was dropped. The platforms, signals,
-    // masts, buffer stops and station labels that sit only on these lines
-    // are dropped as well, at the end of the parse.
-    let mut dead_lines: Vec<Vec<LatLon>> = Vec::new();
+    parse_overpass_corridor_reader(json.as_bytes(), bbox).map(|(parsed, _)| parsed)
+}
 
-    for el in elements {
-        let kind = el.get("type").and_then(|v| v.as_str()).unwrap_or("");
-        let id = el.get("id").and_then(|v| v.as_i64()).unwrap_or(0);
-        let Some(tags) = el.get("tags").and_then(|v| v.as_object()) else {
-            continue;
+struct CorridorParser {
+    bbox: Bbox,
+    data: CorridorData,
+    seen_rail: HashSet<i64>,
+    seen_station: HashSet<(String, i64, i64)>,
+    dead_lines: Vec<Vec<LatLon>>,
+    elements: usize,
+    saw_elements: bool,
+}
+
+impl CorridorParser {
+    fn new(bbox: Bbox) -> Self {
+        Self {
+            bbox,
+            data: CorridorData {
+                bbox,
+                ..Default::default()
+            },
+            seen_rail: HashSet::new(),
+            seen_station: HashSet::new(),
+            dead_lines: Vec::new(),
+            elements: 0,
+            saw_elements: false,
+        }
+    }
+
+    fn push(&mut self, el: RawElement) {
+        self.elements += 1;
+        let kind = el.kind.as_str();
+        let id = el.id;
+        let Some(tags) = el.tags.as_ref() else {
+            return;
         };
 
         if kind == "node" {
-            let (Some(lat), Some(lon)) = (
-                el.get("lat").and_then(|v| v.as_f64()),
-                el.get("lon").and_then(|v| v.as_f64()),
-            ) else {
-                continue;
+            let (Some(lat), Some(lon)) = (el.lat, el.lon) else {
+                return;
             };
             let pos = LatLon::new(lat, lon);
             if let Some(railway) = tag(tags, "railway") {
@@ -724,22 +968,22 @@ pub fn parse_overpass_corridor(json: &str, bbox: Bbox) -> Result<CorridorData, S
                             (lat * 1e5).round() as i64,
                             (lon * 1e5).round() as i64,
                         );
-                        if seen_station.insert(key) {
-                            data.rail.stations.push(Station {
+                        if self.seen_station.insert(key) {
+                            self.data.rail.stations.push(Station {
                                 name,
                                 pos,
                                 kind: railway.to_string(),
                             });
                         }
                     }
-                    "platform" => data.platforms.push(Platform {
+                    "platform" => self.data.platforms.push(Platform {
                         id,
                         name: tag(tags, "name").unwrap_or("").to_string(),
                         reference: tag(tags, "ref").unwrap_or("").to_string(),
                         points: vec![pos],
                         area: false,
                     }),
-                    other => data.rail_nodes.push(RailNode {
+                    other => self.data.rail_nodes.push(RailNode {
                         pos,
                         kind: other.to_string(),
                         name: tag(tags, "name").unwrap_or("").to_string(),
@@ -751,20 +995,20 @@ pub fn parse_overpass_corridor(json: &str, bbox: Bbox) -> Result<CorridorData, S
                 }
             }
             if tag(tags, "natural") == Some("tree") {
-                data.trees.push(Tree {
+                self.data.trees.push(Tree {
                     pos,
                     kind: tree_kind(tags),
                     height_m: parse_metres(tag(tags, "height")),
                 });
             }
             if tag(tags, "highway") == Some("street_lamp") {
-                data.lamps.push(pos);
+                self.data.lamps.push(pos);
             }
             if tag(tags, "highway") == Some("traffic_signals") {
-                data.traffic_signals.push(pos);
+                self.data.traffic_signals.push(pos);
             }
             if tag(tags, "power") == Some("catenary_mast") {
-                data.rail_nodes.push(RailNode {
+                self.data.rail_nodes.push(RailNode {
                     pos,
                     kind: "catenary_mast".to_string(),
                     name: String::new(),
@@ -782,43 +1026,43 @@ pub fn parse_overpass_corridor(json: &str, bbox: Bbox) -> Result<CorridorData, S
                     _ => None,
                 };
                 if let Some(kind) = kind {
-                    data.furniture.push(Furniture {
+                    self.data.furniture.push(Furniture {
                         pos,
                         kind,
                         name: tag(tags, "name").unwrap_or("").to_string(),
                     });
                 }
             }
-            continue;
+            return;
         }
 
         if kind != "way" {
-            continue;
+            return;
         }
-        let points = geometry_points(el);
+        let points = el.points();
         if points.len() < 2 {
-            continue;
+            return;
         }
 
         // A way tagged only with a dead key (`abandoned:railway=rail` and
         // the like) is a dead line too: never load it, but remember where
         // it is.
         if tag(tags, "railway").is_none() && has_dead_rail_key(|k| tag(tags, k)) {
-            dead_lines.push(points);
-            continue;
+            self.dead_lines.push(points);
+            return;
         }
 
         // Railway lines.
         if let Some(railway) = tag(tags, "railway") {
             if railway == "platform" {
                 if !rail_feature_is_live(|k| tag(tags, k)) {
-                    dead_lines.push(points);
-                    continue;
+                    self.dead_lines.push(points);
+                    return;
                 }
                 let closed = points.len() >= 4
                     && (points[0].lat - points[points.len() - 1].lat).abs() < 1e-9
                     && (points[0].lon - points[points.len() - 1].lon).abs() < 1e-9;
-                data.platforms.push(Platform {
+                self.data.platforms.push(Platform {
                     id,
                     name: tag(tags, "name").unwrap_or("").to_string(),
                     reference: tag(tags, "ref").unwrap_or("").to_string(),
@@ -829,16 +1073,16 @@ pub fn parse_overpass_corridor(json: &str, bbox: Bbox) -> Result<CorridorData, S
                     },
                     area: closed,
                 });
-                continue;
+                return;
             }
             if RAIL_KINDS.split('|').any(|k| k == railway) {
                 // Shared filter: a line that is not in use never loads.
                 if !rail_feature_is_live(|k| tag(tags, k)) {
-                    dead_lines.push(points);
-                    continue;
+                    self.dead_lines.push(points);
+                    return;
                 }
             }
-            if RAIL_KINDS.split('|').any(|k| k == railway) && seen_rail.insert(id) {
+            if RAIL_KINDS.split('|').any(|k| k == railway) && self.seen_rail.insert(id) {
                 let (gauge_mm, gauge_odd) = match tag(tags, "gauge") {
                     Some(g) => parse_gauge_mm(g),
                     None => (None, false),
@@ -864,8 +1108,8 @@ pub fn parse_overpass_corridor(json: &str, bbox: Bbox) -> Result<CorridorData, S
                     layer: parse_layer(tag(tags, "layer")),
                     way_id: id,
                 };
-                data.rail.ways.push(RailWay { tags: rt, points });
-                continue;
+                self.data.rail.ways.push(RailWay { tags: rt, points });
+                return;
             }
         }
 
@@ -874,7 +1118,7 @@ pub fn parse_overpass_corridor(json: &str, bbox: Bbox) -> Result<CorridorData, S
             if building != "no" && points.len() >= 4 {
                 let outline = open_outline(&points);
                 if outline.len() >= 3 {
-                    data.buildings.push(Building {
+                    self.data.buildings.push(Building {
                         id,
                         outline,
                         kind: building.to_string(),
@@ -917,14 +1161,14 @@ pub fn parse_overpass_corridor(json: &str, bbox: Bbox) -> Result<CorridorData, S
                     });
                 }
             }
-            continue;
+            return;
         }
 
         // Roads and paths.
         if let Some(highway) = tag(tags, "highway") {
             let kind = RoadKind::from_highway(highway);
             if kind != RoadKind::Other || highway == "construction" {
-                data.roads.push(Road {
+                self.data.roads.push(Road {
                     id,
                     points,
                     kind,
@@ -951,7 +1195,7 @@ pub fn parse_overpass_corridor(json: &str, bbox: Bbox) -> Result<CorridorData, S
                     surface: tag(tags, "surface").unwrap_or("").to_string(),
                 });
             }
-            continue;
+            return;
         }
 
         // Water lines and areas.
@@ -960,7 +1204,7 @@ pub fn parse_overpass_corridor(json: &str, bbox: Bbox) -> Result<CorridorData, S
                 && (points[0].lat - points[points.len() - 1].lat).abs() < 1e-9
                 && (points[0].lon - points[points.len() - 1].lon).abs() < 1e-9;
             let is_area = area && closed;
-            data.water.push(Water {
+            self.data.water.push(Water {
                 id,
                 kind: wkind,
                 points: if is_area {
@@ -971,19 +1215,19 @@ pub fn parse_overpass_corridor(json: &str, bbox: Bbox) -> Result<CorridorData, S
                 area: is_area,
                 name: tag(tags, "name").unwrap_or("").to_string(),
             });
-            continue;
+            return;
         }
 
         // Tree rows.
         if tag(tags, "natural") == Some("tree_row") {
-            data.tree_rows.push(points);
-            continue;
+            self.data.tree_rows.push(points);
+            return;
         }
 
         // Hedgerows: planted as a dense line of bushes.
         if tag(tags, "barrier") == Some("hedge") {
-            data.hedges.push(points);
-            continue;
+            self.data.hedges.push(points);
+            return;
         }
 
         // Fences, walls, retaining walls and guard rails.
@@ -1002,15 +1246,15 @@ pub fn parse_overpass_corridor(json: &str, bbox: Bbox) -> Result<CorridorData, S
                 _ => None,
             };
             if let Some(kind) = kind {
-                data.barriers.push(Barrier { kind, points });
-                continue;
+                self.data.barriers.push(Barrier { kind, points });
+                return;
             }
         }
 
         // Gantries over the tracks.
         if tag(tags, "man_made") == Some("gantry") {
-            data.gantries.push(points);
-            continue;
+            self.data.gantries.push(points);
+            return;
         }
 
         // Land use and vegetation areas.
@@ -1019,7 +1263,7 @@ pub fn parse_overpass_corridor(json: &str, bbox: Bbox) -> Result<CorridorData, S
                 && (points[0].lat - points[points.len() - 1].lat).abs() < 1e-9
                 && (points[0].lon - points[points.len() - 1].lon).abs() < 1e-9;
             if closed {
-                data.areas.push(LandArea {
+                self.data.areas.push(LandArea {
                     id,
                     kind: akind,
                     outline: open_outline(&points),
@@ -1029,29 +1273,32 @@ pub fn parse_overpass_corridor(json: &str, bbox: Bbox) -> Result<CorridorData, S
             }
         }
     }
-    // Drop the platforms, signals, masts, buffer stops and station labels
-    // that sit only on a dropped dead line. An open station or platform
-    // with a live track within reach stays.
-    if !dead_lines.is_empty() {
-        let live = &data.rail.ways;
-        data.rail
-            .stations
-            .retain(|s| !hangs_only_on_dead_line(s.pos, &dead_lines, live, STATION_ON_DEAD_LINE_M));
-        data.rail_nodes.retain(|n| {
-            !hangs_only_on_dead_line(n.pos, &dead_lines, live, RAIL_NODE_ON_DEAD_LINE_M)
-        });
-        data.platforms.retain(|pf| {
-            let near_dead = pf
-                .points
-                .iter()
-                .any(|p| near_lines_m(*p, &dead_lines, PLATFORM_ON_DEAD_LINE_M));
-            let near_live = pf
-                .points
-                .iter()
-                .any(|p| near_rail_ways_m(*p, live, PLATFORM_ON_DEAD_LINE_M));
-            !(near_dead && !near_live)
-        });
+
+    fn finish(mut self) -> CorridorData {
+        // Drop the platforms, signals, masts, buffer stops and station labels
+        // that sit only on a dropped dead line. An open station or platform
+        // with a live track within reach stays.
+        if !self.dead_lines.is_empty() {
+            let live = &self.data.rail.ways;
+            self.data.rail.stations.retain(|s| {
+                !hangs_only_on_dead_line(s.pos, &self.dead_lines, live, STATION_ON_DEAD_LINE_M)
+            });
+            self.data.rail_nodes.retain(|n| {
+                !hangs_only_on_dead_line(n.pos, &self.dead_lines, live, RAIL_NODE_ON_DEAD_LINE_M)
+            });
+            self.data.platforms.retain(|pf| {
+                let near_dead = pf
+                    .points
+                    .iter()
+                    .any(|p| near_lines_m(*p, &self.dead_lines, PLATFORM_ON_DEAD_LINE_M));
+                let near_live = pf
+                    .points
+                    .iter()
+                    .any(|p| near_rail_ways_m(*p, live, PLATFORM_ON_DEAD_LINE_M));
+                !(near_dead && !near_live)
+            });
+        }
+        self.data.rail.boxes = vec![self.bbox];
+        self.data
     }
-    data.rail.boxes = vec![bbox];
-    Ok(data)
 }

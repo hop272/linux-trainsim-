@@ -467,7 +467,11 @@ fn prepare_openworld(
         0.12,
         "Fetching street, building and railway map data...",
     );
-    let (corridor_result, corridor_cached) = super::corridor::fetch_corridor(bbox);
+    let (corridor_result, corridor_cached) =
+        super::corridor::fetch_corridor_with_progress(bbox, &|fraction, message| {
+            let overall = 0.12 + 0.33 * fraction.clamp(0.0, 1.0);
+            set_progress(progress, overall, message);
+        });
     let corridor = corridor_result?;
 
     set_progress(

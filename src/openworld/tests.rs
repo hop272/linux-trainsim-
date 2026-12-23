@@ -463,6 +463,61 @@ fn corridor_live_stirling_dunblane() {
     assert!(data.rail.stations.iter().any(|s| s.name == "Dunblane"));
 }
 
+fn live_corridor_case(label: &str, bbox: super::map_data::Bbox, stations: &[&str]) {
+    use super::corridor::fetch_corridor;
+    let started = std::time::Instant::now();
+    let (result, cached) = fetch_corridor(bbox);
+    let data = result.expect("corridor fetch");
+    println!(
+        "corridor {label} ({}, {:.2} s): {} | OSM {}",
+        if cached { "cache" } else { "network" },
+        started.elapsed().as_secs_f32(),
+        data.summary(),
+        data.osm_timestamp
+    );
+    assert!(!data.rail.ways.is_empty());
+    for name in stations {
+        assert!(
+            data.rail.stations.iter().any(|s| s.name == *name),
+            "missing station {name}"
+        );
+    }
+}
+
+#[test]
+fn corridor_stream_rejects_html_and_counts_empty_reply() {
+    use super::corridor::parse_overpass_corridor_reader;
+    let bbox = Bbox::new(56.09, -4.00, 56.12, -3.94);
+    assert!(parse_overpass_corridor_reader(&b"<html>502 Bad Gateway</html>"[..], bbox).is_err());
+    let (data, count) = parse_overpass_corridor_reader(&br#"{"elements":[]}"#[..], bbox).unwrap();
+    assert_eq!(count, 0);
+    assert!(data.is_empty());
+    assert!(parse_overpass_corridor_reader(&br#"{}"#[..], bbox).is_err());
+}
+
+/// Live corridor fetch for Perth to Stirling. Not run by default:
+/// `cargo test corridor_live -- --ignored --nocapture`.
+#[test]
+#[ignore]
+fn corridor_live_perth_stirling() {
+    live_corridor_case(
+        "Perth to Stirling",
+        super::map_data::Bbox::new(56.10765, -3.94630, 56.40370, -3.42230),
+        &["Perth", "Stirling"],
+    );
+}
+
+/// Live corridor fetch outside Scotland: Bristol Temple Meads to Bath Spa.
+#[test]
+#[ignore]
+fn corridor_live_bristol_bath() {
+    live_corridor_case(
+        "Bristol to Bath",
+        super::map_data::Bbox::new(51.36580, -2.59330, 51.39090, -2.34530),
+        &["Bath Spa"],
+    );
+}
+
 fn flat_plan() -> super::graph::RoutePlan {
     let pts: Vec<LatLon> = (0..=20)
         .map(|i| LatLon::new(56.0, -4.0 + 0.001 * i as f64))
