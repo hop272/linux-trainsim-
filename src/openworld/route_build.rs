@@ -59,8 +59,8 @@ pub struct AlignSample {
 #[derive(Debug, Clone, Resource)]
 pub struct Alignment {
     pub origin: LatLon,
-    /// World origin height: the mean rail level, so the world sits around
-    /// zero and the camera stays well inside f32 range.
+    /// World origin height: the rail level at the start of the route, the
+    /// vertical datum of the track path.
     pub base_elev_m: f32,
     pub samples: Vec<AlignSample>,
     pub length_m: f32,
@@ -202,7 +202,11 @@ pub fn build_alignment(
     }
 
     let origin = points[0];
-    let base_elev_m = (elev.iter().sum::<f64>() / n as f64) as f32;
+    // The track path starts at height zero and integrates the grade, so
+    // the alignment height origin is the rail level at the start of the
+    // route. Everything that asks for a world height (terrain, pads, water,
+    // features) is then in the same frame as the track the train drives on.
+    let base_elev_m = elev[0] as f32;
     let locals: Vec<Vec2> = points.iter().map(|p| to_local(origin, *p)).collect();
 
     // Heading from the local tangent.

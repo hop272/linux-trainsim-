@@ -243,10 +243,44 @@ pub(crate) fn nearest_s(alignment: &Alignment, p: Vec2) -> f32 {
     best.1
 }
 
+/// Ground height from the DEM with a ring filter. The Copernicus surface
+/// model includes buildings and tree canopy, which stand 10 to 30 m over
+/// the streets in a city. Nine samples on a 100 m ring plus the centre are
+/// taken and the second lowest is used, so roofs and canopy are dropped
+/// while hills, valleys and cuttings stay.
+pub(crate) fn dem_ground(dem: &mut DemCache, lat: f64, lon: f64) -> Option<f32> {
+    let c = dem.height(lat, lon).ok()?;
+    let (mx, mz) = super::route_build::metres_per_deg(lat);
+    let r = 100.0f64;
+    let mut v = [0.0f32; 9];
+    v[0] = c;
+    let mut k = 1usize;
+    for (dx, dy) in [
+        (1.0, 0.0),
+        (0.7071, 0.7071),
+        (0.0, 1.0),
+        (-0.7071, 0.7071),
+        (-1.0, 0.0),
+        (-0.7071, -0.7071),
+        (0.0, -1.0),
+        (0.7071, -0.7071),
+    ] {
+        let la = lat + dy * r / mz.max(1.0);
+        let lo = lon + dx * r / mx.max(1.0);
+        if let Ok(h) = dem.height(la, lo) {
+            v[k] = h;
+            k += 1;
+        }
+    }
+    v[..k].sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    // The second lowest sample: a street between tall buildings stands a
+    // third to half of a ring below the roofs around it.
+    Some(v[1.min(k - 1)])
+}
+
 pub(crate) fn terrain_height(alignment: &Alignment, dem: &mut DemCache, p: Vec2) -> f32 {
     let ll = from_local(alignment.origin, p);
-    let raw = dem
-        .height(ll.lat, ll.lon)
+    let raw = dem_ground(dem, ll.lat, ll.lon)
         .map(|h| h - alignment.base_elev_m)
         .unwrap_or(0.0);
     let n = alignment.samples.len();

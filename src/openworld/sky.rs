@@ -181,7 +181,9 @@ pub fn sky_look(pos: SolarPos) -> SkyLook {
         horizon,
         ground,
         ambient_colour,
-        ambient_brightness: 340.0 * day + 50.0,
+        // Sky fill is about a tenth of direct sun in daylight: that keeps
+        // shaded walls, roofs and the inside of station sheds readable.
+        ambient_brightness: sun_illuminance * 0.09 + 60.0 * (1.0 - day) + 20.0,
         day,
     }
 }

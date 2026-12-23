@@ -464,7 +464,10 @@ fn prepare_openworld(
         .map_err(|e| format!("ground height: {e}"))?;
 
     set_progress(progress, 0.65, "Building the rail profile on the ground...");
-    let alignment = route_build::build_alignment(plan, &corridor, |p| dem_height(&mut dem, p))?;
+    let alignment = route_build::build_alignment(plan, &corridor, |p| {
+        super::mesh::dem_ground(&mut dem, p.lat, p.lon)
+            .ok_or_else(|| format!("DEM height at {:.5}, {:.5}", p.lat, p.lon))
+    })?;
     let description = format!(
         "Open World corridor, {:.2} km, built from OpenStreetMap and Copernicus DEM",
         alignment.length_m / 1000.0
@@ -786,7 +789,8 @@ pub fn project_features(
 
     let spot = |l: Vec2, dem: &mut DemCache| -> f32 {
         let ll = from_local(origin, l);
-        dem.height(ll.lat, ll.lon).unwrap_or(alignment.base_elev_m) - alignment.base_elev_m
+        super::mesh::dem_ground(dem, ll.lat, ll.lon).unwrap_or(alignment.base_elev_m)
+            - alignment.base_elev_m
     };
 
     for w in &corridor.water {

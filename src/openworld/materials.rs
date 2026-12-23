@@ -101,7 +101,7 @@ fn foliage_material(
             reflectance: 0.32,
             // A touch of self-light keeps shaded leaf cards from reading as
             // black, especially when seen from above against the sky.
-            emissive: LinearRgba::rgb(tint[0] * 0.05, tint[1] * 0.075, tint[2] * 0.035),
+            emissive: LinearRgba::rgb(tint[0] * 0.020, tint[1] * 0.032, tint[2] * 0.014),
             alpha_mode: AlphaMode::Mask(0.40),
             double_sided: true,
             cull_mode: None,
@@ -330,7 +330,9 @@ pub fn create_materials(
     out.grass = foliage_mats.add(foliage_material(
         textures.grass_card.clone(),
         WIND_GRASS,
-        [0.92, 0.98, 0.78],
+        // The grass photo is pale and dry: a deeper green tint reads as
+        // lineside grass instead of pale specks on the ground.
+        [0.62, 0.74, 0.44],
         0.86,
     ));
 
