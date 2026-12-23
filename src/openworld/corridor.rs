@@ -24,6 +24,7 @@ use super::map_data::{
     STATION_ON_DEAD_LINE_M, Station, hangs_only_on_dead_line, has_dead_rail_key, near_lines_m,
     near_rail_ways_m, parse_gauge_mm, parse_maxspeed_kmh, rail_feature_is_live,
 };
+use super::map_data::{is_bridge_tag, is_tunnel_tag, parse_height_m};
 
 /// Railway way kinds that are fetched (drivable and not drivable).
 pub const RAIL_KINDS: &str = "rail|light_rail|narrow_gauge|tram|subway|disused|abandoned|dismantled|razed|preserved|construction";
@@ -493,7 +494,8 @@ impl Read for CacheTee<'_> {
     }
 }
 
-/// Parse a cached corridor reply from its compressed file, streaming.
+/// Parse a cached corridor reply from its compressed file, streaming. The
+/// cap fits a 53 km corridor reply (about 85 MB as plain JSON).
 fn cache_parse_corridor(path: &PathBuf, bbox: Bbox) -> Option<CorridorData> {
     let file = std::fs::File::open(path).ok()?;
     let reader = BufReader::new(file);
@@ -1103,8 +1105,13 @@ impl CorridorParser {
                     maxspeed_kmh: tag(tags, "maxspeed").and_then(parse_maxspeed_kmh),
                     usage: tag(tags, "usage").unwrap_or("").to_string(),
                     service: tag(tags, "service").unwrap_or("").to_string(),
-                    bridge: is_yes(tag(tags, "bridge")),
-                    tunnel: is_yes(tag(tags, "tunnel")),
+                    bridge: is_bridge_tag(tag(tags, "bridge"))
+                        || tag(tags, "man_made") == Some("bridge"),
+                    tunnel: is_tunnel_tag(tag(tags, "tunnel")) || is_yes(tag(tags, "covered")),
+                    cutting: is_yes(tag(tags, "cutting")),
+                    embankment: is_yes(tag(tags, "embankment")),
+                    height_m: parse_height_m(tag(tags, "height"))
+                        .or_else(|| parse_height_m(tag(tags, "bridge:height"))),
                     layer: parse_layer(tag(tags, "layer")),
                     way_id: id,
                 };

@@ -55,6 +55,35 @@ pub struct AlignSample {
     pub grade_percent: f32,
 }
 
+/// Height the hill must have over the rail at a tunnel portal: rail level
+/// plus the tunnel clearance (bore roof apex is 5.5 m above the rail).
+pub const TUNNEL_PORTAL_COVER_M: f64 = 5.8;
+/// A route sample within this distance of a tagged way counts as on it.
+const STRUCTURE_MATCH_M: f32 = 14.0;
+
+/// Kind of line structure along the built route.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AlignStructureKind {
+    Bridge,
+    Tunnel,
+    Cutting,
+    Embankment,
+}
+
+/// A bridge, tunnel, cutting or embankment on the built route, taken from
+/// the OSM tags of the ways the route runs on.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AlignStructure {
+    pub kind: AlignStructureKind,
+    /// Start and end distance along the route in metres.
+    pub s0: f32,
+    pub s1: f32,
+    /// Bridge deck clearance above the lowest ground under the span, metres.
+    pub height_m: f32,
+    /// OSM name of the structure, or empty.
+    pub name: String,
+}
+
 /// The built rail alignment of a route.
 #[derive(Debug, Clone, Resource)]
 pub struct Alignment {
@@ -71,6 +100,8 @@ pub struct Alignment {
     pub electrified: bool,
     /// Highest tagged line speed on the path in km/h.
     pub maxspeed_kmh: Option<f64>,
+    /// Bridges, tunnels, cuttings and embankments on the route, in route order.
+    pub structures: Vec<AlignStructure>,
 }
 
 impl Alignment {
@@ -91,7 +122,9 @@ impl Alignment {
         if self.samples.len() < 2 {
             return (0, 0.0);
         }
-        let step = ALIGN_STEP_M as f32;
+        // Samples are evenly spaced along the route; the last interval can
+        // be a little shorter than the rest.
+        let step = (self.samples[1].s_m - self.samples[0].s_m).max(1e-3);
         let t = (s.max(0.0) / step).min((self.samples.len() - 1) as f32);
         let i = (t.floor() as usize).min(self.samples.len() - 2);
         (i, t - i as f32)
@@ -105,6 +138,12 @@ impl Alignment {
         let local = a.local.lerp(b.local, f);
         let elev = a.elev_m + (b.elev_m - a.elev_m) * f;
         (local, elev - self.base_elev_m)
+    }
+
+    /// The structure (bridge, tunnel, cutting, embankment) at a distance
+    /// along the route, if any.
+    pub fn structure_at(&self, s: f32) -> Option<&AlignStructure> {
+        self.structures.iter().find(|st| s >= st.s0 && s <= st.s1)
     }
 }
 
@@ -186,10 +225,11 @@ pub fn build_alignment(
     let n = points.len();
 
     // Ground height at each sample.
-    let mut elev: Vec<f64> = Vec::with_capacity(n);
+    let mut raw_g: Vec<f64> = Vec::with_capacity(n);
     for p in &points {
-        elev.push(ground_height(*p)? as f64);
+        raw_g.push(ground_height(*p)? as f64);
     }
+    let mut elev = raw_g.clone();
 
     // Smooth the profile (moving average, three passes, window about 400 m):
     // a real line bridges a river or a small valley instead of dipping into
@@ -205,6 +245,10 @@ pub fn build_alignment(
             elev[i] = sum / (hi - lo + 1) as f64;
         }
     }
+    // Bridges and tunnels from the OSM tags of the ways on the route: the
+    // rail runs straight from end to end of the structure instead of
+    // following the valley or the hill, and a tagged bridge height lifts the
+    // deck to at least that height above the lowest ground under it.
     // Clamp the gradient: forward pass limits climbs, backward limits drops.
     let max_dy = MAX_GRADE_PERCENT / 100.0 * step;
     for i in 1..n {
@@ -217,6 +261,12 @@ pub fn build_alignment(
         let lo = elev[i + 1] - max_dy;
         elev[i] = elev[i].clamp(lo, hi);
     }
+    // Bridges and tunnels from the OSM tags of the ways on the route: the
+    // rail runs straight from end to end of the structure instead of
+    // following the valley or the hill, and a tagged bridge height lifts the
+    // deck to at least that height above the lowest ground under it, with a
+    // ramp at the safe gradient on each approach.
+    let structures = apply_structures(&points, &live, &raw_g, &mut elev, step, max_dy);
 
     let origin = points[0];
     // The track path starts at height zero and integrates the grade, so
@@ -302,7 +352,244 @@ pub fn build_alignment(
         stations,
         electrified: plan.electrified,
         maxspeed_kmh: plan.maxspeed_kmh,
+        structures,
     })
+}
+
+fn dist_point_segment(p: Vec2, a: Vec2, b: Vec2) -> f32 {
+    let ab = b - a;
+    let l2 = ab.length_squared();
+    let t = if l2 > 1e-9 {
+        ((p - a).dot(ab) / l2).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    p.distance(a + ab * t)
+}
+
+/// Find the bridges, tunnels, cuttings and embankments along the route from
+/// the OSM tags of the live drivable ways, then set the rail level across a
+/// bridge or tunnel to a straight line between the two ends. Open ends of a
+/// tunnel way become a cutting into the hill: the tunnel itself runs from
+/// portal to portal where the ground covers the bore.
+fn apply_structures(
+    points: &[LatLon],
+    ways: &[super::map_data::RailWay],
+    raw_g: &[f64],
+    elev: &mut Vec<f64>,
+    step: f64,
+    max_dy: f64,
+) -> Vec<AlignStructure> {
+    let n = points.len();
+    let mut out = Vec::new();
+    if n < 3 {
+        return out;
+    }
+    let origin = points[0];
+    let tagged: Vec<(usize, Vec<Vec2>)> = ways
+        .iter()
+        .enumerate()
+        .filter(|(_, w)| {
+            let t = &w.tags;
+            w.points.len() >= 2
+                && t.is_drivable()
+                && (t.is_bridge() || t.is_tunnel() || t.cutting || t.embankment)
+        })
+        .map(|(i, w)| {
+            (
+                i,
+                w.points
+                    .iter()
+                    .map(|p| to_local(origin, *p))
+                    .collect::<Vec<Vec2>>(),
+            )
+        })
+        .collect();
+    if tagged.is_empty() {
+        return out;
+    }
+    // Which tagged way each sample lies on (nearest within reach; a tunnel
+    // or bridge wins a tie with a plain cutting or embankment).
+    let mut hit: Vec<Option<usize>> = vec![None; n];
+    for (i, p) in points.iter().enumerate() {
+        let p = to_local(origin, *p);
+        let mut best: Option<(f32, usize)> = None;
+        for (wi, pts) in &tagged {
+            let mut d = f32::INFINITY;
+            for seg in pts.windows(2) {
+                d = d.min(dist_point_segment(p, seg[0], seg[1]));
+            }
+            if d > STRUCTURE_MATCH_M {
+                continue;
+            }
+            let t = &ways[*wi].tags;
+            let rank = if t.is_tunnel() {
+                0.0
+            } else if t.is_bridge() {
+                1.0
+            } else {
+                2.0
+            };
+            let score = d + rank;
+            if best.map(|(bd, _)| score < bd).unwrap_or(true) {
+                best = Some((score, *wi));
+            }
+        }
+        hit[i] = best.map(|(_, wi)| wi);
+    }
+    // Runs of samples on one tagged way.
+    struct Run {
+        i: usize,
+        j: usize,
+        way: usize,
+        kind: AlignStructureKind,
+    }
+    let mut runs: Vec<Run> = Vec::new();
+    let mut i = 0usize;
+    while i < n {
+        let Some(wi) = hit[i] else {
+            i += 1;
+            continue;
+        };
+        let mut j = i;
+        while j + 1 < n && hit[j + 1] == Some(wi) {
+            j += 1;
+        }
+        let t = &ways[wi].tags;
+        let kind = if t.is_tunnel() {
+            AlignStructureKind::Tunnel
+        } else if t.is_bridge() {
+            AlignStructureKind::Bridge
+        } else if t.cutting {
+            AlignStructureKind::Cutting
+        } else {
+            AlignStructureKind::Embankment
+        };
+        runs.push(Run {
+            i,
+            j,
+            way: wi,
+            kind,
+        });
+        i = j + 1;
+    }
+    // Pass 1: rail level straight from end to end across every bridge and
+    // tunnel; mark those samples so a ramp cannot change them later.
+    let mut on_structure = vec![false; n];
+    for r in &runs {
+        if r.j > r.i
+            && matches!(
+                r.kind,
+                AlignStructureKind::Bridge | AlignStructureKind::Tunnel
+            )
+        {
+            let (a, b) = (elev[r.i], elev[r.j]);
+            for k in r.i..=r.j {
+                let f = (k - r.i) as f64 / (r.j - r.i) as f64;
+                elev[k] = a + (b - a) * f;
+                on_structure[k] = true;
+            }
+        }
+    }
+    // Pass 2: build the structure list. A tagged bridge height lifts its
+    // deck to at least that far above the lowest ground under the span, and
+    // a ramp at the safe gradient carries the line up to it on both sides
+    // (the ramp never changes a bridge or tunnel span).
+    for r in &runs {
+        let t = &ways[r.way].tags;
+        let (i, j) = (r.i, r.j);
+        // A run of one sample is a structure shorter than the sample step:
+        // it gets half a step on each side.
+        let (s0, s1) = if j > i {
+            (i as f64 * step, j as f64 * step)
+        } else {
+            ((i as f64 - 0.5) * step, (i as f64 + 0.5) * step)
+        };
+        match r.kind {
+            AlignStructureKind::Bridge => {
+                let mut height_m = 0.0f32;
+                if j > i {
+                    let valley_low = (i..=j).map(|k| raw_g[k]).fold(f64::INFINITY, f64::min);
+                    let mut lift = 0.0f64;
+                    if let Some(h) = t.height_m {
+                        // Clamped to a sane range: 2.5 to 60 m.
+                        let target = valley_low + h.clamp(2.5, 60.0) as f64 + 0.4;
+                        let cur = (i..=j).map(|k| elev[k]).fold(f64::INFINITY, f64::min);
+                        if cur < target {
+                            lift = (target - cur).min(45.0);
+                        }
+                    }
+                    if lift > 0.0 {
+                        for k in i..=j {
+                            elev[k] += lift;
+                        }
+                        for (end, dir) in [(i, -1isize), (j, 1isize)] {
+                            let e = elev[end];
+                            let mut k = 1isize;
+                            while k <= 400 {
+                                let Some(idx) = end.checked_add_signed(dir * k) else {
+                                    break;
+                                };
+                                if idx >= n || on_structure[idx] {
+                                    break;
+                                }
+                                let want = e - k as f64 * max_dy;
+                                if want <= elev[idx] {
+                                    break;
+                                }
+                                elev[idx] = want;
+                                k += 1;
+                            }
+                        }
+                    }
+                    height_m = (i..=j)
+                        .map(|k| (elev[k] - raw_g[k]) as f32)
+                        .fold(0.0f32, f32::max)
+                        .clamp(0.0, 80.0);
+                    if let Some(h) = t.height_m {
+                        height_m = height_m.max(h.clamp(2.5, 60.0));
+                    }
+                }
+                out.push(AlignStructure {
+                    kind: r.kind,
+                    s0: s0 as f32,
+                    s1: s1 as f32,
+                    height_m,
+                    name: t.name.clone(),
+                });
+            }
+            AlignStructureKind::Tunnel => {
+                // Portal to portal where the hill covers the bore: rail level
+                // plus the tunnel clearance. The open ends of the way are a
+                // cutting into the hill.
+                if j > i {
+                    let covered = |k: usize| raw_g[k] >= elev[k] + TUNNEL_PORTAL_COVER_M;
+                    let first = (i..=j).find(|&k| covered(k));
+                    let last = (i..=j).rev().find(|&k| covered(k));
+                    if let (Some(a), Some(b)) = (first, last) {
+                        if b > a {
+                            out.push(AlignStructure {
+                                kind: r.kind,
+                                s0: (a as f64 * step) as f32,
+                                s1: (b as f64 * step) as f32,
+                                height_m: 0.0,
+                                name: t.name.clone(),
+                            });
+                        }
+                    }
+                }
+            }
+            _ => out.push(AlignStructure {
+                kind: r.kind,
+                s0: s0 as f32,
+                s1: s1 as f32,
+                height_m: 0.0,
+                name: String::new(),
+            }),
+        }
+    }
+    out.sort_by(|a, b| a.s0.total_cmp(&b.s0));
+    out
 }
 
 /// Build the game `TrackPath` of an alignment. The route line limit comes

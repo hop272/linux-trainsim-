@@ -28,7 +28,7 @@ use super::materials::Surface;
 use super::mesh::{
     centroid, frame_shift, hash01, nearest_s, point_in_poly, terrain_height, triangulate,
 };
-use super::route_build::Alignment;
+use super::route_build::{AlignStructure, AlignStructureKind, Alignment};
 use super::world::{
     BALLAST_DEPTH_M, BALLAST_HALF_W, CONTACT_WIRE_HEIGHT_M, MESSENGER_WIRE_HEIGHT_M, OwFeatures,
     RAIL_HALF_SPACING_M, SLEEPER_LEN_M, SLEEPER_SPACING_M, TERRAIN_HALF_WIDTH_M,
@@ -799,6 +799,12 @@ fn build_track(
             let smp = track.sample(s);
             let right = smp.right();
             let side = if i % 2 == 0 { -1.0 } else { 1.0 };
+            // No masts inside a tunnel: the bore is too narrow for them.
+            if let Some(st) = alignment.structure_at(s) {
+                if st.kind == AlignStructureKind::Tunnel {
+                    continue;
+                }
+            }
             let base = smp.position + right * (side * 3.35);
             let ground = terrain_height(alignment, dem, Vec2::new(base.x, base.z));
             let top_y = smp.position.y + MESSENGER_WIRE_HEIGHT_M + 0.5;
@@ -3724,6 +3730,355 @@ fn build_vegetation(
 // --- Chunk entry point -------------------------------------------------------
 
 /// Build every textured batch of one chunk between `s0` and `s1` metres.
+// --- Line structures: bridge decks, piers, abutments, tunnel bores -----------
+
+/// Half width of a bridge deck: the ballast shoulders rest on it.
+const DECK_HALF_W: f32 = 3.65;
+/// Deck top below the rail top: the ballast shoulder bottom (0.82 m) rests on it.
+const DECK_TOP_DROP: f32 = 0.84;
+/// Deck slab thickness in metres.
+const DECK_THICK_M: f32 = 0.9;
+/// Parapet height above the deck top and thickness, metres.
+const PARAPET_H_M: f32 = 1.05;
+const PARAPET_T_M: f32 = 0.34;
+/// Tunnel bore: half width, floor drop, arch centre height and arch radius.
+/// The arch apex is 6.6 m above the rail, over the contact and messenger wires.
+const BORE_HALF_W: f32 = 2.9;
+const BORE_FLOOR_DROP: f32 = 1.25;
+const BORE_ARCH_C: f32 = 3.7;
+const BORE_ARCH_R: f32 = 2.9;
+
+/// Quad drawn from both sides with UVs in metres divided by `tile`.
+fn q2(mesh: &mut PhotoMesh, p: [Vec3; 4], tile: f32, colour: [f32; 4]) {
+    let du = p[1].distance(p[0]) / tile;
+    let dv = p[3].distance(p[0]) / tile;
+    let uv = [
+        Vec2::new(0.0, 0.0),
+        Vec2::new(du, 0.0),
+        Vec2::new(du, dv),
+        Vec2::new(0.0, dv),
+    ];
+    mesh.quad_two_sided(p, uv, colour);
+}
+
+/// Outline of a bore-shaped opening: left foot, arch from the left springing
+/// to the right springing, right foot. Pairs are (lateral offset, height
+/// above the rail).
+fn bore_outline(half: f32, floor: f32, arch_c: f32, radius: f32, steps: usize) -> Vec<(f32, f32)> {
+    let mut v = vec![(-half, -floor)];
+    for k in 0..=steps {
+        let a = std::f32::consts::PI * (1.0 - k as f32 / steps as f32);
+        v.push((radius * a.cos(), arch_c + radius * a.sin()));
+    }
+    v.push((half, -floor));
+    v
+}
+
+/// Bridge decks, piers and abutments, tunnel bores and portals for the
+/// structures that overlap this chunk.
+fn build_structures(
+    chunk: &mut PhotoChunk,
+    alignment: &Alignment,
+    dem: &mut DemCache,
+    track: &TrackPath,
+    s0: f32,
+    s1: f32,
+) {
+    for st in &alignment.structures {
+        if st.s1 < s0 - 1.0 || st.s0 > s1 + 1.0 {
+            continue;
+        }
+        match st.kind {
+            AlignStructureKind::Bridge => {
+                let u0 = st.s0.max(s0);
+                let u1 = st.s1.min(s1);
+                if u1 - u0 > 0.05 {
+                    build_bridge_deck(chunk, track, u0, u1);
+                }
+                for (e, inward) in [(st.s0, 1.0f32), (st.s1, -1.0f32)] {
+                    if e >= s0 - 0.5 && e <= s1 + 0.5 {
+                        build_abutment(chunk, alignment, dem, track, e, inward);
+                    }
+                }
+                build_piers(chunk, alignment, dem, track, st, s0, s1);
+            }
+            AlignStructureKind::Tunnel => {
+                build_bore(chunk, track, st, s0, s1);
+                for (e, entrance) in [(st.s0, true), (st.s1, false)] {
+                    if e >= s0 && e <= s1 {
+                        build_portal(chunk, track, e, entrance);
+                    }
+                }
+            }
+            AlignStructureKind::Cutting | AlignStructureKind::Embankment => {}
+        }
+    }
+}
+
+/// Deck slab and parapets along [u0, u1]: the ballast rests on the deck top,
+/// so the track sits on the deck and not in a trench.
+fn build_bridge_deck(chunk: &mut PhotoChunk, track: &TrackPath, u0: f32, u1: f32) {
+    let n = (((u1 - u0) / 5.0).ceil() as usize).max(1);
+    let mut samples: Vec<(Vec3, Vec3)> = Vec::with_capacity(n + 1);
+    for k in 0..=n {
+        let smp = track.sample(u0 + (u1 - u0) * k as f32 / n as f32);
+        samples.push((smp.position, smp.right()));
+    }
+    let hw = DECK_HALF_W;
+    let ot = hw + PARAPET_T_M;
+    let deck_col = [0.93, 0.91, 0.87, 1.0];
+    let par_col = [0.99, 0.97, 0.93, 1.0];
+    let yd = Vec3::Y * -DECK_TOP_DROP;
+    let yb = Vec3::Y * -(DECK_TOP_DROP + DECK_THICK_M);
+    let yp = Vec3::Y * (-DECK_TOP_DROP + PARAPET_H_M);
+    let mesh = chunk.solid(Surface::Concrete);
+    for pair in samples.windows(2) {
+        let (pa, ra) = pair[0];
+        let (pb, rb) = pair[1];
+        let a = |x: f32| pa + ra * x;
+        let b = |x: f32| pb + rb * x;
+        // Deck top, underside and both side faces.
+        q2(
+            mesh,
+            [a(-hw) + yd, a(hw) + yd, b(hw) + yd, b(-hw) + yd],
+            1.6,
+            deck_col,
+        );
+        q2(
+            mesh,
+            [a(-hw) + yb, a(hw) + yb, b(hw) + yb, b(-hw) + yb],
+            1.6,
+            deck_col,
+        );
+        for sgn in [-1.0f32, 1.0] {
+            let x = sgn * hw;
+            q2(
+                mesh,
+                [a(x) + yb, b(x) + yb, b(x) + yd, a(x) + yd],
+                1.6,
+                deck_col,
+            );
+            // Parapet: inner face, outer face and coping on top.
+            q2(
+                mesh,
+                [a(x) + yd, b(x) + yd, b(x) + yp, a(x) + yp],
+                1.6,
+                par_col,
+            );
+            let xo = sgn * ot;
+            q2(
+                mesh,
+                [a(xo) + yd, b(xo) + yd, b(xo) + yp, a(xo) + yp],
+                1.6,
+                par_col,
+            );
+            q2(
+                mesh,
+                [a(x) + yp, a(xo) + yp, b(xo) + yp, b(x) + yp],
+                1.6,
+                par_col,
+            );
+        }
+    }
+}
+
+/// Abutment block at a bridge end, from the deck down into the ground.
+fn build_abutment(
+    chunk: &mut PhotoChunk,
+    alignment: &Alignment,
+    dem: &mut DemCache,
+    track: &TrackPath,
+    e: f32,
+    inward: f32,
+) {
+    let smp = track.sample(e);
+    let shift = frame_shift(alignment, track, e);
+    let mut g = f32::INFINITY;
+    for off in [-DECK_HALF_W - 0.3, 0.0, DECK_HALF_W + 0.3] {
+        let w = smp.position + smp.right() * off;
+        let lp = Vec2::new(w.x - shift.x, w.z - shift.y);
+        g = g.min(terrain_height(alignment, dem, lp));
+    }
+    let top = smp.position.y - DECK_TOP_DROP + 0.06;
+    let bottom = g - 1.2;
+    if top - bottom < 0.5 {
+        return;
+    }
+    let r = smp.right();
+    let fwd = Vec3::new(r.z, 0.0, -r.x);
+    let c = Vec3::new(smp.position.x, (top + bottom) * 0.5, smp.position.z) + fwd * (inward * 0.9);
+    chunk.solid(Surface::Concrete).box_yaw(
+        c,
+        Vec3::new(DECK_HALF_W + 0.45, (top - bottom) * 0.5, 0.9),
+        smp.heading,
+        1.6,
+        [0.9, 0.88, 0.84, 1.0],
+    );
+}
+
+/// Piers under the deck where the span is more than 2 m above the ground.
+fn build_piers(
+    chunk: &mut PhotoChunk,
+    alignment: &Alignment,
+    dem: &mut DemCache,
+    track: &TrackPath,
+    st: &AlignStructure,
+    s0: f32,
+    s1: f32,
+) {
+    let spacing = if st.height_m > 18.0 { 42.0 } else { 30.0 };
+    let mut s = st.s0 + spacing * 0.55;
+    while s < st.s1 - 10.0 {
+        if s >= s0 - 1.0 && s <= s1 + 1.0 {
+            let smp = track.sample(s);
+            let shift = frame_shift(alignment, track, s);
+            let lp = Vec2::new(smp.position.x - shift.x, smp.position.z - shift.y);
+            let g = terrain_height(alignment, dem, lp);
+            let y_bot = smp.position.y - DECK_TOP_DROP - DECK_THICK_M;
+            let clear = y_bot - g;
+            if clear > 2.0 {
+                let hh = (clear + 1.2) * 0.5;
+                let c = Vec3::new(smp.position.x, g - 1.2 + hh, smp.position.z);
+                let pm = chunk.solid(Surface::Concrete);
+                pm.box_yaw(
+                    c,
+                    Vec3::new(2.1, hh, 0.85),
+                    smp.heading,
+                    1.6,
+                    [0.88, 0.86, 0.82, 1.0],
+                );
+                let cc = Vec3::new(smp.position.x, y_bot - 0.32, smp.position.z);
+                pm.box_yaw(
+                    cc,
+                    Vec3::new(DECK_HALF_W - 0.7, 0.36, 1.25),
+                    smp.heading,
+                    1.6,
+                    [0.9, 0.88, 0.84, 1.0],
+                );
+            }
+        }
+        s += spacing;
+    }
+}
+
+/// Tunnel bore along [st.s0, st.s1]: an arched tube with walls, floor and
+/// roof, dark inside, with the track and ballast inside it.
+fn build_bore(chunk: &mut PhotoChunk, track: &TrackPath, st: &AlignStructure, s0: f32, s1: f32) {
+    let u0 = (st.s0 - 0.6).max(s0);
+    let u1 = (st.s1 + 0.6).min(s1);
+    if u1 - u0 < 0.05 {
+        return;
+    }
+    let prof = bore_outline(BORE_HALF_W, BORE_FLOOR_DROP, BORE_ARCH_C, BORE_ARCH_R, 6);
+    let n = (((u1 - u0) / 4.0).ceil() as usize).max(1);
+    let mut rings: Vec<Vec<Vec3>> = Vec::with_capacity(n + 1);
+    for k in 0..=n {
+        let smp = track.sample(u0 + (u1 - u0) * k as f32 / n as f32);
+        let r = smp.right();
+        rings.push(
+            prof.iter()
+                .map(|(x, y)| smp.position + r * *x + Vec3::Y * *y)
+                .collect(),
+        );
+    }
+    let dark = [0.05, 0.052, 0.06, 1.0];
+    let mesh = chunk.solid(Surface::Concrete);
+    for pair in rings.windows(2) {
+        for j in 0..prof.len() - 1 {
+            q2(
+                mesh,
+                [pair[0][j], pair[0][j + 1], pair[1][j + 1], pair[1][j]],
+                1.6,
+                dark,
+            );
+        }
+        // Floor across the feet, under the ballast.
+        let m = prof.len() - 1;
+        q2(
+            mesh,
+            [pair[0][m], pair[0][0], pair[1][0], pair[1][m]],
+            1.6,
+            dark,
+        );
+    }
+}
+
+/// Portal face at a tunnel end: a ring wall with the bore opening, a
+/// thickness into the hill, and wing walls that flare out into the cutting.
+fn build_portal(chunk: &mut PhotoChunk, track: &TrackPath, e: f32, entrance: bool) {
+    let smp = track.sample(e);
+    let r = smp.right();
+    let f = Vec3::new(r.z, 0.0, -r.x);
+    let inner = bore_outline(BORE_HALF_W, BORE_FLOOR_DROP, BORE_ARCH_C, BORE_ARCH_R, 6);
+    let outer = bore_outline(4.6, 1.6, BORE_ARCH_C, 4.6, 6);
+    let world = |x: f32, y: f32, off: f32| smp.position + r * x + Vec3::Y * y + f * off;
+    let face_col = [0.98, 0.96, 0.92, 1.0];
+    let soffit = [0.32, 0.31, 0.3, 1.0];
+    let thick = 0.7;
+    // The back of the ring sits inside the tunnel.
+    let inward = if entrance { thick } else { -thick };
+    let mesh = chunk.solid(Surface::StoneGrey);
+    for j in 0..inner.len() - 1 {
+        let (ix0, iy0) = inner[j];
+        let (ix1, iy1) = inner[j + 1];
+        let (ox0, oy0) = outer[j];
+        let (ox1, oy1) = outer[j + 1];
+        // Front ring face around the opening.
+        q2(
+            mesh,
+            [
+                world(ix0, iy0, 0.0),
+                world(ix1, iy1, 0.0),
+                world(ox1, oy1, 0.0),
+                world(ox0, oy0, 0.0),
+            ],
+            1.6,
+            face_col,
+        );
+        // Outer shell band into the hill.
+        q2(
+            mesh,
+            [
+                world(ox0, oy0, 0.0),
+                world(ox1, oy1, 0.0),
+                world(ox1, oy1, inward),
+                world(ox0, oy0, inward),
+            ],
+            1.6,
+            face_col,
+        );
+        // Reveal of the opening (the dark edge inside the portal).
+        q2(
+            mesh,
+            [
+                world(ix0, iy0, 0.0),
+                world(ix1, iy1, 0.0),
+                world(ix1, iy1, inward),
+                world(ix0, iy0, inward),
+            ],
+            1.6,
+            soffit,
+        );
+    }
+    // Wing walls flare out from the portal into the cutting, on both sides.
+    let away = -inward.signum();
+    for sgn in [-1.0f32, 1.0] {
+        let a = world(sgn * 4.55, 0.0, 0.0);
+        let b = world(sgn * 8.4, 0.0, away * 5.5);
+        q2(
+            mesh,
+            [
+                a + Vec3::Y * -1.8,
+                b + Vec3::Y * -1.8,
+                b + Vec3::Y * 0.4,
+                a + Vec3::Y * 3.4,
+            ],
+            1.6,
+            face_col,
+        );
+    }
+}
+
 pub fn build_photo_chunk(
     alignment: &Alignment,
     features: &OwFeatures,
@@ -3869,6 +4224,12 @@ pub fn build_photo_chunk(
     );
     let t1 = std::time::Instant::now();
     build_track(&mut chunk, alignment, features, dem, track, s0, s1);
+    let t_struct = std::time::Instant::now();
+    let tris_before = chunk.triangles();
+    build_structures(&mut chunk, alignment, dem, track, s0, s1);
+    let struct_ms = t_struct.elapsed().as_millis();
+    let structure_tris = chunk.triangles().saturating_sub(tris_before);
+    let has_struct = structure_tris > 0;
     let t2 = std::time::Instant::now();
     build_other_rails(&mut chunk, alignment, features, dem, track, s0, s1);
     build_platforms(&mut chunk, alignment, features, track, s0, s1);
@@ -3911,6 +4272,17 @@ pub fn build_photo_chunk(
         }
     }
     let t6 = std::time::Instant::now();
+    if has_struct {
+        bevy::log::info!(
+            "Open World chunk {:.0}-{:.0}: structures {} ms, {} tris added ({} of {} in chunk)",
+            s0,
+            s1,
+            struct_ms,
+            structure_tris,
+            structure_tris,
+            chunk.triangles()
+        );
+    }
     bevy::log::info!(
         "Open World chunk {:.0}-{:.0}: terrain {} ms, track {} ms, buildings {} ms, roads {} ms, water {} ms, plants {} ms",
         s0,

@@ -488,6 +488,12 @@ fn prepare_openworld(
         super::mesh::dem_ground(&mut dem, p.lat, p.lon)
             .ok_or_else(|| format!("DEM height at {:.5}, {:.5}", p.lat, p.lon))
     })?;
+    for st in &alignment.structures {
+        info!(
+            "Open World structure {:?} s {:.0}-{:.0} m, height {:.1} m, name {:?}",
+            st.kind, st.s0, st.s1, st.height_m, st.name
+        );
+    }
     let description = format!(
         "Open World corridor, {:.2} km, built from OpenStreetMap and Copernicus DEM",
         alignment.length_m / 1000.0
