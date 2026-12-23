@@ -318,7 +318,7 @@ pub struct RainRoot;
 
 #[derive(Component)]
 pub struct RainDrop {
-    speed: f32,
+    pub speed: f32,
 }
 
 /// Low mist sheet shown in fog weather.
@@ -331,8 +331,8 @@ pub struct SnowRoot;
 
 #[derive(Component)]
 pub struct SnowFlake {
-    speed: f32,
-    drift: f32,
+    pub speed: f32,
+    pub drift: f32,
 }
 
 /// Build the rain and mist objects for the session. They are shown only in
@@ -457,7 +457,11 @@ pub fn setup_environment(
 
 /// Keys in a driving session: F7 / F8 move the time back / forward by half
 /// an hour, Y moves the weather on.
-pub fn environment_input(keys: Res<ButtonInput<KeyCode>>, mut settings: ResMut<Settings>) {
+pub fn environment_input(
+    keys: Res<ButtonInput<KeyCode>>,
+    mut settings: ResMut<Settings>,
+    kind: Res<crate::openworld::SessionKind>,
+) {
     let mut changed = false;
     if keys.just_pressed(KeyCode::F7) {
         settings.time_of_day = (settings.time_of_day - TIME_STEP_HOURS).rem_euclid(24.0);
@@ -467,7 +471,9 @@ pub fn environment_input(keys: Res<ButtonInput<KeyCode>>, mut settings: ResMut<S
         settings.time_of_day = (settings.time_of_day + TIME_STEP_HOURS).rem_euclid(24.0);
         changed = true;
     }
-    if keys.just_pressed(KeyCode::KeyY) {
+    // Open World Mode owns the Y key: it cycles live and manual weather in
+    // `openworld::weather`.
+    if keys.just_pressed(KeyCode::KeyY) && *kind != crate::openworld::SessionKind::OpenWorld {
         settings.weather = settings.weather.next(1);
         changed = true;
     }

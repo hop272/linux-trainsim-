@@ -11,6 +11,9 @@ import bevy_pbr::render::{
     pbr_functions::{alpha_discard, apply_pbr_lighting, main_pass_post_lighting_processing},
 };
 
+// Live weather: x = settled snow cover, y = rain wetness.
+@group(3) @binding(102) var<uniform> ow_weather: vec4<f32>;
+
 @fragment
 fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> FragmentOutput {
     var pbr_input = pbr_input_from_standard_material(in, is_front);
@@ -34,7 +37,11 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
     // Leaves are translucent: a shaded card must stay green, not take the
     // pale colour of the sky light. Keep a strong share of the leaf colour
     // and a smaller share of the full PBR result (sun, shadows, fog stay).
-    let leaf = pbr_input.material.base_color.rgb;
+    var leaf = pbr_input.material.base_color.rgb;
+    // Rain darkens leaves a little; settled snow dusts the tops of the cards.
+    leaf *= 1.0 - 0.22 * clamp(ow_weather.y, 0.0, 1.0);
+    let snow = clamp(ow_weather.x * 0.95, 0.0, 1.0);
+    leaf = mix(leaf, vec3<f32>(0.88, 0.91, 0.96), snow * 0.72);
     let lit = apply_pbr_lighting(pbr_input);
     var out: FragmentOutput;
     out.color = vec4<f32>(lit.rgb * 0.35 + leaf * 2.0, lit.a);

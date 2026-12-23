@@ -69,6 +69,8 @@ pub struct OwSkyState {
     pub hour_utc: f32,
     pub lat: f32,
     pub lon: f32,
+    /// Local hour set by `OW_TIME`, until the live timezone offset is known.
+    pub local_hour: Option<f32>,
     pub cloud_cover: f32,
     pub cloud_speed: f32,
     /// Handle of the sky dome material, so the shader gets new colours.
@@ -308,6 +310,7 @@ pub fn make_sky_cubemap(zenith: Vec3, horizon: Vec3, ground: Vec3, scale: f32) -
 pub fn setup_ow_sky(
     mut commands: Commands,
     kind: Res<SessionKind>,
+    data: Option<Res<super::world::OwData>>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut images: ResMut<Assets<Image>>,
     mut sky_mats: ResMut<Assets<OwSkyMaterial>>,
@@ -320,8 +323,15 @@ pub fn setup_ow_sky(
     for e in &existing {
         commands.entity(e).despawn();
     }
-    let (doy, hour_utc) = time_from_env();
-    let look = sky_look(solar_position(doy, hour_utc, STIRLING_LAT, STIRLING_LON));
+    // The starting place comes from the loaded corridor, so the sky and sun
+    // are right anywhere on Earth. Stirling is only the fallback.
+    let (lat, lon) = data
+        .as_ref()
+        .and_then(|d| d.alignment.as_ref())
+        .map(|a| (a.origin.lat as f32, a.origin.lon as f32))
+        .unwrap_or((STIRLING_LAT, STIRLING_LON));
+    let (doy, hour_utc, local_hour) = super::weather::initial_sky_time(lon);
+    let look = sky_look(solar_position(doy, hour_utc, lat, lon));
     let params = SkyParams {
         sun_dir: look.sun_to.extend(0.0),
         sun_colour: look.sun_colour.extend(0.0),
@@ -348,8 +358,9 @@ pub fn setup_ow_sky(
     commands.insert_resource(OwSkyState {
         doy,
         hour_utc,
-        lat: STIRLING_LAT,
-        lon: STIRLING_LON,
+        lat,
+        lon,
+        local_hour,
         cloud_cover: 0.46,
         cloud_speed: 0.012,
         material,
@@ -383,13 +394,13 @@ pub fn setup_ow_sky(
         ));
     }
     info!(
-        "Open World sky: day {:.0}, {:.2} h UTC, sun altitude {:.1} deg, azimuth {:.1} deg",
+        "Open World sky: day {:.0}, {:.2} h UTC at {:.3}, {:.3}, sun altitude {:.1} deg, azimuth {:.1} deg",
         doy,
         hour_utc,
+        lat,
+        lon,
         look.sun_to.y.asin().to_degrees(),
-        solar_position(doy, hour_utc, STIRLING_LAT, STIRLING_LON)
-            .azimuth
-            .to_degrees()
+        solar_position(doy, hour_utc, lat, lon).azimuth.to_degrees()
     );
 }
 
@@ -399,6 +410,7 @@ pub fn setup_ow_sky(
 pub fn update_ow_sky(
     state: Option<ResMut<OwSkyState>>,
     data: Option<Res<super::world::OwData>>,
+    weather: Option<Res<super::weather::OwWeather>>,
     time: Res<Time>,
     mut suns: Query<(&mut DirectionalLight, &mut Transform), With<SunLight>>,
     mut ambient: ResMut<GlobalAmbientLight>,
@@ -425,12 +437,18 @@ pub fn update_ow_sky(
             state.lon = lon;
         }
     }
-    let look = sky_look(solar_position(
+    let base_look = sky_look(solar_position(
         state.doy,
         state.hour_utc,
         state.lat,
         state.lon,
     ));
+    // Live weather (or the manual override) changes the sun and moon light,
+    // sky tint, fog distance and wetness. `WeatherState` is plain data, so a
+    // test can set it directly.
+    let wstate = weather.as_ref().map(|w| w.shown).unwrap_or_default();
+    let wl = super::weather::weather_look(base_look, &wstate);
+    let look = wl.sky;
     for (mut light, mut tf) in &mut suns {
         tf.translation = Vec3::ZERO;
         *tf = Transform::from_translation(Vec3::ZERO).looking_to(-look.sun_to, Vec3::Y);
@@ -445,14 +463,16 @@ pub fn update_ow_sky(
     ambient.brightness = look.ambient_brightness;
     // Camera exposure: EV 12.1 on a bright day, less at night. `apply_exposure`
     // copies this value to the camera each frame.
-    visuals.ev100 = 12.1 - 1.15 * (1.0 - look.day);
+    visuals.ev100 = 12.1 - 1.15 * (1.0 - look.day) + wl.ev_adjust;
     visuals.night = 1.0 - look.day;
-    visuals.wet = 0.0;
-    let haze = Color::linear_rgb(look.horizon.x, look.horizon.y, look.horizon.z);
+    visuals.wet = wl.wet;
+    let haze = Color::linear_rgb(wl.fog_colour.x, wl.fog_colour.y, wl.fog_colour.z);
     clear.0 = haze;
     for mut fog in &mut fogs {
         fog.color = haze;
-        fog.falloff = FogFalloff::ExponentialSquared { density: 0.00055 };
+        fog.falloff = FogFalloff::ExponentialSquared {
+            density: wl.fog_density,
+        };
     }
     if let Some(mut m) = sky_mats.get_mut(&state.material) {
         m.extension.sky = SkyParams {
@@ -462,9 +482,9 @@ pub fn update_ow_sky(
             horizon: look.horizon.extend(0.0),
             ground: look.ground.extend(0.0),
             cloud: Vec4::new(
-                state.cloud_cover,
-                state.cloud_speed,
-                0.35 + 0.75 * look.day,
+                wl.cloud_cover,
+                wl.cloud_speed,
+                (0.35 + 0.75 * look.day) * wl.cloud_brightness,
                 time.elapsed_secs(),
             ),
         };

@@ -223,6 +223,8 @@ fn credits_are_present() {
     assert!(DEM_CREDIT.contains("Copernicus DEM"));
     assert!(SHORT_CREDITS.contains("Nominatim"));
     assert!(SHORT_CREDITS.contains("Natural Earth"));
+    assert!(WEATHER_CREDIT.contains("Open-Meteo"));
+    assert!(SHORT_CREDITS.contains("Open-Meteo"));
 }
 
 #[test]

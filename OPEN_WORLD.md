@@ -31,7 +31,8 @@ passes it.
 
 Data sources: OpenStreetMap (Overpass API) for the line, buildings, roads
 and land cover; OpenStreetMap Nominatim for the search; Natural Earth for
-the map background; Copernicus DEM GLO-30 for ground heights.
+the map background; Copernicus DEM GLO-30 for ground heights; Open-Meteo for
+live weather.
 
 ## Controls
 
@@ -61,7 +62,29 @@ being picked; `Enter` in the search box runs the search.
   the drive again after a change. `OW_RT=0` turns the pass off for a run
   and `OW_RT=1` forces it on; with the pass off the water uses a plain sky
   reflection.
-- **Weather**: `Y` shows the next weather state.
+- **Weather**: live weather comes from Open-Meteo for the place and time
+  you drive. `Y` cycles live, clear, cloudy, rain, fog, snow, then back to
+  live. A manual state blends in over 8 seconds, as does a new live report.
+  The engine asks Open-Meteo at route start, every 12 minutes, and when the
+  train moves more than 15 km from the last request. The request carries the
+  player's latitude and longitude and asks for current conditions plus the
+  hourly forecast: cloud cover, precipitation, rain, showers, snowfall,
+  temperature, visibility, humidity, wind speed, wind direction and the WMO
+  weather code. The request runs on one worker thread (`ow-weather`), so the
+  frame and the UI never wait for it. The last good report is kept in memory
+  and in `<cache>/weather/last.json`; a failed or offline fetch keeps the
+  weather on screen. The engine turns the weather code into one of eight
+  types (clear, cloud, drizzle, rain, showers, snow, thunder, fog). Weather
+  drives cloud cover, sun and moon light strength and colour, sky tint, fog
+  density from visibility, rain streaks and wet ground, falling snow, settled
+  ground and tree snow, wind sway, cloud drift and rain/snow drift. The
+  traction weather enum and the HUD follow the displayed weather.
+  Open-Meteo data credit: **Weather data by Open-Meteo.com (CC BY 4.0)**.
+  Test hooks: `OW_WEATHER=clear|cloudy|drizzle|rain|showers|thunder|fog|snow`
+  injects a fixed state and skips the network; `OW_WEATHER_OFFLINE=1` skips
+  the network and keeps the last cached report; `OW_WEATHER_REFRESH=<secs>`
+  sets the refresh period (clamped to 600 to 900 s). `OW_TIME` forces the
+  local date and time.
 - **Graphics quality**: Options menu, `G`; sharpening `S`, strength `Z`/`X`.
 
 Other environment variables: `OW_RT_TILES` and `OW_RT_PX` set the ray
@@ -133,6 +156,8 @@ tracing tile grid; `LINUX_TRAINSIM_OPENWORLD_DIR` moves the cache folder.
 - Search: OpenStreetMap Nominatim.
 - Elevation: Copernicus DEM GLO-30 © DLR e.V. 2010-2014, Airbus DS GmbH,
   ESA.
+- Weather: **Open-Meteo.com** (https://open-meteo.com/), CC BY 4.0. Data
+  credit: "Weather data by Open-Meteo.com".
 
 See `CREDITS.md` for the libraries, shaders and fonts.
 
@@ -160,7 +185,8 @@ start the game. It plans the route given by `OW_AUTO_FROM_LAT/LON` and
 `OW_AUTO_LINESIDE_DIST=25` and `OW_AUTO_LINESIDE_HEIGHT=8` (lineside views),
 `OW_AUTO_ONLY=01,05` (prefix list of views to keep), `OW_AUTO_SETTLE=3`
 (frames to wait per view) and `OW_AUTO_AHEAD=1500` (metres of chunks
-ahead). `OW_MAP_SHOT=<dir>` with optional `OW_MAP_ZOOM=13` opens the map,
+ahead). Add `OW_WEATHER=clear|cloudy|rain|fog|snow` and `OW_TIME` to make
+weather proof shots repeatable at any corridor. `OW_MAP_SHOT=<dir>` with optional `OW_MAP_ZOOM=13` opens the map,
 saves `map.png` and exits. `OW_NO_MIPS=1` and `OW_ANISO=1` shorten
 software Vulkan proof runs.
 
@@ -281,5 +307,15 @@ software Vulkan proof runs.
 - The ray tracing pass only reflects the screen scene in coarse tiles on
   the graphics card; the CPU software renderer used for the proof shots
   cannot run it, so the shots show the plain sky reflection.
+- Live weather limits: Open-Meteo gives forecast model data on a grid
+  (about 11 km), not a station observation. `visibility` is an hourly field,
+  not a current field, and Open-Meteo has no `fog` field: fog is worked out
+  from visibility and humidity. Rain and snow strength are derived from the
+  mm/h and cm/h rates. Settled ground snow is estimated from snowfall in the
+  past 24 hours and the air temperature; the engine does not remember snow
+  from earlier sessions beyond that estimate. Thunder uses the weather code,
+  with no lightning position. Open-Meteo free access is for non-commercial
+  use and needs the credit line, which is on the map screen, in the content
+  report and in `CREDITS.md`.
 - The proof shots were made with a software Vulkan renderer (llvmpipe).
   Frame times on a real graphics card were not measured.

@@ -368,6 +368,7 @@ fn main() {
     content::info("Open World", openworld::NATURAL_EARTH_CREDIT);
     content::info("Open World", openworld::DEM_CREDIT);
     content::info("Open World", openworld::TEXTURE_CREDIT);
+    content::info("Open World", openworld::WEATHER_CREDIT);
     content::info(
         "Session",
         format!(
@@ -440,6 +441,17 @@ fn main() {
             Update,
             openworld::sky::update_ow_sky.run_if(in_state(AppState::Playing)),
         )
+        .add_systems(
+            Update,
+            (
+                openworld::weather::ow_weather_update,
+                openworld::weather::update_ow_weather_materials,
+                openworld::weather::update_ow_weather_fx,
+            )
+                .chain()
+                .before(openworld::sky::update_ow_sky)
+                .run_if(gameplay_active),
+        )
         .add_plugins(upscale::UpscalePlugin)
         .add_systems(Update, openrails::frame::enforce_two_sided_materials)
         .insert_resource(ClearColor(world::sky_color()))
@@ -494,6 +506,8 @@ fn main() {
         .init_resource::<openworld::world::OwPreparedSlot>()
         .init_resource::<openworld::world::OwData>()
         .insert_resource(openworld::fetch::NetClient::start())
+        .insert_resource(openworld::weather::WeatherClient::start())
+        .init_resource::<openworld::weather::OwWeather>()
         .insert_resource(openworld::auto::AutoShots::from_env())
         .add_plugins(openworld::rt::ow_rt_plugins)
         .init_resource::<save::SaveNotice>()
@@ -571,6 +585,7 @@ fn main() {
                     (world::setup_world, upscale::setup_upscale).chain(),
                     openworld::world::setup_openworld,
                     openworld::sky::setup_ow_sky,
+                    openworld::weather::setup_ow_weather,
                     train::spawn_train,
                     hud::setup_hud,
                     cab::setup_cab,

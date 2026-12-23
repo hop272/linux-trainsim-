@@ -55,6 +55,9 @@ pub struct OwGroundExt {
     #[texture(119)]
     #[sampler(120)]
     pub gravel_n: Handle<Image>,
+    /// x = snow cover, y = rain intensity, z = fog, w = falling snow.
+    #[uniform(121)]
+    pub weather: Vec4,
 }
 
 impl MaterialExtension for OwGroundExt {
@@ -77,6 +80,9 @@ pub struct OwWindExt {
     /// uniform, so the same clock rides in the material for every stage.
     #[uniform(101)]
     pub clock: Vec4,
+    /// x = settled snow cover, y = rain wetness, z = fog, w = falling snow.
+    #[uniform(102)]
+    pub weather: Vec4,
 }
 
 impl MaterialExtension for OwWindExt {
@@ -151,6 +157,7 @@ fn foliage_material(
         extension: OwWindExt {
             wind,
             clock: Vec4::ZERO,
+            weather: Vec4::ZERO,
         },
     }
 }
@@ -349,6 +356,7 @@ pub fn create_materials(
             rock_n,
             gravel_a,
             gravel_n,
+            weather: Vec4::ZERO,
         },
     });
 
