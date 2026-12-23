@@ -537,6 +537,20 @@ pub fn plan(ways: &[RailWay], origin: LatLon, route: &[Vec2]) -> WorldPlan {
     plan_detection(&detection, ways, origin, route)
 }
 
+/// Same as `plan`, but junction nodes listed in `skip` (local metres) are
+/// joined without a switch. The Network Rail Track Model uses this for
+/// 4-link diamond crossing nodes.
+pub fn plan_skipping(ways: &[RailWay], origin: LatLon, route: &[Vec2], skip: &[Vec2]) -> WorldPlan {
+    let mut detection = detect(ways);
+    if !skip.is_empty() {
+        detection.junctions.retain(|j| {
+            let xy = to_local(origin, j.node);
+            skip.iter().all(|s| s.distance(xy) > 2.0)
+        });
+    }
+    plan_detection(&detection, ways, origin, route)
+}
+
 /// Same as `plan`, using an existing junction detection.
 pub fn plan_detection(
     detection: &crate::openworld::junction::Detection,

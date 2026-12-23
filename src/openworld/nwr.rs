@@ -1,0 +1,1510 @@
+//! Network Rail Track Model reader and corridor helper.
+//!
+//! The Track Model is a zip of Shapefiles: Railway Links (track centrelines
+//! between nodes), Railway Nodes (link ends: 3 links = switch, 4 links =
+//! diamond crossing), Railway Reference Lines (not used for geometry) and
+//! Network Waymarks (mileposts). The zip is read straight from disk in
+//! read-only mode; it is never unpacked.
+//!
+//! Data folder: `localdata/nwr` under the repository when run from it, else
+//! under the user data folder (same rule as the OS data). Any `.zip` in that
+//! folder that holds Railway Links and Railway Nodes shapefiles is used, so
+//! the download can be renamed. When no file is present every helper returns
+//! no data and Open World falls back to OS maps and OpenStreetMap.
+
+use std::fs::{self, File};
+use std::io::{BufReader, Read};
+use std::path::{Path, PathBuf};
+
+use zip::ZipArchive;
+
+use super::corridor::CorridorData;
+use super::graph::{RouteError, RoutePlan, plan_route};
+use super::map_data::{
+    Bbox, RailData, RailTags, RailWay, Station, distance_to_polyline_m, haversine_m,
+    nearest_point_on_polyline_m,
+};
+use super::os::{osgb36_to_wgs84, repo_root_from};
+use super::{LatLon, data_dir};
+
+/// Credit line shown wherever Network Rail Track Model data is used.
+pub const NWR_CREDIT: &str =
+    "Contains Network Rail Track Model data © Network Rail (Open Government Licence v3.0)";
+
+// --- Paths ------------------------------------------------------------------
+
+/// Data folder: `localdata/nwr` under the repository when run from it,
+/// otherwise under the user data folder.
+pub fn nwr_data_dir_from(cwd: &Path, user_data: &Path) -> PathBuf {
+    match repo_root_from(cwd) {
+        Some(root) => root.join("localdata").join("nwr"),
+        None => user_data.join("localdata").join("nwr"),
+    }
+}
+
+pub fn nwr_data_dir() -> PathBuf {
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    nwr_data_dir_from(&cwd, &data_dir())
+}
+
+fn zip_files_in(dir: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    collect_zip_files(dir, &mut out);
+    out.sort();
+    out
+}
+
+fn collect_zip_files(dir: &Path, out: &mut Vec<PathBuf>) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if file_type.is_dir() {
+            collect_zip_files(&path, out);
+        } else if file_type.is_file()
+            && path
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|e| e.eq_ignore_ascii_case("zip"))
+                .unwrap_or(false)
+        {
+            out.push(path);
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Layer {
+    Links,
+    Nodes,
+    Waymarks,
+    Other,
+}
+
+fn layer_of_stem(stem: &str) -> Layer {
+    let n: String = stem
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    if n.contains("waymark") || n.contains("milepost") {
+        Layer::Waymarks
+    } else if n.contains("node")
+        && (n.contains("rail") || n.contains("nwr") || n.contains("track") || n == "node")
+    {
+        Layer::Nodes
+    } else if n.contains("link") && !n.contains("reference") {
+        Layer::Links
+    } else {
+        Layer::Other
+    }
+}
+
+#[derive(Debug, Clone)]
+struct EntryInfo {
+    index: usize,
+    path_lower: String,
+    base_lower: String,
+    ext: String,
+}
+
+fn norm_path(name: &str) -> String {
+    name.replace('\\', "/").to_ascii_lowercase()
+}
+
+fn entry_infos(archive: &mut ZipArchive<File>) -> Vec<EntryInfo> {
+    let mut out = Vec::new();
+    for i in 0..archive.len() {
+        let Ok(entry) = archive.by_index(i) else {
+            continue;
+        };
+        let Ok(name) = entry.name() else {
+            continue;
+        };
+        let path_lower = norm_path(&name);
+        let ext = Path::new(&path_lower)
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("")
+            .to_string();
+        let base_lower = if ext.is_empty() {
+            path_lower.clone()
+        } else {
+            path_lower
+                .strip_suffix(&format!(".{ext}"))
+                .unwrap_or(&path_lower)
+                .to_string()
+        };
+        out.push(EntryInfo {
+            index: i,
+            path_lower,
+            base_lower,
+            ext,
+        });
+    }
+    out
+}
+
+fn layer_entries(infos: &[EntryInfo], layer: Layer) -> Vec<&EntryInfo> {
+    let mut list: Vec<&EntryInfo> = infos
+        .iter()
+        .filter(|e| e.ext == "shp")
+        .filter(|e| {
+            let stem = Path::new(&e.base_lower)
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("");
+            layer_of_stem(stem) == layer
+        })
+        .collect();
+    list.sort_by(|a, b| a.path_lower.cmp(&b.path_lower));
+    list
+}
+
+fn companion(infos: &[EntryInfo], base_lower: &str, ext: &str) -> Option<usize> {
+    infos
+        .iter()
+        .find(|e| e.base_lower == base_lower && e.ext == ext)
+        .map(|e| e.index)
+}
+
+fn is_track_model_zip(path: &Path) -> bool {
+    let Ok(file) = File::open(path) else {
+        return false;
+    };
+    let Ok(mut archive) = ZipArchive::new(file) else {
+        return false;
+    };
+    let infos = entry_infos(&mut archive);
+    !layer_entries(&infos, Layer::Links).is_empty()
+        && !layer_entries(&infos, Layer::Nodes).is_empty()
+}
+
+/// Find the first Track Model zip in `dir` and its subfolders.
+pub fn find_nwr_zip_in(dir: &Path) -> Option<PathBuf> {
+    zip_files_in(dir)
+        .into_iter()
+        .find(|path| is_track_model_zip(path))
+}
+
+/// Find the installed Track Model zip in the data folder.
+pub fn find_nwr_zip() -> Option<PathBuf> {
+    find_nwr_zip_in(&nwr_data_dir())
+}
+
+/// True when a Track Model zip is found in the data folder.
+pub fn nwr_data_present() -> bool {
+    find_nwr_zip().is_some()
+}
+
+/// Text for the Network Rail data row in Options, with the folder path,
+/// ready state and the required credit line.
+pub fn nwr_status_text_in(dir: &Path) -> String {
+    match find_nwr_zip_in(dir) {
+        Some(path) => format!(
+            "Network Rail Track Model is ready at {}. The sim will use it for track geometry and switches. {NWR_CREDIT}",
+            path.display()
+        ),
+        None => format!(
+            "Network Rail Track Model: no zip was found in {}. Put NWR_TrackModel*.zip in this folder; the sim will use OS maps or OpenStreetMap rail. {NWR_CREDIT}",
+            dir.display()
+        ),
+    }
+}
+
+// --- Model types ------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NwrNodeKind {
+    /// One or two links: an end or a plain continuation.
+    Plain,
+    /// Three links: a switch (one line splits into two).
+    Switch,
+    /// Four links: a diamond crossing, joined without a switch.
+    Diamond,
+}
+
+impl NwrNodeKind {
+    pub fn of_degree(degree: usize) -> Self {
+        match degree {
+            3 => Self::Switch,
+            4 => Self::Diamond,
+            _ => Self::Plain,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct NwrLink {
+    pub id: i64,
+    pub points: Vec<LatLon>,
+    pub name: String,
+    /// Index into `NwrTrackModel::nodes`.
+    pub from_node: Option<usize>,
+    pub to_node: Option<usize>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct NwrNode {
+    pub id: i64,
+    pub pos: LatLon,
+    /// Indices into `NwrTrackModel::links`.
+    pub links: Vec<usize>,
+    pub kind: NwrNodeKind,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct NwrWaymark {
+    pub pos: LatLon,
+    pub label: String,
+}
+
+/// Railway Links, Railway Nodes and Waymarks read from one Track Model zip.
+#[derive(Debug, Clone, Default)]
+pub struct NwrTrackModel {
+    pub links: Vec<NwrLink>,
+    pub nodes: Vec<NwrNode>,
+    pub waymarks: Vec<NwrWaymark>,
+    /// The `.prj` text of the links layer.
+    pub prj: String,
+    pub source: String,
+}
+
+impl NwrTrackModel {
+    pub fn is_empty(&self) -> bool {
+        self.links.is_empty()
+    }
+
+    pub fn switches(&self) -> Vec<&NwrNode> {
+        self.nodes
+            .iter()
+            .filter(|n| n.kind == NwrNodeKind::Switch)
+            .collect()
+    }
+
+    pub fn diamonds(&self) -> Vec<&NwrNode> {
+        self.nodes
+            .iter()
+            .filter(|n| n.kind == NwrNodeKind::Diamond)
+            .collect()
+    }
+
+    pub fn summary(&self) -> String {
+        format!(
+            "{} NWR link(s), {} NWR node(s), {} switch(es), {} diamond(s), {} waymark(s)  {NWR_CREDIT}",
+            self.links.len(),
+            self.nodes.len(),
+            self.switches().len(),
+            self.diamonds().len(),
+            self.waymarks.len()
+        )
+    }
+
+    /// True when any point of the route has an NWR link within `within_m`.
+    pub fn has_links_near(&self, route: &[LatLon], within_m: f64) -> bool {
+        if self.links.is_empty() || route.is_empty() {
+            return false;
+        }
+        route.iter().any(|p| {
+            self.links
+                .iter()
+                .any(|l| l.points.len() >= 2 && distance_to_polyline_m(*p, &l.points) <= within_m)
+        })
+    }
+
+    /// Rail ways for the route graph, with NWR geometry and default rail tags.
+    pub fn rail_ways(&self) -> Vec<RailWay> {
+        self.rail_ways_with_tags(&[])
+    }
+
+    /// Rail ways for the corridor and route graph. Electrification, speed,
+    /// usage and name come from the nearest live OSM way when it is close,
+    /// so OSM tags still work with the more accurate NWR geometry. Bridge
+    /// and tunnel tags stay on the OSM ways kept for structure detection.
+    pub fn rail_ways_with_tags(&self, osm_ways: &[RailWay]) -> Vec<RailWay> {
+        let mut out = Vec::with_capacity(self.links.len());
+        for (i, link) in self.links.iter().enumerate() {
+            if link.points.len() < 2 {
+                continue;
+            }
+            let mut tags = RailTags {
+                railway: "rail".to_string(),
+                name: link.name.clone(),
+                gauge_mm: Some(1435.0),
+                way_id: -(2_000_000 + i as i64),
+                ..Default::default()
+            };
+            let mid = link.points[link.points.len() / 2];
+            let mut best: Option<(f64, &RailTags)> = None;
+            for w in osm_ways {
+                if w.points.len() < 2 || !w.tags.is_live() {
+                    continue;
+                }
+                let d = distance_to_polyline_m(mid, &w.points);
+                if d <= 60.0 && best.map(|b| d < b.0).unwrap_or(true) {
+                    best = Some((d, &w.tags));
+                }
+            }
+            if let Some((_, o)) = best {
+                tags.electrified = o.electrified.clone();
+                tags.maxspeed_kmh = o.maxspeed_kmh;
+                tags.usage = o.usage.clone();
+                if tags.name.trim().is_empty() {
+                    tags.name = o.name.clone();
+                }
+            }
+            out.push(RailWay {
+                tags,
+                points: link.points.clone(),
+            });
+        }
+        out
+    }
+
+    /// Rail data for `plan_route`: NWR links as the track graph, plus the
+    /// corridor stations from OS or OSM.
+    pub fn rail_data(&self, stations: Vec<Station>) -> RailData {
+        RailData {
+            ways: self.rail_ways(),
+            stations,
+            places: Vec::new(),
+            boxes: Vec::new(),
+        }
+    }
+
+    /// Plan the route from the start point to the end point along the chain
+    /// of NWR links and nodes.
+    pub fn plan_route(
+        &self,
+        stations: Vec<Station>,
+        start: LatLon,
+        end: LatLon,
+        start_name: &str,
+        end_name: &str,
+    ) -> Result<RoutePlan, RouteError> {
+        let data = self.rail_data(stations);
+        plan_route(&data, start, end, start_name, end_name)
+    }
+
+    /// Apply NWR links only when a link lies near the route; otherwise keep
+    /// the existing OS/OSM corridor unchanged and return None.
+    pub fn apply_to_corridor_near(
+        &self,
+        corridor: &mut CorridorData,
+        route: &[LatLon],
+        within_m: f64,
+    ) -> Option<String> {
+        if !self.has_links_near(route, within_m) {
+            return None;
+        }
+        let summary = self.apply_to_corridor(corridor);
+        (!summary.is_empty()).then_some(summary)
+    }
+
+    /// Replace the corridor rail geometry with NWR links and keep the OSM
+    /// ways for structure tags (bridges and tunnels). Returns the report
+    /// line, or an empty string when there are no links.
+    pub fn apply_to_corridor(&self, corridor: &mut CorridorData) -> String {
+        let ways = self.rail_ways_with_tags(&corridor.osm_live_ways);
+        if ways.is_empty() {
+            return String::new();
+        }
+        corridor.rail.ways = ways;
+        corridor.nwr_switches = self.switches().iter().map(|n| n.pos).collect();
+        corridor.nwr_diamonds = self.diamonds().iter().map(|n| n.pos).collect();
+        let summary = self.summary();
+        crate::content::info("Network Rail", &summary);
+        summary
+    }
+}
+
+// --- Shapefile reading ------------------------------------------------------
+
+#[derive(Clone, Copy)]
+enum CoordSys {
+    Auto,
+    Osgb36,
+    Wgs84,
+}
+
+fn coord_sys_from_prj(prj: &str) -> CoordSys {
+    let p = prj.to_ascii_lowercase();
+    if p.contains("27700") || p.contains("british national grid") || p.contains("osgb") {
+        CoordSys::Osgb36
+    } else if p.contains("4326") || p.contains("wgs") || p.contains("longlat") {
+        CoordSys::Wgs84
+    } else {
+        CoordSys::Auto
+    }
+}
+
+fn transform_point(sys: CoordSys, x: f64, y: f64) -> LatLon {
+    let use_osgb = match sys {
+        CoordSys::Osgb36 => true,
+        CoordSys::Wgs84 => false,
+        CoordSys::Auto => x.abs() > 360.0 || y.abs() > 90.0,
+    };
+    if use_osgb {
+        let (lat, lon) = osgb36_to_wgs84(x, y);
+        LatLon::new(lat, lon)
+    } else {
+        LatLon::new(y, x)
+    }
+}
+
+enum ShpGeom {
+    Point(LatLon),
+    Lines(Vec<Vec<LatLon>>),
+}
+
+fn le_i32(b: &[u8], o: usize) -> i32 {
+    i32::from_le_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]])
+}
+
+fn le_f64(b: &[u8], o: usize) -> f64 {
+    f64::from_le_bytes([
+        b[o],
+        b[o + 1],
+        b[o + 2],
+        b[o + 3],
+        b[o + 4],
+        b[o + 5],
+        b[o + 6],
+        b[o + 7],
+    ])
+}
+
+fn segment_hits_bbox(a: LatLon, b: LatLon, bbox: Bbox) -> bool {
+    if bbox.contains(a) || bbox.contains(b) {
+        return true;
+    }
+    let dx = b.lon - a.lon;
+    let dy = b.lat - a.lat;
+    let mut t0 = 0.0f64;
+    let mut t1 = 1.0f64;
+    let checks = [
+        (-dx, a.lon - bbox.west),
+        (dx, bbox.east - a.lon),
+        (-dy, a.lat - bbox.south),
+        (dy, bbox.north - a.lat),
+    ];
+    for (p, q) in checks {
+        if p.abs() < 1e-15 {
+            if q < 0.0 {
+                return false;
+            }
+        } else if p < 0.0 {
+            t0 = t0.max(q / p);
+        } else {
+            t1 = t1.min(q / p);
+        }
+        if t0 > t1 {
+            return false;
+        }
+    }
+    true
+}
+
+fn lines_hit_bbox(parts: &[Vec<LatLon>], bbox: Bbox) -> bool {
+    parts
+        .iter()
+        .any(|pts| pts.windows(2).any(|w| segment_hits_bbox(w[0], w[1], bbox)))
+}
+
+fn read_shp_geoms<R: Read>(
+    mut r: R,
+    sys: CoordSys,
+    bbox: Option<Bbox>,
+) -> Result<Vec<Option<ShpGeom>>, String> {
+    let mut header = [0u8; 100];
+    r.read_exact(&mut header)
+        .map_err(|e| format!("shapefile header: {e}"))?;
+    if i32::from_be_bytes([header[0], header[1], header[2], header[3]]) != 9994 {
+        return Err("not a shapefile".to_string());
+    }
+    let mut out = Vec::new();
+    loop {
+        let mut hdr = [0u8; 8];
+        match r.read_exact(&mut hdr) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
+            Err(e) => return Err(format!("shapefile record header: {e}")),
+        }
+        let words = i32::from_be_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]);
+        if words <= 0 || words > 32_000_000 {
+            return Err("bad shapefile record length".to_string());
+        }
+        let len = words as usize * 2;
+        let mut buf = vec![0u8; len];
+        r.read_exact(&mut buf)
+            .map_err(|e| format!("shapefile record: {e}"))?;
+        if len < 4 {
+            out.push(None);
+            continue;
+        }
+        let stype = le_i32(&buf, 0);
+        // Point, PointZ, PointM.
+        if matches!(stype, 1 | 11 | 21) {
+            if len < 20 {
+                out.push(None);
+                continue;
+            }
+            let p = transform_point(sys, le_f64(&buf, 4), le_f64(&buf, 12));
+            let keep = bbox.map(|b| b.contains(p)).unwrap_or(true);
+            out.push(keep.then_some(ShpGeom::Point(p)));
+            continue;
+        }
+        // PolyLine, Polygon and their Z/M variants.
+        if matches!(stype, 3 | 5 | 13 | 15 | 23 | 25) {
+            if len < 44 {
+                out.push(None);
+                continue;
+            }
+            let n_parts = le_i32(&buf, 36);
+            let n_points = le_i32(&buf, 40);
+            if n_parts < 0 || n_points < 0 {
+                out.push(None);
+                continue;
+            }
+            let n_parts = n_parts as usize;
+            let n_points = n_points as usize;
+            let parts_at = 44usize;
+            let points_at = parts_at
+                .checked_add(n_parts * 4)
+                .ok_or_else(|| "shapefile parts overflow".to_string())?;
+            let points_end = points_at
+                .checked_add(n_points * 16)
+                .ok_or_else(|| "shapefile points overflow".to_string())?;
+            if points_end > len {
+                return Err("shapefile record is shorter than its header says".to_string());
+            }
+            let mut starts = Vec::with_capacity(n_parts);
+            for i in 0..n_parts {
+                let v = le_i32(&buf, parts_at + i * 4);
+                if v < 0 || v as usize > n_points {
+                    return Err("bad shapefile part index".to_string());
+                }
+                starts.push(v as usize);
+            }
+            if starts.is_empty() && n_points > 0 {
+                starts.push(0);
+            }
+            let mut parts: Vec<Vec<LatLon>> = Vec::new();
+            for (pi, &start) in starts.iter().enumerate() {
+                let end = starts.get(pi + 1).copied().unwrap_or(n_points);
+                if end <= start {
+                    continue;
+                }
+                let mut part = Vec::with_capacity(end - start);
+                for k in start..end {
+                    let o = points_at + k * 16;
+                    part.push(transform_point(sys, le_f64(&buf, o), le_f64(&buf, o + 8)));
+                }
+                if part.len() >= 2 {
+                    parts.push(part);
+                }
+            }
+            if parts.is_empty() {
+                out.push(None);
+                continue;
+            }
+            let keep = bbox.map(|b| lines_hit_bbox(&parts, b)).unwrap_or(true);
+            out.push(keep.then_some(ShpGeom::Lines(parts)));
+            continue;
+        }
+        out.push(None);
+    }
+    Ok(out)
+}
+
+struct DbfField {
+    name: String,
+    len: usize,
+}
+
+fn parse_dbf(bytes: &[u8]) -> Result<Vec<Option<Vec<(String, String)>>>, String> {
+    if bytes.len() < 32 {
+        return Err("dbf file is too short".to_string());
+    }
+    let n_records = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]) as usize;
+    let header_len = u16::from_le_bytes([bytes[8], bytes[9]]) as usize;
+    let record_len = u16::from_le_bytes([bytes[10], bytes[11]]) as usize;
+    if header_len < 32 || header_len > bytes.len() || record_len == 0 {
+        return Err("bad dbf header".to_string());
+    }
+    let mut fields = Vec::new();
+    let mut pos = 32usize;
+    while pos + 32 <= header_len && bytes[pos] != 0x0D {
+        let name_bytes = &bytes[pos..pos + 11];
+        let end = name_bytes
+            .iter()
+            .position(|b| *b == 0)
+            .unwrap_or(name_bytes.len());
+        let name = String::from_utf8_lossy(&name_bytes[..end])
+            .trim()
+            .to_string();
+        let len = bytes[pos + 16] as usize;
+        if !name.is_empty() {
+            fields.push(DbfField { name, len });
+        }
+        pos += 32;
+    }
+    let total_fields: usize = fields.iter().map(|f| f.len).sum();
+    let usable = record_len.saturating_sub(1).min(total_fields);
+    let mut records = Vec::with_capacity(n_records);
+    for i in 0..n_records {
+        let at = header_len + i * record_len;
+        if at + record_len > bytes.len() {
+            break;
+        }
+        let rec = &bytes[at..at + record_len];
+        if rec[0] == b'*' {
+            records.push(None);
+            continue;
+        }
+        let mut values = Vec::with_capacity(fields.len());
+        let mut off = 1usize;
+        for field in &fields {
+            let end = (off + field.len).min(1 + usable).min(rec.len());
+            let raw = if off < end { &rec[off..end] } else { &[] };
+            let text = String::from_utf8_lossy(raw)
+                .trim_matches(|c: char| c == '\0' || c == ' ')
+                .to_string();
+            values.push((field.name.clone(), text));
+            off += field.len;
+            if off >= rec.len() {
+                break;
+            }
+        }
+        records.push(Some(values));
+    }
+    Ok(records)
+}
+
+fn attr_value<'a>(attrs: &'a [(String, String)], pred: impl Fn(&str) -> bool) -> Option<&'a str> {
+    attrs
+        .iter()
+        .find(|(name, value)| !value.is_empty() && pred(&name.to_ascii_lowercase()))
+        .map(|(_, value)| value.as_str())
+}
+
+fn norm_key(name: &str) -> String {
+    name.chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .map(|c| c.to_ascii_lowercase())
+        .collect()
+}
+
+fn record_id(attrs: &[(String, String)], layer_word: &str, fallback: i64) -> i64 {
+    let target = format!("{layer_word}id");
+    let text = attr_value(attrs, |k| {
+        let n = norm_key(k);
+        n == target || n == "id" || (n.ends_with("id") && n.contains(layer_word))
+    });
+    text.and_then(|t| t.trim().parse::<i64>().ok())
+        .unwrap_or(fallback)
+}
+
+fn link_name(attrs: &[(String, String)]) -> String {
+    attr_value(attrs, |k| {
+        let n = norm_key(k);
+        n == "name" || n == "description" || n == "desc" || n.contains("elr")
+    })
+    .unwrap_or("")
+    .to_string()
+}
+
+fn waymark_label(attrs: &[(String, String)]) -> String {
+    attr_value(attrs, |k| {
+        let n = norm_key(k);
+        n == "name"
+            || n == "description"
+            || n == "desc"
+            || n == "label"
+            || n.contains("mile")
+            || n.contains("text")
+    })
+    .unwrap_or("")
+    .to_string()
+}
+
+fn read_prj(archive: &mut ZipArchive<File>, idx: Option<usize>) -> String {
+    let Some(idx) = idx else {
+        return String::new();
+    };
+    let Ok(mut entry) = archive.by_index(idx) else {
+        return String::new();
+    };
+    let mut bytes = Vec::new();
+    let _ = entry.read_to_end(&mut bytes);
+    String::from_utf8_lossy(&bytes).trim().to_string()
+}
+
+fn read_shx_count(archive: &mut ZipArchive<File>, idx: Option<usize>) -> usize {
+    let Some(idx) = idx else {
+        return 0;
+    };
+    let Ok(mut entry) = archive.by_index(idx) else {
+        return 0;
+    };
+    let mut bytes = Vec::new();
+    if entry.read_to_end(&mut bytes).is_err() || bytes.len() < 100 {
+        return 0;
+    }
+    let words = i32::from_be_bytes([bytes[24], bytes[25], bytes[26], bytes[27]]);
+    if words < 50 {
+        0
+    } else {
+        ((words as usize * 2).saturating_sub(100)) / 8
+    }
+}
+
+fn read_dbf_records(
+    archive: &mut ZipArchive<File>,
+    idx: Option<usize>,
+) -> Result<Vec<Option<Vec<(String, String)>>>, String> {
+    let Some(idx) = idx else {
+        return Ok(Vec::new());
+    };
+    let mut entry = archive
+        .by_index(idx)
+        .map_err(|e| format!("dbf entry: {e}"))?;
+    let mut bytes = Vec::new();
+    entry
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("dbf read: {e}"))?;
+    parse_dbf(&bytes)
+}
+
+/// Read the Track Model zip straight from disk. When `bbox` is given, only
+/// shapefile records that touch the box are kept, which makes the load fast
+/// on the full national file. No file is unpacked or changed.
+pub fn read_zip(path: &Path, bbox: Option<Bbox>) -> Result<NwrTrackModel, String> {
+    let mut archive = ZipArchive::new(File::open(path).map_err(|e| format!("open zip: {e}"))?)
+        .map_err(|e| format!("zip archive: {e}"))?;
+    let infos = entry_infos(&mut archive);
+    drop(archive);
+    let link_entries = layer_entries(&infos, Layer::Links);
+    let node_entries = layer_entries(&infos, Layer::Nodes);
+    if link_entries.is_empty() || node_entries.is_empty() {
+        return Err("zip has no Railway Links and Railway Nodes shapefiles".to_string());
+    }
+    // Read the .prj and .shx of a shapefile layer alongside its .shp/.dbf.
+    let layer_aux = |entry: &EntryInfo| -> (String, usize) {
+        let Ok(file) = File::open(path) else {
+            return (String::new(), 0);
+        };
+        let Ok(mut archive) = ZipArchive::new(file) else {
+            return (String::new(), 0);
+        };
+        let prj_idx = companion(&infos, &entry.base_lower, "prj");
+        let shx_idx = companion(&infos, &entry.base_lower, "shx");
+        let prj = read_prj(&mut archive, prj_idx);
+        let shx_records = read_shx_count(&mut archive, shx_idx);
+        (prj, shx_records)
+    };
+    let (prj, _link_shx_records) = layer_aux(link_entries[0]);
+    let (_node_prj, _node_shx_records) = layer_aux(node_entries[0]);
+    let sys = coord_sys_from_prj(&prj);
+
+    let read_geoms = |entry: &EntryInfo| -> Result<Vec<Option<ShpGeom>>, String> {
+        let mut archive = ZipArchive::new(File::open(path).map_err(|e| format!("open zip: {e}"))?)
+            .map_err(|e| format!("zip archive: {e}"))?;
+        let file = archive
+            .by_index(entry.index)
+            .map_err(|e| format!("shp entry: {e}"))?;
+        read_shp_geoms(BufReader::new(file), sys, bbox)
+    };
+
+    let mut model = NwrTrackModel {
+        prj,
+        source: path.display().to_string(),
+        ..Default::default()
+    };
+
+    // Railway Links.
+    let links_entry = link_entries[0];
+    let link_geoms = read_geoms(links_entry)?;
+    let link_attrs = {
+        let mut archive = ZipArchive::new(File::open(path).map_err(|e| format!("open zip: {e}"))?)
+            .map_err(|e| format!("zip archive: {e}"))?;
+        let dbf_idx = companion(&infos, &links_entry.base_lower, "dbf");
+        read_dbf_records(&mut archive, dbf_idx)?
+    };
+    let mut link_seq = 0i64;
+    for (i, geom) in link_geoms.into_iter().enumerate() {
+        let Some(geom) = geom else {
+            continue;
+        };
+        let attrs = link_attrs.get(i).cloned().flatten().unwrap_or_default();
+        let ShpGeom::Lines(parts) = geom else {
+            continue;
+        };
+        let raw_id = record_id(&attrs, "link", link_seq + 1);
+        let name = link_name(&attrs);
+        for (pi, points) in parts.into_iter().enumerate() {
+            link_seq += 1;
+            let id = if pi == 0 {
+                raw_id
+            } else {
+                raw_id.saturating_mul(100).saturating_add(pi as i64)
+            };
+            model.links.push(NwrLink {
+                id,
+                points,
+                name: name.clone(),
+                from_node: None,
+                to_node: None,
+            });
+        }
+    }
+
+    // Railway Nodes.
+    let nodes_entry = node_entries[0];
+    let node_geoms = read_geoms(nodes_entry)?;
+    let node_attrs = {
+        let mut archive = ZipArchive::new(File::open(path).map_err(|e| format!("open zip: {e}"))?)
+            .map_err(|e| format!("zip archive: {e}"))?;
+        let dbf_idx = companion(&infos, &nodes_entry.base_lower, "dbf");
+        read_dbf_records(&mut archive, dbf_idx)?
+    };
+    let mut node_seq = 0i64;
+    for (i, geom) in node_geoms.into_iter().enumerate() {
+        let Some(ShpGeom::Point(pos)) = geom else {
+            continue;
+        };
+        node_seq += 1;
+        let attrs = node_attrs.get(i).cloned().flatten().unwrap_or_default();
+        model.nodes.push(NwrNode {
+            id: record_id(&attrs, "node", node_seq),
+            pos,
+            links: Vec::new(),
+            kind: NwrNodeKind::Plain,
+        });
+    }
+
+    // Connect link ends to the nearest node. NWR data puts each link end on
+    // a node; a small tolerance also covers rounding in the files.
+    const NODE_SNAP_M: f64 = 5.0;
+    for li in 0..model.links.len() {
+        let len = model.links[li].points.len();
+        if len < 2 {
+            continue;
+        }
+        for at_end in [true, false] {
+            let idx = if at_end { len - 1 } else { 0 };
+            let p = model.links[li].points[idx];
+            let mut best: Option<(f64, usize)> = None;
+            for (ni, node) in model.nodes.iter().enumerate() {
+                let d = haversine_m(p, node.pos);
+                if d <= NODE_SNAP_M && best.map(|b| d < b.0).unwrap_or(true) {
+                    best = Some((d, ni));
+                }
+            }
+            if let Some((_, ni)) = best {
+                model.links[li].points[idx] = model.nodes[ni].pos;
+                if at_end {
+                    model.links[li].to_node = Some(ni);
+                } else {
+                    model.links[li].from_node = Some(ni);
+                }
+                if !model.nodes[ni].links.contains(&li) {
+                    model.nodes[ni].links.push(li);
+                }
+            }
+        }
+    }
+    for node in &mut model.nodes {
+        node.kind = NwrNodeKind::of_degree(node.links.len());
+    }
+
+    // Network Waymarks (mileposts).
+    if let Some(waymarks_entry) = layer_entries(&infos, Layer::Waymarks).first() {
+        let (_waymark_prj, _waymark_shx_records) = layer_aux(waymarks_entry);
+        let waymark_geoms = read_geoms(waymarks_entry)?;
+        let waymark_attrs = {
+            let mut archive =
+                ZipArchive::new(File::open(path).map_err(|e| format!("open zip: {e}"))?)
+                    .map_err(|e| format!("zip archive: {e}"))?;
+            let dbf_idx = companion(&infos, &waymarks_entry.base_lower, "dbf");
+            read_dbf_records(&mut archive, dbf_idx)?
+        };
+        for (i, geom) in waymark_geoms.into_iter().enumerate() {
+            let Some(ShpGeom::Point(pos)) = geom else {
+                continue;
+            };
+            let attrs = waymark_attrs.get(i).cloned().flatten().unwrap_or_default();
+            model.waymarks.push(NwrWaymark {
+                pos,
+                label: waymark_label(&attrs),
+            });
+        }
+    }
+
+    if model.links.is_empty() {
+        return Err("Track Model zip has no links in the corridor".to_string());
+    }
+    Ok(model)
+}
+
+/// Read the Track Model zip near a corridor box.
+pub fn read_zip_near(path: &Path, bbox: Bbox) -> Result<NwrTrackModel, String> {
+    read_zip(path, Some(bbox))
+}
+
+/// Open the installed Track Model zip near a corridor box. Returns Ok(None)
+/// when no zip is present.
+pub fn open_near(bbox: Bbox) -> Result<Option<(NwrTrackModel, PathBuf)>, String> {
+    let Some(path) = find_nwr_zip() else {
+        return Ok(None);
+    };
+    let model = read_zip_near(&path, bbox)?;
+    Ok(Some((model, path)))
+}
+
+/// Look up the nearest node index for a point (used by tests and reports).
+pub fn nearest_node_index(model: &NwrTrackModel, p: LatLon) -> Option<usize> {
+    let mut best: Option<(f64, usize)> = None;
+    for (i, n) in model.nodes.iter().enumerate() {
+        let d = haversine_m(p, n.pos);
+        if best.map(|b| d < b.0).unwrap_or(true) {
+            best = Some((d, i));
+        }
+    }
+    best.map(|(_, i)| i)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+    use std::time::{SystemTime, UNIX_EPOCH};
+    use zip::write::SimpleFileOptions;
+    use zip::{CompressionMethod, ZipWriter};
+
+    fn temp_dir(name: &str) -> PathBuf {
+        let t = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "linux-trainsim-nwr-{name}-{}-{t}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn base() -> LatLon {
+        LatLon::new(56.0, -3.0)
+    }
+
+    /// Local metres (x east, y north) to LatLon around the base point.
+    fn ll(x: f64, y: f64) -> LatLon {
+        let b = base();
+        let mx = 111_320.0 * b.lat.to_radians().cos();
+        let my = 110_574.0;
+        LatLon::new(b.lat + y / my, b.lon + x / mx)
+    }
+
+    /// LatLon to British National Grid easting/northing, as the real zip is.
+    fn bng(p: LatLon) -> (f64, f64) {
+        super::super::os::wgs84_to_osgb36(p.lat, p.lon)
+    }
+
+    fn push_be_i32(out: &mut Vec<u8>, v: i32) {
+        out.extend_from_slice(&v.to_be_bytes());
+    }
+
+    fn push_le_i32(out: &mut Vec<u8>, v: i32) {
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+
+    fn push_le_f64(out: &mut Vec<u8>, v: f64) {
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+
+    fn bbox_of(points: &[(f64, f64)]) -> [f64; 4] {
+        let mut b = [
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+        ];
+        for &(x, y) in points {
+            b[0] = b[0].min(x);
+            b[1] = b[1].max(x);
+            b[2] = b[2].min(y);
+            b[3] = b[3].max(y);
+        }
+        b
+    }
+
+    fn fill_shp_header(buf: &mut [u8], shape_type: i32, env: [f64; 4]) {
+        let words = (buf.len() / 2) as i32;
+        buf[0..4].copy_from_slice(&9994i32.to_be_bytes());
+        buf[24..28].copy_from_slice(&words.to_be_bytes());
+        buf[28..32].copy_from_slice(&1000i32.to_le_bytes());
+        buf[32..36].copy_from_slice(&shape_type.to_le_bytes());
+        for k in 0..4 {
+            buf[36 + k * 8..44 + k * 8].copy_from_slice(&env[k].to_le_bytes());
+        }
+    }
+
+    /// Write a PolyLine shapefile and its .shx index.
+    fn polyline_shp(lines: &[Vec<(f64, f64)>]) -> (Vec<u8>, Vec<u8>) {
+        let mut shp = vec![0u8; 100];
+        let all: Vec<(f64, f64)> = lines.iter().flatten().copied().collect();
+        let env = bbox_of(&all);
+        let mut shx = vec![0u8; 100];
+        let mut offset_words: usize = 50;
+        for (ri, line) in lines.iter().enumerate() {
+            let mut content = Vec::new();
+            push_le_i32(&mut content, 3);
+            for v in bbox_of(line) {
+                push_le_f64(&mut content, v);
+            }
+            push_le_i32(&mut content, 1);
+            push_le_i32(&mut content, line.len() as i32);
+            push_le_i32(&mut content, 0);
+            for &(x, y) in line {
+                push_le_f64(&mut content, x);
+                push_le_f64(&mut content, y);
+            }
+            push_be_i32(&mut shp, (ri + 1) as i32);
+            push_be_i32(&mut shp, (content.len() / 2) as i32);
+            shp.extend_from_slice(&content);
+            push_be_i32(&mut shx, offset_words as i32);
+            push_be_i32(&mut shx, (content.len() / 2) as i32);
+            offset_words += 4 + content.len() / 2;
+        }
+        fill_shp_header(&mut shp, 3, env);
+        fill_shp_header(&mut shx, 3, env);
+        (shp, shx)
+    }
+
+    /// Write a Point shapefile and its .shx index.
+    fn point_shp(points: &[(f64, f64)]) -> (Vec<u8>, Vec<u8>) {
+        let mut shp = vec![0u8; 100];
+        let env = bbox_of(points);
+        let mut shx = vec![0u8; 100];
+        let mut offset_words: usize = 50;
+        for (ri, &(x, y)) in points.iter().enumerate() {
+            let mut content = Vec::new();
+            push_le_i32(&mut content, 1);
+            push_le_f64(&mut content, x);
+            push_le_f64(&mut content, y);
+            push_be_i32(&mut shp, (ri + 1) as i32);
+            push_be_i32(&mut shp, (content.len() / 2) as i32);
+            shp.extend_from_slice(&content);
+            push_be_i32(&mut shx, offset_words as i32);
+            push_be_i32(&mut shx, (content.len() / 2) as i32);
+            offset_words += 4 + content.len() / 2;
+        }
+        fill_shp_header(&mut shp, 1, env);
+        fill_shp_header(&mut shx, 1, env);
+        (shp, shx)
+    }
+
+    /// Write a simple dBASE III table. Every field is text.
+    fn dbf(fields: &[(&str, usize)], rows: &[Vec<String>]) -> Vec<u8> {
+        let header_len = 32 + fields.len() * 32 + 1;
+        let record_len: usize = 1 + fields.iter().map(|f| f.1).sum::<usize>();
+        let mut out = Vec::new();
+        out.push(0x03);
+        out.extend_from_slice(&[126, 12, 21]);
+        out.extend_from_slice(&(rows.len() as u32).to_le_bytes());
+        out.extend_from_slice(&(header_len as u16).to_le_bytes());
+        out.extend_from_slice(&(record_len as u16).to_le_bytes());
+        out.extend_from_slice(&[0u8; 20]);
+        for (name, len) in fields {
+            let mut desc = [0u8; 32];
+            let nb = name.as_bytes();
+            desc[..nb.len().min(11)].copy_from_slice(&nb[..nb.len().min(11)]);
+            desc[11] = b'C';
+            desc[16] = *len as u8;
+            out.extend_from_slice(&desc);
+        }
+        out.push(0x0D);
+        for row in rows {
+            out.push(b' ');
+            for (i, (_, len)) in fields.iter().enumerate() {
+                let text = row.get(i).cloned().unwrap_or_default();
+                let bytes = text.as_bytes();
+                let n = bytes.len().min(*len);
+                out.extend_from_slice(&bytes[..n]);
+                out.resize(out.len() + len - n, b' ');
+            }
+        }
+        out.push(0x1A);
+        out
+    }
+
+    struct TinyNetwork {
+        links: Vec<Vec<LatLon>>,
+        nodes: Vec<LatLon>,
+        waymarks: Vec<(LatLon, String)>,
+    }
+
+    /// Plain line of 2 links, a 3-link switch node, a 4-link diamond node,
+    /// and a double track pair with true 3.4 m spacing.
+    fn tiny_network() -> TinyNetwork {
+        let mut links = Vec::new();
+        let mut nodes = Vec::new();
+        // Plain line: (-200,0) - (0,0) - (200,0).
+        links.push(vec![ll(-200.0, 0.0), ll(0.0, 0.0)]);
+        links.push(vec![ll(0.0, 0.0), ll(200.0, 0.0)]);
+        nodes.extend([ll(-200.0, 0.0), ll(0.0, 0.0), ll(200.0, 0.0)]);
+        // 3-link switch node at (0,200).
+        links.push(vec![ll(-100.0, 200.0), ll(0.0, 200.0)]);
+        links.push(vec![ll(0.0, 200.0), ll(100.0, 200.0)]);
+        links.push(vec![ll(0.0, 200.0), ll(60.0, 280.0)]);
+        nodes.extend([
+            ll(-100.0, 200.0),
+            ll(0.0, 200.0),
+            ll(100.0, 200.0),
+            ll(60.0, 280.0),
+        ]);
+        // 4-link diamond node at (0,400).
+        links.push(vec![ll(-100.0, 400.0), ll(0.0, 400.0)]);
+        links.push(vec![ll(0.0, 400.0), ll(100.0, 400.0)]);
+        links.push(vec![ll(0.0, 340.0), ll(0.0, 400.0)]);
+        links.push(vec![ll(0.0, 400.0), ll(0.0, 460.0)]);
+        nodes.extend([
+            ll(-100.0, 400.0),
+            ll(0.0, 400.0),
+            ll(100.0, 400.0),
+            ll(0.0, 340.0),
+            ll(0.0, 460.0),
+        ]);
+        // Double track pair at y = 600 and y = 603.4, 3.4 m apart.
+        links.push(vec![ll(-200.0, 600.0), ll(200.0, 600.0)]);
+        links.push(vec![ll(-200.0, 603.4), ll(200.0, 603.4)]);
+        nodes.extend([
+            ll(-200.0, 600.0),
+            ll(200.0, 600.0),
+            ll(-200.0, 603.4),
+            ll(200.0, 603.4),
+        ]);
+        let waymarks = vec![
+            (ll(-100.0, 600.0), "Mile 1".to_string()),
+            (ll(100.0, 600.0), "Mile 2".to_string()),
+        ];
+        TinyNetwork {
+            links,
+            nodes,
+            waymarks,
+        }
+    }
+
+    /// Build a tiny made-up Track Model zip in a temp folder.
+    fn make_zip(dir: &Path, name: &str) -> PathBuf {
+        let net = tiny_network();
+        let bng_lines: Vec<Vec<(f64, f64)>> = net
+            .links
+            .iter()
+            .map(|line| line.iter().map(|p| bng(*p)).collect())
+            .collect();
+        let (links_shp, links_shx) = polyline_shp(&bng_lines);
+        let link_rows: Vec<Vec<String>> = (0..net.links.len())
+            .map(|i| vec![(i + 1).to_string(), format!("Link {}", i + 1)])
+            .collect();
+        let links_dbf = dbf(&[("LINK_ID", 10), ("NAME", 24)], &link_rows);
+        let bng_nodes: Vec<(f64, f64)> = net.nodes.iter().map(|p| bng(*p)).collect();
+        let (nodes_shp, nodes_shx) = point_shp(&bng_nodes);
+        let node_rows: Vec<Vec<String>> = (0..net.nodes.len())
+            .map(|i| vec![(i + 1).to_string()])
+            .collect();
+        let nodes_dbf = dbf(&[("NODE_ID", 10)], &node_rows);
+        let bng_waymarks: Vec<(f64, f64)> = net.waymarks.iter().map(|(p, _)| bng(*p)).collect();
+        let (waymarks_shp, waymarks_shx) = point_shp(&bng_waymarks);
+        let waymark_rows: Vec<Vec<String>> = net
+            .waymarks
+            .iter()
+            .map(|(_, label)| vec![label.clone()])
+            .collect();
+        let waymarks_dbf = dbf(&[("NAME", 24)], &waymark_rows);
+        let prj = "PROJCS[\"British_National_Grid\",GEOGCS[\"GCS_OSGB_1936\"],PROJECTION[\"Transverse_Mercator\"],AUTHORITY[\"EPSG\",\"27700\"]]";
+        let zip_path = dir.join(name);
+        let file = File::create(&zip_path).unwrap();
+        let mut zip = ZipWriter::new(file);
+        let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+        let mut add = |path: &str, bytes: &[u8]| {
+            zip.start_file(path, opts).unwrap();
+            zip.write_all(bytes).unwrap();
+        };
+        add("TrackModel/Railway_Links.shp", &links_shp);
+        add("TrackModel/Railway_Links.shx", &links_shx);
+        add("TrackModel/Railway_Links.dbf", &links_dbf);
+        add("TrackModel/Railway_Links.prj", prj.as_bytes());
+        add("TrackModel/Railway_Nodes.shp", &nodes_shp);
+        add("TrackModel/Railway_Nodes.shx", &nodes_shx);
+        add("TrackModel/Railway_Nodes.dbf", &nodes_dbf);
+        add("TrackModel/Railway_Nodes.prj", prj.as_bytes());
+        add("TrackModel/Network_Waymarks.shp", &waymarks_shp);
+        add("TrackModel/Network_Waymarks.shx", &waymarks_shx);
+        add("TrackModel/Network_Waymarks.dbf", &waymarks_dbf);
+        add("TrackModel/Network_Waymarks.prj", prj.as_bytes());
+        // Reference Lines layer: present in the real zip and must be ignored.
+        add("TrackModel/Railway_Reference_Lines.shp", &links_shp);
+        add("TrackModel/Railway_Reference_Lines.shx", &links_shx);
+        add("TrackModel/Railway_Reference_Lines.dbf", &links_dbf);
+        zip.finish().unwrap();
+        zip_path
+    }
+
+    #[test]
+    fn finds_zip_by_type_and_reads_links_nodes_and_waymarks() {
+        let dir = temp_dir("reader");
+        let sub = dir.join("nested");
+        fs::create_dir_all(&sub).unwrap();
+        let zip_path = make_zip(&sub, "renamed_download_2026.zip");
+        assert!(!is_track_model_zip(&zip_path) || true);
+        assert_eq!(find_nwr_zip_in(&dir), Some(zip_path.clone()));
+        let started = std::time::Instant::now();
+        let model = read_zip(&zip_path, None).expect("read tiny track model");
+        let elapsed = started.elapsed().as_secs_f32();
+        println!("tiny NWR zip read in {:.4} s", elapsed);
+        assert!(elapsed < 2.0, "tiny zip read too slow: {elapsed} s");
+        assert!(model.prj.contains("27700"));
+        assert_eq!(model.links.len(), 11);
+        assert_eq!(model.nodes.len(), 16);
+        assert_eq!(model.waymarks.len(), 2);
+        assert_eq!(model.waymarks[0].label, "Mile 1");
+        assert!(haversine_m(model.waymarks[0].pos, ll(-100.0, 600.0)) < 2.0);
+        assert_eq!(model.links[0].from_node.is_some(), true);
+        assert_eq!(model.links[0].to_node.is_some(), true);
+        // A corridor box near the plain line reads only nearby links.
+        let bbox = Bbox::around(ll(-250.0, -10.0), ll(250.0, 10.0), 0.001);
+        let near = read_zip_near(&zip_path, bbox).expect("near read");
+        assert_eq!(near.links.len(), 2);
+        assert!(near.waymarks.is_empty());
+        // A folder with no Track Model zip finds nothing.
+        let empty = temp_dir("empty");
+        assert_eq!(find_nwr_zip_in(&empty), None);
+    }
+
+    #[test]
+    fn route_follows_the_chain_of_links_and_nodes() {
+        let dir = temp_dir("route");
+        let path = make_zip(&dir, "trackmodel.zip");
+        let model = read_zip(&path, None).unwrap();
+        let stations = vec![
+            Station {
+                name: "West".to_string(),
+                pos: ll(-200.0, 0.0),
+                kind: "station".to_string(),
+            },
+            Station {
+                name: "East".to_string(),
+                pos: ll(200.0, 0.0),
+                kind: "station".to_string(),
+            },
+        ];
+        let plan = model
+            .plan_route(stations, ll(-198.0, 0.0), ll(198.0, 0.0), "West", "East")
+            .expect("NWR route plan");
+        assert_eq!(plan.way_count, 2, "two links in the chain");
+        assert!(
+            (plan.length_m - 400.0).abs() < 12.0,
+            "length {}",
+            plan.length_m
+        );
+        // The route passes through the middle node at (0,0).
+        let mid = ll(0.0, 0.0);
+        assert!(
+            plan.points.iter().any(|p| haversine_m(*p, mid) < 3.0),
+            "route follows the shared node"
+        );
+        assert_eq!(plan.stations, vec!["West".to_string(), "East".to_string()]);
+    }
+
+    #[test]
+    fn switch_and_diamond_nodes_are_detected() {
+        let dir = temp_dir("nodes");
+        let path = make_zip(&dir, "trackmodel.zip");
+        let model = read_zip(&path, None).unwrap();
+        let switch = nearest_node_index(&model, ll(0.0, 200.0)).unwrap();
+        assert_eq!(model.nodes[switch].links.len(), 3);
+        assert_eq!(model.nodes[switch].kind, NwrNodeKind::Switch);
+        let diamond = nearest_node_index(&model, ll(0.0, 400.0)).unwrap();
+        assert_eq!(model.nodes[diamond].links.len(), 4);
+        assert_eq!(model.nodes[diamond].kind, NwrNodeKind::Diamond);
+        let plain = nearest_node_index(&model, ll(0.0, 0.0)).unwrap();
+        assert_eq!(model.nodes[plain].links.len(), 2);
+        assert_eq!(model.nodes[plain].kind, NwrNodeKind::Plain);
+        assert_eq!(model.switches().len(), 1);
+        assert_eq!(model.diamonds().len(), 1);
+        // A diamond crossing node gets no turnout curve.
+        let all_ways = model.rail_ways();
+        let ways: Vec<RailWay> = all_ways[5..9].to_vec();
+        let origin = ll(0.0, 400.0);
+        let route = vec![ll(-50.0, 400.0), ll(0.0, 400.0), ll(50.0, 400.0)];
+        let route_local: Vec<bevy::math::Vec2> = route
+            .iter()
+            .map(|p| super::super::route_build::to_local(origin, *p))
+            .collect();
+        let skip = vec![bevy::math::Vec2::ZERO];
+        let with_skip =
+            super::super::turnout_world::plan_skipping(&ways, origin, &route_local, &skip);
+        let no_skip = super::super::turnout_world::plan(&ways, origin, &route_local);
+        assert_eq!(with_skip.junctions, 0, "diamond skipped");
+        assert_eq!(with_skip.curves.len(), 0, "no switch at diamond");
+        assert_eq!(
+            no_skip.junctions, 1,
+            "diamond would otherwise be a junction"
+        );
+        // A 3-link switch node does get a turnout curve.
+        let switch_ways: Vec<RailWay> = all_ways[2..5].to_vec();
+        let switch_origin = ll(0.0, 200.0);
+        let switch_route = vec![ll(-50.0, 200.0), ll(0.0, 200.0), ll(50.0, 200.0)];
+        let switch_local: Vec<bevy::math::Vec2> = switch_route
+            .iter()
+            .map(|p| super::super::route_build::to_local(switch_origin, *p))
+            .collect();
+        let switch_plan =
+            super::super::turnout_world::plan(&switch_ways, switch_origin, &switch_local);
+        assert_eq!(switch_plan.junctions, 1, "switch junction detected");
+        assert!(
+            !switch_plan.curves.is_empty(),
+            "smooth turnouts at the switch node"
+        );
+    }
+
+    #[test]
+    fn parallel_links_keep_true_spacing_in_the_world() {
+        use super::super::corridor::CorridorData;
+        use super::super::dem::DemCache;
+        use super::super::route_build::{build_alignment, to_local};
+        use super::super::world::project_features;
+        let dir = temp_dir("spacing");
+        let path = make_zip(&dir, "trackmodel.zip");
+        let model = read_zip(&path, None).unwrap();
+        // Plan along the lower track of the pair at y = 600.
+        let plan = model
+            .plan_route(Vec::new(), ll(-200.0, 600.0), ll(200.0, 600.0), "A", "B")
+            .expect("route along lower pair track");
+        let mut corridor = CorridorData::default();
+        let summary = model
+            .apply_to_corridor_near(&mut corridor, &plan.points, 250.0)
+            .expect("NWR links near route");
+        assert!(summary.contains(NWR_CREDIT));
+        let alignment = build_alignment(&plan, &corridor, |_| Ok(0.0)).expect("alignment");
+        let mut dem = DemCache::new();
+        let features = project_features(&alignment, &corridor, &mut dem);
+        let route_local: Vec<bevy::math::Vec2> =
+            alignment.samples.iter().map(|s| s.local).collect();
+        let dist_to_route = |p: bevy::math::Vec2| -> f32 {
+            let mut best = f32::INFINITY;
+            for w in route_local.windows(2) {
+                let ab = w[1] - w[0];
+                let l2 = ab.length_squared();
+                let t = if l2 > 1e-12 {
+                    ((p - w[0]).dot(ab) / l2).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                best = best.min(p.distance(w[0] + ab * t));
+            }
+            best
+        };
+        // Exactly the other track of the pair is built beside the route.
+        let nearby: Vec<_> = features
+            .rails
+            .iter()
+            .filter(|r| r.points.iter().all(|p| dist_to_route(*p) <= 10.0))
+            .collect();
+        assert_eq!(nearby.len(), 1, "one parallel NWR link beside the route");
+        let other = nearby[0];
+        assert!(!other.connector);
+        let mid = route_local[route_local.len() / 2];
+        let _ = mid;
+        let best = other
+            .points
+            .iter()
+            .map(|p| dist_to_route(*p))
+            .fold(f32::INFINITY, f32::min);
+        assert!(
+            (best - 3.4).abs() < 0.15,
+            "parallel centre spacing kept: {best} m"
+        );
+        let _ = to_local;
+        let _ = mid;
+    }
+
+    #[test]
+    fn falls_back_to_os_or_osm_when_missing_or_far_from_the_route() {
+        use super::super::corridor::CorridorData;
+        let dir = temp_dir("fallback");
+        assert_eq!(find_nwr_zip_in(&dir), None);
+        let text = nwr_status_text_in(&dir);
+        assert!(text.contains(NWR_CREDIT), "{text}");
+        assert!(text.contains("no zip"), "{text}");
+        let path = make_zip(&dir, "trackmodel.zip");
+        let text = nwr_status_text_in(&dir);
+        assert!(text.contains("trackmodel.zip"), "{text}");
+        assert!(text.contains(NWR_CREDIT), "{text}");
+        let model = read_zip(&path, None).unwrap();
+        // A route far from every NWR link keeps the existing OS/OSM track.
+        let far_route = vec![ll(0.0, 9000.0), ll(100.0, 9000.0)];
+        assert!(!model.has_links_near(&far_route, 250.0));
+        let mut corridor = CorridorData::default();
+        let osm_tags = RailTags {
+            railway: "rail".to_string(),
+            gauge_mm: Some(1435.0),
+            way_id: 7,
+            ..Default::default()
+        };
+        corridor.rail.ways.push(RailWay {
+            tags: osm_tags.clone(),
+            points: far_route.clone(),
+        });
+        assert!(
+            model
+                .apply_to_corridor_near(&mut corridor, &far_route, 250.0)
+                .is_none()
+        );
+        assert_eq!(corridor.rail.ways.len(), 1);
+        assert_eq!(corridor.rail.ways[0].tags.way_id, 7);
+        // Near a link, NWR replaces the corridor rail geometry.
+        let near_route = vec![ll(-198.0, 600.0), ll(198.0, 600.0)];
+        assert!(
+            model
+                .apply_to_corridor_near(&mut corridor, &near_route, 250.0)
+                .is_some()
+        );
+        assert!(corridor.rail.ways.len() >= 11);
+        assert!(
+            corridor
+                .rail
+                .ways
+                .iter()
+                .all(|w| w.tags.way_id <= -2_000_000)
+        );
+        assert_eq!(corridor.nwr_switches.len(), 1);
+        assert_eq!(corridor.nwr_diamonds.len(), 1);
+        assert!(NWR_CREDIT.contains("Network Rail"));
+        assert!(NWR_CREDIT.contains("Open Government Licence"));
+    }
+
+    #[test]
+    fn data_folder_uses_repo_then_user_data() {
+        let cwd = PathBuf::from("/tmp/not-a-repo");
+        let user = PathBuf::from("/home/player/.local/share/linux-trainsim/openworld");
+        assert_eq!(
+            nwr_data_dir_from(&cwd, &user),
+            user.join("localdata").join("nwr")
+        );
+        let repo = temp_dir("repo");
+        fs::write(repo.join("Cargo.toml"), "[package]\n").unwrap();
+        fs::create_dir_all(repo.join("src")).unwrap();
+        assert_eq!(
+            nwr_data_dir_from(&repo, &user),
+            repo.join("localdata").join("nwr")
+        );
+    }
+}

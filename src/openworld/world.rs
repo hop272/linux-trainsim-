@@ -933,6 +933,15 @@ fn prepare_openworld(
             set_progress(progress, overall, message);
         });
     let mut corridor = corridor_result?;
+    // Keep the live OSM ways: they carry the bridge and tunnel tags when OS
+    // maps or the Network Rail Track Model supply the track geometry.
+    corridor.osm_live_ways = corridor
+        .rail
+        .ways
+        .iter()
+        .filter(|w| w.tags.is_live())
+        .cloned()
+        .collect();
 
     // OS Open Zoomstack, when the player has installed it. The file is read
     // read-only in this loading thread; when it is absent the corridor stays
@@ -968,6 +977,85 @@ fn prepare_openworld(
         }
     };
 
+    // Network Rail Track Model, when the player has installed it. The zip is
+    // read straight from disk near the corridor box, read-only. NWR links
+    // are the top track source when links lie near the planned route; when
+    // the file is missing or no link is near, the OS/OSM route stays.
+    let mut plan = plan.clone();
+    let nwr_model: Option<super::nwr::NwrTrackModel> = match super::nwr::find_nwr_zip() {
+        None => {
+            info!(
+                "Network Rail Track Model: no zip was found in {}; using OS/OpenStreetMap rail",
+                super::nwr::nwr_data_dir().display()
+            );
+            None
+        }
+        Some(path) => {
+            let started = std::time::Instant::now();
+            match super::nwr::read_zip_near(&path, bbox) {
+                Ok(model) => {
+                    info!(
+                        "Network Rail Track Model: read {} in {:.2} s: {}",
+                        path.display(),
+                        started.elapsed().as_secs_f32(),
+                        model.summary()
+                    );
+                    Some(model)
+                }
+                Err(error) => {
+                    crate::content::problem(
+                        "Network Rail",
+                        format!("{error}; using OS/OpenStreetMap rail"),
+                    );
+                    None
+                }
+            }
+        }
+    };
+    let mut nwr_active = false;
+    if let Some(model) = &nwr_model {
+        if model.has_links_near(&plan.points, 250.0) {
+            let start = plan.points[0];
+            let end = *plan.points.last().unwrap_or(&start);
+            match model.plan_route(
+                corridor.rail.stations.clone(),
+                start,
+                end,
+                route_name,
+                route_name,
+            ) {
+                Ok(nwr_plan) => {
+                    info!(
+                        "Open World route follows {} NWR link(s), {:.0} m",
+                        nwr_plan.way_count, nwr_plan.length_m
+                    );
+                    plan = nwr_plan;
+                    nwr_active = true;
+                }
+                Err(error) => {
+                    crate::content::problem(
+                        "Network Rail",
+                        format!(
+                            "NWR route plan failed ({}); using OS/OpenStreetMap rail",
+                            error.message(route_name, route_name)
+                        ),
+                    );
+                }
+            }
+        } else {
+            info!(
+                "Network Rail Track Model: no NWR link lies near this route; using OS/OpenStreetMap rail"
+            );
+        }
+    }
+    let nwr_summary = if nwr_active {
+        nwr_model
+            .as_ref()
+            .map(|model| model.apply_to_corridor(&mut corridor))
+    } else {
+        None
+    };
+
     set_progress(
         progress,
         0.48,
@@ -980,7 +1068,7 @@ fn prepare_openworld(
     set_progress(progress, 0.65, "Building the rail profile on the ground...");
     let os_ref = os_corridor.as_ref();
     let alignment = route_build::build_alignment_with_os(
-        plan,
+        &plan,
         &corridor,
         os_ref.map(|os| os.rail.as_slice()),
         |p| {
@@ -995,10 +1083,13 @@ fn prepare_openworld(
             st.kind, st.s0, st.s1, st.height_m, st.name
         );
     }
-    let source = if os_corridor.is_some() {
-        "OpenStreetMap, OS Open Zoomstack and Copernicus DEM"
-    } else {
-        "OpenStreetMap and Copernicus DEM"
+    let source = match (nwr_active, os_corridor.is_some()) {
+        (true, true) => {
+            "Network Rail Track Model, OS Open Zoomstack, OpenStreetMap and Copernicus DEM"
+        }
+        (true, false) => "Network Rail Track Model, OpenStreetMap and Copernicus DEM",
+        (false, true) => "OpenStreetMap, OS Open Zoomstack and Copernicus DEM",
+        (false, false) => "OpenStreetMap and Copernicus DEM",
     };
     let description = format!(
         "Open World corridor, {:.2} km, built from {source}",
@@ -1008,6 +1099,10 @@ fn prepare_openworld(
     if let Some(os) = &os_corridor {
         summary.push_str("; ");
         summary.push_str(&os.summary());
+    }
+    if let Some(nwr) = &nwr_summary {
+        summary.push_str("; ");
+        summary.push_str(nwr);
     }
     let track = route_build::track_from_alignment(&alignment, route_name, &description)?;
     set_progress(progress, 0.95, "World data ready.");
@@ -1238,6 +1333,56 @@ fn dist_to_route(alignment: &Alignment, p: Vec2) -> f32 {
     best
 }
 
+/// True when a rail way is the route's own centre line. A way that follows
+/// the route for most of its length counts, and so does a way that carries
+/// most of the route (for example a long NWR link with the route ends inside
+/// it). Parallel tracks and diamond crossings do not count.
+fn way_is_route(way_pts: &[Vec2], route_local: &[Vec2]) -> bool {
+    if way_pts.len() < 2 || route_local.is_empty() {
+        return false;
+    }
+    let mut total = 0.0f32;
+    let mut near = 0.0f32;
+    for w in way_pts.windows(2) {
+        let len = w[0].distance(w[1]);
+        if len < 1e-3 {
+            continue;
+        }
+        let n = (len / 5.0).ceil().max(1.0) as usize;
+        let piece = len / n as f32;
+        for k in 0..n {
+            let t = (k as f32 + 0.5) / n as f32;
+            let p = w[0].lerp(w[1], t);
+            total += piece;
+            if dist_to_polyline(p, route_local) < SAME_CENTRELINE_M {
+                near += piece;
+            }
+        }
+    }
+    if total <= 0.0 {
+        return false;
+    }
+    if near >= 15.0 && near * 2.0 >= total {
+        return true;
+    }
+    if near <= 0.0 {
+        return false;
+    }
+    // A long way that carries most of the route is still the route way.
+    let stride = (route_local.len() / 64).max(1);
+    let mut tested = 0usize;
+    let mut covered = 0usize;
+    let mut i = 0usize;
+    while i < route_local.len() {
+        tested += 1;
+        if dist_to_polyline(route_local[i], way_pts) < SAME_CENTRELINE_M {
+            covered += 1;
+        }
+        i += stride;
+    }
+    tested > 0 && covered * 2 >= tested
+}
+
 fn nearest_s(alignment: &Alignment, p: Vec2) -> f32 {
     let mut best = (f32::INFINITY, 0.0f32);
     for sm in &alignment.samples {
@@ -1366,7 +1511,9 @@ pub fn project_features(
         .filter(|w| w.tags.is_live())
         .cloned()
         .collect();
-    let plan = super::turnout_world::plan(&live_ways, origin, &route_local);
+    let nwr_diamonds_local: Vec<Vec2> = corridor.nwr_diamonds.iter().map(|p| local(*p)).collect();
+    let plan =
+        super::turnout_world::plan_skipping(&live_ways, origin, &route_local, &nwr_diamonds_local);
     let mut raw_rails: Vec<(i64, Vec<Vec2>, u8, bool, bool)> = Vec::new();
     for w in &live_ways {
         if w.points.len() < 2 {
@@ -1376,12 +1523,7 @@ pub fn project_features(
         // A way is the route's own way only when its centre line follows the
         // route centre line closely. Parallel tracks are 2.9-4.3 m away on
         // real double track: they must not be dropped as "on route".
-        let on_route = pts
-            .iter()
-            .filter(|p| dist_to_polyline(**p, &route_local) < SAME_CENTRELINE_M)
-            .count();
-        let own = (on_route as f32) / (pts.len() as f32) > SAME_CENTRELINE_FRACTION;
-        if own {
+        if way_is_route(&pts, &route_local) {
             raw_rails.push((w.tags.way_id, pts, 0, true, false));
             continue;
         }

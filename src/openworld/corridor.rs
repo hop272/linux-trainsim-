@@ -58,6 +58,13 @@ pub struct CorridorData {
     pub gantries: Vec<Vec<LatLon>>,
     /// Road traffic signal nodes (`highway=traffic_signals`).
     pub traffic_signals: Vec<LatLon>,
+    /// Live OSM rail ways before OS maps or the Network Rail Track Model
+    /// replace the rail geometry. Kept for OSM bridge and tunnel tags.
+    pub osm_live_ways: Vec<RailWay>,
+    /// Network Rail Track Model nodes with 3 links (switch nodes).
+    pub nwr_switches: Vec<LatLon>,
+    /// Network Rail Track Model nodes with 4 links (diamond crossings).
+    pub nwr_diamonds: Vec<LatLon>,
 }
 
 /// A fence, wall, retaining wall or guard rail mapped along the line.

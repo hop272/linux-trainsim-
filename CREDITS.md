@@ -41,6 +41,14 @@ Copyright (c) 2010 Google Corporation. Copyright (c) 2012 Red Hat, Inc.
 Liberation is a trademark of Red Hat, Inc. The font files stay under the SIL
 Open Font License. The full licence text is in `assets/fonts/OFL.txt`.
 
+## Map and track data
+
+- Network Rail Track Model: Contains Network Rail Track Model data © Network Rail, licensed under the Open Government Licence v3.0. The player installs the zip in `localdata/nwr/`; the game reads it read-only and does not ship it.
+- OS Open Zoomstack: Contains OS data © Crown copyright and database right.
+- OpenStreetMap: Map data © OpenStreetMap contributors, ODbL 1.0.
+- Copernicus DEM GLO-30: © DLR e.V. 2010-2014, Airbus DS GmbH, ESA.
+- Open-Meteo weather data: CC BY 4.0.
+
 ## Game content
 
 Routes, trains, sounds, textures, shapes and scenery in `assets/` and `src/`
