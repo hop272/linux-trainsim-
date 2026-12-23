@@ -213,6 +213,35 @@ software Vulkan proof runs.
   zoom 13 shot (the zoom the map opens on for Stirling to Dunblane) shows
   the rail overlay and town labels, none touching and none cut. Pan
   smoothness was not measured (software renderer, no pan input in a shot).
+- Start screen load: the rail data is fetched in tiles of 0.25 degrees
+  (about 28 x 17 km), one tile around the centre of the map view and the
+  tile(s) that hold the chosen route. The same place always maps to the
+  same tile, so each tile is one small JSON file in the user cache folder
+  (`~/.cache/linux-trainsim/openworld/map/rail`); the basemap and the DEM
+  cache stay where they were. The map and the route preview ask for the
+  same tile, so a route inside the view needs no second fetch, and the
+  preview/route job runs on a high lane ahead of map tiles. The route
+  preview is planned as soon as its tiles are in the merged rail data, and
+  START DRIVING depends only on that plan. Overpass requests have a 10 s
+  limit and a short connect limit; the mirrors are tried one after the
+  other (overpass-api.de first, where the other mirrors often time out or
+  answer with an error page), an empty `elements` reply counts as a failed
+  mirror, and only the first two mirrors get a second try after a 1 s
+  pause, so a dead mirror costs one timeout and not minutes.
+  Measured with the release binary on this VM (software Vulkan, map screen
+  opened by `OW_MAP_SHOT` + `OW_MAP_PICK`; times from the `OW_TIMING=1`
+  log): cold cache, Stirling to Dunblane: map open 0.00 s, basemap ready
+  0.00 s, rail tile asked at 0.23 s, Overpass reply after 0.76 s, rails on
+  the map 1.02 s, route preview ready and START DRIVING on 1.02 s. Warm
+  cache, same route: rail cache hit 0.41 s, route ready 0.60 s. Second
+  corridor, cold cache, Zürich HB to Winterthur (27.6 km rail, two tiles,
+  a town-dense tile of 4.9 MB): first tile 1.15 s, second mirror answered
+  the second tile in 2.61 s after mirror 1 gave HTTP 502, route ready
+  5.12 s. Before this change one launch fetched a bbox of the whole
+  visible view (up to about 500 km wide at zoom 8.5) for the map and a
+  second, different bbox for the route preview, in one queue, with a 70 s
+  limit and up to eight tries, and a bbox that changed with the view
+  missed the cache: minutes of grey START DRIVING.
 - Luzern to Küssnacht am Rigi (Switzerland, 16.91 km planned with 8
   stations) was built from network data with no manual setup: track,
   ground, buildings on levelled pads, green trees on both sides, a lake

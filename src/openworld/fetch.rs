@@ -16,16 +16,19 @@ use std::time::Duration;
 use crate::openworld::LatLon;
 use crate::openworld::data_dir;
 use crate::openworld::map_data::{
-    Bbox, Place, RailData, RailTags, RailWay, SearchResult, Station, parse_gauge_mm,
+    Bbox, Place, RailData, RailTags, RailWay, SearchResult, Station, TILE_DEG, parse_gauge_mm,
     parse_maxspeed_kmh,
 };
 
 pub const USER_AGENT: &str =
     "linux-trainsim/0.2.0 (Open World Mode; https://github.com/hop272/linux-trainsim-)";
+/// Overpass mirrors in the order they are tried. Measured from this
+/// machine: the German mirror answers a small tile in about a second, the
+/// French mirror often times out, and the last one is slow but steady.
 pub const OVERPASS_ENDPOINTS: [&str; 4] = [
-    "https://overpass.openstreetmap.fr/api/interpreter",
     "https://overpass-api.de/api/interpreter",
     "https://overpass.kumi.systems/api/interpreter",
+    "https://overpass.openstreetmap.fr/api/interpreter",
     "https://maps.mail.ru/osm/tools/overpass/api/interpreter",
 ];
 pub const NOMINATIM_URL: &str = "https://nominatim.openstreetmap.org/search";
@@ -59,21 +62,34 @@ pub enum FetchResult {
     },
 }
 
-/// The single background fetch worker.
+/// The background fetch worker. Route preview and search jobs go on the
+/// high lane and jump ahead of map overlay tiles on the low lane, so the
+/// route (and the START DRIVING button) never waits behind map decoration.
 #[derive(Resource)]
 pub struct NetClient {
     jobs: Sender<NetJob>,
+    map_jobs: Sender<NetJob>,
     results: Mutex<Receiver<FetchResult>>,
 }
 
 impl NetClient {
     pub fn start() -> Self {
         let (job_tx, job_rx) = channel::<NetJob>();
+        let (map_tx, map_rx) = channel::<NetJob>();
         let (res_tx, res_rx) = channel::<FetchResult>();
         std::thread::Builder::new()
             .name("openworld-fetch".to_string())
             .spawn(move || {
-                while let Ok(job) = job_rx.recv() {
+                loop {
+                    // High lane first (preview, search), then map tiles.
+                    let job = match job_rx.try_recv() {
+                        Ok(j) => j,
+                        Err(_) => match map_rx.recv_timeout(Duration::from_millis(25)) {
+                            Ok(j) => j,
+                            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+                            Err(_) => break,
+                        },
+                    };
                     let result = match &job {
                         NetJob::Rail { bbox, purpose } => {
                             let (data, cached) = fetch_rail(*bbox, *purpose);
@@ -101,12 +117,20 @@ impl NetClient {
             .expect("openworld fetch thread");
         Self {
             jobs: job_tx,
+            map_jobs: map_tx,
             results: Mutex::new(res_rx),
         }
     }
 
     pub fn send(&self, job: NetJob) {
-        let _ = self.jobs.send(job);
+        let tx = match &job {
+            NetJob::Rail {
+                purpose: FetchPurpose::Map,
+                ..
+            } => &self.map_jobs,
+            _ => &self.jobs,
+        };
+        let _ = tx.send(job);
     }
 
     /// Take every finished result without blocking.
@@ -133,8 +157,17 @@ pub fn cache_key(text: &str) -> String {
     format!("{hash:016x}")
 }
 
+/// Small JSON files per area live in the user cache folder
+/// (`~/.cache/linux-trainsim/openworld/map`), so a later launch or an
+/// offline start shows the same rails at once.
 fn cache_root() -> PathBuf {
-    data_dir().join("map")
+    let base = std::env::var("XDG_CACHE_HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| {
+            let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
+            PathBuf::from(home).join(".cache")
+        });
+    base.join("linux-trainsim").join("openworld").join("map")
 }
 
 pub(crate) fn cache_read(folder: &str, key: &str) -> Option<String> {
@@ -159,7 +192,7 @@ pub(crate) fn cache_write(folder: &str, key: &str, body: &str) {
 /// the map labels.
 pub fn rail_query(bbox: Bbox) -> String {
     format!(
-        "[out:json][timeout:60];(way[\"railway\"~\"^(rail|light_rail|narrow_gauge|tram|subway|disused|abandoned|dismantled|razed|preserved|construction)$\"]({:.5},{:.5},{:.5},{:.5});node[\"railway\"~\"^(station|halt)$\"]({:.5},{:.5},{:.5},{:.5});node[\"place\"~\"^(city|town|village|suburb|hamlet)$\"]({:.5},{:.5},{:.5},{:.5}););out tags geom;",
+        "[out:json][timeout:12];(way[\"railway\"~\"^(rail|light_rail|narrow_gauge|tram|subway|disused|abandoned|dismantled|razed|preserved|construction)$\"]({:.5},{:.5},{:.5},{:.5});node[\"railway\"~\"^(station|halt)$\"]({:.5},{:.5},{:.5},{:.5});node[\"place\"~\"^(city|town|village|suburb|hamlet)$\"]({:.5},{:.5},{:.5},{:.5}););out tags geom;",
         bbox.south,
         bbox.west,
         bbox.north,
@@ -188,24 +221,34 @@ pub fn fetch_rail_for_auto(bbox: Bbox, purpose: FetchPurpose) -> (Result<RailDat
 }
 
 fn fetch_rail(bbox: Bbox, _purpose: FetchPurpose) -> (Result<RailData, String>, bool) {
-    let key = rail_cache_key(bbox);
+    // Snap the request outward to the tile grid: the same place always gives
+    // the same tile and so the same cache file.
+    let tile = bbox.snap_out(TILE_DEG);
+    let key = rail_cache_key(tile);
     if let Some(body) = cache_read("rail", &key) {
-        match parse_overpass_rail(&body, bbox) {
+        match parse_overpass_rail(&body, tile) {
             Ok(mut data) => {
-                data.boxes = vec![bbox];
-                return (Ok(data), true);
+                if !data.ways.is_empty() {
+                    data.boxes = vec![tile];
+                    super::timing(&format!(
+                        "rail cache hit ({}/{} ways)",
+                        data.ways.len(),
+                        data.stations.len()
+                    ));
+                    return (Ok(data), true);
+                }
             }
             Err(_) => { /* stale cache: fetch again */ }
         }
     }
-    let query = rail_query(bbox);
+    let query = rail_query(tile);
     let body = match http_post_overpass(&query) {
         Ok(b) => b,
         Err(e) => return (Err(e), false),
     };
-    match parse_overpass_rail(&body, bbox) {
+    match parse_overpass_rail(&body, tile) {
         Ok(mut data) => {
-            data.boxes = vec![bbox];
+            data.boxes = vec![tile];
             cache_write("rail", &key, &body);
             (Ok(data), false)
         }
@@ -216,20 +259,42 @@ fn fetch_rail(bbox: Bbox, _purpose: FetchPurpose) -> (Result<RailData, String>, 
 pub(crate) fn http_post_overpass(query: &str) -> Result<String, String> {
     let body = format!("data={}", url_encode(query));
     let mut last_error = String::from("Overpass request failed");
-    for (attempt, endpoint) in OVERPASS_ENDPOINTS.iter().enumerate() {
-        for try_no in 0..2 {
+    // Fast failover: one quick try on each mirror in turn, then one short
+    // pause and a second try on the first two mirrors only. Each request
+    // gives up after 10 s, so a dead mirror costs one timeout and not
+    // minutes.
+    for round in 0..2 {
+        if round == 1 {
+            std::thread::sleep(backoff_delay(0) / 2);
+        }
+        for (attempt, endpoint) in OVERPASS_ENDPOINTS.iter().enumerate() {
+            if round == 1 && attempt >= 2 {
+                break;
+            }
             let started = std::time::Instant::now();
             let result = http_post(endpoint, &body);
+            let secs = started.elapsed().as_secs_f32();
+            match &result {
+                Ok(text) => super::timing(&format!(
+                    "overpass ok: mirror {} in {:.2} s, {} bytes",
+                    attempt + 1,
+                    secs,
+                    text.len()
+                )),
+                Err((code, message)) => super::timing(&format!(
+                    "overpass fail: mirror {} in {:.2} s: {message} (code {code})",
+                    attempt + 1,
+                    secs
+                )),
+            }
             if std::env::var_os("OPENWORLD_HTTP_DEBUG").is_some() {
                 match &result {
                     Ok(text) => eprintln!(
-                        "[http] {endpoint} try {try_no}: ok, {} bytes, {:.1} s",
-                        text.len(),
-                        started.elapsed().as_secs_f32()
+                        "[http] {endpoint} round {round}: ok, {} bytes, {secs:.1} s",
+                        text.len()
                     ),
                     Err((code, message)) => eprintln!(
-                        "[http] {endpoint} try {try_no}: {message} (code {code}), {:.1} s",
-                        started.elapsed().as_secs_f32()
+                        "[http] {endpoint} round {round}: {message} (code {code}), {secs:.1} s"
                     ),
                 }
             }
@@ -257,17 +322,13 @@ pub(crate) fn http_post_overpass(query: &str) -> Result<String, String> {
                 }
                 Err((code, message)) => {
                     last_error = message;
-                    // Back off on rate limits, bad gateways and timeouts; do
-                    // not retry other errors.
+                    // Do not retry other errors (bad request, not found).
                     let retryable =
                         code == 0 || code == 429 || code == 502 || code == 504 || code == 503;
                     if !retryable {
-                        break;
+                        return Err(format!("OpenStreetMap Overpass fetch failed: {last_error}"));
                     }
                 }
-            }
-            if try_no == 0 {
-                std::thread::sleep(backoff_delay(attempt));
             }
         }
     }
@@ -284,8 +345,8 @@ pub fn backoff_delay(attempt: usize) -> Duration {
 
 fn http_post(url: &str, body: &str) -> Result<String, (u16, String)> {
     let agent = ureq::AgentBuilder::new()
-        .timeout_connect(Duration::from_secs(15))
-        .timeout(Duration::from_secs(70))
+        .timeout_connect(Duration::from_secs(4))
+        .timeout(Duration::from_secs(10))
         .user_agent(USER_AGENT)
         .build();
     match agent

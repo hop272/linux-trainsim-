@@ -4,6 +4,12 @@
 
 use crate::openworld::LatLon;
 
+/// Edge of a rail data tile in degrees of latitude and longitude. One tile
+/// is about 28 km east-west and 17 km north-south at mid latitudes: small
+/// enough for a fast Overpass reply, and the same place always maps to the
+/// same tile, so the disk cache hits on the next launch.
+pub const TILE_DEG: f64 = 0.25;
+
 /// Bounding box in degrees.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct Bbox {
@@ -39,6 +45,54 @@ impl Bbox {
             north: self.north + margin_deg,
             east: self.east + margin_deg,
         }
+    }
+
+    /// The tile of `step` degrees that holds the point.
+    pub fn tile_at(lat: f64, lon: f64, step: f64) -> Self {
+        let south = (lat / step).floor() * step;
+        let west = (lon / step).floor() * step;
+        Self {
+            south,
+            west,
+            north: south + step,
+            east: west + step,
+        }
+    }
+
+    /// Snap the edges outward to the tile grid of `step` degrees.
+    pub fn snap_out(self, step: f64) -> Self {
+        Self {
+            south: (self.south / step).floor() * step,
+            west: (self.west / step).floor() * step,
+            north: (self.north / step).ceil() * step,
+            east: (self.east / step).ceil() * step,
+        }
+    }
+
+    /// Tiles of `step` degrees that cover this box, south to north and west
+    /// to east. A box that needs more than nine tiles comes back as one
+    /// snapped box instead, so a long route never sends a burst of requests.
+    pub fn tiles(self, step: f64) -> Vec<Bbox> {
+        let snapped = self.snap_out(step);
+        let nx = ((snapped.east - snapped.west) / step).round().max(1.0) as i32;
+        let ny = ((snapped.north - snapped.south) / step).round().max(1.0) as i32;
+        if nx * ny > 9 {
+            return vec![snapped];
+        }
+        let mut out = Vec::with_capacity((nx * ny) as usize);
+        for iy in 0..ny {
+            for ix in 0..nx {
+                let south = snapped.south + iy as f64 * step;
+                let west = snapped.west + ix as f64 * step;
+                out.push(Bbox {
+                    south,
+                    west,
+                    north: south + step,
+                    east: west + step,
+                });
+            }
+        }
+        out
     }
 
     pub fn contains(&self, p: LatLon) -> bool {
@@ -300,4 +354,45 @@ pub fn distance_to_polyline_m(p: LatLon, line: &[LatLon]) -> f64 {
         }
     }
     best
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tiles_are_stable_and_cover_the_box() {
+        // A point maps to the same tile every time, and the tile holds it.
+        let (lat, lon) = (56.1180, -3.9360);
+        let t = Bbox::tile_at(lat, lon, TILE_DEG);
+        assert!((t.north - t.south - TILE_DEG).abs() < 1e-9);
+        assert!((t.east - t.west - TILE_DEG).abs() < 1e-9);
+        assert!(t.contains(LatLon::new(lat, lon)));
+        assert_eq!(
+            t.key(),
+            Bbox::tile_at(lat + 0.01, lon + 0.05, TILE_DEG).key()
+        );
+        // A small route box inside one tile asks for that one tile.
+        let box1 = Bbox::around(
+            LatLon::new(56.1180, -3.9360),
+            LatLon::new(56.1880, -3.9650),
+            0.02,
+        );
+        let tiles = box1.tiles(TILE_DEG);
+        assert_eq!(tiles.len(), 1);
+        assert!(tiles[0].contains_box(&box1));
+        // A route across a tile edge asks for both tiles, each a full tile.
+        let box2 = Bbox::around(LatLon::new(56.24, -3.9), LatLon::new(56.27, -3.8), 0.0);
+        let tiles2 = box2.tiles(TILE_DEG);
+        assert_eq!(tiles2.len(), 2);
+        for tile in &tiles2 {
+            assert!(tile.contains_box(&box2) || box2.intersects(tile));
+            assert!((tile.north - tile.south - TILE_DEG).abs() < 1e-9);
+        }
+        // A very long route comes back as one snapped box, not a burst.
+        let box3 = Bbox::around(LatLon::new(47.0, 8.0), LatLon::new(48.0, 9.0), 0.0);
+        let tiles3 = box3.tiles(TILE_DEG);
+        assert_eq!(tiles3.len(), 1);
+        assert!(tiles3[0].contains_box(&box3));
+    }
 }

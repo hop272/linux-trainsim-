@@ -63,6 +63,21 @@ pub enum SessionKind {
 
 /// Cache root for map data, DEM tiles and route chunks. Never inside the
 /// repository. `LINUX_TRAINSIM_OPENWORLD_DIR` overrides it for tests.
+/// Timing line for the start screen and load path, on with OW_TIMING=1.
+/// Each line carries the seconds since the first timing call.
+pub fn timing(msg: &str) {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var_os("OW_TIMING").is_some()) {
+        return;
+    }
+    let t = START
+        .get_or_init(std::time::Instant::now)
+        .elapsed()
+        .as_secs_f32();
+    bevy::log::info!("OW timing: {t:6.2} s  {msg}");
+}
+
 pub fn data_dir() -> PathBuf {
     if let Ok(dir) = std::env::var("LINUX_TRAINSIM_OPENWORLD_DIR") {
         if !dir.trim().is_empty() {

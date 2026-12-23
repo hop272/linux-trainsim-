@@ -106,6 +106,11 @@ pub struct AutoShots {
     /// When the rail overlay first arrived; the worker thread needs a moment
     /// to paint the new map image after that.
     map_rail_at: Option<std::time::Instant>,
+    /// With OW_MAP_PICK set the map shot also picks a start and an end
+    /// (OW_MAP_FROM_LAT/LON, OW_MAP_TO_LAT/LON) like two clicks, waits for
+    /// the route preview and stops when START DRIVING is enabled or the
+    /// preview failed. Used to time the start screen end to end.
+    map_pick: bool,
 }
 
 const TIME_EVERY: u64 = 20;
@@ -118,6 +123,7 @@ impl AutoShots {
         if !map_dir.trim().is_empty() {
             return Self {
                 map_dir,
+                map_pick: std::env::var_os("OW_MAP_PICK").is_some(),
                 ..default()
             };
         }
@@ -271,6 +277,23 @@ pub fn map_shot_tick(
             }
         }
     }
+    if auto.map_pick && auto.map_frames == 4 {
+        let from = env_lat_lon("OW_MAP_FROM", LatLon::new(56.1180, -3.9360));
+        let to = env_lat_lon("OW_MAP_TO", LatLon::new(56.1880, -3.9650));
+        ui.set_point(super::map::PickTarget::Start, from);
+        ui.set_point(super::map::PickTarget::End, to);
+        super::timing(&format!(
+            "pick start {:.4},{:.4} and end {:.4},{:.4}",
+            from.lat, from.lon, to.lat, to.lon
+        ));
+    }
+    // With OW_MAP_PICK the shot waits until the route preview is ready (the
+    // START DRIVING button is enabled) or has failed.
+    let preview_done = !auto.map_pick
+        || matches!(
+            ui.preview,
+            super::map::PreviewState::Ready(_) | super::map::PreviewState::Failed(_)
+        );
     // Give the map rail overlay time to arrive from the network (it is
     // fetched off the UI thread), up to a few minutes at menu frame rate.
     let rail_waiting =
@@ -284,7 +307,8 @@ pub fn map_shot_tick(
         .map_rail_at
         .map(|t| t.elapsed().as_secs_f32() > 1.5)
         .unwrap_or(false);
-    if auto.map_frames >= 90 && !rail_waiting && painted && !auto.map_requested {
+    if auto.map_frames >= 90 && !rail_waiting && painted && preview_done && !auto.map_requested {
+        super::timing("map shot saved");
         auto.map_requested = true;
         let path = std::path::PathBuf::from(&auto.map_dir).join("map.png");
         if let Some(parent) = path.parent() {

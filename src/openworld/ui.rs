@@ -21,7 +21,7 @@ use crate::openworld::graph::plan_route;
 use crate::openworld::map::{
     MAP_H, MAP_W, OpenWorldUi, PickTarget, PreviewState, View, lonlat_to_merc,
 };
-use crate::openworld::map_data::{Bbox, haversine_m};
+use crate::openworld::map_data::{Bbox, TILE_DEG, haversine_m};
 use crate::openworld::{
     DEM_CREDIT, LatLon, NATURAL_EARTH_CREDIT, NOMINATIM_CREDIT, OSM_CREDIT, PlacePoint,
     SHORT_CREDITS,
@@ -667,9 +667,15 @@ pub fn ensure_map_resources(
         if let Some(rx) = slot.as_ref() {
             match rx.try_recv() {
                 Ok(loaded) => {
+                    let ok = loaded.is_some();
                     base.0 = loaded.map(std::sync::Arc::new);
                     *slot = None;
                     ui.image_dirty = true;
+                    super::timing(if ok {
+                        "basemap ready"
+                    } else {
+                        "basemap failed"
+                    });
                 }
                 Err(std::sync::mpsc::TryRecvError::Empty) => {}
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
@@ -922,6 +928,12 @@ pub fn map_frame(
     });
 
     let on_map = *screen == MenuScreen::OpenWorldMap;
+    {
+        static MAP_SEEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if on_map && !MAP_SEEN.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            super::timing("map screen open");
+        }
+    }
     let mut go_back = false;
     let now = time.elapsed_secs() as f64;
     let cursor = window.iter().next().and_then(|w| w.cursor_position());
@@ -1051,15 +1063,47 @@ pub fn map_frame(
                             ui.map_rail_pending = false;
                             ui.rail_failures = 0;
                             let _ = bbox;
+                            super::timing(&format!(
+                                "rail result (map) cached={cached} ways={} stations={}",
+                                data.ways.len(),
+                                data.stations.len()
+                            ));
                             ui.rail.merge(data);
                         }
                         FetchPurpose::Preview => {
-                            ui.preview_pending = false;
-                            ui.preview_rail = data.clone();
+                            // One route can cross more than one tile: fetch
+                            // the next missing tile, and plan as soon as every
+                            // tile of the route is in the merged rail data.
+                            super::timing(&format!(
+                                "rail result (preview) cached={cached} ways={} stations={}",
+                                data.ways.len(),
+                                data.stations.len()
+                            ));
                             ui.rail.merge(data);
-                            recompute_preview(&mut ui);
-                            if cached {
-                                ui.status.clear();
+                            let next: Option<Bbox> = match (ui.start.as_ref(), ui.end.as_ref()) {
+                                (Some(s), Some(e)) => route_want(s.picked, e.picked)
+                                    .tiles(TILE_DEG)
+                                    .into_iter()
+                                    .find(|t| !ui.rail.covers(t)),
+                                _ => None,
+                            };
+                            if let Some(t) = next {
+                                super::timing(&format!(
+                                    "rail job sent (preview next tile) {:.2},{:.2},{:.2},{:.2}",
+                                    t.south, t.west, t.north, t.east
+                                ));
+                                net.send(NetJob::Rail {
+                                    bbox: t,
+                                    purpose: FetchPurpose::Preview,
+                                });
+                            } else {
+                                ui.preview_pending = false;
+                                ui.preview_rail = ui.rail.clone();
+                                super::timing("preview start");
+                                recompute_preview(&mut ui);
+                                if cached {
+                                    ui.status.clear();
+                                }
                             }
                         }
                     }
@@ -1121,29 +1165,31 @@ pub fn map_frame(
         return;
     }
 
-    // Visible rail overlay: fetch when zoomed in, after a short pause.
-    let span = ui.view.span();
-    if ui.view.zoom >= 8.5 && !ui.map_rail_pending && now - ui.last_view_change > 0.5 {
-        let vis: Bbox = ui.view.visible_bbox();
-        let margin = (vis.north - vis.south) * 0.15;
-        let want = vis.expand(margin);
-        let key = want.key();
+    // Visible rail overlay: one small tile around the centre of the view
+    // (0.25 degree, about 28 x 17 km), fetched after a short pause. One
+    // tile is a fast Overpass reply, it is kept in the disk cache, and it is
+    // the same tile the route preview asks for, so a route inside the view
+    // needs no second fetch. Panning to another tile fetches that tile.
+    if ui.view.zoom >= 8.5 && !ui.map_rail_pending && now - ui.last_view_change > 0.2 {
+        let c = ui.view.lonlat_at_norm(0.5, 0.5);
+        let tile = Bbox::tile_at(c.lat, c.lon, TILE_DEG);
+        let key = tile.key();
         if ui.map_rail_key != Some(key) {
-            if ui.rail.covers(&want) {
-                ui.map_rail_key = Some(key);
-            } else {
-                ui.map_rail_key = Some(key);
+            ui.map_rail_key = Some(key);
+            if !ui.rail.covers(&tile) {
                 ui.map_rail_pending = true;
                 ui.rail_loading = true;
                 ui.rail_error.clear();
+                super::timing(&format!(
+                    "rail job sent (map) tile {:.2},{:.2},{:.2},{:.2}",
+                    tile.south, tile.west, tile.north, tile.east
+                ));
                 net.send(NetJob::Rail {
-                    bbox: want,
+                    bbox: tile,
                     purpose: FetchPurpose::Map,
                 });
             }
         }
-    } else if ui.view.zoom < 8.0 {
-        let _ = span;
     }
 
     // Route preview request.
@@ -1158,17 +1204,27 @@ pub fn map_frame(
         );
         if ui.preview_key != Some(key) && !ui.preview_pending {
             ui.preview_key = Some(key);
-            let dist = haversine_m(sp, ep) / 1000.0;
-            let margin = (dist / 111.0 * 0.5).clamp(0.12, 4.0);
-            let bbox = Bbox::around(sp, ep, margin);
-            if ui.rail.covers(&bbox) {
+            // Plan on the rail tiles that hold the route: usually the tile
+            // the map already asked for, so the route is ready at once.
+            let tiles = route_want(sp, ep).tiles(TILE_DEG);
+            let missing: Vec<Bbox> = tiles.into_iter().filter(|t| !ui.rail.covers(t)).collect();
+            if missing.is_empty() {
                 ui.preview = PreviewState::Idle;
+                super::timing("preview start");
                 recompute_preview(&mut ui);
             } else {
                 ui.preview = PreviewState::Loading;
                 ui.preview_pending = true;
+                super::timing(&format!(
+                    "rail job sent (preview) {} tile(s) missing, first {:.2},{:.2},{:.2},{:.2}",
+                    missing.len(),
+                    missing[0].south,
+                    missing[0].west,
+                    missing[0].north,
+                    missing[0].east
+                ));
                 net.send(NetJob::Rail {
-                    bbox,
+                    bbox: missing[0],
                     purpose: FetchPurpose::Preview,
                 });
             }
@@ -1255,13 +1311,26 @@ fn recompute_preview(ui: &mut OpenWorldUi) {
             }
             ui.status.clear();
             ui.preview = PreviewState::Ready(plan);
+            super::timing(&format!(
+                "preview ready: {:.2} km, {} station(s); START DRIVING enabled",
+                ui.preview.plan().map(|p| p.length_km()).unwrap_or(0.0),
+                ui.preview.plan().map(|p| p.stations.len()).unwrap_or(0)
+            ));
         }
         Err(error) => {
             ui.preview = PreviewState::Failed(error.message(&start_name, &end_name));
+            super::timing("preview failed; START DRIVING stays off");
         }
     }
     ui.image_dirty = true;
     ui.dirty_text = true;
+}
+
+/// The small box around a route that its rail tiles must cover.
+fn route_want(a: crate::openworld::LatLon, b: crate::openworld::LatLon) -> Bbox {
+    let dist = haversine_m(a, b) / 1000.0;
+    let margin = (dist / 111.0 * 0.05).clamp(0.02, 0.1);
+    Bbox::around(a, b, margin)
 }
 
 pub fn display_name(point: &PlacePoint, fallback: &str) -> String {
@@ -1354,10 +1423,7 @@ pub fn update_map_labels(
                         .to_string(),
                     TEXT_DIM,
                 ),
-                PreviewState::Loading => (
-                    "Finding the railway route in OpenStreetMap data…".to_string(),
-                    TEXT_DIM,
-                ),
+                PreviewState::Loading => ("Loading map data for this route…".to_string(), TEXT_DIM),
                 PreviewState::Failed(_) => ("No drivable route.".to_string(), TEXT_ERROR),
                 PreviewState::Ready(plan) => {
                     let stations = if plan.stations.is_empty() {
