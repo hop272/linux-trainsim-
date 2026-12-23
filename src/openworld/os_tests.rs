@@ -84,9 +84,22 @@ fn rect(x0: f64, y0: f64, x1: f64, y1: f64) -> Vec<(f64, f64)> {
     vec![(x0, y0), (x1, y0), (x1, y1), (x0, y1), (x0, y0)]
 }
 
-/// Make a tiny valid GeoPackage with all seven OS layer names.
-fn make_test_gpkg(path: &Path) {
-    let conn = Connection::open(path).unwrap();
+fn create_geom_table(conn: &Connection, table: &str, geom_type: &str, extra: &str) {
+    conn.execute_batch(&format!(
+        "CREATE TABLE \"{table}\" (
+            fid INTEGER PRIMARY KEY,
+            geom BLOB{extra}
+        );"
+    ))
+    .unwrap();
+    conn.execute(
+        "INSERT INTO gpkg_geometry_columns VALUES (?1, 'geom', ?2, 4326, 0, 0)",
+        rusqlite::params![table, geom_type],
+    )
+    .unwrap();
+}
+
+fn create_geometry_columns(conn: &Connection) {
     conn.execute_batch(
         "CREATE TABLE gpkg_geometry_columns (
             table_name TEXT NOT NULL,
@@ -98,32 +111,29 @@ fn make_test_gpkg(path: &Path) {
         );",
     )
     .unwrap();
-    let layers: [(&str, &str); 7] = [
-        ("Rail", "LineString"),
-        ("Railway Stations", "Point"),
-        ("Roads", "LineString"),
-        ("Building", "Polygon"),
-        ("Woodland", "Polygon"),
-        ("Contours", "LineString"),
-        ("Surface Water", "Polygon"),
-    ];
-    for (layer, geom_type) in layers {
-        conn.execute_batch(&format!(
-            "CREATE TABLE \"{layer}\" (
-                fid INTEGER PRIMARY KEY,
-                geom BLOB,
-                name TEXT,
-                classification TEXT,
-                height REAL
-            );"
-        ))
-        .unwrap();
-        conn.execute(
-            "INSERT INTO gpkg_geometry_columns VALUES (?1, 'geom', ?2, 4326, 0, 0)",
-            rusqlite::params![layer, geom_type],
-        )
-        .unwrap();
+}
+
+/// Make a tiny valid GeoPackage with the real OS Open Zoomstack table names
+/// (lowercase snake_case) and their real attributes.
+fn make_test_gpkg(path: &Path) {
+    let conn = Connection::open(path).unwrap();
+    create_geometry_columns(&conn);
+    create_geom_table(&conn, "rail", "LineString", ", type TEXT");
+    create_geom_table(&conn, "railway_stations", "Point", ", type TEXT, name TEXT");
+    for table in ["roads_local", "roads_regional", "roads_national"] {
+        create_geom_table(
+            &conn,
+            table,
+            "LineString",
+            ", type TEXT, name TEXT, number TEXT, level INTEGER",
+        );
     }
+    create_geom_table(&conn, "contours", "LineString", ", type TEXT, height REAL");
+    create_geom_table(&conn, "local_buildings", "Polygon", ", type TEXT");
+    create_geom_table(&conn, "district_buildings", "Polygon", ", type TEXT");
+    create_geom_table(&conn, "woodland", "Polygon", ", type TEXT");
+    create_geom_table(&conn, "surfacewater", "Polygon", ", type TEXT");
+
     // Rail: a curved line that turns from a bend to straight.
     let rail = vec![
         (-4.200, 56.100),
@@ -132,39 +142,110 @@ fn make_test_gpkg(path: &Path) {
         (-4.180, 56.115),
     ];
     conn.execute(
-        "INSERT INTO \"Rail\" (fid, geom, name, classification) VALUES (1, ?1, 'Test Rail Line', 'Rail')",
+        "INSERT INTO rail (fid, geom, type) VALUES (1, ?1, 'Multi Track')",
         [gpkg_blob(2, &[rail.clone()], 4326)],
     )
     .unwrap();
     conn.execute(
-        "INSERT INTO \"Railway Stations\" (fid, geom, name) VALUES (1, ?1, 'Test Halt')",
+        "INSERT INTO railway_stations (fid, geom, type, name) VALUES (1, ?1, 'Station', 'Test Halt')",
         [gpkg_blob(1, &[vec![(-4.190, 56.112)]], 4326)],
     )
     .unwrap();
     let road = vec![(-4.192, 56.110), (-4.188, 56.110), (-4.188, 56.114)];
     conn.execute(
-        "INSERT INTO \"Roads\" (fid, geom, name, classification) VALUES (1, ?1, 'Station Road', 'Minor Road')",
+        "INSERT INTO roads_local (fid, geom, type, name, number, level) VALUES (1, ?1, 'Local Access Road', 'Station Road', '', 0)",
+        [gpkg_blob(2, &[road.clone()], 4326)],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO roads_regional (fid, geom, type, name, number, level) VALUES (1, ?1, 'B Road', 'Hill Road', 'B1', 0)",
+        [gpkg_blob(2, &[road.clone()], 4326)],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO roads_national (fid, geom, type, name, number, level) VALUES (1, ?1, 'Motorway', 'Test Motorway', 'M1', 0)",
         [gpkg_blob(2, &[road], 4326)],
     )
     .unwrap();
     conn.execute(
-        "INSERT INTO \"Building\" (fid, geom, name) VALUES (1, ?1, 'Test Shed')",
+        "INSERT INTO local_buildings (fid, geom, type) VALUES (1, ?1, 'Building')",
         [gpkg_blob(3, &[rect(-4.194, 56.111, -4.193, 56.112)], 4326)],
     )
     .unwrap();
     conn.execute(
-        "INSERT INTO \"Woodland\" (fid, geom, name) VALUES (1, ?1, 'Test Wood')",
+        "INSERT INTO district_buildings (fid, geom, type) VALUES (1, ?1, 'Building')",
+        [gpkg_blob(3, &[rect(-4.196, 56.111, -4.195, 56.112)], 4326)],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO woodland (fid, geom, type) VALUES (1, ?1, 'National')",
         [gpkg_blob(3, &[rect(-4.210, 56.100, -4.205, 56.105)], 4326)],
     )
     .unwrap();
     let contour = vec![(-4.210, 56.110), (-4.180, 56.110)];
     conn.execute(
-        "INSERT INTO \"Contours\" (fid, geom, name, height) VALUES (1, ?1, '', 123.5)",
+        "INSERT INTO contours (fid, geom, type, height) VALUES (1, ?1, 'Index', 123.5)",
         [gpkg_blob(2, &[contour], 4326)],
     )
     .unwrap();
     conn.execute(
-        "INSERT INTO \"Surface Water\" (fid, geom, name) VALUES (1, ?1, 'Test Pond')",
+        "INSERT INTO surfacewater (fid, geom, type) VALUES (1, ?1, 'Local')",
+        [gpkg_blob(3, &[rect(-4.205, 56.115, -4.200, 56.118)], 4326)],
+    )
+    .unwrap();
+    conn.close().unwrap();
+}
+
+/// Make a tiny valid GeoPackage with the older vector-tile table names.
+fn make_old_name_test_gpkg(path: &Path) {
+    let conn = Connection::open(path).unwrap();
+    create_geometry_columns(&conn);
+    for (table, geom_type, extra) in [
+        ("Rail", "LineString", ", name TEXT, classification TEXT"),
+        ("Railway Stations", "Point", ", name TEXT"),
+        ("Roads", "LineString", ", name TEXT, classification TEXT"),
+        ("Building", "Polygon", ", name TEXT"),
+        ("Woodland", "Polygon", ", name TEXT"),
+        ("Contours", "LineString", ", name TEXT, height REAL"),
+        ("Surface Water", "Polygon", ", name TEXT"),
+    ] {
+        create_geom_table(&conn, table, geom_type, extra);
+    }
+    let rail = vec![(-4.200, 56.100), (-4.190, 56.112)];
+    conn.execute(
+        "INSERT INTO \"Rail\" (fid, geom, name, classification) VALUES (1, ?1, 'Old Rail', 'Rail')",
+        [gpkg_blob(2, &[rail], 4326)],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO \"Railway Stations\" (fid, geom, name) VALUES (1, ?1, 'Old Halt')",
+        [gpkg_blob(1, &[vec![(-4.190, 56.112)]], 4326)],
+    )
+    .unwrap();
+    let road = vec![(-4.192, 56.110), (-4.188, 56.110)];
+    conn.execute(
+        "INSERT INTO \"Roads\" (fid, geom, name, classification) VALUES (1, ?1, 'Old Road', 'Minor Road')",
+        [gpkg_blob(2, &[road], 4326)],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO \"Building\" (fid, geom, name) VALUES (1, ?1, 'Old Shed')",
+        [gpkg_blob(3, &[rect(-4.194, 56.111, -4.193, 56.112)], 4326)],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO \"Woodland\" (fid, geom, name) VALUES (1, ?1, 'Old Wood')",
+        [gpkg_blob(3, &[rect(-4.210, 56.100, -4.205, 56.105)], 4326)],
+    )
+    .unwrap();
+    let contour = vec![(-4.210, 56.110), (-4.180, 56.110)];
+    conn.execute(
+        "INSERT INTO \"Contours\" (fid, geom, name, height) VALUES (1, ?1, '', 88.0)",
+        [gpkg_blob(2, &[contour], 4326)],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO \"Surface Water\" (fid, geom, name) VALUES (1, ?1, 'Old Pond')",
         [gpkg_blob(3, &[rect(-4.205, 56.115, -4.200, 56.118)], 4326)],
     )
     .unwrap();
@@ -184,14 +265,20 @@ fn reads_all_seven_layers_from_geopackage() {
     assert_eq!(os.stations[0].name, "Test Halt");
     assert!((os.stations[0].pos.lat - 56.112).abs() < 1e-6);
     assert!((os.stations[0].pos.lon + 4.190).abs() < 1e-6);
-    assert_eq!(os.roads.len(), 1);
+    // All three road tables are read together.
+    assert_eq!(os.roads.len(), 3);
     assert_eq!(os.roads[0].name, "Station Road");
-    assert_eq!(os.buildings.len(), 1);
+    assert_eq!(os.roads[1].name, "Test Motorway");
+    assert_eq!(os.roads[2].name, "Hill Road");
+    // Both building tables are read together.
+    assert_eq!(os.buildings.len(), 2);
     assert_eq!(os.woodland.len(), 1);
     assert_eq!(os.contours.len(), 1);
     assert!((os.contours[0].height_m - 123.5).abs() < 1e-4);
     assert_eq!(os.surface_water.len(), 1);
     assert!(os.summary().contains("1 OS rail line"));
+    assert!(os.summary().contains("3 OS road(s)"));
+    assert!(os.summary().contains("2 OS building(s)"));
     assert!(os.summary().contains("1 OS contour"));
 
     // The rail and station data become corridor ways and stations.
@@ -204,8 +291,10 @@ fn reads_all_seven_layers_from_geopackage() {
     assert_eq!(stations.len(), 1);
     assert_eq!(stations[0].name, "Test Halt");
     let roads = os.road_list();
-    assert_eq!(roads.len(), 1);
-    assert_eq!(roads[0].kind, RoadKind::Tertiary);
+    assert_eq!(roads.len(), 3);
+    assert_eq!(roads[0].kind, RoadKind::Residential);
+    assert_eq!(roads[1].kind, RoadKind::Motorway);
+    assert_eq!(roads[2].kind, RoadKind::Secondary);
 
     // Contours steady a DEM value near the line.
     let p = LatLon::new(56.110, -4.195);
@@ -262,7 +351,7 @@ fn applies_os_data_and_rejects_bad_files() {
     assert!(summary.contains(OS_CREDIT));
     assert_eq!(corridor.rail.ways.len(), 1);
     assert_eq!(corridor.rail.stations.len(), 1);
-    assert_eq!(corridor.roads.len(), 1);
+    assert_eq!(corridor.roads.len(), 3);
     assert_eq!(corridor.water.len(), 1);
 
     // A fake file is rejected with a clear error, not read as data.
@@ -270,6 +359,30 @@ fn applies_os_data_and_rejects_bad_files() {
     fs::write(&fake, b"this is not a GeoPackage").unwrap();
     let err = OsStore::open(&fake).err().expect("must fail");
     assert!(err.contains("not a SQLite"), "{err}");
+    fs::remove_dir_all(dir).ok();
+}
+
+#[test]
+fn old_vector_tile_table_names_still_work() {
+    let dir = temp_dir("old-names");
+    let path = dir.join("old_zoomstack.gpkg");
+    make_old_name_test_gpkg(&path);
+    assert!(is_zoomstack_gpkg(&path));
+    assert_eq!(find_os_gpkg_in(&dir), Some(path.clone()));
+    let store = OsStore::open(&path).unwrap();
+    let os = store
+        .read_corridor(Bbox::new(56.09, -4.22, 56.13, -4.17))
+        .unwrap();
+    assert_eq!(os.rail.len(), 1);
+    assert_eq!(os.stations.len(), 1);
+    assert_eq!(os.stations[0].name, "Old Halt");
+    assert_eq!(os.roads.len(), 1);
+    assert_eq!(os.roads[0].name, "Old Road");
+    assert_eq!(os.buildings.len(), 1);
+    assert_eq!(os.woodland.len(), 1);
+    assert_eq!(os.contours.len(), 1);
+    assert!((os.contours[0].height_m - 88.0).abs() < 1e-4);
+    assert_eq!(os.surface_water.len(), 1);
     fs::remove_dir_all(dir).ok();
 }
 

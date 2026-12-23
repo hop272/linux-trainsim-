@@ -27,20 +27,45 @@ pub const OS_CREDIT: &str = "Contains OS data © Crown copyright and database ri
 /// The exact OS Open Zoomstack download link.
 pub const OS_DOWNLOAD_URL: &str = "https://api.os.uk/downloads/v1/products/OpenZoomstack/downloads?area=GB&format=GeoPackage&redirect";
 
-/// Layers read from the GeoPackage, named as in the OS file.
-pub const OS_LAYERS: [&str; 7] = [
-    "Rail",
-    "Railway Stations",
-    "Roads",
-    "Building",
-    "Woodland",
-    "Contours",
-    "Surface Water",
+/// Logical layers read from the GeoPackage and the table names used by
+/// the OS Open Zoomstack GeoPackage schema (lowercase snake_case). The
+/// older vector-tile names are also accepted. Table name matching ignores
+/// case, spaces and underscores. Roads and buildings can span several
+/// tables, and all matching tables are read together.
+pub const OS_LAYER_TABLES: [(&str, &[&str]); 7] = [
+    ("Rail", &["Rail", "rail"]),
+    (
+        "Railway Stations",
+        &["Railway Stations", "railway_stations"],
+    ),
+    (
+        "Roads",
+        &["Roads", "roads_local", "roads_regional", "roads_national"],
+    ),
+    (
+        "Building",
+        &["Building", "local_buildings", "district_buildings"],
+    ),
+    ("Woodland", &["Woodland", "woodland"]),
+    ("Contours", &["Contours", "contours"]),
+    ("Surface Water", &["Surface Water", "surfacewater"]),
 ];
 
-/// Layers that every real OS Open Zoomstack GeoPackage has. They tell a
-/// real Zoomstack file from another GeoPackage that only shares the suffix.
-pub const OS_REQUIRED_LAYERS: [&str; 3] = ["Rail", "Railway Stations", "Roads"];
+/// Table names that must exist for a file to count as an OS Open Zoomstack
+/// GeoPackage: rail, railway stations and at least one roads table.
+const OS_REQUIRED_TABLES: [&[&str]; 3] = [
+    OS_LAYER_TABLES[0].1,
+    OS_LAYER_TABLES[1].1,
+    OS_LAYER_TABLES[2].1,
+];
+
+/// Normalise a table name by ignoring case, spaces and underscores.
+fn normalize_layer_name(name: &str) -> String {
+    name.chars()
+        .filter(|c| *c != '_' && !c.is_whitespace())
+        .map(|c| c.to_ascii_lowercase())
+        .collect()
+}
 
 // --- Paths ------------------------------------------------------------------
 
@@ -122,12 +147,12 @@ fn collect_gpkg_files(dir: &Path, out: &mut Vec<PathBuf>) {
 }
 
 /// True when `path` opens read-only as a SQLite GeoPackage with the
-/// Zoomstack layers.
+/// Zoomstack tables (old or real names).
 fn is_zoomstack_gpkg(path: &Path) -> bool {
     match OsStore::open(path) {
-        Ok(store) => OS_REQUIRED_LAYERS
+        Ok(store) => OS_REQUIRED_TABLES
             .iter()
-            .all(|layer| store.layer_exists(layer)),
+            .all(|names| !store.find_tables(names).is_empty()),
         Err(_) => false,
     }
 }
@@ -1274,6 +1299,35 @@ impl OsStore {
             .is_some()
     }
 
+    /// All tables and views in the file, in stable sorted order.
+    fn all_tables(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        let Ok(mut stmt) = self
+            .conn
+            .prepare("SELECT name FROM sqlite_master WHERE type IN ('table','view')")
+        else {
+            return out;
+        };
+        if let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(0)) {
+            for name in rows.flatten() {
+                out.push(name);
+            }
+        }
+        out.sort();
+        out
+    }
+
+    /// Real table names in this file that match any of the alias names,
+    /// ignoring case, spaces and underscores. All matches are returned so
+    /// that split tables (roads, buildings) are read together.
+    fn find_tables(&self, names: &[&str]) -> Vec<String> {
+        let wanted: Vec<String> = names.iter().map(|n| normalize_layer_name(n)).collect();
+        self.all_tables()
+            .into_iter()
+            .filter(|table| wanted.contains(&normalize_layer_name(table)))
+            .collect()
+    }
+
     fn geometry_info(&self, layer: &str) -> (String, i64) {
         let row: Option<(String, i64)> = self
             .conn
@@ -1493,7 +1547,7 @@ impl OsStore {
                     }
                 }
             }
-            if class.is_empty() && layer == "Rail" {
+            if class.is_empty() && normalize_layer_name(layer) == "rail" {
                 class = "rail".to_string();
             }
             if let Some(pts) = lines.first() {
@@ -1509,13 +1563,15 @@ impl OsStore {
         Ok(out)
     }
 
-    /// Read every layer needed for a corridor box.
+    /// Read every logical layer for a corridor box, using the real table
+    /// names in the GeoPackage or the older names. Split tables (all road
+    /// tables, both building tables) are read together.
     pub fn read_corridor(&self, bbox: Bbox) -> Result<OsCorridor, String> {
         let mut out = OsCorridor::default();
         let mut missing = Vec::new();
-        for layer in OS_LAYERS {
-            if !self.layer_exists(layer) {
-                missing.push(layer);
+        for (label, names) in OS_LAYER_TABLES {
+            if self.find_tables(names).is_empty() {
+                missing.push(label);
             }
         }
         if !missing.is_empty() {
@@ -1524,8 +1580,14 @@ impl OsStore {
                 missing.join(", ")
             ));
         }
-        let rail = self.read_layer("Rail", bbox)?;
-        for f in rail {
+        let read = |names: &[&str]| -> Result<Vec<OsFeature>, String> {
+            let mut features = Vec::new();
+            for table in self.find_tables(names) {
+                features.extend(self.read_layer(&table, bbox)?);
+            }
+            Ok(features)
+        };
+        for f in read(OS_LAYER_TABLES[0].1)? {
             for points in f.lines {
                 out.rail.push(OsLine {
                     points,
@@ -1534,8 +1596,7 @@ impl OsStore {
                 });
             }
         }
-        let stations = self.read_layer("Railway Stations", bbox)?;
-        for f in stations {
+        for f in read(OS_LAYER_TABLES[1].1)? {
             for points in f.lines {
                 for pos in points {
                     out.stations.push(OsStation {
@@ -1549,7 +1610,7 @@ impl OsStore {
                 }
             }
         }
-        for f in self.read_layer("Roads", bbox)? {
+        for f in read(OS_LAYER_TABLES[2].1)? {
             for points in f.lines {
                 out.roads.push(OsLine {
                     points,
@@ -1558,7 +1619,7 @@ impl OsStore {
                 });
             }
         }
-        for f in self.read_layer("Contours", bbox)? {
+        for f in read(OS_LAYER_TABLES[5].1)? {
             let height = f.height.unwrap_or(0.0);
             for points in f.lines {
                 out.contours.push(OsContour {
@@ -1567,7 +1628,7 @@ impl OsStore {
                 });
             }
         }
-        for f in self.read_layer("Building", bbox)? {
+        for f in read(OS_LAYER_TABLES[3].1)? {
             for points in f.lines {
                 out.buildings.push(OsLine {
                     points,
@@ -1576,7 +1637,7 @@ impl OsStore {
                 });
             }
         }
-        for f in self.read_layer("Woodland", bbox)? {
+        for f in read(OS_LAYER_TABLES[4].1)? {
             for points in f.lines {
                 out.woodland.push(OsLine {
                     points,
@@ -1585,7 +1646,7 @@ impl OsStore {
                 });
             }
         }
-        for f in self.read_layer("Surface Water", bbox)? {
+        for f in read(OS_LAYER_TABLES[6].1)? {
             for points in f.lines {
                 out.surface_water.push(OsLine {
                     points,
