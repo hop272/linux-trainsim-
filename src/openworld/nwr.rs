@@ -514,10 +514,14 @@ impl NwrTrackModel {
     /// ways for structure tags (bridges and tunnels). Returns the report
     /// line, or an empty string when there are no links.
     pub fn apply_to_corridor(&self, corridor: &mut CorridorData) -> String {
-        let ways = self.rail_ways_with_tags(&corridor.osm_live_ways);
+        let mut ways = self.rail_ways_with_tags(&corridor.osm_live_ways);
         if ways.is_empty() {
             return String::new();
         }
+        // NWR links win; keep OS/OSM-only lines beside them and drop any
+        // that describe the same rails by geometry.
+        ways.extend(corridor.rail.ways.drain(..));
+        super::world::dedupe_rail_ways(&mut ways);
         corridor.rail.ways = ways;
         corridor.nwr_switches = self.switches().iter().map(|n| n.pos).collect();
         corridor.nwr_diamonds = self.diamonds().iter().map(|n| n.pos).collect();
@@ -1582,14 +1586,16 @@ mod tests {
                 .apply_to_corridor_near(&mut corridor, &near_route, 250.0)
                 .is_some()
         );
-        assert!(corridor.rail.ways.len() >= 11);
-        assert!(
-            corridor
-                .rail
-                .ways
-                .iter()
-                .all(|w| w.tags.way_id <= -2_000_000)
-        );
+        let nwr_count = corridor
+            .rail
+            .ways
+            .iter()
+            .filter(|w| w.tags.way_id <= -2_000_000)
+            .count();
+        assert!(nwr_count >= 11);
+        // A far OSM way with no NWR geometry near it is kept for its own
+        // sidings/branches; an OSM way on NWR geometry is dropped.
+        assert!(corridor.rail.ways.iter().any(|w| w.tags.way_id == 7));
         assert_eq!(corridor.nwr_switches.len(), 1);
         assert_eq!(corridor.nwr_diamonds.len(), 1);
         assert!(NWR_CREDIT.contains("Network Rail"));

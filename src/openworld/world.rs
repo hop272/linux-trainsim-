@@ -23,7 +23,7 @@ use super::clearance;
 use super::corridor::{CorridorData, TreeKind};
 use super::dem::DemCache;
 use super::graph::RoutePlan;
-use super::map_data::{Bbox, RailWay};
+use super::map_data::{Bbox, RailWay, distance_to_polyline_m, haversine_m};
 use super::materials::{OwMaterials, Surface};
 use super::route_build::{self, Alignment, dem_height, from_local, to_local};
 use super::route_build::{AlignStructureKind, RoadCrossing};
@@ -52,13 +52,167 @@ pub const BALLAST_HALF_W: f32 = 2.35;
 /// companion line and the way is tagged with more than one track.
 pub const DEFAULT_TRACK_CENTRE_M: f32 = 3.4;
 /// Two ways closer than this are the same centre line, not two tracks.
-const SAME_CENTRELINE_M: f32 = 1.8;
+pub const SAME_CENTRELINE_M: f32 = 1.8;
+/// A way is a duplicate when at least this fraction of its length lies within
+/// `SAME_CENTRELINE_M` of an accepted line (or the route).
+const DUPLICATE_COVER_FRACTION: f32 = 0.8;
+/// Sampling step for the geometric duplicate test, metres.
+const DEDUPE_SAMPLE_STEP_M: f64 = 5.0;
 /// A way with more than this fraction of points on the route centre line is
 /// the route's own way and is not drawn again as another line.
 const SAME_CENTRELINE_FRACTION: f32 = 0.5;
 pub const BALLAST_DEPTH_M: f32 = 0.32;
 pub const CONTACT_WIRE_HEIGHT_M: f32 = 5.3;
 pub const MESSENGER_WIRE_HEIGHT_M: f32 = 6.5;
+
+/// Source priority for the geometric duplicate filter: Network Rail links
+/// first, then OS rail lines, then OpenStreetMap ways. This is a source
+/// priority only; duplicates are matched by geometry, never by name.
+pub fn rail_way_priority(way_id: i64) -> u8 {
+    if way_id <= -2_000_000 {
+        0
+    } else if way_id < 0 {
+        1
+    } else {
+        2
+    }
+}
+
+fn latlon_length_m(pts: &[LatLon]) -> f64 {
+    pts.windows(2).map(|w| haversine_m(w[0], w[1])).sum()
+}
+
+fn sample_latlon(pts: &[LatLon]) -> Vec<LatLon> {
+    if pts.len() < 2 {
+        return pts.to_vec();
+    }
+    let mut out = vec![pts[0]];
+    let mut next = DEDUPE_SAMPLE_STEP_M;
+    let mut acc = 0.0;
+    for w in pts.windows(2) {
+        let seg = haversine_m(w[0], w[1]);
+        if seg <= 1e-6 {
+            continue;
+        }
+        let mut d = next - acc;
+        while d <= seg {
+            let t = d / seg;
+            out.push(LatLon::new(
+                w[0].lat + (w[1].lat - w[0].lat) * t,
+                w[0].lon + (w[1].lon - w[0].lon) * t,
+            ));
+            next += DEDUPE_SAMPLE_STEP_M;
+            d += DEDUPE_SAMPLE_STEP_M;
+        }
+        acc += seg;
+    }
+    if let Some(last) = pts.last() {
+        if out.last().map_or(true, |p| haversine_m(*p, *last) > 0.05) {
+            out.push(*last);
+        }
+    }
+    out
+}
+
+fn latlon_covered_by(pts: &[LatLon], accepted: &[Vec<LatLon>]) -> bool {
+    let samples = sample_latlon(pts);
+    if samples.is_empty() || accepted.is_empty() {
+        return false;
+    }
+    let tol = SAME_CENTRELINE_M as f64;
+    let near = samples
+        .iter()
+        .filter(|p| {
+            accepted
+                .iter()
+                .any(|line| distance_to_polyline_m(**p, line) <= tol)
+        })
+        .count();
+    near as f32 >= samples.len() as f32 * DUPLICATE_COVER_FRACTION
+}
+
+fn sample_local_points(pts: &[Vec2]) -> Vec<Vec2> {
+    if pts.len() < 2 {
+        return pts.to_vec();
+    }
+    let step = DEDUPE_SAMPLE_STEP_M as f32;
+    let mut out = vec![pts[0]];
+    let mut next = step;
+    let mut acc = 0.0;
+    for w in pts.windows(2) {
+        let seg = w[0].distance(w[1]);
+        if seg <= 1e-6 {
+            continue;
+        }
+        let mut d = next - acc;
+        while d <= seg {
+            out.push(w[0] + (w[1] - w[0]) * (d / seg));
+            next += step;
+            d += step;
+        }
+        acc += seg;
+    }
+    if let Some(last) = pts.last() {
+        if out.last().map_or(true, |p| p.distance(*last) > 0.05) {
+            out.push(*last);
+        }
+    }
+    out
+}
+
+fn local_polyline_length(pts: &[Vec2]) -> f32 {
+    pts.windows(2).map(|w| w[0].distance(w[1])).sum()
+}
+
+fn local_covered_by(pts: &[Vec2], accepted: &[Vec<Vec2>]) -> bool {
+    let samples = sample_local_points(pts);
+    if samples.is_empty() || accepted.is_empty() {
+        return false;
+    }
+    let near = samples
+        .iter()
+        .filter(|p| {
+            accepted
+                .iter()
+                .any(|line| dist_to_polyline(**p, line) <= SAME_CENTRELINE_M)
+        })
+        .count();
+    near as f32 >= samples.len() as f32 * DUPLICATE_COVER_FRACTION
+}
+
+/// Drop rail ways that describe the same rails as a higher-priority source
+/// (or an earlier, longer way of the same source). Geometry decides: a way is
+/// dropped when most of its length lies within `SAME_CENTRELINE_M` of the
+/// lines already accepted. Network Rail links win over OS rail lines, which
+/// win over OpenStreetMap ways; lines unique to a source are all kept.
+pub fn dedupe_rail_ways(ways: &mut Vec<RailWay>) {
+    if ways.len() < 2 {
+        return;
+    }
+    let mut order: Vec<usize> = (0..ways.len()).collect();
+    order.sort_by(|&a, &b| {
+        rail_way_priority(ways[a].tags.way_id)
+            .cmp(&rail_way_priority(ways[b].tags.way_id))
+            .then_with(|| {
+                latlon_length_m(&ways[b].points).total_cmp(&latlon_length_m(&ways[a].points))
+            })
+    });
+    let mut keep = vec![false; ways.len()];
+    let mut accepted: Vec<Vec<LatLon>> = Vec::new();
+    for idx in order {
+        if latlon_covered_by(&ways[idx].points, &accepted) {
+            continue;
+        }
+        keep[idx] = true;
+        accepted.push(ways[idx].points.clone());
+    }
+    let mut i = 0;
+    ways.retain(|_| {
+        let k = keep[i];
+        i += 1;
+        k
+    });
+}
 
 // --- Prepared session data --------------------------------------------------
 
@@ -186,12 +340,10 @@ pub struct OwPlatform {
 #[derive(Debug, Clone)]
 pub struct OwRail {
     pub points: Vec<Vec2>,
-    /// 0 = main line (clean), 1 = siding or minor line, 2 = disused (rusty).
-    pub look: u8,
     pub s: f32,
     pub radius: f32,
-    /// A short switch or crossover connector: its rails join the beds, but
-    /// it does not get a separate ballast bed or sleepers of its own.
+    /// A short switch or crossover connector. It uses the same complete
+    /// track bed (ballast, sleepers and rails) as plain line.
     pub connector: bool,
 }
 
@@ -1268,7 +1420,7 @@ fn add_default_companions(
     alignment: &Alignment,
     live_ways: &[RailWay],
     route_local: &[Vec2],
-    raw_ways: &[(i64, Vec<Vec2>, u8, bool, bool)],
+    raw_ways: &[(i64, Vec<Vec2>, bool, bool)],
     out: &mut OwFeatures,
 ) {
     let way_pts = |w: &RailWay| -> Vec<Vec2> {
@@ -1302,11 +1454,11 @@ fn add_default_companions(
             .any(|(id, pts)| id != route_id && has_parallel_line(pts, route_local, max_d));
         if tagged && !has_parallel {
             let pts = offset_polyline_right(route_local, DEFAULT_TRACK_CENTRE_M);
-            add_rail_feature(out, alignment, pts, 0);
+            add_rail_feature(out, alignment, pts);
         }
     }
     // Other mapped ways tagged as multi-track without a mapped twin.
-    for (way_id, pts, look, is_route, _) in raw_ways {
+    for (way_id, pts, is_route, _) in raw_ways {
         if *is_route || way_id == &route_way.map(|(id, _)| *id).unwrap_or(i64::MIN) {
             continue;
         }
@@ -1322,7 +1474,7 @@ fn add_default_companions(
             || has_parallel_line(route_local, pts, max_d);
         if !has_parallel {
             let hp = offset_polyline_right(pts, DEFAULT_TRACK_CENTRE_M);
-            add_rail_feature(out, alignment, hp, *look);
+            add_rail_feature(out, alignment, hp);
         }
     }
 }
@@ -1412,7 +1564,7 @@ fn centroid(points: &[Vec2]) -> Vec2 {
 
 /// Add one track centre line (an OSM way piece or a turnout curve) to the
 /// nearby-rail list when any of its points lies within the feature range.
-fn add_rail_feature(out: &mut OwFeatures, alignment: &Alignment, points: Vec<Vec2>, look: u8) {
+fn add_rail_feature(out: &mut OwFeatures, alignment: &Alignment, points: Vec<Vec2>) {
     if points.len() < 2 {
         return;
     }
@@ -1433,7 +1585,6 @@ fn add_rail_feature(out: &mut OwFeatures, alignment: &Alignment, points: Vec<Vec
     let s = nearest_s(alignment, points[bi]);
     out.rails.push(OwRail {
         points,
-        look,
         s,
         radius,
         connector: false,
@@ -1519,7 +1670,7 @@ pub fn project_features(
     let nwr_diamonds_local: Vec<Vec2> = corridor.nwr_diamonds.iter().map(|p| local(*p)).collect();
     let plan =
         super::turnout_world::plan_skipping(&live_ways, origin, &route_local, &nwr_diamonds_local);
-    let mut raw_rails: Vec<(i64, Vec<Vec2>, u8, bool, bool)> = Vec::new();
+    let mut raw_rails: Vec<(i64, Vec<Vec2>, bool, bool)> = Vec::new();
     for w in &live_ways {
         if w.points.len() < 2 {
             continue;
@@ -1529,18 +1680,36 @@ pub fn project_features(
         // route centre line closely. Parallel tracks are 2.9-4.3 m away on
         // real double track: they must not be dropped as "on route".
         if way_is_route(&pts, &route_local) {
-            raw_rails.push((w.tags.way_id, pts, 0, true, false));
+            raw_rails.push((w.tags.way_id, pts, true, false));
             continue;
         }
-        let look = super::turnout_world::look_for(&w.tags);
         let connector = w.tags.service == "crossover";
-        raw_rails.push((w.tags.way_id, pts, look, false, connector));
+        raw_rails.push((w.tags.way_id, pts, false, connector));
     }
-    for (way_id, pts, look, is_route, connector) in &raw_rails {
+    // One bed per track: when two sources describe the same rails (for
+    // example an OS line and an OSM way, or a Network Rail link and an OSM
+    // way), keep only the highest-priority source and drop the duplicate by
+    // geometry. The route centre line counts as already accepted.
+    let mut order: Vec<usize> = (0..raw_rails.len()).collect();
+    order.sort_by(|&a, &b| {
+        rail_way_priority(raw_rails[a].0)
+            .cmp(&rail_way_priority(raw_rails[b].0))
+            .then_with(|| {
+                local_polyline_length(&raw_rails[b].1)
+                    .total_cmp(&local_polyline_length(&raw_rails[a].1))
+            })
+    });
+    let mut accepted: Vec<Vec<Vec2>> = vec![route_local.clone()];
+    for idx in order {
+        let (way_id, pts, is_route, connector) = &raw_rails[idx];
         if *is_route {
             continue;
         }
-        let (way_id, pts, look, connector) = (*way_id, pts.clone(), *look, *connector);
+        if local_covered_by(pts, &accepted) {
+            continue;
+        }
+        accepted.push(pts.clone());
+        let (way_id, pts, connector) = (*way_id, pts.clone(), *connector);
         let before = out.rails.len();
         let trims: Vec<(Vec2, Vec2)> = plan
             .trims
@@ -1549,10 +1718,10 @@ pub fn project_features(
             .map(|t| (t.from, t.to))
             .collect();
         if trims.is_empty() {
-            add_rail_feature(&mut out, alignment, pts, look);
+            add_rail_feature(&mut out, alignment, pts);
         } else {
             for piece in super::turnout_world::apply_trims(&pts, &trims) {
-                add_rail_feature(&mut out, alignment, piece, look);
+                add_rail_feature(&mut out, alignment, piece);
             }
         }
         if connector {
@@ -1571,7 +1740,7 @@ pub fn project_features(
     curve_s.dedup_by(|a, b| (*a - *b).abs() < 20);
     for curve in plan.curves {
         let before = out.rails.len();
-        add_rail_feature(&mut out, alignment, curve.points, curve.look);
+        add_rail_feature(&mut out, alignment, curve.points);
         for r in &mut out.rails[before..] {
             r.connector = true;
         }

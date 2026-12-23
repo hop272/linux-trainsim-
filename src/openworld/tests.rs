@@ -1938,7 +1938,6 @@ fn parallel_track_shares_the_clearance_zone() {
             loc + right * offset - fwd * 120.0,
             loc + right * offset + fwd * 120.0,
         ],
-        look: 0,
         s: 300.0,
         radius: 120.0,
         connector: false,
@@ -1981,4 +1980,91 @@ fn parallel_track_shares_the_clearance_zone() {
         rail_y + CLEARANCE_TOP_M + 0.2,
         rail_y + CLEARANCE_TOP_M + 1.0
     ));
+
+    /// Two sources on the same rails (an OS line and an OSM way, or a Network
+    /// Rail link and an OSM way) produce one track bed, one time, with no
+    /// duplicate surface; a line that only one source knows is still drawn.
+    #[test]
+    fn two_sources_on_the_same_line_give_one_track_bed() {
+        use super::builder::build_photo_chunk;
+        use super::dem::DemCache;
+        use super::route_build::{build_alignment, track_from_alignment};
+        use super::world::{dedupe_rail_ways, project_features};
+        use crate::settings::Quality;
+
+        let route = way(1, &[(56.0050, -3.0050), (56.0150, -3.0050)], "contact_line");
+        // The same parallel line from three sources: Network Rail, OS, OSM.
+        let line = way(
+            5000,
+            &[(56.0050, -3.0048), (56.0150, -3.0048)],
+            "contact_line",
+        );
+        let mut nwr = line.clone();
+        nwr.tags.way_id = -2_000_000;
+        let mut os = line.clone();
+        os.tags.way_id = -17;
+        let osm = line.clone();
+
+        // The shared geometric filter keeps the Network Rail copy only.
+        let mut all = vec![osm.clone(), os.clone(), nwr.clone()];
+        dedupe_rail_ways(&mut all);
+        assert_eq!(all.len(), 1, "one source per centre line");
+        assert_eq!(all[0].tags.way_id, -2_000_000);
+
+        let corridor_with = |ways: Vec<RailWay>| {
+            let mut c = super::corridor::CorridorData::default();
+            c.rail.ways = ways;
+            c.rail.boxes.push(Bbox::new(56.0, -3.02, 56.03, -2.99));
+            c
+        };
+        let build = |ways: Vec<RailWay>| {
+            let c = corridor_with(ways);
+            let plan = plan_route(
+                &c.rail,
+                LatLon::new(56.0050, -3.0050),
+                LatLon::new(56.0150, -3.0050),
+                "Start",
+                "End",
+            )
+            .unwrap();
+            let alignment = build_alignment(&plan, &c, |_| Ok(0.0)).expect("alignment");
+            let track = track_from_alignment(&alignment, "test", "test").expect("track");
+            let mut dem = DemCache::new();
+            let features = project_features(&alignment, &c, &mut dem);
+            let chunk = build_photo_chunk(
+                &alignment,
+                &features,
+                &mut dem,
+                &track,
+                0.0,
+                400.0,
+                Quality::Low,
+            );
+            let ballast_tris = chunk
+                .solid
+                .iter()
+                .find(|(s, _)| *s == super::materials::Surface::Ballast)
+                .map(|(_, m)| m.tri_count())
+                .unwrap_or(0);
+            (features, ballast_tris)
+        };
+
+        let (features_all, tris_all) = build(vec![route.clone(), osm, os, nwr.clone()]);
+        let (features_one, tris_one) = build(vec![route, nwr]);
+        assert_eq!(
+            features_all.rails.len(),
+            1,
+            "three descriptions of one siding give one bed: {:?}",
+            features_all.rails.len()
+        );
+        assert_eq!(
+            features_one.rails.len(),
+            1,
+            "single-source line still drawn"
+        );
+        assert_eq!(
+            tris_all, tris_one,
+            "duplicate sources add no ballast surface"
+        );
+    }
 }

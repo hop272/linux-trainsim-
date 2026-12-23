@@ -33,6 +33,10 @@ use super::route_build::{
     AlignStructure, AlignStructureKind, Alignment, RoadCrossing, RoadCrossingKind, TUNNEL_ARCH_C,
     TUNNEL_ARCH_R, TUNNEL_BORE_FLOOR_DROP, TUNNEL_BORE_HALF_W,
 };
+use super::track_look::{
+    BED_GAP_DEPTH_M, BED_GAP_HALF_M, BED_JOIN_MAX_M, MIN_TRACK_SPACING_M, RAIL_TOP_ABOVE_BED_M,
+    TrackBedSample, emit_track_bed, emit_track_end_cap,
+};
 use super::world::OwRoad;
 use super::world::{
     BALLAST_DEPTH_M, BALLAST_HALF_W, CONTACT_WIRE_HEIGHT_M, MESSENGER_WIRE_HEIGHT_M, OwFeatures,
@@ -682,20 +686,6 @@ fn build_terrain(
 
 // --- Track -------------------------------------------------------------------
 
-/// Gap half width between two joined ballast beds (one central trough).
-const BED_GAP_HALF_M: f32 = 0.18;
-/// Depth of the small central trough that joins two ballast beds.
-const BED_GAP_DEPTH_M: f32 = 0.10;
-/// Outer shoulder width beyond the ballast top edge.
-const BALLAST_SHOULDER_M: f32 = 0.75;
-/// Two track centres closer than this have overlapping ballast beds and are
-/// drawn as one joined bed with a small gap between them.
-const BED_JOIN_MAX_M: f32 = BALLAST_HALF_W * 2.0 + BED_GAP_HALF_M * 2.0;
-/// Centres closer than this are the same line, not two tracks.
-const MIN_TRACK_SPACING_M: f32 = 1.8;
-/// Rail top above the flat trackbed ground (bed + ballast + rail).
-const RAIL_TOP_ABOVE_BED_M: f32 = BALLAST_DEPTH_M + 0.55;
-
 /// Nearest point on one centre line that is parallel to the current line and
 /// on the given side. Returns (distance, side) where side is +1 right, -1 left.
 fn nearest_parallel_on_line(
@@ -715,8 +705,14 @@ fn nearest_parallel_on_line(
         if l2 < 1e-10 {
             continue;
         }
-        let t = ((p - a).dot(ab) / l2).clamp(0.0, 1.0);
-        let q = a + ab * t;
+        let t_raw = (p - a).dot(ab) / l2;
+        // A line that only starts or ends beside this point is an end-to-end
+        // continuation or a diverging branch, not a parallel neighbour: do
+        // not shorten this bed's ballast edge for it.
+        if t_raw <= 0.0 || t_raw >= 1.0 {
+            continue;
+        }
+        let q = a + ab * t_raw;
         let d = q - p;
         let dist = d.length();
         if dist < MIN_TRACK_SPACING_M || dist > BED_JOIN_MAX_M {
@@ -724,6 +720,9 @@ fn nearest_parallel_on_line(
         }
         let dir = ab / l2.sqrt();
         if dir.dot(tangent).abs() < 0.5 {
+            continue;
+        }
+        if (q - p).dot(tangent).abs() > 1.5 {
             continue;
         }
         let side = if d.dot(right) >= 0.0 { 1.0 } else { -1.0 };
@@ -781,19 +780,6 @@ fn bed_edge(neighbor_d: f32) -> (f32, bool) {
     }
 }
 
-#[derive(Clone, Copy)]
-struct MainBedPoint {
-    p: Vec3,
-    right: Vec3,
-    s: f32,
-    edge_l: f32,
-    edge_r: f32,
-    nb_l: f32,
-    nb_r: f32,
-    join_l: bool,
-    join_r: bool,
-}
-
 fn build_track(
     chunk: &mut PhotoChunk,
     alignment: &Alignment,
@@ -805,8 +791,7 @@ fn build_track(
 ) {
     let step = 2.5f32;
     let n = (((s1 - s0) / step).ceil() as usize).max(1);
-    let drop = Vec3::new(0.0, -BALLAST_DEPTH_M, 0.0);
-    let mut prev: Option<MainBedPoint> = None;
+    let mut samples: Vec<TrackBedSample> = Vec::with_capacity(n + 1);
     for k in 0..=n {
         let s = s0 + (s1 - s0) * k as f32 / n as f32;
         let smp = track.sample(s);
@@ -820,176 +805,19 @@ fn build_track(
             bed_neighbor_dists(p_align, right2, tangent2, features, alignment, None, false);
         let (edge_r, join_r) = bed_edge(dr);
         let (edge_l, join_l) = bed_edge(dl);
-        let cur = MainBedPoint {
+        samples.push(TrackBedSample {
             p,
             right,
-            s,
+            arc: s,
             edge_l,
             edge_r,
             nb_l: if join_l { dl } else { 0.0 },
             nb_r: if join_r { dr } else { 0.0 },
             join_l,
             join_r,
-        };
-        if let Some(pp) = prev {
-            let pr = pp.right;
-            let ps = pp.s;
-            let v0 = ps / 1.6;
-            let v1 = s / 1.6;
-            // Outer shoulders only where this side is not joined to another
-            // track's bed.
-            if !(pp.join_l && join_l) {
-                let a_hi = pp.p + pr * -pp.edge_l + drop;
-                let a_lo = pp.p + pr * -3.1 + drop + Vec3::new(0.0, -0.5, 0.0);
-                let b_hi = p + right * -edge_l + drop;
-                let b_lo = p + right * 3.1 * -1.0 + drop + Vec3::new(0.0, -0.5, 0.0);
-                chunk.solid(Surface::Ballast).quad(
-                    [a_hi, b_hi, b_lo, a_lo],
-                    [
-                        Vec2::new(0.0, v0),
-                        Vec2::new(0.0, v1),
-                        Vec2::new(0.65, v1),
-                        Vec2::new(0.65, v0),
-                    ],
-                    WHITE,
-                );
-            }
-            if !(pp.join_r && join_r) {
-                let c_hi = p + right * edge_r + drop;
-                let c_lo = p + right * 3.1 + drop + Vec3::new(0.0, -0.5, 0.0);
-                let d_hi = pp.p + pr * pp.edge_r + drop;
-                let d_lo = pp.p + pr * 3.1 + drop + Vec3::new(0.0, -0.5, 0.0);
-                chunk.solid(Surface::Ballast).quad(
-                    [d_lo, c_lo, c_hi, d_hi],
-                    [
-                        Vec2::new(0.65, v0),
-                        Vec2::new(1.3, v0),
-                        Vec2::new(1.3, v1),
-                        Vec2::new(0.65, v1),
-                    ],
-                    WHITE,
-                );
-            }
-            // Ballast top between the two bed edges.
-            let e0 = pp.p + pr * -pp.edge_l + drop;
-            let e1 = pp.p + pr * pp.edge_r + drop;
-            let f0 = p + right * -edge_l + drop;
-            let f1 = p + right * edge_r + drop;
-            let w0 = (pp.edge_l + pp.edge_r) / 1.6;
-            let w1 = (edge_l + edge_r) / 1.6;
-            chunk.solid(Surface::Ballast).quad(
-                [e0, e1, f1, f0],
-                [
-                    Vec2::new(0.0, v0),
-                    Vec2::new(w0, v0),
-                    Vec2::new(w1, v1),
-                    Vec2::new(0.0, v1),
-                ],
-                WHITE,
-            );
-            // Small trough joining the two beds when a neighbour is present.
-            if pp.join_r && join_r {
-                let g0 = pp.p + pr * pp.edge_r + drop;
-                let g1 = pp.p + pr * (pp.nb_r * 0.5) + drop + Vec3::new(0.0, -BED_GAP_DEPTH_M, 0.0);
-                let h0 = p + right * edge_r + drop;
-                let h1 =
-                    p + right * (cur.nb_r * 0.5) + drop + Vec3::new(0.0, -BED_GAP_DEPTH_M, 0.0);
-                chunk.solid(Surface::Ballast).quad_n(
-                    [g0, g1, h1, h0],
-                    [
-                        Vec2::new(0.0, v0),
-                        Vec2::new(0.2, v0),
-                        Vec2::new(0.2, v1),
-                        Vec2::new(0.0, v1),
-                    ],
-                    Vec3::Y,
-                    WHITE,
-                );
-            }
-            if pp.join_l && join_l {
-                let g1 =
-                    pp.p + pr * (-pp.nb_l * 0.5) + drop + Vec3::new(0.0, -BED_GAP_DEPTH_M, 0.0);
-                let g0 = pp.p + pr * -pp.edge_l + drop;
-                let h1 =
-                    p + right * (-cur.nb_l * 0.5) + drop + Vec3::new(0.0, -BED_GAP_DEPTH_M, 0.0);
-                let h0 = p + right * -edge_l + drop;
-                chunk.solid(Surface::Ballast).quad_n(
-                    [g1, g0, h0, h1],
-                    [
-                        Vec2::new(0.0, v0),
-                        Vec2::new(0.2, v0),
-                        Vec2::new(0.2, v1),
-                        Vec2::new(0.0, v1),
-                    ],
-                    Vec3::Y,
-                    WHITE,
-                );
-            }
-            // Rail: polished head and rusty web.
-            let v0r = ps / 0.6;
-            let v1r = s / 0.6;
-            for side in [-RAIL_HALF_SPACING_M, RAIL_HALF_SPACING_M] {
-                let r0 = pr * side;
-                let r1 = right * side;
-                let w = 0.036;
-                let rt0 = pp.p + r0 + pr * -w;
-                let rt1 = pp.p + r0 + pr * w;
-                let nt0 = p + r1 + right * -w;
-                let nt1 = p + r1 + right * w;
-                let rail_drop = Vec3::new(0.0, -0.16, 0.0);
-                let top = chunk.solid(Surface::RailSteel);
-                top.quad(
-                    [rt0, nt0, nt1, rt1],
-                    [
-                        Vec2::new(0.0, v0r),
-                        Vec2::new(0.0, v1r),
-                        Vec2::new(0.12, v1r),
-                        Vec2::new(0.12, v0r),
-                    ],
-                    WHITE,
-                );
-                let web = chunk.solid(Surface::MastSteel);
-                web.quad(
-                    [nt0 + rail_drop, rt0 + rail_drop, rt0, nt0],
-                    [
-                        Vec2::new(0.0, v0r),
-                        Vec2::new(0.0, v1r),
-                        Vec2::new(0.12, v1r),
-                        Vec2::new(0.12, v0r),
-                    ],
-                    [0.62, 0.52, 0.46, 1.0],
-                );
-                web.quad(
-                    [rt1 + rail_drop, nt1 + rail_drop, nt1, rt1],
-                    [
-                        Vec2::new(0.0, v0r),
-                        Vec2::new(0.0, v1r),
-                        Vec2::new(0.12, v1r),
-                        Vec2::new(0.12, v0r),
-                    ],
-                    [0.62, 0.52, 0.46, 1.0],
-                );
-            }
-        }
-        prev = Some(cur);
+        });
     }
-
-    // Sleepers: creosoted timber blocks.
-    let first = (s0 / SLEEPER_SPACING_M).ceil() as i64;
-    let mut k = first;
-    while (k as f32) * SLEEPER_SPACING_M < s1 {
-        let s = k as f32 * SLEEPER_SPACING_M;
-        let smp = track.sample(s);
-        let shade = 0.82 + hash01(k as i32, 3, 41) * 0.3;
-        chunk.solid(Surface::Sleeper).box_yaw(
-            smp.position + Vec3::new(0.0, -0.18 - 0.075, 0.0),
-            Vec3::new(SLEEPER_LEN_M * 0.5, 0.075, 0.13),
-            smp.heading,
-            0.9,
-            [shade, shade, shade, 1.0],
-        );
-        k += 1;
-    }
+    emit_track_bed(chunk, &samples);
 
     // Signals: a post with a small head next to the line.
     for sig in &features.signals {
@@ -1329,38 +1157,10 @@ fn build_other_rails(
     s0: f32,
     s1: f32,
 ) {
-    let mut sleepers_left = 3000usize;
     for (ri, r) in features.rails.iter().enumerate() {
         if r.points.len() < 2 || r.s + r.radius + 4.0 < s0 || r.s - r.radius - 4.0 > s1 {
             continue;
         }
-        let (ballast_s, ballast_c, rail_s, rail_c, sleep_s, sleep_c) = match r.look {
-            0 => (
-                Surface::Ballast,
-                WHITE,
-                Surface::RailSteel,
-                WHITE,
-                Surface::Sleeper,
-                WHITE,
-            ),
-            1 => (
-                Surface::Ballast,
-                [0.72, 0.65, 0.56, 1.0],
-                Surface::RailSteel,
-                [0.56, 0.40, 0.32, 1.0],
-                Surface::Sleeper,
-                [0.68, 0.58, 0.46, 1.0],
-            ),
-            _ => (
-                Surface::Gravel,
-                [0.60, 0.64, 0.46, 1.0],
-                Surface::RustClad,
-                [0.60, 0.40, 0.30, 1.0],
-                Surface::RustClad,
-                [0.50, 0.38, 0.28, 1.0],
-            ),
-        };
-        let rails_only = r.connector;
         let raw = resample_rail_line(&r.points, 2.5);
         if raw.len() < 2 {
             continue;
@@ -1389,15 +1189,11 @@ fn build_other_rails(
                 }
             })
             .collect();
-        let buv = |v: Vec3| Vec2::new(v.x / 2.6, v.z / 2.6);
-        let world = |q: Vec2, rv: Vec2, y: f32, off: f32, up: f32| -> Vec3 {
-            Vec3::new(q.x + rv.x * off, y + up, q.y + rv.y * off)
-        };
+        let len = alignment.length_m;
         for pair in samples.windows(2) {
             let Some((sa, sb)) = clip_rail_bed_pair(pair[0], pair[1], s0, s1) else {
                 continue;
             };
-            let len = alignment.length_m;
             let sha = frame_shift(alignment, track, sa.cs.clamp(0.0, len));
             let shb = frame_shift(alignment, track, sb.cs.clamp(0.0, len));
             let qa = sa.p + sha;
@@ -1409,191 +1205,38 @@ fn build_other_rails(
             let ground_b = terrain_height(alignment, dem, sb.p);
             let rail_a = ground_a + RAIL_TOP_ABOVE_BED_M;
             let rail_b = ground_b + RAIL_TOP_ABOVE_BED_M;
-            let top_a = rail_a - BALLAST_DEPTH_M;
-            let top_b = rail_b - BALLAST_DEPTH_M;
-            let ra = sa.right;
-            let rb = sb.right;
-            let yaw = (qb - qa).x.atan2((qb - qa).y);
-            // Connectors draw rails only: the route and the joined line
-            // already carry the ballast bed and sleepers under the switch.
-            if !rails_only {
-                let e0 = world(qa, ra, top_a, -sa.edge_l, 0.0);
-                let e1 = world(qa, ra, top_a, sa.edge_r, 0.0);
-                let f0 = world(qb, rb, top_b, -sb.edge_l, 0.0);
-                let f1 = world(qb, rb, top_b, sb.edge_r, 0.0);
-                chunk.solid(ballast_s).quad_n(
-                    [e0, e1, f1, f0],
-                    [buv(e0), buv(e1), buv(f1), buv(f0)],
-                    Vec3::Y,
-                    ballast_c,
-                );
-                // Outer shoulders, only on sides without a joined neighbour.
-                for side in [-1.0f32, 1.0f32] {
-                    let (joined, edge_a, edge_b) = if side > 0.0 {
-                        (sa.join_r && sb.join_r, sa.edge_r, sb.edge_r)
-                    } else {
-                        (sa.join_l && sb.join_l, sa.edge_l, sb.edge_l)
-                    };
-                    if joined {
-                        continue;
-                    }
-                    let s0a = world(qa, ra, top_a, side * edge_a, 0.0);
-                    let s0b = world(
-                        qa,
-                        ra,
-                        top_a,
-                        side * (BALLAST_HALF_W + BALLAST_SHOULDER_M),
-                        -0.5,
-                    );
-                    let s1a = world(qb, rb, top_b, side * edge_b, 0.0);
-                    let s1b = world(
-                        qb,
-                        rb,
-                        top_b,
-                        side * (BALLAST_HALF_W + BALLAST_SHOULDER_M),
-                        -0.5,
-                    );
-                    let nrm = Vec3::new(rb.x * side * 0.6, 0.8, rb.y * side * 0.6);
-                    let (q, quv) = if side > 0.0 {
-                        (
-                            [s1b, s1a, s0a, s0b],
-                            [buv(s1b), buv(s1a), buv(s0a), buv(s0b)],
-                        )
-                    } else {
-                        (
-                            [s0b, s0a, s1a, s1b],
-                            [buv(s0b), buv(s0a), buv(s1a), buv(s1b)],
-                        )
-                    };
-                    chunk.solid(ballast_s).quad_n(q, quv, nrm, ballast_c);
-                }
-                // Trough halves where a neighbour joins this bed.
-                if sa.join_r && sb.join_r {
-                    let g0 = world(qa, ra, top_a, sa.edge_r, 0.0);
-                    let g1 = world(qa, ra, top_a, sa.nb_r * 0.5, -BED_GAP_DEPTH_M);
-                    let h0 = world(qb, rb, top_b, sb.edge_r, 0.0);
-                    let h1 = world(qb, rb, top_b, sb.nb_r * 0.5, -BED_GAP_DEPTH_M);
-                    chunk.solid(ballast_s).quad_n(
-                        [g0, g1, h1, h0],
-                        [buv(g0), buv(g1), buv(h1), buv(h0)],
-                        Vec3::Y,
-                        ballast_c,
-                    );
-                }
-                if sa.join_l && sb.join_l {
-                    let g0 = world(qa, ra, top_a, -sa.edge_l, 0.0);
-                    let g1 = world(qa, ra, top_a, -sa.nb_l * 0.5, -BED_GAP_DEPTH_M);
-                    let h0 = world(qb, rb, top_b, -sb.edge_l, 0.0);
-                    let h1 = world(qb, rb, top_b, -sb.nb_l * 0.5, -BED_GAP_DEPTH_M);
-                    chunk.solid(ballast_s).quad_n(
-                        [g1, g0, h0, h1],
-                        [buv(g1), buv(g0), buv(h0), buv(h1)],
-                        Vec3::Y,
-                        ballast_c,
-                    );
-                }
-            }
-            // Rails: own pair at the real gauge offset on this line.
-            for side in [-RAIL_HALF_SPACING_M, RAIL_HALF_SPACING_M] {
-                let w = 0.036f32;
-                let a_l = world(qa, ra, rail_a, side - w, 0.0);
-                let a_r = world(qa, ra, rail_a, side + w, 0.0);
-                let b_l = world(qb, rb, rail_b, side - w, 0.0);
-                let b_r = world(qb, rb, rail_b, side + w, 0.0);
-                chunk.solid(rail_s).quad_n(
-                    [a_l, b_l, b_r, a_r],
-                    [buv(a_l), buv(b_l), buv(b_r), buv(a_r)],
-                    Vec3::Y,
-                    rail_c,
-                );
-                for sd in [-1.0f32, 1.0f32] {
-                    let nrm = Vec3::new(ra.x * sd, 0.0, ra.y * sd);
-                    let t0 = world(qa, ra, rail_a, side + sd * w, 0.0);
-                    let b0 = world(qa, ra, rail_a, side + sd * w, -0.16);
-                    let t1 = world(qb, rb, rail_b, side + sd * w, 0.0);
-                    let b1 = world(qb, rb, rail_b, side + sd * w, -0.16);
-                    chunk.solid(rail_s).quad_n(
-                        [b0, t0, t1, b1],
-                        [buv(b0), buv(t0), buv(t1), buv(b1)],
-                        nrm,
-                        rail_c,
-                    );
-                }
-            }
-            // Sleepers at true spacing along this line, on top of the ballast.
-            let seg_start = sa.arc;
-            let seg_end = sb.arc;
-            let first_k = (seg_start / SLEEPER_SPACING_M).ceil() as i64;
-            let last_k = ((seg_end - 1e-4) / SLEEPER_SPACING_M).floor() as i64;
-            for k in first_k..=last_k {
-                if rails_only {
-                    break;
-                }
-                if sleepers_left == 0 {
-                    break;
-                }
-                let d = k as f32 * SLEEPER_SPACING_M;
-                let f = ((d - seg_start) / (seg_end - seg_start).max(1e-5)).clamp(0.0, 1.0);
-                let q = qa.lerp(qb, f);
-                let yy = rail_a + (rail_b - rail_a) * f;
-                let shade = 0.84 + hash01(k as i32, 5, 17) * 0.26;
-                let c = [
-                    sleep_c[0] * shade,
-                    sleep_c[1] * shade,
-                    sleep_c[2] * shade,
-                    1.0,
-                ];
-                chunk.solid(sleep_s).box_yaw(
-                    Vec3::new(q.x, yy - 0.18 - 0.075, q.y),
-                    Vec3::new(SLEEPER_LEN_M * 0.5, 0.075, 0.125),
-                    yaw,
-                    1.0,
-                    c,
-                );
-                sleepers_left -= 1;
-            }
+            let ra = Vec3::new(sa.right.x, 0.0, sa.right.y);
+            let rb = Vec3::new(sb.right.x, 0.0, sb.right.y);
+            let ma = TrackBedSample {
+                p: Vec3::new(qa.x, rail_a, qa.y),
+                right: ra,
+                arc: sa.arc,
+                edge_l: sa.edge_l,
+                edge_r: sa.edge_r,
+                nb_l: sa.nb_l,
+                nb_r: sa.nb_r,
+                join_l: sa.join_l,
+                join_r: sa.join_r,
+            };
+            let mb = TrackBedSample {
+                p: Vec3::new(qb.x, rail_b, qb.y),
+                right: rb,
+                arc: sb.arc,
+                edge_l: sb.edge_l,
+                edge_r: sb.edge_r,
+                nb_l: sb.nb_l,
+                nb_r: sb.nb_r,
+                join_l: sb.join_l,
+                join_r: sb.join_r,
+            };
+            emit_track_bed(chunk, &[ma, mb]);
             // Proper end caps: a siding or line stops at its real end.
-            let dir_w = (qb - qa).normalize_or_zero();
-            if !rails_only && sa.arc <= 1e-3 && !endpoint_connected(alignment, features, ri, sa.p) {
-                let nrm = Vec3::new(-dir_w.x, 0.0, -dir_w.y);
-                let a0 = world(qa, ra, top_a, -sa.edge_l, 0.0);
-                let a1 = world(qa, ra, top_a, sa.edge_r, 0.0);
-                let b0 = world(qa, ra, top_a, sa.edge_r, -0.6);
-                let b1 = world(qa, ra, top_a, -sa.edge_l, -0.6);
-                chunk.solid(ballast_s).quad_n(
-                    [a0, a1, b0, b1],
-                    [buv(a0), buv(a1), buv(b0), buv(b1)],
-                    nrm,
-                    ballast_c,
-                );
-                chunk.solid(ballast_s).quad_n(
-                    [a1, a0, b1, b0],
-                    [buv(a1), buv(a0), buv(b1), buv(b0)],
-                    -nrm,
-                    ballast_c,
-                );
+            let dir_w = Vec3::new(qb.x - qa.x, 0.0, qb.y - qa.y).normalize_or_zero();
+            if sa.arc <= 1e-3 && !endpoint_connected(alignment, features, ri, sa.p) {
+                emit_track_end_cap(chunk, ma, dir_w, false);
             }
-            if !rails_only
-                && sb.arc >= total - 1e-3
-                && !endpoint_connected(alignment, features, ri, sb.p)
-            {
-                let nrm = Vec3::new(dir_w.x, 0.0, dir_w.y);
-                let a0 = world(qb, rb, top_b, -sb.edge_l, 0.0);
-                let a1 = world(qb, rb, top_b, sb.edge_r, 0.0);
-                let b0 = world(qb, rb, top_b, sb.edge_r, -0.6);
-                let b1 = world(qb, rb, top_b, -sb.edge_l, -0.6);
-                chunk.solid(ballast_s).quad_n(
-                    [a0, a1, b0, b1],
-                    [buv(a0), buv(a1), buv(b0), buv(b1)],
-                    nrm,
-                    ballast_c,
-                );
-                chunk.solid(ballast_s).quad_n(
-                    [a1, a0, b1, b0],
-                    [buv(a1), buv(a0), buv(b1), buv(b0)],
-                    -nrm,
-                    ballast_c,
-                );
+            if sb.arc >= total - 1e-3 && !endpoint_connected(alignment, features, ri, sb.p) {
+                emit_track_end_cap(chunk, mb, dir_w, true);
             }
         }
     }
@@ -5539,7 +5182,6 @@ mod tests {
         let centre = pts[pts.len() / 4];
         features.rails.push(super::super::world::OwRail {
             points: pts,
-            look: 0,
             s: 30.0,
             radius: 40.0,
             connector: false,
@@ -5608,5 +5250,172 @@ mod tests {
             assert!((d - 3.4).abs() < 1e-3, "default spacing: {d}");
             assert!((*p - route[i]).dot(right) > 0.0, "companion on one side");
         }
+    }
+
+    #[test]
+    fn join_between_two_track_paths_has_same_height_material_and_surface() {
+        let (alignment, track, mut dem, mut features) = sample_alignment();
+        // Two track paths end to end at (30, 60): one NWR link and one OSM
+        // way. Both are plain other-rail paths.
+        features.rails.push(super::super::world::OwRail {
+            points: vec![Vec2::new(30.0, 30.0), Vec2::new(30.0, 60.0)],
+            s: 45.0,
+            radius: 18.0,
+            connector: false,
+        });
+        features.rails.push(super::super::world::OwRail {
+            points: vec![Vec2::new(30.0, 60.0), Vec2::new(30.0, 90.0)],
+            s: 75.0,
+            radius: 18.0,
+            connector: false,
+        });
+        let chunk = build_photo_chunk(
+            &alignment,
+            &features,
+            &mut dem,
+            &track,
+            0.0,
+            120.0,
+            Quality::Low,
+        );
+        let surfaces: Vec<Surface> = chunk.solid.iter().map(|(s, _)| *s).collect();
+        assert!(surfaces.contains(&Surface::Ballast));
+        assert!(surfaces.contains(&Surface::Sleeper));
+        assert!(surfaces.contains(&Surface::RailSteel));
+        assert!(!surfaces.contains(&Surface::Gravel));
+        assert!(!surfaces.contains(&Surface::RustClad));
+        let ballast = &chunk
+            .solid
+            .iter()
+            .find(|(s, _)| *s == Surface::Ballast)
+            .unwrap()
+            .1;
+        let head = &chunk
+            .solid
+            .iter()
+            .find(|(s, _)| *s == Surface::RailSteel)
+            .unwrap()
+            .1;
+        let sleepers = &chunk
+            .solid
+            .iter()
+            .find(|(s, _)| *s == Surface::Sleeper)
+            .unwrap()
+            .1;
+        let shift = frame_shift(&alignment, &track, 60.0);
+        let join_x = 30.0 + shift.x;
+        let join_z = 60.0 + shift.y;
+        let near_join = |p: &[f32; 3]| (p[2] - join_z).abs() < 0.05;
+        let ballast_y: Vec<f32> = ballast
+            .positions
+            .iter()
+            .filter(|p| near_join(p) && (p[0] - join_x).abs() < 3.0)
+            .map(|p| p[1])
+            .collect();
+        assert!(!ballast_y.is_empty(), "ballast reaches the join");
+        let bmin = ballast_y.iter().cloned().fold(f32::INFINITY, f32::min);
+        let bmax = ballast_y.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+        assert!(
+            (bmax - bmin).abs() < 0.01,
+            "ballast top/drop steps at the join: {bmin}..{bmax}"
+        );
+        assert!(ballast.colors.iter().all(|c| *c == WHITE));
+        let head_y: Vec<f32> = head
+            .positions
+            .iter()
+            .filter(|p| near_join(p) && (p[0] - join_x).abs() < 3.0)
+            .map(|p| p[1])
+            .collect();
+        assert!(!head_y.is_empty(), "rail heads reach the join");
+        let hmin = head_y.iter().cloned().fold(f32::INFINITY, f32::min);
+        let hmax = head_y.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+        assert!(
+            (hmax - hmin).abs() < 0.01,
+            "rail head height steps at the join: {hmin}..{hmax}"
+        );
+        assert!(head.colors.iter().all(|c| *c == WHITE));
+        // Sleeper boxes nearest the join on both sides sit at the same height
+        // and have the same size.
+        let mut near_sleepers: Vec<((Vec3, Vec3), [f32; 4])> = sleepers
+            .boxes
+            .iter()
+            .zip(sleepers.colors.iter().step_by(24))
+            .filter(|((lo, hi), _)| {
+                ((lo.z + hi.z) * 0.5 - join_z).abs() < 0.8
+                    && ((lo.x + hi.x) * 0.5 - join_x).abs() < 3.0
+            })
+            .map(|(b, c)| (*b, *c))
+            .collect();
+        near_sleepers
+            .sort_by(|a, b| ((a.0.0.z + a.0.1.z) * 0.5).total_cmp(&((b.0.0.z + b.0.1.z) * 0.5)));
+        assert!(!near_sleepers.is_empty());
+        for (b, c) in &near_sleepers {
+            let y = (b.0.y + b.1.y) * 0.5;
+            let size = b.1 - b.0;
+            assert!((size.x - SLEEPER_LEN_M).abs() < 0.01);
+            assert!(
+                (y - (hmax - 0.18 - 0.075)).abs() < 0.02,
+                "sleeper y {y} vs rail top {hmax} (head y range {hmin}..{hmax}), boxes {:?}",
+                near_sleepers
+                    .iter()
+                    .map(|(b, _)| (b.0, b.1))
+                    .collect::<Vec<_>>()
+            );
+            assert!(c[0] == c[1] && c[1] == c[2] && (0.84..=1.10).contains(&c[0]));
+        }
+    }
+
+    #[test]
+    fn connector_and_siding_use_the_same_complete_bed_as_main_line() {
+        let (alignment, track, _dem, _features) = sample_alignment();
+        let make = |connector: bool| {
+            let mut features = OwFeatures::default();
+            features.rails.push(super::super::world::OwRail {
+                points: vec![Vec2::new(30.0, 30.0), Vec2::new(30.0, 90.0)],
+                s: 60.0,
+                radius: 35.0,
+                connector,
+            });
+            let mut dem = DemCache::new();
+            build_photo_chunk(
+                &alignment,
+                &features,
+                &mut dem,
+                &track,
+                0.0,
+                120.0,
+                Quality::Low,
+            )
+        };
+        let plain = make(false);
+        let connector = make(true);
+        assert_eq!(plain.triangles(), connector.triangles());
+        for surface in [
+            Surface::Ballast,
+            Surface::Sleeper,
+            Surface::RailSteel,
+            Surface::MastSteel,
+        ] {
+            let a = plain
+                .solid
+                .iter()
+                .find(|(s, _)| *s == surface)
+                .map(|(_, m)| m.tri_count())
+                .unwrap_or(0);
+            let b = connector
+                .solid
+                .iter()
+                .find(|(s, _)| *s == surface)
+                .map(|(_, m)| m.tri_count())
+                .unwrap_or(0);
+            assert_eq!(a, b, "surface {surface:?} differs for a connector");
+        }
+        assert!(
+            !connector
+                .solid
+                .iter()
+                .any(|(s, _)| *s == Surface::Gravel || *s == Surface::RustClad),
+            "connector uses the one track look"
+        );
     }
 }

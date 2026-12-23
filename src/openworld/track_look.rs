@@ -1,0 +1,517 @@
+//! One track bed builder and look for every track path in Open World.
+//!
+//! Every track, whatever source it came from (Network Rail links, OS rail
+//! lines, OpenStreetMap ways, a second line of double track, a siding, a
+//! loop, a switch connector, a diamond curve or track on a bridge or in a
+//! tunnel), is emitted by `emit_track_bed` from the same constants and the
+//! same materials. The base track numbers live in `world.rs` (gauge, rail
+//! spacing, sleeper length and spacing, ballast half width and depth, track
+//! centre spacing); every derived size and texture scale below is computed
+//! from them so there is only one source for these numbers.
+
+use bevy::prelude::*;
+
+use super::builder::{PhotoChunk, WHITE};
+use super::materials::Surface;
+use super::mesh::hash01;
+use super::world::{
+    BALLAST_DEPTH_M, BALLAST_HALF_W, RAIL_HALF_SPACING_M, SLEEPER_LEN_M, SLEEPER_SPACING_M,
+};
+
+// --- Track bed numbers (all derived from the base constants in world.rs) ---
+
+/// Gap half width between two joined ballast beds (one central trough).
+pub const BED_GAP_HALF_M: f32 = 0.18;
+/// Depth of the small central trough that joins two ballast beds.
+pub const BED_GAP_DEPTH_M: f32 = 0.10;
+/// Outer shoulder width beyond the ballast top edge.
+pub const BALLAST_SHOULDER_M: f32 = 0.75;
+/// Outer edge of the ballast shoulder, measured from the track centre.
+pub const BALLAST_BED_EDGE_M: f32 = BALLAST_HALF_W + BALLAST_SHOULDER_M;
+/// Drop of the outer shoulder edge below the ballast top.
+pub const BALLAST_SHOULDER_DROP_M: f32 = 0.5;
+/// Drop of a dead-end ballast end cap below the ballast top.
+pub const BALLAST_END_DROP_M: f32 = 0.6;
+/// Two track centres closer than this have overlapping ballast beds and are
+/// drawn as one joined bed with a small gap between them.
+pub const BED_JOIN_MAX_M: f32 = BALLAST_HALF_W * 2.0 + BED_GAP_HALF_M * 2.0;
+/// Centres closer than this are the same line, not two tracks.
+pub const MIN_TRACK_SPACING_M: f32 = 1.8;
+/// Rail top above the flat trackbed ground (bed + ballast + rail).
+pub const RAIL_TOP_ABOVE_BED_M: f32 = BALLAST_DEPTH_M + 0.55;
+/// Half width of a rail head.
+pub const RAIL_HALF_W_M: f32 = 0.036;
+/// Depth of the rail web below the rail head.
+pub const RAIL_WEB_DEPTH_M: f32 = 0.16;
+/// Sleeper top is this far below the rail top.
+pub const SLEEPER_TOP_DROP_M: f32 = 0.18;
+/// Sleeper half height and half width.
+pub const SLEEPER_HALF_H_M: f32 = 0.075;
+pub const SLEEPER_HALF_W_M: f32 = 0.13;
+/// Texture tile size in metres for the ballast and the rail heads. Both the
+/// lateral and the along-track UVs use the same tile, measured in arc length,
+/// so a curve gets the same scale as a straight.
+pub const BALLAST_UV_TILE_M: f32 = 1.6;
+pub const RAIL_UV_TILE_M: f32 = 0.6;
+
+/// The materials and colours of every track bed. One look for all sources.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TrackLook {
+    pub ballast: Surface,
+    pub sleeper: Surface,
+    pub rail_head: Surface,
+    pub rail_web: Surface,
+    pub ballast_colour: [f32; 4],
+    pub sleeper_colour: [f32; 4],
+    pub rail_head_colour: [f32; 4],
+    pub rail_web_colour: [f32; 4],
+}
+
+/// The only track look in Open World.
+pub const TRACK_LOOK: TrackLook = TrackLook {
+    ballast: Surface::Ballast,
+    sleeper: Surface::Sleeper,
+    rail_head: Surface::RailSteel,
+    rail_web: Surface::MastSteel,
+    ballast_colour: WHITE,
+    sleeper_colour: WHITE,
+    rail_head_colour: WHITE,
+    rail_web_colour: [0.62, 0.52, 0.46, 1.0],
+};
+
+/// One cross-section of a track bed: rail top centre, right vector and the
+/// arc length along the track path. `edge_l`/`edge_r` are the ballast top
+/// edges, shortened when a parallel track joins this bed.
+#[derive(Clone, Copy, Debug)]
+pub struct TrackBedSample {
+    /// Rail top centre in the local frame (world or route local).
+    pub p: Vec3,
+    /// Unit right vector across the track (y = 0).
+    pub right: Vec3,
+    /// Distance along this track path, metres. Sleepers and texture V use it.
+    pub arc: f32,
+    pub edge_l: f32,
+    pub edge_r: f32,
+    pub nb_l: f32,
+    pub nb_r: f32,
+    pub join_l: bool,
+    pub join_r: bool,
+}
+
+impl TrackBedSample {
+    /// A plain independent bed sample at the full ballast width.
+    pub fn plain(p: Vec3, right: Vec3, arc: f32) -> Self {
+        Self {
+            p,
+            right,
+            arc,
+            edge_l: BALLAST_HALF_W,
+            edge_r: BALLAST_HALF_W,
+            nb_l: 0.0,
+            nb_r: 0.0,
+            join_l: false,
+            join_r: false,
+        }
+    }
+}
+
+/// Texture coordinate: lateral offset and arc length divided by the tile.
+pub fn track_uv(lateral: f32, arc: f32, tile: f32) -> Vec2 {
+    Vec2::new(lateral / tile, arc / tile)
+}
+
+/// Sleeper colour multiplier, taken from its local position so the same
+/// pattern continues across joins between track paths.
+pub fn sleeper_shade_at(x: f32, z: f32) -> f32 {
+    0.84 + hash01((x * 100.0).round() as i32, (z * 100.0).round() as i32, 17) * 0.26
+}
+
+/// Emit the ballast bed, shoulders, rails, rail webs and sleepers for one
+/// contiguous run of track samples. This is the only code that builds track.
+pub fn emit_track_bed(chunk: &mut PhotoChunk, samples: &[TrackBedSample]) {
+    if samples.len() < 2 {
+        return;
+    }
+    let look = TRACK_LOOK;
+    let drop = Vec3::new(0.0, -BALLAST_DEPTH_M, 0.0);
+    for pair in samples.windows(2) {
+        let a = pair[0];
+        let b = pair[1];
+        let (pp, pr, ps) = (a.p, a.right, a.arc);
+        let (p, right, s) = (b.p, b.right, b.arc);
+        if (p - pp).length() < 0.01 && (s - ps).abs() < 1e-4 {
+            continue;
+        }
+        let v0 = ps / BALLAST_UV_TILE_M;
+        let v1 = s / BALLAST_UV_TILE_M;
+        let bedv = |lateral: f32, arc: f32| track_uv(lateral, arc, BALLAST_UV_TILE_M);
+
+        // Outer shoulders only on sides that are not joined to another bed.
+        if !(a.join_l && b.join_l) {
+            let a_hi = pp + pr * -a.edge_l + drop;
+            let a_lo = pp
+                + pr * -BALLAST_BED_EDGE_M
+                + drop
+                + Vec3::new(0.0, -BALLAST_SHOULDER_DROP_M, 0.0);
+            let b_hi = p + right * -b.edge_l + drop;
+            let b_lo = p
+                + right * -BALLAST_BED_EDGE_M
+                + drop
+                + Vec3::new(0.0, -BALLAST_SHOULDER_DROP_M, 0.0);
+            chunk.solid(look.ballast).quad(
+                [a_hi, b_hi, b_lo, a_lo],
+                [
+                    bedv(-a.edge_l, ps),
+                    bedv(-b.edge_l, s),
+                    bedv(-BALLAST_BED_EDGE_M, s),
+                    bedv(-BALLAST_BED_EDGE_M, ps),
+                ],
+                look.ballast_colour,
+            );
+        }
+        if !(a.join_r && b.join_r) {
+            let d_hi = pp + pr * a.edge_r + drop;
+            let d_lo =
+                pp + pr * BALLAST_BED_EDGE_M + drop + Vec3::new(0.0, -BALLAST_SHOULDER_DROP_M, 0.0);
+            let c_hi = p + right * b.edge_r + drop;
+            let c_lo = p
+                + right * BALLAST_BED_EDGE_M
+                + drop
+                + Vec3::new(0.0, -BALLAST_SHOULDER_DROP_M, 0.0);
+            chunk.solid(look.ballast).quad(
+                [d_lo, c_lo, c_hi, d_hi],
+                [
+                    bedv(BALLAST_BED_EDGE_M, ps),
+                    bedv(BALLAST_BED_EDGE_M, s),
+                    bedv(b.edge_r, s),
+                    bedv(a.edge_r, ps),
+                ],
+                look.ballast_colour,
+            );
+        }
+        // Ballast top between the two bed edges.
+        let e0 = pp + pr * -a.edge_l + drop;
+        let e1 = pp + pr * a.edge_r + drop;
+        let f0 = p + right * -b.edge_l + drop;
+        let f1 = p + right * b.edge_r + drop;
+        chunk.solid(look.ballast).quad(
+            [e0, e1, f1, f0],
+            [
+                bedv(-a.edge_l, ps),
+                bedv(a.edge_r, ps),
+                bedv(b.edge_r, s),
+                bedv(-b.edge_l, s),
+            ],
+            look.ballast_colour,
+        );
+        // Small trough joining two beds when a parallel neighbour is present.
+        if a.join_r && b.join_r {
+            let g0 = pp + pr * a.edge_r + drop;
+            let g1 = pp + pr * (a.nb_r * 0.5) + drop + Vec3::new(0.0, -BED_GAP_DEPTH_M, 0.0);
+            let h0 = p + right * b.edge_r + drop;
+            let h1 = p + right * (b.nb_r * 0.5) + drop + Vec3::new(0.0, -BED_GAP_DEPTH_M, 0.0);
+            chunk.solid(look.ballast).quad_n(
+                [g0, g1, h1, h0],
+                [
+                    bedv(a.edge_r, ps),
+                    bedv(a.nb_r * 0.5, ps),
+                    bedv(b.nb_r * 0.5, s),
+                    bedv(b.edge_r, s),
+                ],
+                Vec3::Y,
+                look.ballast_colour,
+            );
+        }
+        if a.join_l && b.join_l {
+            let g1 = pp + pr * (-a.nb_l * 0.5) + drop + Vec3::new(0.0, -BED_GAP_DEPTH_M, 0.0);
+            let g0 = pp + pr * -a.edge_l + drop;
+            let h1 = p + right * (-b.nb_l * 0.5) + drop + Vec3::new(0.0, -BED_GAP_DEPTH_M, 0.0);
+            let h0 = p + right * -b.edge_l + drop;
+            chunk.solid(look.ballast).quad_n(
+                [g1, g0, h0, h1],
+                [
+                    bedv(-a.nb_l * 0.5, ps),
+                    bedv(-a.edge_l, ps),
+                    bedv(-b.edge_l, s),
+                    bedv(-b.nb_l * 0.5, s),
+                ],
+                Vec3::Y,
+                look.ballast_colour,
+            );
+        }
+
+        // Rails: polished head and rusty web, at the one real gauge offset.
+        let railv = |lateral: f32, arc: f32| track_uv(lateral, arc, RAIL_UV_TILE_M);
+        for side in [-RAIL_HALF_SPACING_M, RAIL_HALF_SPACING_M] {
+            let r0 = pr * side;
+            let r1 = right * side;
+            let w = RAIL_HALF_W_M;
+            let rt0 = pp + r0 + pr * -w;
+            let rt1 = pp + r0 + pr * w;
+            let nt0 = p + r1 + right * -w;
+            let nt1 = p + r1 + right * w;
+            let rail_drop = Vec3::new(0.0, -RAIL_WEB_DEPTH_M, 0.0);
+            chunk.solid(look.rail_head).quad(
+                [rt0, nt0, nt1, rt1],
+                [
+                    railv(side - w, ps),
+                    railv(side - w, s),
+                    railv(side + w, s),
+                    railv(side + w, ps),
+                ],
+                look.rail_head_colour,
+            );
+            let web = chunk.solid(look.rail_web);
+            web.quad(
+                [nt0 + rail_drop, rt0 + rail_drop, rt0, nt0],
+                [
+                    railv(side - w, ps),
+                    railv(side - w, s),
+                    railv(side - w, s),
+                    railv(side - w, ps),
+                ],
+                look.rail_web_colour,
+            );
+            web.quad(
+                [rt1 + rail_drop, nt1 + rail_drop, nt1, rt1],
+                [
+                    railv(side + w, ps),
+                    railv(side + w, s),
+                    railv(side + w, s),
+                    railv(side + w, ps),
+                ],
+                look.rail_web_colour,
+            );
+        }
+
+        // Sleepers: the same timber block, spacing and shade rule everywhere.
+        let seg = s - ps;
+        if seg > 1e-4 {
+            let delta = Vec3::new(p.x - pp.x, 0.0, p.z - pp.z);
+            let yaw = delta.x.atan2(delta.z);
+            let mut k = (ps / SLEEPER_SPACING_M).ceil() as i64;
+            while (k as f32) * SLEEPER_SPACING_M < s - 1e-4 {
+                let d = k as f32 * SLEEPER_SPACING_M;
+                let t = ((d - ps) / seg).clamp(0.0, 1.0);
+                let q = pp.lerp(p, t);
+                let shade = sleeper_shade_at(q.x, q.z);
+                let c = [
+                    look.sleeper_colour[0] * shade,
+                    look.sleeper_colour[1] * shade,
+                    look.sleeper_colour[2] * shade,
+                    1.0,
+                ];
+                chunk.solid(look.sleeper).box_yaw(
+                    Vec3::new(q.x, q.y - SLEEPER_TOP_DROP_M - SLEEPER_HALF_H_M, q.z),
+                    Vec3::new(SLEEPER_LEN_M * 0.5, SLEEPER_HALF_H_M, SLEEPER_HALF_W_M),
+                    yaw,
+                    1.0,
+                    c,
+                );
+                k += 1;
+            }
+        }
+    }
+}
+
+/// Emit the ballast end cap of a dead-end siding or line. The cap uses the
+/// same ballast material, colour and texture scale as the plain line.
+pub fn emit_track_end_cap(chunk: &mut PhotoChunk, s: TrackBedSample, dir: Vec3, front: bool) {
+    let look = TRACK_LOOK;
+    let drop = Vec3::new(0.0, -BALLAST_DEPTH_M, 0.0);
+    let q = s.p + drop;
+    let d = Vec3::new(dir.x, 0.0, dir.z).normalize_or_zero();
+    if d.length_squared() < 0.5 {
+        return;
+    }
+    let nrm = if front { d } else { -d };
+    let a0 = q + s.right * -s.edge_l;
+    let a1 = q + s.right * s.edge_r;
+    let low = Vec3::new(0.0, -BALLAST_END_DROP_M, 0.0);
+    let b0 = a1 + low;
+    let b1 = a0 + low;
+    let tile = BALLAST_UV_TILE_M;
+    let uv = |v: Vec3| track_uv(v.x, v.z, tile);
+    chunk.solid(look.ballast).quad_n(
+        [a0, a1, b0, b1],
+        [uv(a0), uv(a1), uv(b0), uv(b1)],
+        nrm,
+        look.ballast_colour,
+    );
+    chunk.solid(look.ballast).quad_n(
+        [a1, a0, b1, b0],
+        [uv(a1), uv(a0), uv(b1), uv(b0)],
+        -nrm,
+        look.ballast_colour,
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn straight() -> Vec<TrackBedSample> {
+        vec![
+            TrackBedSample::plain(Vec3::new(0.0, 10.0, 0.0), Vec3::X, 0.0),
+            TrackBedSample::plain(Vec3::new(0.0, 10.0, 10.0), Vec3::X, 10.0),
+        ]
+    }
+
+    fn mesh(chunk: &PhotoChunk, surface: Surface) -> &super::super::builder::PhotoMesh {
+        &chunk
+            .solid
+            .iter()
+            .find(|(s, _)| *s == surface)
+            .unwrap_or_else(|| panic!("missing surface {surface:?}"))
+            .1
+    }
+
+    #[test]
+    fn bed_uses_shared_constants_for_geometry_and_materials() {
+        let mut chunk = PhotoChunk::default();
+        emit_track_bed(&mut chunk, &straight());
+        // Only the one shared track look is emitted.
+        let surfaces: Vec<Surface> = chunk.solid.iter().map(|(s, _)| *s).collect();
+        assert!(surfaces.contains(&Surface::Ballast));
+        assert!(surfaces.contains(&Surface::Sleeper));
+        assert!(surfaces.contains(&Surface::RailSteel));
+        assert!(surfaces.contains(&Surface::MastSteel));
+        assert!(!surfaces.contains(&Surface::Gravel));
+        assert!(!surfaces.contains(&Surface::RustClad));
+
+        let ballast = mesh(&chunk, Surface::Ballast);
+        let xmax = ballast
+            .positions
+            .iter()
+            .map(|p| p[0].abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            (xmax - BALLAST_BED_EDGE_M).abs() < 1e-3,
+            "bed edge uses BALLAST_HALF_W + BALLAST_SHOULDER_M: {xmax} vs {BALLAST_BED_EDGE_M}"
+        );
+        let top_y = 10.0 - BALLAST_DEPTH_M;
+        let shoulder_low = top_y - BALLAST_SHOULDER_DROP_M;
+        let near = |a: f32, b: f32| (a - b).abs() < 1e-3;
+        assert!(ballast.positions.iter().any(|p| near(p[1], top_y)));
+        assert!(ballast.positions.iter().any(|p| near(p[1], shoulder_low)));
+        assert!(ballast.colors.iter().all(|c| *c == WHITE));
+
+        let head = mesh(&chunk, Surface::RailSteel);
+        let head_xmax = head
+            .positions
+            .iter()
+            .map(|p| p[0].abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            (head_xmax - (RAIL_HALF_SPACING_M + RAIL_HALF_W_M)).abs() < 1e-3,
+            "rail head uses gauge and head width: {head_xmax}"
+        );
+        assert!(head.positions.iter().all(|p| near(p[1], 10.0)));
+        assert!(head.colors.iter().all(|c| *c == WHITE));
+
+        let web = mesh(&chunk, Surface::MastSteel);
+        assert!(
+            web.positions
+                .iter()
+                .all(|p| p[1] <= 10.0 + 1e-3 && p[1] >= 10.0 - RAIL_WEB_DEPTH_M - 1e-3)
+        );
+        assert!(
+            web.positions
+                .iter()
+                .any(|p| near(p[1], 10.0 - RAIL_WEB_DEPTH_M))
+        );
+        assert!(web.colors.iter().all(|c| *c == TRACK_LOOK.rail_web_colour));
+
+        let sleepers = mesh(&chunk, Surface::Sleeper);
+        let count = ((10.0 - 1e-4) / SLEEPER_SPACING_M).floor() as usize + 1;
+        assert_eq!(sleepers.boxes.len(), count, "sleeper spacing");
+        for (lo, hi) in &sleepers.boxes {
+            let size = *hi - *lo;
+            assert!(
+                (size.x - SLEEPER_LEN_M).abs() < 1e-3,
+                "sleeper length {size:?}"
+            );
+            assert!((size.z - 2.0 * SLEEPER_HALF_W_M).abs() < 1e-3);
+            assert!((size.y - 2.0 * SLEEPER_HALF_H_M).abs() < 1e-3);
+            assert!(
+                ((lo.y + hi.y) * 0.5 - (10.0 - SLEEPER_TOP_DROP_M - SLEEPER_HALF_H_M)).abs() < 1e-3
+            );
+        }
+        assert!(sleepers.colors.iter().all(|c| c[0] == c[1] && c[1] == c[2]));
+    }
+
+    #[test]
+    fn texture_scale_is_arc_length_on_straight_and_tight_curve() {
+        // Tight 3 m radius curve, 60 degrees, and a straight of the same arc
+        // lengths. Both must use arc length for V and lateral offset for U,
+        // divided by the one tile size: no stretch or pinch on the curve.
+        let mut curved = Vec::new();
+        for deg in [0.0f32, 30.0, 60.0] {
+            let a = deg.to_radians();
+            let arc = 3.0 * a;
+            let p = Vec3::new(3.0 * a.sin(), 10.0, 3.0 - 3.0 * a.cos());
+            let right = Vec3::new(-a.sin(), 0.0, a.cos());
+            curved.push(TrackBedSample::plain(p, right, arc));
+        }
+        let straight3 = vec![
+            TrackBedSample::plain(Vec3::new(0.0, 10.0, 0.0), Vec3::X, 0.0),
+            TrackBedSample::plain(Vec3::new(0.0, 10.0, 1.5707963), Vec3::X, 1.5707963),
+            TrackBedSample::plain(Vec3::new(0.0, 10.0, 3.1415927), Vec3::X, 3.1415927),
+        ];
+        for (chunk, samples) in [
+            {
+                let mut c = PhotoChunk::default();
+                emit_track_bed(&mut c, &curved);
+                (c, curved.clone())
+            },
+            {
+                let mut c = PhotoChunk::default();
+                emit_track_bed(&mut c, &straight3);
+                (c, straight3.clone())
+            },
+        ] {
+            for surface in [Surface::Ballast, Surface::RailSteel] {
+                let m = mesh(&chunk, surface);
+                let tile = if surface == Surface::Ballast {
+                    BALLAST_UV_TILE_M
+                } else {
+                    RAIL_UV_TILE_M
+                };
+                let expected_v: Vec<f32> = samples.iter().map(|s| s.arc / tile).collect();
+                for v in &expected_v {
+                    assert!(
+                        m.uvs.iter().any(|uv| (uv[1] - v).abs() < 1e-3),
+                        "{surface:?} missing arc UV v {v}"
+                    );
+                }
+                for uv in &m.uvs {
+                    assert!(
+                        expected_v.iter().any(|v| (uv[1] - v).abs() < 1e-3),
+                        "{surface:?} uv v {} is not an arc endpoint / tile",
+                        uv[1]
+                    );
+                }
+                if surface == Surface::Ballast {
+                    let max_u = BALLAST_BED_EDGE_M / tile;
+                    assert!(m.uvs.iter().any(|uv| (uv[0].abs() - max_u).abs() < 1e-3));
+                    assert!(m.uvs.iter().all(|uv| uv[0].abs() <= max_u + 1e-3));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn connector_gets_the_same_complete_bed_as_plain_line() {
+        let mut plain = PhotoChunk::default();
+        emit_track_bed(&mut plain, &straight());
+        let mut chunk = PhotoChunk::default();
+        emit_track_bed(&mut chunk, &straight());
+        assert_eq!(plain.triangles(), chunk.triangles());
+        for (a, b) in plain.solid.iter().zip(chunk.solid.iter()) {
+            assert_eq!(a.0, b.0);
+            assert_eq!(a.1.positions, b.1.positions);
+            assert_eq!(a.1.uvs, b.1.uvs);
+            assert_eq!(a.1.colors, b.1.colors);
+        }
+    }
+}

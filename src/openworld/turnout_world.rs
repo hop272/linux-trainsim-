@@ -33,9 +33,6 @@ use crate::openworld::turnout::{self, Turnout, choose_turnout_spec};
 pub struct WorldCurve {
     /// Local metres (x east, y north), in the alignment frame.
     pub points: Vec<Vec2>,
-    /// 0 = main line (clean), 1 = siding or minor line (dull, rusty),
-    /// 2 = disused (rusty and overgrown).
-    pub look: u8,
 }
 
 /// A stretch of a raw OSM way replaced by a turnout curve.
@@ -455,7 +452,6 @@ fn plan_junction(
 
     for (branch_idx, t) in &matched {
         let arm = &junction.branches[*branch_idx];
-        let look = tags_of(arm.way_id).map(look_for).unwrap_or(0);
         let route_uses = route_on
             && usage
                 .map(|(inc, out)| *branch_idx == inc || *branch_idx == out)
@@ -464,7 +460,7 @@ fn plan_junction(
         if end >= 1 && !route_uses {
             let points = t.branch_line[..=end].to_vec();
             if polyline_length(&points) > 0.5 {
-                plan.curves.push(WorldCurve { points, look });
+                plan.curves.push(WorldCurve { points });
             }
         }
         plan.branch_turnouts += 1;
@@ -505,13 +501,7 @@ fn plan_junction(
             let main_line = &matched[0].1.main_line;
             if let Some(points) = slice_between(main_line, start, end) {
                 if polyline_length(&points) > 0.5 {
-                    let main_look = tags_of(junction.branches[start_arm].way_id)
-                        .map(look_for)
-                        .unwrap_or(0);
-                    plan.curves.push(WorldCurve {
-                        points,
-                        look: main_look,
-                    });
+                    plan.curves.push(WorldCurve { points });
                     plan.missing_main += 1;
                 }
             }
@@ -698,7 +688,6 @@ mod tests {
         assert_eq!(plan.curves.len(), 1);
         assert_eq!(plan.missing_main, 0);
         let curve = &plan.curves[0];
-        assert_eq!(curve.look, 0);
         assert!(curve.points.len() > 2);
         // Toe is on the main line, before the node, and the curve ends on
         // the true branch way.
@@ -758,7 +747,6 @@ mod tests {
         // one main curve from the toe through the node.
         assert_eq!(plan.curves.len(), 1);
         let main_curve = &plan.curves[0];
-        assert_eq!(main_curve.look, 0);
         let first = main_curve.points[0];
         let last = *main_curve.points.last().unwrap();
         // Starts on the incoming main before the node, ends on the outgoing

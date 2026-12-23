@@ -2005,8 +2005,13 @@ pub fn snap_route_to_rail(plan: &[LatLon], lines: &[OsLine]) -> Option<Vec<LatLo
 /// General rules only; nothing depends on a place or route id.
 pub fn apply_os_to_corridor(corridor: &mut CorridorData, os: &OsCorridor) -> String {
     if !os.rail.is_empty() {
-        let ways = os.rail_ways();
+        let mut ways = os.rail_ways();
         if !ways.is_empty() {
+            // Keep OSM-only rails (sidings, loops, branches) and drop the OSM
+            // ways that duplicate the OS geometry by the shared geometric
+            // duplicate filter. OS lines win over OSM ways.
+            ways.extend(corridor.rail.ways.drain(..));
+            super::world::dedupe_rail_ways(&mut ways);
             corridor.rail.ways = ways;
         }
     }
