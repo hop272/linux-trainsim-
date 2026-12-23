@@ -269,8 +269,9 @@ pub fn map_shot_tick(
         }
     }
     // Give the map rail overlay time to arrive from the network (it is
-    // fetched off the UI thread), up to about 100 s at menu frame rate.
-    let rail_waiting = ui.rail.ways.is_empty() && ui.rail_error.is_empty() && auto.map_frames < 1200;
+    // fetched off the UI thread), up to a few minutes at menu frame rate.
+    let rail_waiting =
+        ui.rail.ways.is_empty() && ui.rail_error.is_empty() && auto.map_frames < 15000;
     if auto.map_frames >= 90 && !rail_waiting && !auto.map_requested {
         auto.map_requested = true;
         let path = std::path::PathBuf::from(&auto.map_dir).join("map.png");

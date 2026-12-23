@@ -79,9 +79,13 @@ tracing tile grid; `LINUX_TRAINSIM_OPENWORLD_DIR` moves the cache folder.
   Land under a still-water outline is carved from the water's bounding
   circle: inside 0.9 of the radius the bed sits 0.8 m below the water
   level, then a 6.5 m lip sits 0.12 m below it, then a 40 m apron blends
-  back to the normal ground, so a pond is never buried by grass. Roads and
-  street furniture use the same carved surface, and a bridge deck gets
-  abutment blocks down to the ground at both ends. A terrain chunk builds
+  back to the normal ground, so a pond is never buried by grass. Each
+  terrain chunk picks its building pads and water beds by world overlap
+  with its own terrain rectangle, so a neighbouring chunk that also draws
+  ground over a pond carves it the same way. Roads, street furniture,
+  walls, fences, guard rails, gantries and vegetation use the same carved
+  surface, so nothing stands on the raw DEM height above a carved shore,
+  and a bridge deck gets abutment blocks down to the ground at both ends. A terrain chunk builds
   its height field from DEM sub-tiles held as a flat slot list with no
   header copy, so the 360 m width and the dense height ring stay cheap:
   52 to 73 ms per chunk in a debug build on the test machine (147 to
@@ -111,7 +115,8 @@ tracing tile grid; `LINUX_TRAINSIM_OPENWORLD_DIR` moves the cache folder.
 - **Water**: lake, pond and river surfaces with ripples, sheen, sun
   glitter and a teal depth colour; from above the surface adds a soft sky
   sheen, so steep views read as blue-green water; rivers flow down the
-  valley.
+  valley. The water material is two-sided like glass; with a single-sided
+  pipeline the sheet never drew at all.
 - **Sky**: physical sky colour, sun direction, fog and shadows for the set
   time and date.
 
@@ -173,33 +178,43 @@ software Vulkan proof runs.
   points are not movable.
 - The automatic water shot places the eye over the largest still water in
   the corridor. At Stirling to Dunblane that is a 22 x 34 m pond at s 7570.
-  With the carved shore the overhead lineside view at s 7570 shows the
-  pond as a flat light blue-grey sheet beside the bridge. The automatic
-  04_water view (eye about 6 m above the water, level look) still shows
-  grass where the pond is, so the water colour and sky sheen were only
-  judged from the overhead shot. The dark thin wall slab that floats over
-  the grass in that view is not a shelter glass pane; it is built with the
-  roads and bridges near the pond and is not fixed yet.
+  The pond water material was single-sided and its sheet never drew; made
+  two-sided it now shows in the level 04_water view as a flat blue sheet
+  with white ripple sheen and a sun glint, and from overhead as a sheet
+  inside the carved bowl. The thin dark wall slab that held still in the
+  air by the pond is a mapped wall (`BarrierKind::Wall`) built on the raw
+  DEM height instead of the carved ground; walls, fences, guard rails,
+  gantries and vegetation now use the carved surface. That wall still
+  stands inside the pond footprint (a mapped wall line crosses the water
+  outline); it no longer floats, but it should be dropped where it would
+  stand in water.
 - A second corridor (Rannoch to Corrour, West Highland line, 11.57 km) was
-  fetched and built; terrain build time there was 46 to 72 ms per chunk.
-  Its largest still water has a 398 m radius. In that run the 04_water
-  view did not save and only the lineside view saved; that overhead view
-  shows a steep dark pit in the grass near the line where the carve meets
-  the water edge, not an open lake sheet in frame. A wider lake view with
-  the eye over the water was not captured before the session ended.
-- Conifer cards still read pale blue-white in shade (the sunlit side is
-  green). With a test fragment that outputs one constant colour, part of
-  each leaf card takes the foliage shader and part still shows another
-  draw, so a second draw of the leaf cards is the likely cause; not found
-  yet. Broadleaf trees are green on both sides.
-- The choose-route map was not verified: the map-shot run (`OW_MAP_SHOT`)
-  did not save a shot or write a log line after window creation in two
-  runs (280 s and 590 s, with and without OW_MAP_ZOOM=13) on the test
-  machine, so the map tile fetch or map screen load stalled there. Map
-  load time, pan smoothness and label legibility were not measured.
+  built; terrain build time there was 46 to 72 ms per chunk. Its largest
+  still water has a 398 m radius; still-water receivers now go up to
+  700 m. The 04_water view there shows the lake sheet from an eye 12 m
+  above the water across to a low far shore, with faint ripple glints;
+  the far left shore shows a straight edge where the 40 m carve apron
+  ends. The steep dark pit seen at the shore in the earlier overhead
+  lineside view was the uncarved neighbour terrain over the carved bowl;
+  it was not re-shot after the terrain pad/bed overlap fix, so only the
+  level lake shot is confirmed.
+- Conifer cards still read pale blue-white on part of each card (the
+  sunlit side is green; broadleaf trees are green on both sides). With a
+  test fragment that outputs one constant colour, part of each card takes
+  the foliage shader and part still shows another colour, so a second
+  path on the leaf cards is still the likely cause; not found yet.
+- The choose-route map: `OW_MAP_SHOT` now opens the map screen itself and
+  the basemap loads on a worker thread; the map image and HUD are saved.
+  The OSM rail overlay and the place labels come from Overpass on a
+  worker thread and had not arrived before the shot on this test machine,
+  so the map shots show the dark land base and the panel only. Label
+  sizes were raised (towns 21 to 28 px tall on the 1024 px canvas,
+  stations 21 to 28 px) with a dark halo. The map image is still painted
+  on the UI thread (up to 20 repaints a second while dragging), so pan
+  smoothness on a real machine was not measured.
 - The Paris Nord shed interior and a shaded London view were not re-shot
   this round: the test machine ran out of time before the fetch and shot.
-  Only Stirling to Dunblane was run.
+  Only Stirling to Dunblane and Rannoch to Corrour were run.
 - The ray tracing pass only reflects the screen scene in coarse tiles on
   the graphics card; the CPU software renderer used for the proof shots
   cannot run it, so the shots show the plain sky reflection.

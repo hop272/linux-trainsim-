@@ -3716,10 +3716,7 @@ pub fn build_photo_chunk(
                 .max(4.0);
             // Carve reach: circle bed, lip and the 40 m apron.
             let reach = r + 6.5 + 40.0;
-            c.x + reach >= cx0
-                && c.x - reach <= cx1
-                && c.y + reach >= cz0
-                && c.y - reach <= cz1
+            c.x + reach >= cx0 && c.x - reach <= cx1 && c.y + reach >= cz0 && c.y - reach <= cz1
         })
         .cloned()
         .collect();
@@ -3752,7 +3749,9 @@ pub fn build_photo_chunk(
     );
     build_water(&mut chunk, alignment, features, dem, track, s0, s1);
     let t5 = std::time::Instant::now();
-    build_vegetation(&mut chunk, alignment, features, dem, track, s0, s1, quality, &pads, &waters);
+    build_vegetation(
+        &mut chunk, alignment, features, dem, track, s0, s1, quality, &pads, &waters,
+    );
     let t6 = std::time::Instant::now();
     bevy::log::info!(
         "Open World chunk {:.0}-{:.0}: terrain {} ms, track {} ms, buildings {} ms, roads {} ms, water {} ms, plants {} ms",

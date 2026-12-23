@@ -48,10 +48,7 @@ impl Default for View {
         // First launch: fit the default corridor (Stirling to Dunblane) so
         // the map opens on the line about to be driven, not on a country
         // view.
-        Self::fit_lonlat(
-            LatLon::new(56.1195, -3.9368),
-            LatLon::new(56.1882, -3.9645),
-        )
+        Self::fit_lonlat(LatLon::new(56.1195, -3.9368), LatLon::new(56.1882, -3.9645))
     }
 }
 
