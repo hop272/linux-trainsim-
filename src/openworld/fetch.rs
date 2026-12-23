@@ -9,16 +9,16 @@
 use bevy::prelude::Resource;
 use std::io::Read;
 use std::path::PathBuf;
-use std::sync::Mutex;
 use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use crate::openworld::LatLon;
 use crate::openworld::data_dir;
 use crate::openworld::map_data::{
     Bbox, Place, RailData, RailTags, RailWay, STATION_ON_DEAD_LINE_M, SearchResult, Station,
-    TILE_DEG, hangs_only_on_dead_line, is_rail_line_kind, parse_gauge_mm, parse_maxspeed_kmh,
-    rail_feature_is_live,
+    StationIndex, TILE_DEG, hangs_only_on_dead_line, is_bridge_tag, is_rail_line_kind,
+    is_tunnel_tag, parse_gauge_mm, parse_height_m, parse_maxspeed_kmh, rail_feature_is_live,
 };
 
 pub const USER_AGENT: &str =
@@ -36,6 +36,46 @@ pub const OVERPASS_ENDPOINTS: [&str; 4] = [
 ];
 pub const NOMINATIM_URL: &str = "https://nominatim.openstreetmap.org/search";
 
+/// Limits for one Overpass request. Small rail tiles stay fast; the full
+/// corridor download gets its own long timeout that matches `[timeout:90]`
+/// in `corridor_query`.
+#[derive(Debug, Clone, Copy)]
+pub struct OverpassLimits {
+    pub connect: Duration,
+    /// Longest wait for more body bytes (a stalled or hanging mirror).
+    pub read: Duration,
+    /// Longest time for the whole request, including the body download.
+    pub total: Duration,
+    /// Largest reply body that is accepted from one mirror.
+    pub max_bytes: u64,
+    /// Retry the first mirrors after a short wait when every mirror failed.
+    pub retry: bool,
+}
+
+/// Small rail tiles for the map overlay and the route preview: keep these
+/// fast, a few seconds at most.
+pub const SMALL_OVERPASS_LIMITS: OverpassLimits = OverpassLimits {
+    connect: Duration::from_secs(4),
+    read: Duration::from_secs(10),
+    total: Duration::from_secs(10),
+    max_bytes: 128 * 1024 * 1024,
+    retry: true,
+};
+
+/// Full corridor download: a 10 km line inside a town is about 55 MB and a
+/// 53 km corridor about 85 MB, so the reply needs up to 90 s to arrive. The
+/// read timeout drops a hanging mirror after 20 s without data and moves on.
+pub const CORRIDOR_OVERPASS_LIMITS: OverpassLimits = OverpassLimits {
+    connect: Duration::from_secs(10),
+    read: Duration::from_secs(20),
+    total: Duration::from_secs(90),
+    max_bytes: 256 * 1024 * 1024,
+    retry: false,
+};
+
+/// Progress callback for a download: fraction 0..1 and a player-facing line.
+pub type DownloadProgress<'a> = &'a dyn Fn(f32, &str);
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FetchPurpose {
     /// Rail overlay for the visible map.
@@ -46,8 +86,18 @@ pub enum FetchPurpose {
 
 #[derive(Debug, Clone)]
 pub enum NetJob {
-    Rail { bbox: Bbox, purpose: FetchPurpose },
-    Search { query: String },
+    Rail {
+        bbox: Bbox,
+        purpose: FetchPurpose,
+    },
+    Search {
+        query: String,
+    },
+    /// Station-only data for the visible map area (stations and place names
+    /// for the area labels; never roads, shops or other places as results).
+    Stations {
+        bbox: Bbox,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -63,6 +113,11 @@ pub enum FetchResult {
         result: Result<Vec<SearchResult>, String>,
         cached: bool,
     },
+    Stations {
+        bbox: Bbox,
+        result: Result<RailData, String>,
+        cached: bool,
+    },
 }
 
 /// The background fetch worker. Route preview and search jobs go on the
@@ -73,6 +128,9 @@ pub struct NetClient {
     jobs: Sender<NetJob>,
     map_jobs: Sender<NetJob>,
     results: Mutex<Receiver<FetchResult>>,
+    /// Station-only search index: built on a worker from cached rail tiles
+    /// and updated by the fetch worker whenever new rail data arrives.
+    stations: Arc<Mutex<StationIndex>>,
 }
 
 impl NetClient {
@@ -80,6 +138,35 @@ impl NetClient {
         let (job_tx, job_rx) = channel::<NetJob>();
         let (map_tx, map_rx) = channel::<NetJob>();
         let (res_tx, res_rx) = channel::<FetchResult>();
+        let stations = Arc::new(Mutex::new(StationIndex::default()));
+        {
+            let index = stations.clone();
+            let _ = std::thread::Builder::new()
+                .name("ow-stations".to_string())
+                .spawn(move || {
+                    let mut loaded = StationIndex::default();
+                    for folder in ["rail", "stations"] {
+                        let Ok(dir) = std::fs::read_dir(cache_root().join(folder)) else {
+                            continue;
+                        };
+                        for entry in dir.flatten() {
+                            let path = entry.path();
+                            if path.extension().and_then(|e| e.to_str()) != Some("json") {
+                                continue;
+                            }
+                            if let Ok(body) = std::fs::read_to_string(&path) {
+                                if let Ok(data) = parse_overpass_rail(&body, Bbox::default()) {
+                                    loaded.insert_from(&data);
+                                }
+                            }
+                        }
+                    }
+                    if let Ok(mut idx) = index.lock() {
+                        idx.merge_from(loaded);
+                    }
+                });
+        }
+        let worker_index = stations.clone();
         std::thread::Builder::new()
             .name("openworld-fetch".to_string())
             .spawn(move || {
@@ -93,6 +180,7 @@ impl NetClient {
                             Err(_) => break,
                         },
                     };
+                    let t_job = std::time::Instant::now();
                     let result = match &job {
                         NetJob::Rail { bbox, purpose } => {
                             let (data, cached) = fetch_rail(*bbox, *purpose);
@@ -111,7 +199,67 @@ impl NetClient {
                                 cached,
                             }
                         }
+                        NetJob::Stations { bbox } => {
+                            let (data, cached) = fetch_stations(*bbox);
+                            FetchResult::Stations {
+                                bbox: *bbox,
+                                result: data,
+                                cached,
+                            }
+                        }
                     };
+                    let ms = t_job.elapsed().as_secs_f32() * 1000.0;
+                    match &result {
+                        FetchResult::Rail {
+                            purpose,
+                            cached,
+                            result: Ok(data),
+                            ..
+                        } => {
+                            if let Ok(mut idx) = worker_index.lock() {
+                                idx.insert_from(data);
+                            }
+                            crate::openworld::map::map_timing(&format!(
+                                "fetch job rail ({:?}) cached={} took {:.1} ms",
+                                purpose, cached, ms
+                            ));
+                        }
+                        FetchResult::Rail {
+                            purpose, cached, ..
+                        } => {
+                            crate::openworld::map::map_timing(&format!(
+                                "fetch job rail ({:?}) cached={} took {:.1} ms",
+                                purpose, cached, ms
+                            ));
+                        }
+                        FetchResult::Search { cached, .. } => {
+                            crate::openworld::map::map_timing(&format!(
+                                "fetch job search cached={} took {:.1} ms",
+                                cached, ms
+                            ));
+                        }
+                        FetchResult::Stations {
+                            cached,
+                            result: Ok(data),
+                            ..
+                        } => {
+                            if let Ok(mut idx) = worker_index.lock() {
+                                idx.insert_from(data);
+                            }
+                            crate::openworld::map::map_timing(&format!(
+                                "fetch job stations cached={} took {:.1} ms (stations {})",
+                                cached,
+                                ms,
+                                data.stations.len()
+                            ));
+                        }
+                        FetchResult::Stations { cached, .. } => {
+                            crate::openworld::map::map_timing(&format!(
+                                "fetch job stations cached={} took {:.1} ms",
+                                cached, ms
+                            ));
+                        }
+                    }
                     if res_tx.send(result).is_err() {
                         break;
                     }
@@ -122,7 +270,23 @@ impl NetClient {
             jobs: job_tx,
             map_jobs: map_tx,
             results: Mutex::new(res_rx),
+            stations,
         }
+    }
+
+    /// Ranked station-only search. Never touches the network: it uses the
+    /// station index built from cached and already loaded rail tiles.
+    /// Returns (results, nearest_fallback, stations_known).
+    pub fn search_stations(
+        &self,
+        query: &str,
+        center: LatLon,
+        limit: usize,
+    ) -> (Vec<SearchResult>, bool, usize) {
+        let idx = self.stations.lock().unwrap_or_else(|e| e.into_inner());
+        let known = idx.len();
+        let (results, fallback) = idx.search(query, center, limit);
+        (results, fallback, known)
     }
 
     pub fn send(&self, job: NetJob) {
@@ -163,7 +327,7 @@ pub fn cache_key(text: &str) -> String {
 /// Small JSON files per area live in the user cache folder
 /// (`~/.cache/linux-trainsim/openworld/map`), so a later launch or an
 /// offline start shows the same rails at once.
-fn cache_root() -> PathBuf {
+pub(crate) fn cache_root() -> PathBuf {
     let base = std::env::var("XDG_CACHE_HOME")
         .map(PathBuf::from)
         .unwrap_or_else(|_| {
@@ -177,6 +341,11 @@ pub(crate) fn cache_read(folder: &str, key: &str) -> Option<String> {
     std::fs::read_to_string(cache_root().join(folder).join(format!("{key}.json"))).ok()
 }
 
+/// Size cap for the whole map cache folder (rail tiles, station data,
+/// basemap and old search files). The oldest files are pruned first.
+pub(crate) const CACHE_MAX_BYTES: u64 = 64 * 1024 * 1024;
+pub(crate) const CACHE_MAX_FILES: usize = 2000;
+
 pub(crate) fn cache_write(folder: &str, key: &str, body: &str) {
     let dir = cache_root().join(folder);
     if std::fs::create_dir_all(&dir).is_err() {
@@ -185,6 +354,84 @@ pub(crate) fn cache_write(folder: &str, key: &str, body: &str) {
     let tmp = dir.join(format!("{key}.json.tmp{}", std::process::id()));
     if std::fs::write(&tmp, body).is_ok() {
         let _ = std::fs::rename(&tmp, dir.join(format!("{key}.json")));
+        prune_cache();
+    }
+}
+
+pub(crate) fn cache_read_bytes(folder: &str, key: &str) -> Option<Vec<u8>> {
+    std::fs::read(cache_root().join(folder).join(format!("{key}.bin"))).ok()
+}
+
+pub(crate) fn cache_write_bytes(folder: &str, key: &str, body: &[u8]) {
+    let dir = cache_root().join(folder);
+    if std::fs::create_dir_all(&dir).is_err() {
+        return;
+    }
+    let tmp = dir.join(format!("{key}.bin.tmp{}", std::process::id()));
+    if std::fs::write(&tmp, body).is_ok() {
+        let _ = std::fs::rename(&tmp, dir.join(format!("{key}.bin")));
+        prune_cache();
+    }
+}
+
+/// How many of the oldest files to remove to bring the cache under both
+/// limits. `files` is newest first or any order; sorting happens here.
+pub(crate) fn files_to_prune(
+    files: &mut Vec<(u64, u64)>,
+    cap_bytes: u64,
+    max_files: usize,
+) -> usize {
+    files.sort_by_key(|f| f.0);
+    let mut total: u64 = files.iter().map(|f| f.1).sum();
+    let mut count = files.len();
+    let mut remove = 0;
+    while (total > cap_bytes || count > max_files) && remove < files.len() {
+        total = total.saturating_sub(files[remove].1);
+        count -= 1;
+        remove += 1;
+    }
+    remove
+}
+
+fn prune_cache() {
+    let root = cache_root();
+    let mut files: Vec<(u64, u64, PathBuf)> = Vec::new();
+    let mut stack = vec![root];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                stack.push(path);
+                continue;
+            }
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if name.contains(".tmp") {
+                continue;
+            }
+            let Ok(meta) = entry.metadata() else {
+                continue;
+            };
+            let modified = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_millis() as u64)
+                .unwrap_or(0);
+            files.push((modified, meta.len(), path));
+        }
+    }
+    let mut summary: Vec<(u64, u64)> = files.iter().map(|f| (f.0, f.1)).collect();
+    let remove = files_to_prune(&mut summary, CACHE_MAX_BYTES, CACHE_MAX_FILES);
+    if remove == 0 {
+        return;
+    }
+    files.sort_by_key(|f| f.0);
+    for (_, _, path) in files.into_iter().take(remove) {
+        let _ = std::fs::remove_file(path);
     }
 }
 
@@ -259,14 +506,125 @@ fn fetch_rail(bbox: Bbox, _purpose: FetchPurpose) -> (Result<RailData, String>, 
     }
 }
 
+/// Small Overpass request (rail overlay and route preview tiles). Failover:
+/// one quick try on each mirror in turn, then one short pause and a second
+/// try on the first two mirrors only.
 pub(crate) fn http_post_overpass(query: &str) -> Result<String, String> {
+    overpass_attempts(query, SMALL_OVERPASS_LIMITS, &|_, _| {}, |reader, _| {
+        let mut text = String::new();
+        reader
+            .read_to_string(&mut text)
+            .map_err(|e| format!("read error: {e}"))?;
+        validate_overpass_reply(&text)?;
+        Ok(text)
+    })
+}
+
+/// Only a JSON body with a non-empty `elements` list counts as success.
+/// Some public mirrors answer 200 with an HTML error page, and an empty
+/// answer for our queries is a sign of an unhealthy mirror.
+fn validate_overpass_reply(text: &str) -> Result<(), String> {
+    let value: serde_json::Value = serde_json::from_str(text)
+        .map_err(|_| "reply was not Overpass JSON (an HTML page?)".to_string())?;
+    let empty = value
+        .get("elements")
+        .and_then(|e| e.as_array())
+        .map(|a| a.is_empty())
+        .unwrap_or(true);
+    if empty {
+        return Err("empty Overpass reply".to_string());
+    }
+    Ok(())
+}
+
+/// Display name of a mirror (its host name).
+fn endpoint_name(url: &str) -> &str {
+    url.trim_start_matches("https://")
+        .split('/')
+        .next()
+        .unwrap_or(url)
+}
+
+/// Read wrapper that counts body bytes, enforces the reply size limit and
+/// reports download progress to the loading screen.
+struct ProgressReader<'a> {
+    inner: Box<dyn Read + Send + Sync + 'static>,
+    bytes: u64,
+    max: u64,
+    progress: DownloadProgress<'a>,
+    host: &'a str,
+    total_hint: Option<u64>,
+    /// Overall fraction range that this mirror attempt covers.
+    base: f32,
+    span: f32,
+    last_report: std::time::Instant,
+    last_bytes: u64,
+}
+
+impl Read for ProgressReader<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        if n == 0 {
+            return Ok(0);
+        }
+        self.bytes += n as u64;
+        if self.bytes > self.max {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!(
+                    "reply is larger than the {} MB limit",
+                    self.max / (1024 * 1024)
+                ),
+            ));
+        }
+        if self.bytes - self.last_bytes >= 512 * 1024
+            || self.last_report.elapsed() >= Duration::from_millis(250)
+        {
+            self.last_report = std::time::Instant::now();
+            self.last_bytes = self.bytes;
+            let mb = self.bytes as f64 / 1_048_576.0;
+            let frac = match self.total_hint {
+                Some(total) if total > 0 => (self.bytes as f32 / total as f32).clamp(0.0, 0.95),
+                _ => (0.05 + mb as f32 / 100.0 * 0.9).clamp(0.05, 0.95),
+            };
+            let message = match self.total_hint {
+                Some(total) if total > 0 => format!(
+                    "Downloading map data from {}: {:.1} of {:.1} MB...",
+                    self.host,
+                    mb,
+                    total as f64 / 1_048_576.0
+                ),
+                _ => format!("Downloading map data from {}: {:.1} MB...", self.host, mb),
+            };
+            (self.progress)(self.base + self.span * frac, &message);
+        }
+        Ok(n)
+    }
+}
+
+/// Try the Overpass mirrors in turn until one gives a usable reply. A slow
+/// mirror hits its read or total timeout, an error or an HTML page is
+/// rejected, and the next mirror starts cleanly. `consume` reads the body
+/// once; an `Err` from it means the reply is not usable and failover goes on.
+pub(crate) fn overpass_attempts<T, F>(
+    query: &str,
+    limits: OverpassLimits,
+    progress: DownloadProgress<'_>,
+    mut consume: F,
+) -> Result<T, String>
+where
+    F: FnMut(&mut dyn Read, Option<u64>) -> Result<T, String>,
+{
     let body = format!("data={}", url_encode(query));
-    let mut last_error = String::from("Overpass request failed");
-    // Fast failover: one quick try on each mirror in turn, then one short
-    // pause and a second try on the first two mirrors only. Each request
-    // gives up after 10 s, so a dead mirror costs one timeout and not
-    // minutes.
-    for round in 0..2 {
+    let debug = std::env::var_os("OPENWORLD_HTTP_DEBUG").is_some();
+    let rounds = if limits.retry { 2 } else { 1 };
+    let total_slots = if limits.retry {
+        OVERPASS_ENDPOINTS.len() + 2
+    } else {
+        OVERPASS_ENDPOINTS.len()
+    };
+    let mut failures: Vec<String> = Vec::new();
+    for round in 0..rounds {
         if round == 1 {
             std::thread::sleep(backoff_delay(0) / 2);
         }
@@ -274,83 +632,130 @@ pub(crate) fn http_post_overpass(query: &str) -> Result<String, String> {
             if round == 1 && attempt >= 2 {
                 break;
             }
+            let host = endpoint_name(endpoint);
+            let next_host = OVERPASS_ENDPOINTS
+                .get(attempt + 1)
+                .map(|e| endpoint_name(e));
+            let slot = if round == 0 {
+                attempt
+            } else {
+                OVERPASS_ENDPOINTS.len() + attempt
+            };
+            let base = slot as f32 / total_slots as f32;
+            let span = 1.0 / total_slots as f32;
+            (progress)(
+                base,
+                &format!(
+                    "Downloading map data from {host} (server {} of {})...",
+                    attempt + 1,
+                    OVERPASS_ENDPOINTS.len()
+                ),
+            );
             let started = std::time::Instant::now();
-            let result = http_post(endpoint, &body);
-            let secs = started.elapsed().as_secs_f32();
-            match &result {
-                Err((code, message)) => super::timing(&format!(
-                    "overpass fail: mirror {} in {:.2} s: {message} (code {code})",
+            let agent = ureq::AgentBuilder::new()
+                .timeout_connect(limits.connect)
+                .timeout_read(limits.read)
+                .timeout(limits.total)
+                .user_agent(USER_AGENT)
+                .build();
+            let response = agent
+                .post(endpoint)
+                .set("Accept", "application/json")
+                .set("Content-Type", "application/x-www-form-urlencoded")
+                .send_string(&body);
+            let failure = match response {
+                Ok(resp) => {
+                    let content_type = resp
+                        .header("Content-Type")
+                        .unwrap_or("")
+                        .to_ascii_lowercase();
+                    if content_type.contains("html") {
+                        Some(format!(
+                            "HTML page, not JSON (Content-Type: {content_type})"
+                        ))
+                    } else {
+                        let total_hint = resp
+                            .header("Content-Length")
+                            .and_then(|v| v.trim().parse::<u64>().ok());
+                        let mut reader = ProgressReader {
+                            inner: resp.into_reader(),
+                            bytes: 0,
+                            max: limits.max_bytes,
+                            progress,
+                            host,
+                            total_hint,
+                            base,
+                            span,
+                            last_report: std::time::Instant::now(),
+                            last_bytes: 0,
+                        };
+                        let result = consume(&mut reader, total_hint);
+                        let bytes = reader.bytes;
+                        match result {
+                            Ok(value) => {
+                                let secs = started.elapsed().as_secs_f32();
+                                super::timing(&format!(
+                                    "overpass ok: mirror {} ({host}) in {:.2} s, {} bytes",
+                                    attempt + 1,
+                                    secs,
+                                    bytes
+                                ));
+                                if debug {
+                                    eprintln!(
+                                        "[http] {endpoint} round {round}: ok, {bytes} bytes, {secs:.2} s"
+                                    );
+                                }
+                                (progress)(
+                                    1.0,
+                                    &format!(
+                                        "Map data downloaded from {host}: {:.1} MB in {secs:.1} s",
+                                        bytes as f64 / 1_048_576.0
+                                    ),
+                                );
+                                return Ok(value);
+                            }
+                            Err(reason) => Some(reason),
+                        }
+                    }
+                }
+                Err(ureq::Error::Status(code, _)) => Some(format!("HTTP {code}")),
+                Err(ureq::Error::Transport(t)) => Some(format!("network error: {t}")),
+            };
+            if let Some(reason) = failure {
+                let secs = started.elapsed().as_secs_f32();
+                let reason = if reason.contains("bad Overpass JSON") {
+                    format!("not Overpass JSON ({reason})")
+                } else {
+                    reason
+                };
+                super::timing(&format!(
+                    "overpass fail: mirror {} ({host}) in {:.2} s: {reason}",
                     attempt + 1,
                     secs
-                )),
-                Ok(text) => {
-                    let valid = serde_json::from_str::<serde_json::Value>(text)
-                        .ok()
-                        .and_then(|v| v.get("elements").and_then(|e| e.as_array()).cloned())
-                        .map(|a| !a.is_empty())
-                        .unwrap_or(false);
-                    if !valid {
-                        super::timing(&format!(
-                            "overpass rejected: mirror {} in {:.2} s: not a usable JSON reply ({} bytes)",
-                            attempt + 1,
-                            secs,
-                            text.len()
-                        ));
-                    }
+                ));
+                if debug {
+                    eprintln!("[http] {endpoint} round {round}: {reason}, {secs:.2} s");
                 }
-            }
-            if std::env::var_os("OPENWORLD_HTTP_DEBUG").is_some() {
-                match &result {
-                    Ok(text) => eprintln!(
-                        "[http] {endpoint} round {round}: ok, {} bytes, {secs:.1} s",
-                        text.len()
-                    ),
-                    Err((code, message)) => eprintln!(
-                        "[http] {endpoint} round {round}: {message} (code {code}), {secs:.1} s"
-                    ),
-                }
-            }
-            match result {
-                Ok(text) => {
-                    // Some public mirrors answer 200 with an HTML error page.
-                    // Only a JSON body with `elements` counts as success.
-                    if let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) {
-                        // An empty `elements` list is not a valid answer for
-                        // our queries (they always ask for rail ways and
-                        // places), so a mirror that sends one is unhealthy:
-                        // try the next mirror instead of caching the nothing.
-                        let empty = value
-                            .get("elements")
-                            .and_then(|e| e.as_array())
-                            .map(|a| a.is_empty())
-                            .unwrap_or(true);
-                        if !empty {
-                            super::timing(&format!(
-                                "overpass ok: mirror {} in {:.2} s, {} bytes",
-                                attempt + 1,
-                                secs,
-                                text.len()
-                            ));
-                            return Ok(text);
-                        }
-                        last_error = "empty Overpass reply".to_string();
-                    } else {
-                        last_error = "reply was not an Overpass JSON result".to_string();
-                    }
-                }
-                Err((code, message)) => {
-                    last_error = message;
-                    // Do not retry other errors (bad request, not found).
-                    let retryable =
-                        code == 0 || code == 429 || code == 502 || code == 504 || code == 503;
-                    if !retryable {
-                        return Err(format!("OpenStreetMap Overpass fetch failed: {last_error}"));
-                    }
-                }
+                failures.push(format!("{host}: {reason}"));
+                let tail = match next_host {
+                    Some(next) => format!("Trying {next}..."),
+                    None => "No more mirrors.".to_string(),
+                };
+                (progress)(
+                    base + span,
+                    &format!("Map server {host} failed ({reason}). {tail}"),
+                );
             }
         }
     }
-    Err(format!("OpenStreetMap Overpass fetch failed: {last_error}"))
+    if failures.is_empty() {
+        Err("OpenStreetMap Overpass fetch failed: no mirror answered".to_string())
+    } else {
+        Err(format!(
+            "OpenStreetMap Overpass fetch failed: all mirrors failed: {}",
+            failures.join("; ")
+        ))
+    }
 }
 
 /// Backoff before the next attempt: 2 s, then 5 s.
@@ -359,33 +764,6 @@ pub fn backoff_delay(attempt: usize) -> Duration {
         0 => 2,
         _ => 5,
     })
-}
-
-fn http_post(url: &str, body: &str) -> Result<String, (u16, String)> {
-    let agent = ureq::AgentBuilder::new()
-        .timeout_connect(Duration::from_secs(4))
-        .timeout(Duration::from_secs(10))
-        .user_agent(USER_AGENT)
-        .build();
-    match agent
-        .post(url)
-        .set("Accept", "application/json")
-        .set("Content-Type", "application/x-www-form-urlencoded")
-        .send_string(body)
-    {
-        Ok(resp) => {
-            // `into_string` refuses replies over 10 MB; a full corridor
-            // reply is larger, so read with an explicit cap.
-            let mut text = String::new();
-            resp.into_reader()
-                .take(128 * 1024 * 1024)
-                .read_to_string(&mut text)
-                .map_err(|e| (0u16, format!("read error: {e}")))?;
-            Ok(text)
-        }
-        Err(ureq::Error::Status(code, _)) => Err((code, format!("HTTP {code}"))),
-        Err(ureq::Error::Transport(t)) => Err((0, format!("network error: {t}"))),
-    }
 }
 
 pub fn url_encode(text: &str) -> String {
@@ -484,8 +862,13 @@ pub fn parse_overpass_rail(json: &str, bbox: Bbox) -> Result<RailData, String> {
                 maxspeed_kmh,
                 usage: tag(tags, "usage").unwrap_or("").to_string(),
                 service: tag(tags, "service").unwrap_or("").to_string(),
-                bridge: is_yes(tag(tags, "bridge")),
-                tunnel: is_yes(tag(tags, "tunnel")),
+                bridge: is_bridge_tag(tag(tags, "bridge"))
+                    || tag(tags, "man_made") == Some("bridge"),
+                tunnel: is_tunnel_tag(tag(tags, "tunnel")) || is_yes(tag(tags, "covered")),
+                cutting: is_yes(tag(tags, "cutting")),
+                embankment: is_yes(tag(tags, "embankment")),
+                height_m: parse_height_m(tag(tags, "height"))
+                    .or_else(|| parse_height_m(tag(tags, "bridge:height"))),
                 layer: parse_layer(tag(tags, "layer")),
                 way_id: id,
             };
@@ -537,6 +920,45 @@ pub fn parse_overpass_rail(json: &str, bbox: Bbox) -> Result<RailData, String> {
     }
     data.boxes = vec![bbox];
     Ok(data)
+}
+
+/// Overpass query for station-only search seed data: station/halt nodes and
+/// settlement nodes for the area label. No roads, shops or other places.
+pub fn station_query(bbox: Bbox) -> String {
+    format!(
+        "[out:json][timeout:12];(node[\"railway\"~\"^(station|halt)$\"]({:.5},{:.5},{:.5},{:.5});node[\"place\"~\"^(city|town|village|suburb|hamlet)$\"]({:.5},{:.5},{:.5},{:.5}););out;",
+        bbox.south, bbox.west, bbox.north, bbox.east, bbox.south, bbox.west, bbox.north, bbox.east
+    )
+}
+
+fn stations_cache_key(bbox: Bbox) -> String {
+    format!(
+        "stations:{:.2},{:.2},{:.2},{:.2}",
+        bbox.south, bbox.west, bbox.north, bbox.east
+    )
+}
+
+fn fetch_stations(bbox: Bbox) -> (Result<RailData, String>, bool) {
+    let key = stations_cache_key(bbox);
+    if let Some(body) = cache_read("stations", &key) {
+        if let Ok(mut data) = parse_overpass_rail(&body, bbox) {
+            data.boxes = vec![bbox];
+            return (Ok(data), true);
+        }
+    }
+    let query = station_query(bbox);
+    let body = match http_post_overpass(&query) {
+        Ok(b) => b,
+        Err(e) => return (Err(e), false),
+    };
+    match parse_overpass_rail(&body, bbox) {
+        Ok(mut data) => {
+            data.boxes = vec![bbox];
+            cache_write("stations", &key, &body);
+            (Ok(data), false)
+        }
+        Err(e) => (Err(e), false),
+    }
 }
 
 // --- Nominatim search ------------------------------------------------------
@@ -727,5 +1149,35 @@ mod tests {
     fn url_encoding_escapes_reserved_characters() {
         assert_eq!(url_encode("a b&c=d"), "a%20b%26c%3Dd");
         assert!(nominatim_url("Stirling station").contains("q=Stirling%20station"));
+    }
+
+    #[test]
+    fn overpass_reply_validation_rejects_html_and_empty() {
+        assert!(validate_overpass_reply("<html><body>502 Bad Gateway</body></html>").is_err());
+        assert!(validate_overpass_reply("{\"elements\":[]}").is_err());
+        assert!(validate_overpass_reply("{\"remark\":\"runtime error\"}").is_err());
+        assert!(validate_overpass_reply("{\"elements\":[{\"type\":\"node\"}]}").is_ok());
+    }
+
+    #[test]
+    fn station_query_requests_station_nodes_only() {
+        let q = station_query(Bbox::new(56.0, -4.0, 56.3, -3.8));
+        assert!(q.contains("node[\"railway\"~\"^(station|halt)$\"]"));
+        assert!(q.contains("node[\"place\"~\"^(city|town|village|suburb|hamlet)$\"]"));
+        assert!(!q.contains("way["));
+        assert!(!q.contains("shop"));
+        assert!(!q.contains("highway"));
+    }
+
+    #[test]
+    fn cache_prune_removes_oldest_files_over_the_cap() {
+        // Three files: oldest has size 60, newer 30, newest 20.
+        let mut files = vec![(10u64, 60u64), (30, 20), (20, 30)];
+        // Under both limits: nothing is pruned.
+        assert_eq!(files_to_prune(&mut files, 200, 10), 0);
+        // Over the byte cap: the oldest file is removed first.
+        assert_eq!(files_to_prune(&mut files, 60, 10), 1);
+        // Over the file count: the oldest files are removed as well.
+        assert_eq!(files_to_prune(&mut files, 1000, 1), 2);
     }
 }

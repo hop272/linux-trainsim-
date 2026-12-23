@@ -24,7 +24,7 @@ use crate::openworld::map::{
 use crate::openworld::map_data::{Bbox, TILE_DEG, haversine_m};
 use crate::openworld::{
     DEM_CREDIT, LatLon, NATURAL_EARTH_CREDIT, NOMINATIM_CREDIT, OSM_CREDIT, PlacePoint,
-    SHORT_CREDITS,
+    SHORT_CREDITS, WEATHER_CREDIT,
 };
 use crate::settings::Settings;
 use crate::trains::TrainCatalog;
@@ -59,9 +59,17 @@ pub struct MapBasemap(pub Option<std::sync::Arc<Basemap>>);
 #[derive(Resource)]
 pub struct MapPainter {
     pub latest: std::sync::Arc<(std::sync::Mutex<MapPaintSlot>, std::sync::Condvar)>,
-    pub rx: std::sync::Mutex<std::sync::mpsc::Receiver<Vec<u8>>>,
+    pub rx: std::sync::Mutex<std::sync::mpsc::Receiver<MapPainted>>,
     /// A scene is being painted; do not submit another one until it returns.
     pub busy: bool,
+    /// Count of finished paints received by the UI thread.
+    pub painted: u64,
+    /// Duration of the last paint on the worker and the wait for it.
+    pub last_paint_ms: f32,
+    pub last_wait_ms: f32,
+    /// Time the UI thread spent building the last submitted scene.
+    pub last_submit_ms: f32,
+    submit_at: Option<std::time::Instant>,
     /// Shared rail snapshot, rebuilt only when the rail data changes.
     rail: Option<std::sync::Arc<crate::openworld::map_data::RailData>>,
     rail_key: (usize, usize, usize),
@@ -71,11 +79,16 @@ pub struct MapPaintSlot {
     pub latest: Option<crate::openworld::map::MapScene>,
 }
 
+pub struct MapPainted {
+    pub pixels: Vec<u8>,
+    pub paint_ms: f32,
+}
+
 impl Default for MapPainter {
     fn default() -> Self {
         use std::sync::{Arc, Condvar, Mutex};
         let latest = Arc::new((Mutex::new(MapPaintSlot { latest: None }), Condvar::new()));
-        let (tx, rx) = std::sync::mpsc::channel::<Vec<u8>>();
+        let (tx, rx) = std::sync::mpsc::channel::<MapPainted>();
         let worker = latest.clone();
         let _ = std::thread::Builder::new()
             .name("ow-mappaint".into())
@@ -91,8 +104,22 @@ impl Default for MapPainter {
                     };
                     let mut out =
                         vec![0u8; crate::openworld::map::MAP_W * crate::openworld::map::MAP_H * 4];
+                    let t = std::time::Instant::now();
                     crate::openworld::map::paint(&scene, &mut out);
-                    if tx.send(out).is_err() {
+                    let paint_ms = t.elapsed().as_secs_f32() * 1000.0;
+                    crate::openworld::map::map_timing(&format!(
+                        "paint worker done in {:.1} ms (zoom {:.1} ways {})",
+                        paint_ms,
+                        scene.view.zoom,
+                        scene.rail.ways.len()
+                    ));
+                    if tx
+                        .send(MapPainted {
+                            pixels: out,
+                            paint_ms,
+                        })
+                        .is_err()
+                    {
                         break;
                     }
                 }
@@ -101,6 +128,11 @@ impl Default for MapPainter {
             latest,
             rx: Mutex::new(rx),
             busy: false,
+            painted: 0,
+            last_paint_ms: 0.0,
+            last_wait_ms: 0.0,
+            last_submit_ms: 0.0,
+            submit_at: None,
             rail: None,
             rail_key: (usize::MAX, usize::MAX, usize::MAX),
         }
@@ -108,17 +140,33 @@ impl Default for MapPainter {
 }
 
 impl MapPainter {
+    /// Return a shared rail snapshot for a scene, rebuilding it only when
+    /// the rail data itself changes. Pan and zoom reuse the same Arc, so the
+    /// UI thread never clones all the ways and stations per frame.
+    pub fn rail_snapshot(
+        &mut self,
+        rail: &crate::openworld::map_data::RailData,
+    ) -> std::sync::Arc<crate::openworld::map_data::RailData> {
+        let key = (rail.boxes.len(), rail.ways.len(), rail.stations.len());
+        if self.rail_key != key || self.rail.is_none() {
+            self.rail = Some(std::sync::Arc::new(rail.clone()));
+            self.rail_key = key;
+        }
+        self.rail.clone().expect("rail snapshot set")
+    }
+
     /// Hand a scene to the worker thread. Returns false when a paint is
     /// already in flight (the caller keeps `image_dirty` set).
     pub fn submit(&mut self, mut scene: crate::openworld::map::MapScene) -> bool {
         if self.busy {
             return false;
         }
+        let submit_started = std::time::Instant::now();
         // Share the rail snapshot between repaints until the data changes.
         let key = (
+            scene.rail.boxes.len(),
             scene.rail.ways.len(),
             scene.rail.stations.len(),
-            scene.rail.places.len(),
         );
         if self.rail_key != key || self.rail.is_none() {
             self.rail = Some(scene.rail.clone());
@@ -129,9 +177,11 @@ impl MapPainter {
         }
         let (lock, cv) = &*self.latest;
         let mut slot = lock.lock().unwrap_or_else(|e| e.into_inner());
+        self.last_submit_ms = submit_started.elapsed().as_secs_f32() * 1000.0;
         slot.latest = Some(scene);
         cv.notify_one();
         self.busy = true;
+        self.submit_at = Some(std::time::Instant::now());
         true
     }
 
@@ -142,10 +192,18 @@ impl MapPainter {
         while let Ok(buf) = rx.try_recv() {
             newest = Some(buf);
         }
-        if newest.is_some() {
+        if let Some(done) = newest {
             self.busy = false;
+            self.painted += 1;
+            self.last_paint_ms = done.paint_ms;
+            self.last_wait_ms = self
+                .submit_at
+                .take()
+                .map(|t| t.elapsed().as_secs_f32() * 1000.0)
+                .unwrap_or(0.0);
+            return Some(done.pixels);
         }
-        newest
+        None
     }
 }
 
@@ -475,7 +533,7 @@ pub fn build_map_screen(
                         });
                     label(panel, MapLabel::PickHint, "", 11.0, TEXT_WARN);
 
-                    caption(panel, "SEARCH (OPENSTREETMAP NOMINATIM)");
+                    caption(panel, "SEARCH (RAILWAY STATIONS)");
                     panel
                         .spawn(Node {
                             flex_direction: FlexDirection::Row,
@@ -507,7 +565,7 @@ pub fn build_map_screen(
                             });
                             map_button(row, "Search", MapAction::Search, false, BTN_ACTIVE, px(66.0), 26.0, 12.0, false);
                         });
-                    label(panel, MapLabel::SearchHint, "Type a place or station, then press Enter.", 10.5, TEXT_DIM);
+                    label(panel, MapLabel::SearchHint, "Type a station name, then press Enter.", 10.5, TEXT_DIM);
                     if ui.search_results.is_empty() {
                         panel.spawn((
                             MapLabel::SearchResults,
@@ -521,11 +579,19 @@ pub fn build_map_screen(
                         ));
                     } else {
                         for (i, result) in ui.search_results.iter().take(4).enumerate() {
+                            let area = if result.display_name.trim().is_empty() {
+                                if result.kind.is_empty() {
+                                    "railway station".to_string()
+                                } else {
+                                    result.kind.clone()
+                                }
+                            } else {
+                                result.display_name.clone()
+                            };
                             let name = format!(
-                                "{}  ({}) — {}",
+                                "{} — {}",
                                 result.name,
-                                if result.kind.is_empty() { "place" } else { &result.kind },
-                                truncate(&result.display_name, 52)
+                                truncate(&area, 46)
                             );
                             map_button(
                                 panel,
@@ -617,7 +683,7 @@ pub fn build_map_screen(
                         panel,
                         MapLabel::Credits,
                         &format!(
-                            "{OSM_CREDIT}\n{NOMINATIM_CREDIT}  ·  {NATURAL_EARTH_CREDIT}\n{DEM_CREDIT}"
+                            "{OSM_CREDIT}\n{NOMINATIM_CREDIT}  ·  {NATURAL_EARTH_CREDIT}\n{DEM_CREDIT}\n{WEATHER_CREDIT}"
                         ),
                         9.5,
                         TEXT_DIM,
@@ -683,11 +749,18 @@ pub fn ensure_map_resources(
                 }
             }
         } else {
+            crate::openworld::map::map_timing("basemap load started");
             let (tx, rx) = std::sync::mpsc::channel();
             let _ = std::thread::Builder::new()
                 .name("ow-basemap".into())
                 .spawn(move || {
-                    let _ = tx.send(Basemap::load());
+                    let t = std::time::Instant::now();
+                    let loaded = Basemap::load();
+                    crate::openworld::map::map_timing(&format!(
+                        "basemap parsed in {:.1} ms",
+                        t.elapsed().as_secs_f32() * 1000.0
+                    ));
+                    let _ = tx.send(loaded);
                 });
             *slot = Some(rx);
         }
@@ -700,19 +773,75 @@ pub fn ensure_map_resources(
 
 // --- Actions ----------------------------------------------------------------
 
-fn start_search(ui: &mut OpenWorldUi, net: &NetClient) {
+/// Station-only search. Runs against the local station index (cached and
+/// loaded rail tiles), so it never waits on the network. Returns true when
+/// the result list changed and the panel needs rebuilding.
+pub(crate) fn start_search(ui: &mut OpenWorldUi, net: &NetClient) -> bool {
     let query = ui.search_query.trim().to_string();
+    let had_results = !ui.search_results.is_empty();
+    ui.search_loading = false;
     if query.is_empty() {
-        ui.search_error = "Type a place or station name first.".to_string();
-        return;
+        ui.search_results.clear();
+        ui.search_note.clear();
+        ui.search_error = "Type a railway station name first.".to_string();
+        ui.dirty_text = true;
+        return had_results;
     }
-    if ui.search_loading {
-        return;
+    let t = std::time::Instant::now();
+    let center = ui.view.lonlat_at_norm(0.5, 0.5);
+    let (results, fallback, known) = net.search_stations(&query, center, 4);
+    crate::openworld::map::map_timing(&format!(
+        "station search '{}' in {:.2} ms: {} result(s), {} known, fallback {}",
+        query,
+        t.elapsed().as_secs_f32() * 1000.0,
+        results.len(),
+        known,
+        fallback
+    ));
+    let area_key = ui.view.visible_bbox().key();
+    let want_seed = known == 0 || fallback;
+    let mut asked = false;
+    if want_seed && ui.stations_area != Some(area_key) {
+        ui.stations_area = Some(area_key);
+        net.send(NetJob::Stations {
+            bbox: ui.view.visible_bbox(),
+        });
+        asked = true;
     }
-    ui.search_loading = true;
+    if known == 0 {
+        ui.search_results.clear();
+        ui.search_error.clear();
+        ui.search_note = if asked {
+            "No railway stations are loaded for this area yet. Searching the map for stations…"
+                .to_string()
+        } else {
+            ui.search_error =
+                "No railway stations were found in this area. Pan to another area and search again."
+                    .to_string();
+            String::new()
+        };
+        ui.dirty_text = true;
+        return had_results;
+    }
     ui.search_error.clear();
-    ui.search_results.clear();
-    net.send(NetJob::Search { query });
+    ui.search_results = results;
+    ui.search_note = if fallback {
+        if asked {
+            format!(
+                "No station name matches '{}'. Showing nearest stations while other stations load…",
+                query
+            )
+        } else {
+            format!(
+                "No station name matches '{}'. Showing nearest stations to this view.",
+                query
+            )
+        }
+    } else {
+        String::new()
+    };
+    ui.dirty_text = true;
+    true
 }
 
 fn focus_on(ui: &mut OpenWorldUi, p: LatLon, zoom: f64) {
@@ -789,7 +918,11 @@ pub fn on_map_activate(
             ui.image_dirty = true;
             ui.dirty_text = true;
         }
-        MapAction::Search => start_search(&mut ui, &net),
+        MapAction::Search => {
+            if start_search(&mut ui, &net) {
+                dirty.0 = true;
+            }
+        }
         MapAction::SearchResult(i) => {
             if let Some(result) = ui.search_results.get(i).cloned() {
                 ui.search_marker = Some(result.pos);
@@ -812,7 +945,10 @@ pub fn on_map_activate(
                     }
                 }
                 ui.search_results.clear();
+                ui.search_note.clear();
+                ui.search_error.clear();
                 ui.dirty_text = true;
+                dirty.0 = true;
             }
         }
         MapAction::ZoomIn => {
@@ -936,6 +1072,7 @@ pub fn map_frame(
         static MAP_SEEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
         if on_map && !MAP_SEEN.swap(true, std::sync::atomic::Ordering::Relaxed) {
             super::timing("map screen open");
+            crate::openworld::map::map_timing("map frame first runs on map screen");
         }
     }
     let mut go_back = false;
@@ -1040,8 +1177,8 @@ pub fn map_frame(
                 _ => {}
             }
         }
-        if trigger_search {
-            start_search(&mut ui, &net);
+        if trigger_search && start_search(&mut ui, &net) {
+            dirty.0 = true;
         }
     } else {
         // Drain input so it does not pile up while another screen is open.
@@ -1072,7 +1209,12 @@ pub fn map_frame(
                                 data.ways.len(),
                                 data.stations.len()
                             ));
+                            let t_merge = std::time::Instant::now();
                             ui.rail.merge(data);
+                            crate::openworld::map::map_timing(&format!(
+                                "rail merged (map) in {:.1} ms",
+                                t_merge.elapsed().as_secs_f32() * 1000.0
+                            ));
                         }
                         FetchPurpose::Preview => {
                             // One route can cross more than one tile: fetch
@@ -1110,7 +1252,6 @@ pub fn map_frame(
                                     purpose: FetchPurpose::Preview,
                                 });
                             } else {
-                                ui.preview_rail = ui.rail.clone();
                                 super::timing("preview start");
                                 recompute_preview(&mut ui);
                                 let fallback = if matches!(&ui.preview, PreviewState::Failed(_)) {
@@ -1165,6 +1306,31 @@ pub fn map_frame(
                     }
                 },
             },
+            FetchResult::Stations { bbox, result, .. } => {
+                match result {
+                    Ok(data) => {
+                        crate::openworld::map::map_timing(&format!(
+                            "station seed ready: {} stations, {} places",
+                            data.stations.len(),
+                            data.places.len()
+                        ));
+                        if ui.stations_area != Some(bbox.key()) {
+                            ui.stations_area = Some(bbox.key());
+                        }
+                    }
+                    Err(error) => {
+                        crate::openworld::map::map_timing(&format!("station seed failed: {error}"));
+                        ui.stations_area = None;
+                        if ui.search_results.is_empty() {
+                            ui.search_error = format!("Station search failed: {error}");
+                        }
+                    }
+                }
+                if !ui.search_query.trim().is_empty() && start_search(&mut ui, &net) {
+                    dirty.0 = true;
+                }
+                ui.dirty_text = true;
+            }
             FetchResult::Search { query, result, .. } => {
                 if query == ui.search_query.trim() || ui.search_loading {
                     ui.search_loading = false;
@@ -1284,25 +1450,30 @@ pub fn map_frame(
             }
         }
     }
-    if ui.image_dirty
-        && !painter.busy
-        && ui.image.is_some()
-        && (ui.dragging.is_none() || now - ui.last_paint >= 0.05)
-    {
+    if ui.image_dirty && !painter.busy && ui.image.is_some() {
+        let t_submit = std::time::Instant::now();
         let preview = match &ui.preview {
             PreviewState::Ready(plan) => Some(std::sync::Arc::new(plan.clone())),
             _ => None,
         };
+        let rail = painter.rail_snapshot(&ui.rail);
         let scene = crate::openworld::map::MapScene {
             view: ui.view,
             base: base.0.clone(),
-            rail: std::sync::Arc::new(ui.rail.clone()),
+            rail,
             preview,
             start: ui.start.as_ref().map(|s| s.snapped),
             end: ui.end.as_ref().map(|s| s.snapped),
             marker: ui.search_marker,
         };
         if painter.submit(scene) {
+            crate::openworld::map::map_timing(&format!(
+                "submit scene in {:.1} ms (clone {:.1} ms, rail ways {} stations {})",
+                t_submit.elapsed().as_secs_f32() * 1000.0,
+                painter.last_submit_ms,
+                ui.rail.ways.len(),
+                ui.rail.stations.len()
+            ));
             ui.image_dirty = false;
             ui.last_paint = now;
         }
@@ -1317,10 +1488,12 @@ fn recompute_preview(ui: &mut OpenWorldUi) {
     let start_name = display_name(start, "start");
     let end_name = display_name(end, "end");
     let (sp, ep) = (start.picked, end.picked);
-    // Plan on the merged rail data so the preview box always contains the
-    // needed ways and stations.
-    let data = ui.rail.clone();
-    match plan_route(&data, sp, ep, &start_name, &end_name) {
+    // Plan on the merged rail data directly (no full clone on the UI
+    // thread) so the preview box always contains the needed ways and
+    // stations.
+    let t_plan = std::time::Instant::now();
+    let data = &ui.rail;
+    match plan_route(data, sp, ep, &start_name, &end_name) {
         Ok(plan) => {
             if let Some(s) = ui.start.as_mut() {
                 s.snapped = plan.start;
@@ -1346,6 +1519,11 @@ fn recompute_preview(ui: &mut OpenWorldUi) {
             }
             ui.status.clear();
             ui.preview = PreviewState::Ready(plan);
+            crate::openworld::map::map_timing(&format!(
+                "preview planned in {:.1} ms (ways {})",
+                t_plan.elapsed().as_secs_f32() * 1000.0,
+                data.ways.len()
+            ));
             super::timing(&format!(
                 "preview ready: {:.2} km, {} station(s), snap {:.0} m / {:.0} m; START DRIVING {}",
                 ui.preview.plan().map(|p| p.length_km()).unwrap_or(0.0),
@@ -1488,16 +1666,18 @@ pub fn update_map_labels(
             MapLabel::SearchHint => {
                 if !ui.search_error.is_empty() {
                     (ui.search_error.clone(), TEXT_ERROR)
+                } else if !ui.search_note.is_empty() {
+                    (ui.search_note.clone(), TEXT_WARN)
                 } else if ui.search_loading {
-                    ("Searching OpenStreetMap Nominatim…".to_string(), TEXT_DIM)
+                    ("Searching railway stations…".to_string(), TEXT_DIM)
                 } else if !ui.search_results.is_empty() {
                     (
-                        "Click a result to move the map and set the next point.".to_string(),
+                        "Click a station to move the map and set the next point.".to_string(),
                         TEXT_DIM,
                     )
                 } else {
                     (
-                        "Type a place or station, then press Enter or Search.".to_string(),
+                        "Type a station name, then press Enter or Search.".to_string(),
                         TEXT_DIM,
                     )
                 }

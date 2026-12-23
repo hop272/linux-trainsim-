@@ -40,6 +40,7 @@ use super::SessionKind;
 use super::builder::{PhotoChunk, PhotoMesh, Receiver};
 use super::materials::Surface;
 use super::sky::{OwSkyState, sky_look, solar_position};
+use super::weather::{OwWeather, weather_look};
 use super::world::OwData;
 use crate::world::MainCamera;
 
@@ -481,6 +482,7 @@ pub fn update_ow_rt(
     mut data: ResMut<OwData>,
     atlas: Option<Res<OwRtAtlas>>,
     sky: Option<Res<OwSkyState>>,
+    weather: Option<Res<OwWeather>>,
     mut scene: ResMut<OwRtScene>,
     cameras: Query<(&GlobalTransform, &bevy::camera::Projection), With<MainCamera>>,
     windows: Query<&Window, With<PrimaryWindow>>,
@@ -584,12 +586,15 @@ pub fn update_ow_rt(
 
     let tiles = cfg.tiles as usize;
     scene.tiles.resize(tiles * tiles, 0.0);
-    let look = if let Some(sky) = &sky {
+    let base_look = if let Some(sky) = &sky {
         sky_look(solar_position(sky.doy, sky.hour_utc, sky.lat, sky.lon))
     } else {
         sky_look(solar_position(172.0, 13.0, 56.1195, -3.9368))
     };
-    let day_ev = 12.1 - 1.15 * (1.0 - look.day);
+    let wstate = weather.as_ref().map(|w| w.shown).unwrap_or_default();
+    let wl = weather_look(base_look, &wstate);
+    let look = wl.sky;
+    let day_ev = 12.1 - 1.15 * (1.0 - look.day) + wl.ev_adjust;
     let exposure = 1.2 * 2f32.powf(day_ev);
     let sun_radiance = look.sun_colour * (look.sun_illuminance / std::f32::consts::PI) / exposure;
     scene.sun_to = look.sun_to;

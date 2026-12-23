@@ -44,6 +44,9 @@ struct GroundParams {
 @group(3) @binding(119) var t_gravel_n: texture_2d<f32>;
 @group(3) @binding(120) var s_gravel_n: sampler;
 
+// Live weather: x = settled snow cover, y = rain wetness, z = fog, w = falling snow.
+@group(3) @binding(121) var<uniform> ow_weather: vec4<f32>;
+
 fn hash21(p: vec2<f32>) -> f32 {
     var q = fract(p * vec2<f32>(123.34, 456.21));
     q += dot(q, q + 45.32);
@@ -154,6 +157,22 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
     // Large-scale colour variation: fields and verges are never one flat tone.
     let tint = 0.88 + m * 0.24;
     albedo *= vec3<f32>(tint * 1.0, tint * 1.02, tint * 0.92);
+
+    // Settled snow: patchy at first, full cover when snow_cover is high.
+    let snow = clamp(ow_weather.x, 0.0, 1.0);
+    if (snow > 0.002) {
+        let patchy = (m - 0.5) * 0.55 + vnoise(world * 0.045 + 9.3) * 0.35 - 0.12;
+        let sn = clamp(snow * 1.35 + patchy, 0.0, 1.0);
+        let snow_col = vec3<f32>(0.88, 0.91, 0.96) * (0.86 + m * 0.22);
+        albedo = mix(albedo, snow_col, sn);
+        rough = mix(rough, 0.92, sn);
+    }
+    // Rain wetness darkens the ground and makes it glossier.
+    let wet = clamp(ow_weather.y, 0.0, 1.0) * (1.0 - snow);
+    if (wet > 0.002) {
+        albedo *= mix(1.0, 0.66, wet);
+        rough = mix(rough, 0.78, wet * 0.45);
+    }
 
     pbr_input.material.base_color = vec4<f32>(albedo, 1.0);
     pbr_input.material.perceptual_roughness = clamp(rough * params.rough_scale, 0.35, 1.0);

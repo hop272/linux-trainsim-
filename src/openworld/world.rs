@@ -13,9 +13,10 @@
 
 use bevy::light::NotShadowCaster;
 use bevy::prelude::*;
-use std::collections::{BTreeMap, HashSet};
-use std::sync::mpsc::Receiver;
+use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
 
 use super::builder::{Receiver as RtReceiver, build_photo_chunk};
 use super::corridor::{CorridorData, TreeKind};
@@ -258,6 +259,12 @@ pub struct OwData {
     pub rt_tris: BTreeMap<i32, Vec<super::rt::RtTri>>,
     /// Camera blocker boxes (world-axis min, max) of the spawned chunks.
     pub cam_boxes: BTreeMap<i32, Vec<(Vec3, Vec3)>>,
+    /// Background chunk builder and its bounded queues.
+    pub stream: Option<ChunkStreamer>,
+    /// Render-thread chunk streaming cost of the last frame (for timing logs).
+    pub stream_ms: f32,
+    /// Mesh buffers added to the scene in the last frame.
+    pub stream_pieces: u32,
 }
 
 impl Default for OwData {
@@ -275,6 +282,9 @@ impl Default for OwData {
             receivers: BTreeMap::new(),
             rt_tris: BTreeMap::new(),
             cam_boxes: BTreeMap::new(),
+            stream: None,
+            stream_ms: 0.0,
+            stream_pieces: 0,
         }
     }
 }
@@ -282,6 +292,432 @@ impl Default for OwData {
 /// Marks every entity that belongs to a built chunk.
 #[derive(Component)]
 pub struct OwChunk(pub i32);
+
+// --- Background chunk streaming ---------------------------------------------
+//
+// A 400 m chunk costs 150-300 ms to generate (terrain heights, roads, plants).
+// That work now runs on one worker thread while the frame loop keeps drawing.
+// The render thread only admits a bounded number of finished mesh buffers per
+// frame, and only uploads/spawns a chunk that was requested far ahead.
+
+/// Build lookahead in seconds of travel, so fast trains still get chunks early.
+const PREFETCH_SECONDS: f32 = 40.0;
+/// Upper limit on adaptive lookahead, to keep memory bounded.
+const PREFETCH_MAX_M: f32 = 3600.0;
+/// Most chunks that may be building or waiting for upload at the same time.
+const MAX_OUTSTANDING_CHUNKS: usize = 3;
+/// Most jobs queued to the single builder thread at once.
+const MAX_PENDING_JOBS: usize = 2;
+/// Mesh buffers admitted to the scene per frame (the work is spread over frames).
+const INSTALL_MAX_PIECES: usize = 2;
+/// Time budget for admitting mesh buffers per frame.
+const INSTALL_BUDGET_MS: u64 = 2;
+/// A missing chunk this close to the train is needed now: build it on the
+/// render thread rather than draw a hole. Normal play prefetches long before.
+const URGENT_BEHIND_M: f32 = 80.0;
+const URGENT_AHEAD_M: f32 = 180.0;
+
+struct ChunkInputs {
+    alignment: Alignment,
+    features: OwFeatures,
+    track: TrackPath,
+    quality: Quality,
+}
+
+struct ChunkJob {
+    idx: i32,
+}
+
+enum PieceKind {
+    Ground,
+    Glass,
+    Surface(Surface),
+    Broad,
+    Conifer,
+    Bush,
+    Grass,
+    Water,
+}
+
+struct InstallPiece {
+    kind: PieceKind,
+    mesh: Mesh,
+    shadow: bool,
+}
+
+struct BuiltChunk {
+    idx: i32,
+    pieces: Vec<InstallPiece>,
+    receivers: Vec<RtReceiver>,
+    obstacles: Vec<(Vec3, Vec3)>,
+    rt_tris: Vec<super::rt::RtTri>,
+}
+
+impl BuiltChunk {
+    fn into_install(self) -> ChunkInstall {
+        ChunkInstall {
+            idx: self.idx,
+            pieces: VecDeque::from(self.pieces),
+            receivers: self.receivers,
+            obstacles: self.obstacles,
+            rt_tris: self.rt_tris,
+        }
+    }
+}
+
+struct ChunkInstall {
+    idx: i32,
+    pieces: VecDeque<InstallPiece>,
+    receivers: Vec<RtReceiver>,
+    obstacles: Vec<(Vec3, Vec3)>,
+    rt_tris: Vec<super::rt::RtTri>,
+}
+
+pub struct ChunkStreamer {
+    tx: Option<Sender<ChunkJob>>,
+    rx: Mutex<Receiver<BuiltChunk>>,
+    join: Option<JoinHandle<()>>,
+    /// Jobs sent to the builder but not returned yet.
+    pending: HashSet<i32>,
+    /// Built chunks waiting for their turn to be added to the scene.
+    ready: BTreeMap<i32, BuiltChunk>,
+    /// Chunk whose mesh buffers are being added a few per frame.
+    installing: Option<ChunkInstall>,
+    last_dir: f32,
+}
+
+impl Drop for ChunkStreamer {
+    fn drop(&mut self) {
+        // Closing the job channel wakes the worker; join waits for the chunk
+        // it is building, if any, so no thread lives past its session.
+        self.tx.take();
+        if let Some(join) = self.join.take() {
+            let _ = join.join();
+        }
+    }
+}
+
+fn build_chunk_worker(
+    inputs: Arc<ChunkInputs>,
+    jobs: Receiver<ChunkJob>,
+    done: Sender<BuiltChunk>,
+) {
+    let mut dem = DemCache::new();
+    while let Ok(job) = jobs.recv() {
+        let built = build_chunk_off_thread(&inputs, &mut dem, job.idx);
+        if done.send(built).is_err() {
+            break;
+        }
+    }
+}
+
+/// Build one chunk (geometry and mesh buffers) away from the render thread.
+fn build_chunk_off_thread(inputs: &ChunkInputs, dem: &mut DemCache, idx: i32) -> BuiltChunk {
+    let s0 = idx as f32 * CHUNK_LEN_M;
+    let s1 = (s0 + CHUNK_LEN_M).min(inputs.alignment.length_m);
+    if s1 <= s0 {
+        return BuiltChunk {
+            idx,
+            pieces: Vec::new(),
+            receivers: Vec::new(),
+            obstacles: Vec::new(),
+            rt_tris: Vec::new(),
+        };
+    }
+    let started = std::time::Instant::now();
+    let mut chunk = build_photo_chunk(
+        &inputs.alignment,
+        &inputs.features,
+        dem,
+        &inputs.track,
+        s0,
+        s1,
+        inputs.quality,
+    );
+    let mut rt_tris = Vec::new();
+    super::rt::collect_chunk_tris(&chunk, &mut rt_tris);
+    let receivers = std::mem::take(&mut chunk.receivers);
+    let obstacles = std::mem::take(&mut chunk.obstacles);
+    let mut pieces = Vec::new();
+    if let Some(mesh) = chunk.ground.into_mesh(false) {
+        pieces.push(InstallPiece {
+            kind: PieceKind::Ground,
+            mesh,
+            shadow: false,
+        });
+    }
+    // Solid surfaces: one buffer per material, as in the synchronous builder.
+    for (surface, buf) in chunk.solid {
+        let tangents = surface.spec().0.is_some() && surface != Surface::Glass;
+        let Some(mesh) = buf.into_mesh(tangents) else {
+            continue;
+        };
+        let shadow = !matches!(
+            surface,
+            Surface::Glass | Surface::Wire | Surface::PlatformLine
+        );
+        let kind = if surface == Surface::Glass {
+            PieceKind::Glass
+        } else {
+            PieceKind::Surface(surface)
+        };
+        pieces.push(InstallPiece { kind, mesh, shadow });
+    }
+    for (buf, kind) in [
+        (chunk.broad, PieceKind::Broad),
+        (chunk.conifer, PieceKind::Conifer),
+        (chunk.bush, PieceKind::Bush),
+    ] {
+        if let Some(mesh) = buf.into_mesh(false) {
+            pieces.push(InstallPiece {
+                kind,
+                mesh,
+                shadow: true,
+            });
+        }
+    }
+    if let Some(mesh) = chunk.grass.into_mesh(false) {
+        pieces.push(InstallPiece {
+            kind: PieceKind::Grass,
+            mesh,
+            shadow: false,
+        });
+    }
+    if let Some(mesh) = chunk.water.into_mesh(false) {
+        pieces.push(InstallPiece {
+            kind: PieceKind::Water,
+            mesh,
+            shadow: false,
+        });
+    }
+    info!(
+        "Open World async chunk {:.0}-{:.0}: built in {} ms on worker ({} mesh buffer(s))",
+        s0,
+        s1,
+        started.elapsed().as_millis(),
+        pieces.len()
+    );
+    BuiltChunk {
+        idx,
+        pieces,
+        receivers,
+        obstacles,
+        rt_tris,
+    }
+}
+
+fn spawn_chunk_piece(
+    commands: &mut Commands,
+    meshes: &mut Assets<Mesh>,
+    mats: &OwMaterials,
+    idx: i32,
+    piece: InstallPiece,
+) {
+    let mesh = meshes.add(piece.mesh);
+    match piece.kind {
+        PieceKind::Ground => {
+            commands.spawn((
+                Mesh3d(mesh),
+                MeshMaterial3d(mats.ground.clone()),
+                Transform::IDENTITY,
+                NotShadowCaster,
+                OwChunk(idx),
+                SessionEntity,
+            ));
+        }
+        PieceKind::Glass => {
+            commands.spawn((
+                Mesh3d(mesh),
+                MeshMaterial3d(mats.glass.clone()),
+                Transform::IDENTITY,
+                OwChunk(idx),
+                SessionEntity,
+            ));
+        }
+        PieceKind::Surface(surface) => {
+            if piece.shadow {
+                commands.spawn((
+                    Mesh3d(mesh),
+                    MeshMaterial3d(mats.surface(surface)),
+                    Transform::IDENTITY,
+                    OwChunk(idx),
+                    SessionEntity,
+                ));
+            } else {
+                commands.spawn((
+                    Mesh3d(mesh),
+                    MeshMaterial3d(mats.surface(surface)),
+                    Transform::IDENTITY,
+                    NotShadowCaster,
+                    OwChunk(idx),
+                    SessionEntity,
+                ));
+            }
+        }
+        PieceKind::Broad => {
+            commands.spawn((
+                Mesh3d(mesh),
+                MeshMaterial3d(mats.foliage_broad.clone()),
+                Transform::IDENTITY,
+                OwChunk(idx),
+                SessionEntity,
+            ));
+        }
+        PieceKind::Conifer => {
+            commands.spawn((
+                Mesh3d(mesh),
+                MeshMaterial3d(mats.foliage_conifer.clone()),
+                Transform::IDENTITY,
+                OwChunk(idx),
+                SessionEntity,
+            ));
+        }
+        PieceKind::Bush => {
+            commands.spawn((
+                Mesh3d(mesh),
+                MeshMaterial3d(mats.bush.clone()),
+                Transform::IDENTITY,
+                OwChunk(idx),
+                SessionEntity,
+            ));
+        }
+        PieceKind::Grass => {
+            commands.spawn((
+                Mesh3d(mesh),
+                MeshMaterial3d(mats.grass.clone()),
+                Transform::IDENTITY,
+                NotShadowCaster,
+                OwChunk(idx),
+                SessionEntity,
+            ));
+        }
+        PieceKind::Water => {
+            commands.spawn((
+                Mesh3d(mesh),
+                MeshMaterial3d(mats.water.clone()),
+                Transform::IDENTITY,
+                NotShadowCaster,
+                OwChunk(idx),
+                SessionEntity,
+            ));
+        }
+    }
+}
+
+fn commit_install(data: &mut OwData, install: ChunkInstall) {
+    if !install.rt_tris.is_empty() {
+        data.rt_tris.insert(install.idx, install.rt_tris);
+    }
+    if !install.obstacles.is_empty() {
+        data.cam_boxes.insert(install.idx, install.obstacles);
+    }
+    if !install.receivers.is_empty() {
+        data.receivers.insert(install.idx, install.receivers);
+    }
+    data.chunks.insert(install.idx);
+}
+
+/// Add mesh buffers of the current chunk to the scene. `limit` is the
+/// per-frame (piece count, time) budget; `None` finishes it in this frame.
+fn step_install(
+    commands: &mut Commands,
+    data: &mut OwData,
+    stream: &mut ChunkStreamer,
+    meshes: &mut Assets<Mesh>,
+    mats: &OwMaterials,
+    centre: f32,
+    limit: Option<(usize, std::time::Duration)>,
+) -> usize {
+    if stream.installing.is_none() {
+        let pick = stream
+            .ready
+            .keys()
+            .min_by(|a, b| {
+                let da = ((**a as f32 + 0.5) * CHUNK_LEN_M - centre).abs();
+                let db = ((**b as f32 + 0.5) * CHUNK_LEN_M - centre).abs();
+                da.partial_cmp(&db).unwrap_or(std::cmp::Ordering::Equal)
+            })
+            .copied();
+        if let Some(idx) = pick {
+            if let Some(built) = stream.ready.remove(&idx) {
+                stream.installing = Some(built.into_install());
+            }
+        }
+    }
+    let Some(inst) = stream.installing.as_mut() else {
+        return 0;
+    };
+    let started = std::time::Instant::now();
+    let mut added = 0usize;
+    while let Some(piece) = inst.pieces.pop_front() {
+        spawn_chunk_piece(commands, meshes, mats, inst.idx, piece);
+        added += 1;
+        if let Some((max_pieces, budget)) = limit {
+            if added >= max_pieces || started.elapsed() >= budget {
+                break;
+            }
+        }
+    }
+    let finished = inst.pieces.is_empty();
+    if finished {
+        if let Some(install) = stream.installing.take() {
+            commit_install(data, install);
+        }
+    }
+    added
+}
+
+fn in_keep(idx: i32, lo: i32, hi: i32) -> bool {
+    idx >= lo - 1 && idx <= hi + 2
+}
+
+fn prune_chunks(
+    commands: &mut Commands,
+    data: &mut OwData,
+    chunks: &Query<(Entity, &OwChunk)>,
+    lo: i32,
+    hi: i32,
+) {
+    for (entity, chunk) in chunks {
+        if !in_keep(chunk.0, lo, hi) {
+            commands.entity(entity).try_despawn();
+            // Forget the freed chunk as well, so the streamer builds it
+            // again when the train comes back to it.
+            data.chunks.remove(&chunk.0);
+        }
+    }
+    let keep = |i: &i32| in_keep(*i, lo, hi);
+    data.chunks.retain(keep);
+    data.receivers.retain(|i, _| keep(i));
+    data.rt_tris.retain(|i, _| keep(i));
+    data.cam_boxes.retain(|i, _| keep(i));
+}
+
+/// Build one chunk immediately (render thread). Used only when a chunk is
+/// already needed and the worker has not delivered it, and for the initial
+/// load behind the loading screen.
+fn build_chunk_now(
+    commands: &mut Commands,
+    data: &mut OwData,
+    meshes: &mut Assets<Mesh>,
+    mats: &OwMaterials,
+    track: &TrackPath,
+    idx: i32,
+    quality: Quality,
+) {
+    let Some(alignment) = data.alignment.take() else {
+        return;
+    };
+    let s0 = idx as f32 * CHUNK_LEN_M;
+    let s1 = (s0 + CHUNK_LEN_M).min(alignment.length_m);
+    if s1 > s0 {
+        spawn_chunk(
+            commands, data, meshes, mats, track, &alignment, idx, quality,
+        );
+        data.chunks.insert(idx);
+    }
+    data.alignment = Some(alignment);
+}
 
 /// Wind sway for a tree or a grass tuft. The entity's origin is at its base,
 /// so a small rotation about the base makes the top move in the wind.
@@ -296,21 +732,33 @@ pub struct OwSway {
 
 /// Sway trees and grass in the wind. The wind is steady in direction with a
 /// slow gust envelope, so the whole lineside moves together.
-pub fn sway_vegetation(time: Res<Time>, mut q: Query<(&OwSway, &mut Transform)>) {
+pub fn sway_vegetation(
+    time: Res<Time>,
+    weather: Option<Res<super::weather::OwWeather>>,
+    mut q: Query<(&OwSway, &mut Transform)>,
+) {
     let t = time.elapsed_secs();
     let gust = 0.72 + 0.28 * (t * 0.37).sin() * (t * 0.61 + 1.3).cos();
+    // Live wind speed and direction set the sway strength and axis; the
+    // stored direction is the calm-day default.
+    let (wind_scale, wind_dir) = weather
+        .as_ref()
+        .map(|w| {
+            let s = w.shown;
+            (
+                (0.28 + s.wind_ms * 0.11).clamp(0.15, 2.4),
+                Some(s.wind_dir_deg.to_radians()),
+            )
+        })
+        .unwrap_or((1.0, None));
     for (sway, mut tf) in &mut q {
+        let dir = wind_dir.unwrap_or(sway.dir);
+        let amp = sway.amp * wind_scale;
         let a = (t * sway.freq + sway.phase).sin() * gust
             + (t * sway.freq * 2.17 + sway.phase * 1.7).sin() * 0.32;
         let b = (t * sway.freq * 0.83 + sway.phase * 0.6).cos() * 0.45 * gust;
-        let tilt = Quat::from_axis_angle(
-            Vec3::new(-sway.dir.sin(), 0.0, -sway.dir.cos()),
-            a * sway.amp,
-        );
-        let side = Quat::from_axis_angle(
-            Vec3::new(sway.dir.cos(), 0.0, -sway.dir.sin()),
-            b * sway.amp,
-        );
+        let tilt = Quat::from_axis_angle(Vec3::new(-dir.sin(), 0.0, -dir.cos()), a * amp);
+        let side = Quat::from_axis_angle(Vec3::new(dir.cos(), 0.0, -dir.sin()), b * amp);
         tf.rotation = tilt * side;
     }
 }
@@ -467,7 +915,11 @@ fn prepare_openworld(
         0.12,
         "Fetching street, building and railway map data...",
     );
-    let (corridor_result, corridor_cached) = super::corridor::fetch_corridor(bbox);
+    let (corridor_result, corridor_cached) =
+        super::corridor::fetch_corridor_with_progress(bbox, &|fraction, message| {
+            let overall = 0.12 + 0.33 * fraction.clamp(0.0, 1.0);
+            set_progress(progress, overall, message);
+        });
     let corridor = corridor_result?;
 
     set_progress(
@@ -484,6 +936,12 @@ fn prepare_openworld(
         super::mesh::dem_ground(&mut dem, p.lat, p.lon)
             .ok_or_else(|| format!("DEM height at {:.5}, {:.5}", p.lat, p.lon))
     })?;
+    for st in &alignment.structures {
+        info!(
+            "Open World structure {:?} s {:.0}-{:.0} m, height {:.1} m, name {:?}",
+            st.kind, st.s0, st.s1, st.height_m, st.name
+        );
+    }
     let description = format!(
         "Open World corridor, {:.2} km, built from OpenStreetMap and Copernicus DEM",
         alignment.length_m / 1000.0
@@ -1162,6 +1620,7 @@ pub fn setup_openworld(
         features.areas.len(),
         features.masts.len()
     );
+    data.stream = None;
     data.alignment = Some(alignment);
     data.features = features;
     data.corridors = Some(corridor);
@@ -1180,27 +1639,79 @@ pub fn setup_openworld(
         state.s_front,
         settings.quality,
     );
+    // Start the background builder for the chunks that stream in as the
+    // train moves. The initial chunks above are already in the scene.
+    let Some(alignment) = data.alignment.as_ref() else {
+        return;
+    };
+    let inputs = Arc::new(ChunkInputs {
+        alignment: alignment.clone(),
+        features: data.features.clone(),
+        track: track.clone(),
+        quality: settings.quality,
+    });
+    let (job_tx, job_rx) = mpsc::channel::<ChunkJob>();
+    let (res_tx, res_rx) = mpsc::channel::<BuiltChunk>();
+    match std::thread::Builder::new()
+        .name("ow-chunk-builder".into())
+        .spawn(move || build_chunk_worker(inputs, job_rx, res_tx))
+    {
+        Ok(join) => {
+            data.stream = Some(ChunkStreamer {
+                tx: Some(job_tx),
+                rx: Mutex::new(res_rx),
+                join: Some(join),
+                pending: HashSet::new(),
+                ready: BTreeMap::new(),
+                installing: None,
+                last_dir: 1.0,
+            });
+        }
+        Err(e) => {
+            warn!("Open World: chunk worker thread failed ({e}); using synchronous build");
+        }
+    }
 }
 
 fn hash_angle(seed: i32) -> f32 {
     ((seed as f32 * 0.618_034).fract()) * std::f32::consts::TAU
 }
 
-fn chunk_range(centre_s: f32) -> (i32, i32) {
-    // The proof-shot harness can shorten the range to keep software Vulkan
-    // runs short; normal play keeps the full range.
+/// Distance kept built in front of and behind the train. Normal play scales
+/// the lookahead with speed (40 s of travel, capped so memory stays bounded);
+/// the proof harness can shorten it with `OW_AUTO_AHEAD`.
+fn range_limits(speed_mps: f32) -> (f32, f32) {
     let near = std::env::var_os("OW_AUTO_DIR").is_some();
     let ahead_env = std::env::var("OW_AUTO_AHEAD")
         .ok()
         .and_then(|v| v.parse::<f32>().ok());
-    let (behind, ahead) = if near {
-        (20.0, ahead_env.unwrap_or(1100.0))
+    if let Some(ahead) = ahead_env {
+        let behind = if near { 20.0 } else { BEHIND_M };
+        (ahead.max(0.0), behind)
+    } else if near {
+        (1100.0, 20.0)
     } else {
-        (BEHIND_M, AHEAD_M)
+        let ahead = (AHEAD_M.max(speed_mps.abs() * PREFETCH_SECONDS)).min(PREFETCH_MAX_M);
+        (ahead, BEHIND_M)
+    }
+}
+
+/// Chunk index range for a train position and travel direction (`+1` forward,
+/// `-1` reverse). The long lookahead always points in the travel direction.
+fn chunk_range_dir(centre_s: f32, ahead_m: f32, behind_m: f32, dir: f32) -> (i32, i32) {
+    let (plus, minus) = if dir >= 0.0 {
+        (ahead_m, behind_m)
+    } else {
+        (behind_m, ahead_m)
     };
-    let lo = ((centre_s - behind).max(0.0) / CHUNK_LEN_M).floor() as i32;
-    let hi = ((centre_s + ahead) / CHUNK_LEN_M).ceil() as i32;
+    let lo = ((centre_s - minus).max(0.0) / CHUNK_LEN_M).floor() as i32;
+    let hi = ((centre_s + plus) / CHUNK_LEN_M).ceil() as i32;
     (lo, hi)
+}
+
+fn chunk_range(centre_s: f32) -> (i32, i32) {
+    let (ahead, behind) = range_limits(0.0);
+    chunk_range_dir(centre_s, ahead, behind, 1.0)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1367,35 +1878,222 @@ pub fn stream_openworld(
     let Some(mats) = mats else {
         return;
     };
+    let stream_started = std::time::Instant::now();
+    let mut pieces_added = 0usize;
     let centre = state.s_front;
-    let (lo, hi) = chunk_range(centre);
-    let behind = lo - 1;
-    for (entity, chunk) in &chunks {
-        if chunk.0 < behind || chunk.0 > hi + 2 {
-            commands.entity(entity).try_despawn();
-            // Forget the freed chunk as well, so the streamer builds it
-            // again when the train comes back to it.
-            data.chunks.remove(&chunk.0);
+    let Some(mut stream) = data.stream.take() else {
+        // No worker (thread spawn failed): keep the synchronous path.
+        let (lo, hi) = chunk_range(centre);
+        prune_chunks(&mut commands, &mut data, &chunks, lo, hi);
+        build_chunks_around(
+            &mut commands,
+            &mut data,
+            &mut meshes,
+            &mats,
+            &track,
+            centre,
+            settings.quality,
+        );
+        data.stream_ms = stream_started.elapsed().as_secs_f32() * 1000.0;
+        data.stream_pieces = 0;
+        return;
+    };
+    let Some(alignment_len) = data.alignment.as_ref().map(|a| a.length_m) else {
+        data.stream = Some(stream);
+        return;
+    };
+    let max_idx = (alignment_len / CHUNK_LEN_M).ceil() as i32;
+    // Prefetch along the direction of travel; when stopped keep the last one.
+    // Direction comes from the sign of the train's speed. Small noise while
+    // stopped or rolling must not flip it and throw away prefetched chunks.
+    let dir = if state.speed_mps > 1.0 {
+        1.0
+    } else if state.speed_mps < -1.0 {
+        -1.0
+    } else if stream.last_dir != 0.0 {
+        stream.last_dir
+    } else {
+        1.0
+    };
+    let speed = state.speed_mps.abs();
+    stream.last_dir = dir;
+    let (ahead_m, behind_m) = range_limits(speed);
+    let (lo, hi) = chunk_range_dir(centre, ahead_m, behind_m, dir);
+    prune_chunks(&mut commands, &mut data, &chunks, lo, hi);
+
+    // Collect finished chunks and drop anything the train has left behind.
+    while let Ok(done) = stream.rx.lock().expect("chunk result channel").try_recv() {
+        stream.pending.remove(&done.idx);
+        if !in_keep(done.idx, lo, hi)
+            || data.chunks.contains(&done.idx)
+            || stream.ready.contains_key(&done.idx)
+            || stream
+                .installing
+                .as_ref()
+                .is_some_and(|i| i.idx == done.idx)
+        {
+            continue;
         }
+        stream.ready.insert(done.idx, done);
     }
-    let keep = |i: &i32| *i >= behind && *i <= hi + 2;
-    data.chunks.retain(keep);
-    data.receivers.retain(|i, _| keep(i));
-    data.rt_tris.retain(|i, _| keep(i));
-    data.cam_boxes.retain(|i, _| keep(i));
-    build_chunks_around(
+    stream.ready.retain(|i, _| in_keep(*i, lo, hi));
+
+    // Add a bounded slice of one finished chunk per frame.
+    pieces_added += step_install(
         &mut commands,
         &mut data,
+        &mut stream,
         &mut meshes,
         &mats,
-        &track,
         centre,
-        settings.quality,
+        Some((
+            INSTALL_MAX_PIECES,
+            std::time::Duration::from_millis(INSTALL_BUDGET_MS),
+        )),
     );
+
+    // Safety fallback: a chunk already at the train must not be missing for
+    // the frame. Normal play prefetches long before this can trigger.
+    let urgent_lo = ((centre - URGENT_BEHIND_M).max(0.0) / CHUNK_LEN_M).floor() as i32;
+    let urgent_hi = ((centre + URGENT_AHEAD_M) / CHUNK_LEN_M).ceil() as i32;
+    for idx in urgent_lo..=urgent_hi.min(max_idx) {
+        if idx < 0 || data.chunks.contains(&idx) {
+            continue;
+        }
+        if stream.installing.as_ref().is_some_and(|i| i.idx == idx) {
+            pieces_added += step_install(
+                &mut commands,
+                &mut data,
+                &mut stream,
+                &mut meshes,
+                &mats,
+                centre,
+                None,
+            );
+        } else if stream.ready.contains_key(&idx) {
+            if stream.installing.is_some() {
+                pieces_added += step_install(
+                    &mut commands,
+                    &mut data,
+                    &mut stream,
+                    &mut meshes,
+                    &mats,
+                    centre,
+                    None,
+                );
+            }
+            if let Some(built) = stream.ready.remove(&idx) {
+                stream.installing = Some(built.into_install());
+            }
+            pieces_added += step_install(
+                &mut commands,
+                &mut data,
+                &mut stream,
+                &mut meshes,
+                &mats,
+                centre,
+                None,
+            );
+        }
+        if data.chunks.contains(&idx) {
+            continue;
+        }
+        info!(
+            "Open World urgent chunk {:.0}-{:.0}: built on the render thread",
+            idx as f32 * CHUNK_LEN_M,
+            ((idx + 1) as f32 * CHUNK_LEN_M).min(alignment_len)
+        );
+        build_chunk_now(
+            &mut commands,
+            &mut data,
+            &mut meshes,
+            &mats,
+            &track,
+            idx,
+            settings.quality,
+        );
+    }
+
+    // Queue missing chunks that are inside the kept range, nearest in the
+    // travel direction first. At most `MAX_OUTSTANDING_CHUNKS` exist at once.
+    let outstanding =
+        stream.pending.len() + stream.ready.len() + usize::from(stream.installing.is_some());
+    if outstanding < MAX_OUTSTANDING_CHUNKS && stream.tx.is_some() {
+        let mut missing: Vec<i32> = Vec::new();
+        for idx in lo..=hi.min(max_idx) {
+            if idx < 0
+                || data.chunks.contains(&idx)
+                || stream.pending.contains(&idx)
+                || stream.ready.contains_key(&idx)
+                || stream.installing.as_ref().is_some_and(|i| i.idx == idx)
+            {
+                continue;
+            }
+            missing.push(idx);
+        }
+        missing.sort_by(|a, b| {
+            let key = |idx: &i32| {
+                let delta = (*idx as f32 * CHUNK_LEN_M - centre) * dir;
+                if delta >= -CHUNK_LEN_M {
+                    (0, delta.abs())
+                } else {
+                    (1, delta.abs())
+                }
+            };
+            key(a)
+                .partial_cmp(&key(b))
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+        for idx in missing {
+            if stream.pending.len() >= MAX_PENDING_JOBS {
+                break;
+            }
+            let outstanding = stream.pending.len()
+                + stream.ready.len()
+                + usize::from(stream.installing.is_some());
+            if outstanding >= MAX_OUTSTANDING_CHUNKS {
+                break;
+            }
+            let sent = stream
+                .tx
+                .as_ref()
+                .map(|tx| tx.send(ChunkJob { idx }).is_ok())
+                .unwrap_or(false);
+            if sent {
+                stream.pending.insert(idx);
+            } else {
+                warn!("Open World: chunk worker stopped; using synchronous build");
+                stream.tx = None;
+                break;
+            }
+        }
+    }
+
+    if stream.tx.is_none() {
+        // Worker is gone: fall back to the synchronous path for this session.
+        data.stream = Some(stream);
+        build_chunks_around(
+            &mut commands,
+            &mut data,
+            &mut meshes,
+            &mats,
+            &track,
+            centre,
+            settings.quality,
+        );
+        data.stream_ms = stream_started.elapsed().as_secs_f32() * 1000.0;
+        data.stream_pieces = pieces_added as u32;
+        return;
+    }
+    data.stream = Some(stream);
+    data.stream_ms = stream_started.elapsed().as_secs_f32() * 1000.0;
+    data.stream_pieces = pieces_added as u32;
 }
 
 /// Clear the world state when a session ends.
 pub fn cleanup_openworld(mut data: ResMut<OwData>) {
+    // Stop and join the chunk worker before the session data goes away.
+    data.stream = None;
     data.prepared = None;
     data.alignment = None;
     data.features = OwFeatures::default();
@@ -1414,4 +2112,24 @@ pub fn sync_eye_blockers(data: Res<OwData>, mut blockers: ResMut<crate::camera::
     }
     let all: Vec<(Vec3, Vec3)> = data.cam_boxes.values().flatten().copied().collect();
     blockers.set(all, (data.cam_boxes.len(), count));
+}
+
+#[cfg(test)]
+mod stream_tests {
+    use super::*;
+
+    #[test]
+    fn lookahead_points_in_the_travel_direction() {
+        // Forward: long range ahead (larger s), short tail behind.
+        let (lo, hi) = chunk_range_dir(1000.0, 2600.0, 300.0, 1.0);
+        assert_eq!((lo, hi), (1, 9));
+        // Reverse: long range toward smaller s, short tail toward larger s.
+        let (lo, hi) = chunk_range_dir(1000.0, 2600.0, 300.0, -1.0);
+        assert_eq!((lo, hi), (0, 4));
+        // Chunks just outside the kept range are freed.
+        assert!(in_keep(9, 1, 9));
+        assert!(in_keep(11, 1, 9));
+        assert!(!in_keep(12, 1, 9));
+        assert!(!in_keep(-2, 0, 4));
+    }
 }

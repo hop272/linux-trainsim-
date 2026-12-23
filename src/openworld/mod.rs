@@ -29,6 +29,7 @@ pub mod turnout;
 pub mod turnout_world;
 pub mod ui;
 pub mod water;
+pub mod weather;
 pub mod world;
 
 #[cfg(test)]
@@ -43,13 +44,14 @@ use std::path::PathBuf;
 /// Attribution shown on the map screen, in the pause Content report and in
 /// `CREDITS.md`.
 pub const OSM_CREDIT: &str = "Map data © OpenStreetMap contributors, ODbL 1.0";
-pub const NOMINATIM_CREDIT: &str = "Search by OpenStreetMap Nominatim";
+pub const NOMINATIM_CREDIT: &str = "Station search: OpenStreetMap railway station data";
 pub const NATURAL_EARTH_CREDIT: &str = "Basemap: Natural Earth (public domain)";
 pub const DEM_CREDIT: &str =
     "Elevation: Copernicus DEM GLO-30 © DLR e.V. 2010-2014, Airbus DS GmbH, ESA";
 pub const TEXTURE_CREDIT: &str =
     "PBR textures: VasTexture (CC0 1.0), samples from Zenodo record 12629301";
-pub const SHORT_CREDITS: &str = "Map data © OpenStreetMap contributors, ODbL 1.0  |  Search: OpenStreetMap Nominatim  |  Basemap: Natural Earth  |  Elevation: Copernicus DEM GLO-30 © DLR e.V. 2010-2014, Airbus DS GmbH, ESA  |  Textures: VasTexture (CC0 1.0), Zenodo record 12629301";
+pub const WEATHER_CREDIT: &str = "Weather data by Open-Meteo.com (CC BY 4.0)";
+pub const SHORT_CREDITS: &str = "Map data © OpenStreetMap contributors, ODbL 1.0  |  Basemap: Natural Earth  |  Elevation: Copernicus DEM GLO-30 © DLR e.V. 2010-2014, Airbus DS GmbH, ESA  |  Textures: VasTexture (CC0 1.0), Zenodo record 12629301  |  Weather: Open-Meteo.com (CC BY 4.0)";
 
 /// Which world a driving session runs in. OpenRails routes keep
 /// `SessionKind::Routes`; only the map screen's Start Driving sets

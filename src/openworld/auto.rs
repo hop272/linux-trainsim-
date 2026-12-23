@@ -8,15 +8,18 @@
 use bevy::prelude::*;
 use bevy::render::view::window::screenshot::{Screenshot, save_to_disk};
 
-use super::fetch::{self, FetchPurpose};
+use super::fetch::{self, FetchPurpose, NetClient};
 use super::graph::plan_route;
-use super::map::{OpenWorldUi, PreviewState};
+use super::map::{OpenWorldUi, PickTarget, PreviewState, map_timing};
 use super::map_data::Bbox;
 use super::world::OwData;
 use super::{LatLon, PlacePoint, SessionKind};
 use crate::camera::{CameraMode, CameraRig};
+use crate::openworld::ui::{MapBasemap, MapPainter, start_search};
 use crate::route::TrackPath;
+use crate::settings::Settings;
 use crate::train::TrainState;
+use crate::trains::TrainCatalog;
 
 /// Default proof corridor: Stirling to Dunblane. Any corridor can be given
 /// with `OW_AUTO_FROM_LAT/LON`, `OW_AUTO_TO_LAT/LON` and optional
@@ -106,11 +109,45 @@ pub struct AutoShots {
     /// When the rail overlay first arrived; the worker thread needs a moment
     /// to paint the new map image after that.
     map_rail_at: Option<std::time::Instant>,
+    /// `OW_PERF_FRAMES`: exit after this many playing frames and log the
+    /// average frame time (used for weather frame-cost measurements).
+    perf_frames: u32,
+    /// `OW_PERF_SECONDS`: drive the line at line speed for this many seconds,
+    /// log every frame time and exit with avg, worst, p95 and slow-frame count.
+    perf_seconds: f32,
+    perf_kmh: f32,
+    perf_start_s: f32,
+    perf_started: bool,
+    perf_elapsed: f32,
+    perf_prev: Option<std::time::Instant>,
+    perf_times: Vec<f64>,
+    perf_speed: f32,
+    /// Optional proof screenshots during a drive-perf run (seconds, folder).
+    perf_shot_at: Vec<f32>,
+    perf_shot_dir: String,
+    perf_shot_next: usize,
     /// With OW_MAP_PICK set the map shot also picks a start and an end
     /// (OW_MAP_FROM_LAT/LON, OW_MAP_TO_LAT/LON) like two clicks, waits for
     /// the route preview and stops when START DRIVING is enabled or the
     /// preview failed. Used to time the start screen end to end.
     map_pick: bool,
+    /// OW_MAP_PERF: scripted map benchmark (open, pan, zoom, clicks).
+    map_perf: bool,
+    mp_stage: u8,
+    mp_frames: u32,
+    mp_t0: Option<std::time::Instant>,
+    mp_stage_t: Option<std::time::Instant>,
+    mp_prev: Option<std::time::Instant>,
+    mp_times: Vec<f64>,
+    mp_times_in: Vec<f64>,
+    mp_times_out: Vec<f64>,
+    mp_count: u32,
+    mp_base_paint: Option<u64>,
+    mp_click_paint: u64,
+    mp_base_logged: bool,
+    mp_rail_logged: bool,
+    mp_preview_t: Option<std::time::Instant>,
+    mp_open_logged: bool,
 }
 
 const TIME_EVERY: u64 = 20;
@@ -119,6 +156,12 @@ impl AutoShots {
     pub fn from_env() -> Self {
         // The map shot needs no corridor and no OW_AUTO_DIR: it only opens
         // the choose-route map, so check it first.
+        if std::env::var_os("OW_MAP_PERF").is_some() {
+            return Self {
+                map_perf: true,
+                ..default()
+            };
+        }
         let map_dir = std::env::var("OW_MAP_SHOT").unwrap_or_default();
         if !map_dir.trim().is_empty() {
             return Self {
@@ -175,7 +218,7 @@ impl AutoShots {
             Shot {
                 name: "02_driver_eye".into(),
                 mode: ShotMode::Driver,
-                s: 20.0,
+                s: env_s("OW_AUTO_DRIVER_S").unwrap_or(20.0),
                 frac: 0.0,
             },
             Shot {
@@ -233,6 +276,24 @@ impl AutoShots {
             .and_then(|v| v.trim().parse::<u32>().ok())
             .filter(|v| *v >= 1)
             .unwrap_or(12);
+        let perf_frames = std::env::var("OW_PERF_FRAMES")
+            .ok()
+            .and_then(|v| v.trim().parse::<u32>().ok())
+            .unwrap_or(0);
+        let perf_seconds = std::env::var("OW_PERF_SECONDS")
+            .ok()
+            .and_then(|v| v.trim().parse::<f32>().ok())
+            .unwrap_or(0.0);
+        let perf_kmh = std::env::var("OW_PERF_KMH")
+            .ok()
+            .and_then(|v| v.trim().parse::<f32>().ok())
+            .unwrap_or(0.0);
+        let perf_start_s = std::env::var("OW_PERF_START_S")
+            .ok()
+            .and_then(|v| v.trim().parse::<f32>().ok())
+            .unwrap_or(50.0);
+        let perf_shot_at = env_list("OW_PERF_SHOT_AT");
+        let perf_shot_dir = std::env::var("OW_PERF_SHOT_DIR").unwrap_or_else(|_| dir.clone());
         Self {
             active: true,
             shots,
@@ -241,9 +302,436 @@ impl AutoShots {
             from_name,
             to_name,
             settle,
+            perf_frames,
+            perf_seconds,
+            perf_kmh,
+            perf_start_s,
+            perf_shot_at,
+            perf_shot_dir,
             ..default()
         }
     }
+}
+
+fn perf_stats(times: &[f64]) -> (f64, f64, f64, usize) {
+    if times.is_empty() {
+        return (0.0, 0.0, 0.0, 0);
+    }
+    let mut v = times.to_vec();
+    v.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let n = v.len();
+    let avg = v.iter().sum::<f64>() / n as f64;
+    let p95 = v[(((n as f64 * 0.95).ceil() as usize).saturating_sub(1)).min(n - 1)];
+    let over33 = v.iter().filter(|x| **x > 33.0).count();
+    (avg, v[n - 1], p95, over33)
+}
+
+fn log_perf_group(name: &str, times: &[f64]) {
+    let (avg, worst, p95, over33) = perf_stats(times);
+    info!(
+        "OW map perf {name}: frames {} avg {:.2} ms worst {:.2} ms p95 {:.2} ms over33 {}",
+        times.len(),
+        avg,
+        worst,
+        p95,
+        over33
+    );
+    map_timing(&format!(
+        "{name} summary: frames {} avg {:.2} worst {:.2} p95 {:.2} over33 {}",
+        times.len(),
+        avg,
+        worst,
+        p95,
+        over33
+    ));
+}
+
+/// Scripted map benchmark behind OW_MAP_PERF=1. It opens the map screen,
+/// waits for a usable map, runs pan, zoom-in, zoom-out, start/end clicks and
+/// a train click, then exits. Frame times are measured between updates, so
+/// they include any UI work done on the render thread.
+#[allow(clippy::too_many_arguments)]
+fn map_perf_tick(
+    auto: &mut AutoShots,
+    ui: &mut OpenWorldUi,
+    painter: &MapPainter,
+    base: &MapBasemap,
+    net: &NetClient,
+    settings: &mut Settings,
+    trains: &TrainCatalog,
+    _time: &Time,
+    exit: &mut MessageWriter<AppExit>,
+    screen: &mut crate::menu::MenuScreen,
+    dirty: &mut crate::menu::MenuDirty,
+) {
+    let now = std::time::Instant::now();
+    let dt_ms = auto
+        .mp_prev
+        .map(|t| now.duration_since(t).as_secs_f64() * 1000.0)
+        .unwrap_or(0.0);
+    auto.mp_prev = Some(now);
+    auto.mp_frames += 1;
+    match auto.mp_stage {
+        0 => {
+            // Let the menu draw a few frames, then click Open World Mode.
+            if auto.mp_frames < 8 {
+                return;
+            }
+            let lat: f64 = std::env::var("OW_MAP_LAT")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(56.1535);
+            let lon: f64 = std::env::var("OW_MAP_LON")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(-3.9505);
+            let zoom: f64 = std::env::var("OW_MAP_ZOOM")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(11.5);
+            if std::env::var_os("OW_MAP_VIEW").is_some() {
+                let span = super::map::zoom_to_span(zoom);
+                ui.view.center =
+                    super::map::clamp_center(super::map::lonlat_to_merc(lon, lat), span);
+                ui.view.zoom = zoom.clamp(super::map::MIN_ZOOM, super::map::MAX_ZOOM);
+            }
+            auto.mp_t0 = Some(now);
+            auto.mp_stage_t = Some(now);
+            *screen = crate::menu::MenuScreen::OpenWorldMap;
+            dirty.0 = true;
+            map_timing("perf: open map clicked");
+            auto.mp_stage = 1;
+        }
+        1 => {
+            if base.0.is_some() && auto.mp_base_paint.is_none() {
+                auto.mp_base_paint = Some(painter.painted);
+            }
+            if base.0.is_some() && !auto.mp_base_logged {
+                auto.mp_base_logged = true;
+                map_timing(&format!(
+                    "perf: basemap ready at {:.1} ms",
+                    auto.mp_t0.unwrap().elapsed().as_secs_f64() * 1000.0
+                ));
+            }
+            if !ui.rail.ways.is_empty() && !auto.mp_rail_logged {
+                auto.mp_rail_logged = true;
+                map_timing(&format!(
+                    "perf: rail ready at {:.1} ms (ways {} stations {})",
+                    auto.mp_t0.unwrap().elapsed().as_secs_f64() * 1000.0,
+                    ui.rail.ways.len(),
+                    ui.rail.stations.len()
+                ));
+            }
+            let usable = ui.map_rect.is_some()
+                && base.0.is_some()
+                && painter.painted > auto.mp_base_paint.unwrap_or(0);
+            if !usable {
+                return;
+            }
+            if !auto.mp_open_logged {
+                auto.mp_open_logged = true;
+                let ms = auto.mp_t0.unwrap().elapsed().as_secs_f64() * 1000.0;
+                info!("OW map perf open usable: {:.1} ms", ms);
+                map_timing(&format!("perf: map usable at {:.1} ms", ms));
+            }
+            let wait_rail = ui.view.zoom >= 8.5;
+            let elapsed = auto.mp_t0.unwrap().elapsed().as_secs_f64();
+            if (wait_rail && !ui.rail.ways.is_empty() && auto.mp_rail_logged)
+                || (!wait_rail && elapsed > 0.6)
+                || elapsed > 30.0
+            {
+                auto.mp_stage_t = Some(now);
+                auto.mp_prev = Some(now);
+                auto.mp_stage = 2;
+            }
+        }
+        2 => {
+            // Let the final open paint settle and record idle frame times,
+            // then start the pan steps.
+            auto.mp_times.push(dt_ms);
+            if (elapsed_since(auto.mp_stage_t, now) > 0.4 && !painter.busy && !ui.image_dirty)
+                || elapsed_since(auto.mp_stage_t, now) > 5.0
+            {
+                log_perf_group("idle", &auto.mp_times);
+                auto.mp_times.clear();
+                auto.mp_count = 0;
+                auto.mp_prev = Some(now);
+                auto.mp_stage = 3;
+            }
+        }
+        3 => {
+            if auto.mp_count > 0 {
+                auto.mp_times.push(dt_ms);
+            }
+            let du = if auto.mp_count % 20 < 10 {
+                0.006
+            } else {
+                -0.006
+            };
+            let dv = if auto.mp_count % 20 < 10 {
+                0.002
+            } else {
+                -0.002
+            };
+            ui.view.pan_norm(du, dv);
+            ui.last_view_change = _time.elapsed_secs() as f64;
+            ui.image_dirty = true;
+            auto.mp_count += 1;
+            if auto.mp_count >= 40 {
+                log_perf_group("pan", &auto.mp_times);
+                auto.mp_stage_t = Some(now);
+                auto.mp_count = 0;
+                auto.mp_stage = 4;
+            }
+        }
+        4 => {
+            if (elapsed_since(auto.mp_stage_t, now) > 0.25 && !painter.busy && !ui.image_dirty)
+                || elapsed_since(auto.mp_stage_t, now) > 4.0
+            {
+                auto.mp_times_in.clear();
+                auto.mp_count = 0;
+                auto.mp_prev = Some(now);
+                auto.mp_stage = 5;
+            }
+        }
+        5 => {
+            if auto.mp_count > 0 {
+                auto.mp_times_in.push(dt_ms);
+            }
+            ui.view.zoom_at(0.12, Some((0.5, 0.5)));
+            ui.last_view_change = _time.elapsed_secs() as f64;
+            ui.image_dirty = true;
+            auto.mp_count += 1;
+            if auto.mp_count >= 20 {
+                log_perf_group("zoom in", &auto.mp_times_in);
+                auto.mp_count = 0;
+                auto.mp_prev = Some(now);
+                auto.mp_stage = 6;
+            }
+        }
+        6 => {
+            if auto.mp_count > 0 {
+                auto.mp_times_out.push(dt_ms);
+            }
+            ui.view.zoom_at(-0.12, Some((0.5, 0.5)));
+            ui.last_view_change = _time.elapsed_secs() as f64;
+            ui.image_dirty = true;
+            auto.mp_count += 1;
+            if auto.mp_count >= 20 {
+                log_perf_group("zoom out", &auto.mp_times_out);
+                auto.mp_stage_t = Some(now);
+                auto.mp_count = 0;
+                auto.mp_stage = 7;
+            }
+        }
+        7 => {
+            if (elapsed_since(auto.mp_stage_t, now) > 0.25 && !painter.busy && !ui.image_dirty)
+                || elapsed_since(auto.mp_stage_t, now) > 4.0
+            {
+                // Return to the requested view for the click tests.
+                ui.view.center = crate::openworld::load_last_area()
+                    .map(|v| v.center)
+                    .unwrap_or(ui.view.center);
+                if std::env::var_os("OW_MAP_VIEW").is_some() {
+                    let lat: f64 = std::env::var("OW_MAP_LAT")
+                        .ok()
+                        .and_then(|v| v.parse().ok())
+                        .unwrap_or(56.1535);
+                    let lon: f64 = std::env::var("OW_MAP_LON")
+                        .ok()
+                        .and_then(|v| v.parse().ok())
+                        .unwrap_or(-3.9505);
+                    let zoom: f64 = std::env::var("OW_MAP_ZOOM")
+                        .ok()
+                        .and_then(|v| v.parse().ok())
+                        .unwrap_or(11.5);
+                    ui.view.zoom = zoom.clamp(super::map::MIN_ZOOM, super::map::MAX_ZOOM);
+                    ui.view.center = super::map::clamp_center(
+                        super::map::lonlat_to_merc(lon, lat),
+                        ui.view.span(),
+                    );
+                }
+                ui.image_dirty = true;
+                let p = ui.view.lonlat_at_norm(0.36, 0.46);
+                ui.pick = Some(PickTarget::Start);
+                auto.mp_click_paint = painter.painted;
+                auto.mp_stage_t = Some(now);
+                ui.set_point(PickTarget::Start, p);
+                auto.mp_stage = 8;
+            }
+        }
+        8 => {
+            if painter.painted > auto.mp_click_paint && !ui.image_dirty {
+                let ms = elapsed_since(auto.mp_stage_t, now) * 1000.0;
+                info!("OW map perf click start: {:.1} ms to painted response", ms);
+                map_timing(&format!("click start painted response {:.1} ms", ms));
+                let p = ui.view.lonlat_at_norm(0.64, 0.54);
+                ui.pick = Some(PickTarget::End);
+                auto.mp_click_paint = painter.painted;
+                auto.mp_stage_t = Some(now);
+                auto.mp_preview_t = Some(now);
+                ui.set_point(PickTarget::End, p);
+                auto.mp_stage = 9;
+            } else if elapsed_since(auto.mp_stage_t, now) > 10.0 {
+                map_timing("click start timed out waiting for paint");
+                auto.mp_stage = 13;
+            }
+        }
+        9 => {
+            if painter.painted > auto.mp_click_paint && !ui.image_dirty {
+                let ms = elapsed_since(auto.mp_stage_t, now) * 1000.0;
+                info!("OW map perf click end: {:.1} ms to painted response", ms);
+                map_timing(&format!("click end painted response {:.1} ms", ms));
+                auto.mp_stage = 10;
+                auto.mp_stage_t = Some(now);
+            } else if elapsed_since(auto.mp_stage_t, now) > 10.0 {
+                map_timing("click end timed out waiting for paint");
+                auto.mp_stage = 10;
+                auto.mp_stage_t = Some(now);
+            }
+        }
+        10 => {
+            let settled = !matches!(ui.preview, PreviewState::Loading) && !ui.preview_pending;
+            if settled || elapsed_since(auto.mp_stage_t, now) > 30.0 {
+                let ms = auto
+                    .mp_preview_t
+                    .map(|t| t.elapsed().as_secs_f64() * 1000.0)
+                    .unwrap_or(0.0);
+                info!(
+                    "OW map perf click end preview: {:.1} ms ({} ways)",
+                    ms,
+                    ui.rail.ways.len()
+                );
+                map_timing(&format!("preview settled after end click in {:.1} ms", ms));
+                auto.mp_stage_t = Some(now);
+                auto.mp_stage = 11;
+            }
+        }
+        11 => {
+            // Click a different train; the full screen must rebuild.
+            let n = trains.trains.len();
+            if n > 1 {
+                settings.selected_train = (settings.selected_train + 1) % n;
+            }
+            ui.dirty_text = true;
+            dirty.0 = true;
+            auto.mp_stage_t = Some(now);
+            auto.mp_stage = 12;
+        }
+        12 => {
+            if !dirty.0 {
+                let ms = elapsed_since(auto.mp_stage_t, now) * 1000.0;
+                info!("OW map perf click train: {:.1} ms to rebuilt screen", ms);
+                map_timing(&format!("click train screen rebuilt in {:.1} ms", ms));
+                // Station-only search check: a matching name and a name with
+                // no match (which must fall back to the nearest stations).
+                let query = std::env::var("OW_MAP_SEARCH")
+                    .ok()
+                    .filter(|q| !q.trim().is_empty())
+                    .unwrap_or_else(|| "stirling".to_string());
+                ui.search_query = query;
+                let t = std::time::Instant::now();
+                let changed = start_search(ui, net);
+                let ms = t.elapsed().as_secs_f64() * 1000.0;
+                info!(
+                    "OW map perf search '{}': {:.2} ms changed={} results={} note='{}' error='{}'",
+                    ui.search_query,
+                    ms,
+                    changed,
+                    ui.search_results
+                        .iter()
+                        .map(|r| format!("{} [{}]", r.name, r.display_name))
+                        .collect::<Vec<_>>()
+                        .join(" | "),
+                    ui.search_note,
+                    ui.search_error
+                );
+                map_timing(&format!(
+                    "search '{}' initial {:.2} ms: {} result(s), note '{}', error '{}'",
+                    ui.search_query,
+                    ms,
+                    ui.search_results.len(),
+                    ui.search_note,
+                    ui.search_error
+                ));
+                auto.mp_stage_t = Some(now);
+                auto.mp_stage = 13;
+            } else if elapsed_since(auto.mp_stage_t, now) > 10.0 {
+                map_timing("click train timed out");
+                auto.mp_stage = 13;
+            }
+        }
+        13 => {
+            let waiting = ui.search_note.contains("Searching")
+                || ui.search_note.contains("while other stations load");
+            if !waiting || elapsed_since(auto.mp_stage_t, now) > 25.0 {
+                let ms = elapsed_since(auto.mp_stage_t, now) * 1000.0;
+                info!(
+                    "OW map perf search '{}' settled: {:.0} ms results={} note='{}' error='{}'",
+                    ui.search_query,
+                    ms,
+                    ui.search_results
+                        .iter()
+                        .map(|r| format!("{} [{}]", r.name, r.display_name))
+                        .collect::<Vec<_>>()
+                        .join(" | "),
+                    ui.search_note,
+                    ui.search_error
+                );
+                map_timing(&format!(
+                    "search '{}' settled after {:.0} ms: {} result(s), note '{}', error '{}'",
+                    ui.search_query,
+                    ms,
+                    ui.search_results.len(),
+                    ui.search_note,
+                    ui.search_error
+                ));
+                ui.search_query = "zzzz no such station".to_string();
+                let t = std::time::Instant::now();
+                let changed = start_search(ui, net);
+                let ms2 = t.elapsed().as_secs_f64() * 1000.0;
+                info!(
+                    "OW map perf search '{}': {:.2} ms changed={} results={} note='{}' error='{}'",
+                    ui.search_query,
+                    ms2,
+                    changed,
+                    ui.search_results
+                        .iter()
+                        .map(|r| format!("{} [{}]", r.name, r.display_name))
+                        .collect::<Vec<_>>()
+                        .join(" | "),
+                    ui.search_note,
+                    ui.search_error
+                );
+                map_timing(&format!(
+                    "search '{}' {:.2} ms: {} result(s), note '{}', error '{}'",
+                    ui.search_query,
+                    ms2,
+                    ui.search_results.len(),
+                    ui.search_note,
+                    ui.search_error
+                ));
+                ui.search_query.clear();
+                ui.search_results.clear();
+                ui.search_note.clear();
+                ui.search_error.clear();
+                map_timing("perf complete");
+                auto.mp_stage_t = Some(now);
+                auto.mp_stage = 14;
+            }
+        }
+        14 => {
+            if elapsed_since(auto.mp_stage_t, now) > 0.2 {
+                exit.write(AppExit::Success);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn elapsed_since(t: Option<std::time::Instant>, now: std::time::Instant) -> f64 {
+    t.map(|t| now.duration_since(t).as_secs_f64())
+        .unwrap_or(0.0)
 }
 
 /// Proof capture of the choose-route map. Set `OW_MAP_SHOT` to a folder; the
@@ -253,11 +741,33 @@ impl AutoShots {
 pub fn map_shot_tick(
     mut auto: ResMut<AutoShots>,
     mut ui: ResMut<OpenWorldUi>,
+    painter: Res<MapPainter>,
+    base: Res<MapBasemap>,
+    net: Res<NetClient>,
+    mut settings: ResMut<Settings>,
+    trains: Res<TrainCatalog>,
+    time: Res<Time>,
     mut commands: Commands,
     mut exit: MessageWriter<AppExit>,
     mut screen: ResMut<crate::menu::MenuScreen>,
     mut dirty: ResMut<crate::menu::MenuDirty>,
 ) {
+    if auto.map_perf {
+        map_perf_tick(
+            &mut auto,
+            &mut ui,
+            &painter,
+            &base,
+            &net,
+            &mut settings,
+            &trains,
+            &time,
+            &mut exit,
+            &mut screen,
+            &mut dirty,
+        );
+        return;
+    }
     if auto.map_dir.is_empty() {
         return;
     }
@@ -296,9 +806,13 @@ pub fn map_shot_tick(
         );
     // Give the map rail overlay time to arrive from the network (it is
     // fetched off the UI thread), up to a few minutes at menu frame rate.
-    let rail_waiting =
-        ui.rail.ways.is_empty() && ui.rail_error.is_empty() && auto.map_frames < 15000;
-    if !ui.rail.ways.is_empty() && auto.map_rail_at.is_none() {
+    // Low zoom levels do not fetch the rail overlay (the painter hides it
+    // below zoom 4), so there is nothing to wait for there.
+    let rail_waiting = ui.view.zoom >= 8.5
+        && ui.rail.ways.is_empty()
+        && ui.rail_error.is_empty()
+        && auto.map_frames < 15000;
+    if (!ui.rail.ways.is_empty() || ui.view.zoom < 8.5) && auto.map_rail_at.is_none() {
         auto.map_rail_at = Some(std::time::Instant::now());
     }
     // The map image is painted on a worker thread: wait 1.5 s after the rail
@@ -430,6 +944,110 @@ pub fn auto_shoot(
     sky: Option<Res<super::sky::OwSkyState>>,
     mut exit: MessageWriter<AppExit>,
 ) {
+    // Drive-perf mode: move the train at line speed for a fixed time, pose a
+    // moving driver's-eye camera, log every frame time and print the summary.
+    if auto.active && auto.perf_seconds > 0.0 {
+        let Some(alignment) = data.alignment.as_ref() else {
+            return;
+        };
+        let now = std::time::Instant::now();
+        if !auto.perf_started {
+            state.s_front = auto
+                .perf_start_s
+                .clamp(1.0, (alignment.length_m - 5.0).max(1.0));
+            let smp = track.sample(state.s_front);
+            let look = track.sample((state.s_front + 140.0).clamp(0.0, alignment.length_m));
+            let eye = smp.position + Vec3::new(0.0, 3.0, 0.0) - smp.right() * 0.62;
+            aim_free(&mut rig, eye, look.position + Vec3::new(0.0, 2.6, 0.0));
+            auto.playing_frames += 1;
+            if auto.playing_frames >= 20 {
+                auto.perf_started = true;
+                auto.perf_prev = Some(now);
+                auto.perf_speed = if auto.perf_kmh > 1.0 {
+                    auto.perf_kmh / 3.6
+                } else {
+                    (alignment.maxspeed_kmh.unwrap_or(120.0) as f32).clamp(20.0, 200.0) / 3.6
+                };
+                state.speed_mps = auto.perf_speed;
+                info!(
+                    "Open World perf start: s {:.0} km/h {:.0} seconds {:.0}",
+                    state.s_front,
+                    auto.perf_speed * 3.6,
+                    auto.perf_seconds
+                );
+            }
+            auto.last_frame = Some(now);
+            return;
+        }
+        if let Some(prev) = auto.perf_prev {
+            let ms = prev.elapsed().as_secs_f64() * 1000.0;
+            let dt = ms / 1000.0;
+            auto.perf_elapsed += dt as f32;
+            state.s_front += auto.perf_speed * dt as f32;
+            state.speed_mps = auto.perf_speed;
+            let len = alignment.length_m;
+            auto.perf_times.push(ms);
+            let n = auto.perf_times.len();
+            info!(
+                "Open World perf frame {} {:.2} ms s {:.0} stream {:.2} ms pieces {}",
+                n, ms, state.s_front, data.stream_ms, data.stream_pieces
+            );
+            let s = state.s_front.clamp(1.0, (len - 5.0).max(1.0));
+            let smp = track.sample(s);
+            let look = track.sample((s + 140.0).clamp(0.0, len));
+            let eye = smp.position + Vec3::new(0.0, 3.0, 0.0) - smp.right() * 0.62;
+            aim_free(&mut rig, eye, look.position + Vec3::new(0.0, 2.6, 0.0));
+            while auto.perf_shot_next < auto.perf_shot_at.len()
+                && auto.perf_elapsed >= auto.perf_shot_at[auto.perf_shot_next]
+            {
+                let at = auto.perf_shot_at[auto.perf_shot_next];
+                let path = std::path::PathBuf::from(&auto.perf_shot_dir)
+                    .join(format!("perf_{:03}s.png", at as u32));
+                if let Some(parent) = path.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                info!("Open World perf: saving shot {}", path.display());
+                commands
+                    .spawn(Screenshot::primary_window())
+                    .observe(save_to_disk(path));
+                auto.perf_shot_next += 1;
+            }
+            let extra = if auto.perf_shot_at.is_empty() {
+                0.0
+            } else {
+                4.0
+            };
+            let done =
+                auto.perf_elapsed >= auto.perf_seconds + extra || state.s_front >= len - 20.0;
+            auto.perf_prev = Some(now);
+            if done {
+                let mut sorted = auto.perf_times.clone();
+                sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+                let n = sorted.len().max(1);
+                let avg: f64 = sorted.iter().sum::<f64>() / n as f64;
+                let worst = sorted[n - 1];
+                let p95_idx = (((n as f64 * 0.95).ceil() as usize).saturating_sub(1)).min(n - 1);
+                let p95 = sorted[p95_idx];
+                let over33 = sorted.iter().filter(|v| **v > 33.0).count();
+                let over50 = sorted.iter().filter(|v| **v > 50.0).count();
+                info!(
+                    "Open World perf result: frames {} avg {:.2} ms worst {:.2} ms p95 {:.2} ms over33 {} over50 {} s {:.0}..{:.0} km/h {:.0}",
+                    n,
+                    avg,
+                    worst,
+                    p95,
+                    over33,
+                    over50,
+                    auto.perf_start_s,
+                    state.s_front,
+                    auto.perf_speed * 3.6
+                );
+                exit.write(AppExit::Success);
+            }
+        }
+        auto.last_frame = Some(now);
+        return;
+    }
     if auto.active {
         // Frame-time measurement: milliseconds between Update calls.
         if let Some(t) = auto.last_frame {
@@ -472,6 +1090,17 @@ pub fn auto_shoot(
         return;
     }
     auto.playing_frames += 1;
+    // Perf mode: run a fixed number of playing frames, log the average frame
+    // time and exit without taking shots.
+    if auto.perf_frames > 0 && auto.playing_frames >= auto.perf_frames {
+        let avg = auto.time_sum_ms / auto.time_frames.max(1) as f64;
+        info!(
+            "Open World perf: frame avg {:.1} ms over {} frames",
+            avg, auto.time_frames
+        );
+        exit.write(AppExit::Success);
+        return;
+    }
     // Give the streamer and the shaders a moment to settle.
     if auto.playing_frames % 10 == 1 {
         info!("Open World auto: playing frame {}", auto.playing_frames);
@@ -536,11 +1165,21 @@ pub fn auto_shoot(
             let height = std::env::var("OW_AUTO_LINESIDE_HEIGHT")
                 .ok()
                 .and_then(|v| v.trim().parse::<f32>().ok())
-                .filter(|v| (1.0..=80.0).contains(v))
+                .filter(|v| (-20.0..=80.0).contains(v))
                 .unwrap_or(7.5);
+            let ahead_m = std::env::var("OW_AUTO_LINESIDE_AHEAD")
+                .ok()
+                .and_then(|v| v.trim().parse::<f32>().ok())
+                .filter(|v| (2.0..=600.0).contains(v))
+                .unwrap_or(26.0);
+            let look_h = std::env::var("OW_AUTO_LINESIDE_LOOK_H")
+                .ok()
+                .and_then(|v| v.trim().parse::<f32>().ok())
+                .filter(|v| (-20.0..=40.0).contains(v))
+                .unwrap_or(0.8);
             let eye = smp.position + right * (side * dist) + Vec3::Y * height;
-            let ahead = track.sample((s + 26.0).clamp(0.0, len));
-            let look = ahead.position + Vec3::Y * 0.8;
+            let ahead = track.sample((s + ahead_m).clamp(0.0, len));
+            let look = ahead.position + Vec3::Y * look_h;
             info!(
                 "Open World auto: lineside s {:.0} side {:.0} dist {:.0} height {:.0} eye {:?} look {:?}",
                 s, side, dist, height, eye, look
