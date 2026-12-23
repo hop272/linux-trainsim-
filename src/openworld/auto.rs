@@ -555,11 +555,21 @@ pub fn auto_shoot(
             let height = std::env::var("OW_AUTO_LINESIDE_HEIGHT")
                 .ok()
                 .and_then(|v| v.trim().parse::<f32>().ok())
-                .filter(|v| (1.0..=80.0).contains(v))
+                .filter(|v| (-20.0..=80.0).contains(v))
                 .unwrap_or(7.5);
+            let ahead_m = std::env::var("OW_AUTO_LINESIDE_AHEAD")
+                .ok()
+                .and_then(|v| v.trim().parse::<f32>().ok())
+                .filter(|v| (2.0..=600.0).contains(v))
+                .unwrap_or(26.0);
+            let look_h = std::env::var("OW_AUTO_LINESIDE_LOOK_H")
+                .ok()
+                .and_then(|v| v.trim().parse::<f32>().ok())
+                .filter(|v| (-20.0..=40.0).contains(v))
+                .unwrap_or(0.8);
             let eye = smp.position + right * (side * dist) + Vec3::Y * height;
-            let ahead = track.sample((s + 26.0).clamp(0.0, len));
-            let look = ahead.position + Vec3::Y * 0.8;
+            let ahead = track.sample((s + ahead_m).clamp(0.0, len));
+            let look = ahead.position + Vec3::Y * look_h;
             info!(
                 "Open World auto: lineside s {:.0} side {:.0} dist {:.0} height {:.0} eye {:?} look {:?}",
                 s, side, dist, height, eye, look

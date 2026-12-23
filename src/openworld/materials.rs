@@ -198,9 +198,10 @@ pub enum Surface {
     Bark,
     Glass,
     HillWater,
+    TunnelSooth,
 }
 
-pub const SURFACE_COUNT: usize = 31;
+pub const SURFACE_COUNT: usize = 32;
 
 impl Surface {
     pub fn index(self) -> usize {
@@ -241,6 +242,7 @@ impl Surface {
             Surface::Bark,
             Surface::Glass,
             Surface::HillWater,
+            Surface::TunnelSooth,
         ]
     }
 
@@ -278,6 +280,9 @@ impl Surface {
             Surface::Bark => (Some("bark"), [0.52, 0.45, 0.38], 0.94, 0.0, 0.3),
             Surface::Glass => (None, [0.035, 0.05, 0.06], 0.07, 0.55, 0.75),
             Surface::HillWater => (None, [0.05, 0.12, 0.16], 0.06, 0.15, 0.6),
+            // Tunnel lining: very dark, fully rough and no specular, so strong
+            // direct sun never lights bright facets inside the bore.
+            Surface::TunnelSooth => (None, [0.06, 0.058, 0.055], 1.0, 0.0, 0.0),
         }
     }
 }
@@ -311,10 +316,12 @@ pub fn surface_weather_look(surface: Surface, wet: f32, snow: f32) -> (f32, [f32
         Surface::SlateRoof | Surface::TileRoof | Surface::FlatRoof => 0.90,
         Surface::FrameWhite | Surface::Door | Surface::DoorGreen | Surface::Bark => 0.60,
         Surface::Glass | Surface::HillWater => 0.30,
+        Surface::TunnelSooth => 0.0,
     };
     let w = wet * soak;
     let darken = match surface {
         Surface::RailSteel => 1.0 + 0.12 * w,
+        Surface::TunnelSooth => 1.0,
         Surface::SlateRoof | Surface::TileRoof => 1.0 - 0.46 * w,
         Surface::Ballast | Surface::Gravel | Surface::Dirt | Surface::Asphalt => 1.0 - 0.44 * w,
         Surface::Glass | Surface::HillWater => 1.0,

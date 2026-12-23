@@ -55,8 +55,21 @@ pub struct AlignSample {
     pub grade_percent: f32,
 }
 
-/// Height the hill must have over the rail at a tunnel portal: rail level
-/// plus the tunnel clearance (bore roof apex is 5.5 m above the rail).
+/// Tunnel bore cross-section: half width at the feet, floor drop below the
+/// rail top, height of the arch centre above the rail and arch radius. The
+/// arch apex is `TUNNEL_ARCH_C + TUNNEL_ARCH_R` above the rail top.
+pub const TUNNEL_BORE_HALF_W: f32 = 3.2;
+pub const TUNNEL_BORE_FLOOR_DROP: f32 = 1.25;
+pub const TUNNEL_ARCH_C: f32 = 3.7;
+pub const TUNNEL_ARCH_R: f32 = 3.2;
+/// Apex of the bore arch above the rail top, metres.
+pub const TUNNEL_BORE_APEX: f32 = TUNNEL_ARCH_C + TUNNEL_ARCH_R;
+/// Soil cover kept over the bore roof, metres.
+pub const TUNNEL_ROOF_COVER_M: f32 = 0.9;
+/// Minimum natural hill height over the rail where a tunnel starts: the rail
+/// top plus the bore clearance. The terrain over the bore is raised to the
+/// full apex and roof cover even where the natural hill is a little lower,
+/// so the bore roof never shows through the ground.
 pub const TUNNEL_PORTAL_COVER_M: f64 = 5.8;
 /// A route sample within this distance of a tagged way counts as on it.
 const STRUCTURE_MATCH_M: f32 = 14.0;
@@ -560,21 +573,41 @@ fn apply_structures(
             }
             AlignStructureKind::Tunnel => {
                 // Portal to portal where the hill covers the bore: rail level
-                // plus the tunnel clearance. The open ends of the way are a
-                // cutting into the hill.
+                // plus the bore apex and roof cover. The open ends of the way
+                // are a cutting into the hill.
                 if j > i {
                     let covered = |k: usize| raw_g[k] >= elev[k] + TUNNEL_PORTAL_COVER_M;
                     let first = (i..=j).find(|&k| covered(k));
                     let last = (i..=j).rev().find(|&k| covered(k));
                     if let (Some(a), Some(b)) = (first, last) {
                         if b > a {
+                            let ts0 = (a as f64 * step) as f32;
+                            let ts1 = (b as f64 * step) as f32;
                             out.push(AlignStructure {
                                 kind: r.kind,
-                                s0: (a as f64 * step) as f32,
-                                s1: (b as f64 * step) as f32,
+                                s0: ts0,
+                                s1: ts1,
                                 height_m: 0.0,
                                 name: t.name.clone(),
                             });
+                            if a > i {
+                                out.push(AlignStructure {
+                                    kind: AlignStructureKind::Cutting,
+                                    s0: (i as f64 * step) as f32,
+                                    s1: ts0,
+                                    height_m: 0.0,
+                                    name: String::new(),
+                                });
+                            }
+                            if b < j {
+                                out.push(AlignStructure {
+                                    kind: AlignStructureKind::Cutting,
+                                    s0: ts1,
+                                    s1: (j as f64 * step) as f32,
+                                    height_m: 0.0,
+                                    name: String::new(),
+                                });
+                            }
                         }
                     }
                 }

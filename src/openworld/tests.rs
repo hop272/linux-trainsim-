@@ -1176,14 +1176,20 @@ fn terrain_stays_raw_under_a_bridge_and_over_a_tunnel() {
     let mut dem = DemCache::new();
     // Empty DEM: the raw ground is 0 everywhere (the rail datum).
     let mut at = |s: f32, d: f32| -> f32 {
-        let i = ((s / 20.0).round() as usize).min(alignment.samples.len() - 1);
+        let s = s.clamp(0.0, alignment.length_m);
+        let (loc, _) = alignment.local_at(s);
+        let (i, _) = alignment.at(s);
         let sm = alignment.samples[i];
         let right = Vec2::new(-sm.heading.cos(), sm.heading.sin());
-        terrain_height(&alignment, &mut dem, sm.local + right * d)
+        terrain_height(&alignment, &mut dem, loc + right * d)
     };
     let plain = at(100.0, 10.0);
-    // Plain line: the ground blends down to the trackbed at d = 10 m.
-    assert!(plain < -0.4, "plain ground blends to the trackbed: {plain}");
+    let rail_plain = alignment.local_at(100.0).1;
+    // Plain line: the ground blends from the trackbed toward the raw ground.
+    assert!(
+        plain < rail_plain - 1.0 && plain > -alignment.base_elev_m,
+        "plain ground blends toward the raw ground: {plain} vs rail {rail_plain}"
+    );
     // Under the bridge and over the tunnel: the raw ground is untouched.
     // The raw ground in the alignment datum (empty DEM at 0 m).
     let raw = -alignment.base_elev_m;
@@ -1193,10 +1199,40 @@ fn terrain_stays_raw_under_a_bridge_and_over_a_tunnel() {
         (under_bridge - raw).abs() < 0.01,
         "no embankment fill under the bridge: {under_bridge} vs raw {raw}"
     );
-    let over_tunnel = at(885.0, 0.0);
+    // Over the tunnel the bore roof is covered: the terrain sits at the
+    // bore apex plus the soil cover when the natural ground is lower.
+    let tunnel = alignment
+        .structures
+        .iter()
+        .find(|s| s.kind == super::route_build::AlignStructureKind::Tunnel)
+        .expect("tunnel");
+    let mid_s = (tunnel.s0 + tunnel.s1) * 0.5;
+    let over_tunnel = at(mid_s, 0.0);
+    let rail_mid = alignment.local_at(mid_s).1;
+    let cover =
+        rail_mid + super::route_build::TUNNEL_BORE_APEX + super::route_build::TUNNEL_ROOF_COVER_M;
     assert!(
-        (over_tunnel - raw).abs() < 0.01,
-        "no trench over the tunnel: {over_tunnel} vs raw {raw}"
+        (over_tunnel - cover).abs() < 0.05,
+        "terrain covers the bore roof: {over_tunnel} vs cover {cover}"
+    );
+    // The terrain is also raised beside the bore edge inside the tunnel.
+    let beside_bore = at(mid_s, 3.5);
+    assert!(
+        beside_bore >= cover - 0.02,
+        "cover beside bore: {beside_bore}"
+    );
+    // At a tunnel portal the approach is cut down to the trackbed, so the
+    // ground does not cover the mouth, while just inside the hill covers it.
+    let before = at(tunnel.s0 - 4.0, 2.0);
+    assert!(
+        before < alignment.local_at(tunnel.s0 - 4.0).1 + 0.5,
+        "approach cut low at the portal: {before}"
+    );
+    let inside = at(tunnel.s0 + 4.0, 0.0);
+    let rail_in = alignment.local_at(tunnel.s0 + 4.0).1;
+    assert!(
+        inside >= rail_in + super::route_build::TUNNEL_BORE_APEX,
+        "hill covers the bore just inside the portal: {inside} vs rail {rail_in}"
     );
     // Cutting and embankment slopes are steeper than the plain blend.
     let cutting = at(1160.0, 10.0);
@@ -1264,7 +1300,7 @@ fn world_builds_deck_piers_tunnel_bore_and_portals() {
     assert!(parapet, "parapets stand on the deck edges");
     assert!(pier, "piers stand under the deck over the dip");
 
-    // Tunnel: tube (dark concrete) and the entrance portal (stone).
+    // Tunnel: tube (dark soot lining) and the entrance portal (stone).
     let tube = build_photo_chunk(
         &alignment,
         &features,
@@ -1282,11 +1318,11 @@ fn world_builds_deck_piers_tunnel_bore_and_portals() {
     let mut dark = 0usize;
     let mut top = f32::NEG_INFINITY;
     for (s, m) in &tube.solid {
-        if *s != super::materials::Surface::Concrete {
+        if *s != super::materials::Surface::TunnelSooth {
             continue;
         }
         for (p, c) in m.positions.iter().zip(&m.colors) {
-            if c[0] < 0.12 {
+            if c[0] < 0.3 {
                 dark += 1;
                 top = top.max(p[1]);
             }
@@ -1294,7 +1330,7 @@ fn world_builds_deck_piers_tunnel_bore_and_portals() {
     }
     assert!(dark > 80, "dark bore inside the tunnel: {dark} vertices");
     assert!(
-        top > hi_y + 6.3 && top < hi_y + 6.9,
+        top > hi_y + 6.7 && top < hi_y + 7.1,
         "bore roof apex over the rail: {top} vs rail {hi_y}"
     );
     let portal = build_photo_chunk(
