@@ -12,6 +12,7 @@
 pub mod auto;
 pub mod basemap;
 pub mod builder;
+pub mod clearance;
 pub mod conditions;
 pub mod corridor;
 pub mod dem;

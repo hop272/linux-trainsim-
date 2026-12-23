@@ -1169,6 +1169,7 @@ impl OsCorridor {
                 bridge: false,
                 tunnel: false,
                 layer: 0,
+                height_m: None,
                 width_m: None,
                 lanes: None,
                 oneway: false,
