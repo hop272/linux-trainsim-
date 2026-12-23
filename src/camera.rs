@@ -226,6 +226,97 @@ fn look_angles(from: Vec3, to: Vec3) -> (f32, f32) {
     (yaw, pitch)
 }
 
+/// World-axis boxes (min, max) that a camera eye must stay out of: the
+/// buildings, walls, gantries, bridges and tree crowns of the Open World
+/// chunks near the train. Open Rails sessions never fill it, so the list is
+/// empty there and the camera is unchanged.
+#[derive(Resource, Default)]
+pub struct EyeBlockers {
+    boxes: Vec<(Vec3, Vec3)>,
+    sig: (usize, usize),
+}
+
+impl EyeBlockers {
+    pub fn signature(&self) -> (usize, usize) {
+        self.sig
+    }
+
+    pub fn set(&mut self, boxes: Vec<(Vec3, Vec3)>, sig: (usize, usize)) {
+        self.sig = sig;
+        self.boxes = boxes;
+    }
+
+    /// True when the point is inside a blocker box or closer than 0.3 m to
+    /// one.
+    pub fn blocked(&self, p: Vec3) -> bool {
+        const M: f32 = 0.3;
+        self.boxes.iter().any(|(mn, mx)| {
+            p.x >= mn.x - M
+                && p.x <= mx.x + M
+                && p.y >= mn.y - M
+                && p.y <= mx.y + M
+                && p.z >= mn.z - M
+                && p.z <= mx.z + M
+        })
+    }
+
+    /// True when the straight line from `a` to `b` passes through a blocker.
+    fn line_blocked(&self, a: Vec3, b: Vec3) -> bool {
+        let d = b - a;
+        let len = d.length();
+        if len < 1e-3 {
+            return self.blocked(b);
+        }
+        let dir = d / len;
+        let mut s = 0.25;
+        while s < len {
+            if self.blocked(a + dir * s) {
+                return true;
+            }
+            s += 0.25;
+        }
+        self.blocked(b)
+    }
+
+    /// Move a blocked eye until it is clear. First try sliding toward the
+    /// look-at target: if the view from that first clear point to the target
+    /// is open (a camera inside a canopy or beside a wall slides out into the
+    /// open, the target stays in view), use it. Otherwise lift straight up
+    /// until the eye is clear: the sky above a blocker is always open, so a
+    /// lineside eye behind trees or roofs rises over them and keeps its view
+    /// down at the target. A clear eye comes back unchanged.
+    pub fn clear_eye(&self, eye: Vec3, target: Vec3) -> Vec3 {
+        if !self.blocked(eye) {
+            return eye;
+        }
+        let d = target - eye;
+        let len = d.length();
+        if len > 1e-3 {
+            let dir = d / len;
+            let mut s = 0.25;
+            while s < len {
+                let p = eye + dir * s;
+                if !self.blocked(p) {
+                    if !self.line_blocked(p, target) {
+                        return p;
+                    }
+                    break;
+                }
+                s += 0.25;
+            }
+        }
+        let mut up = 0.5;
+        while up < 80.0 {
+            let p = eye + Vec3::Y * up;
+            if !self.blocked(p) {
+                return p;
+            }
+            up += 0.5;
+        }
+        eye
+    }
+}
+
 /// Eye position, look-at target and field of view for the selected camera.
 pub fn camera_pose(rig: &CameraRig, state: &TrainState, track: &TrackPath) -> (Vec3, Vec3, f32) {
     camera_pose_with_cab(rig, state, track, None)
@@ -413,10 +504,8 @@ pub fn camera_input(
                 let yaw = rig.cab_yaw - look_x * sens;
                 let pitch = rig.cab_pitch - delta.y * sens;
                 if let Some(cab) = openrails_cab.as_ref().filter(|c| c.real_cab()) {
-                    rig.cab_yaw = yaw.clamp(
-                        cab.base_yaw - cab.yaw_limit,
-                        cab.base_yaw + cab.yaw_limit,
-                    );
+                    rig.cab_yaw =
+                        yaw.clamp(cab.base_yaw - cab.yaw_limit, cab.base_yaw + cab.yaw_limit);
                     rig.cab_pitch = pitch.clamp(
                         cab.base_pitch - cab.pitch_limit,
                         cab.base_pitch + cab.pitch_limit,
@@ -519,13 +608,33 @@ pub fn update_camera(
     state: Res<TrainState>,
     rig: Res<CameraRig>,
     openrails_cab: Option<Res<crate::cabview::OpenRailsCab>>,
+    blockers: Option<Res<EyeBlockers>>,
     mut cameras: Query<(&mut Transform, &mut Projection), With<MainCamera>>,
 ) {
     let Ok((mut transform, mut projection)) = cameras.single_mut() else {
         return;
     };
-    let (eye, target, fov) =
-        camera_pose_with_cab(&rig, &state, &track, openrails_cab.as_deref());
+    let (eye, target, fov) = camera_pose_with_cab(&rig, &state, &track, openrails_cab.as_deref());
+    // Never leave the eye inside a building, gantry, bridge or tree: the
+    // chase and lineside cameras move toward the target or rise until clear.
+    let raw_eye = eye;
+    let n_boxes = blockers.as_ref().map(|b| b.boxes.len()).unwrap_or(0);
+    let eye = match blockers.as_deref() {
+        Some(b) if !b.boxes.is_empty() => b.clear_eye(eye, target),
+        _ => eye,
+    };
+    if std::env::var_os("OW_CAM_DEBUG").is_some() && raw_eye != eye {
+        static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        if N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % 40 == 0 {
+            bevy::log::info!(
+                "OW cam debug: {:?} -> {:?} (target {:?}, {} boxes)",
+                raw_eye,
+                eye,
+                target,
+                n_boxes
+            );
+        }
+    }
     *transform = Transform::from_translation(eye).looking_at(target, Vec3::Y);
     match &mut *projection {
         Projection::Perspective(perspective) => perspective.fov = fov,
@@ -541,6 +650,46 @@ pub fn update_camera(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn eye_clear_moves_out_of_a_blocker_box() {
+        let mut b = EyeBlockers::default();
+        b.set(
+            vec![(Vec3::new(0.0, 0.0, 0.0), Vec3::new(4.0, 6.0, 4.0))],
+            (1, 1),
+        );
+        // Eye inside the box: it moves toward the target until it leaves it.
+        let eye = Vec3::new(2.0, 3.0, 2.0);
+        let target = Vec3::new(2.0, 2.0, 30.0);
+        assert!(b.blocked(eye));
+        let p = b.clear_eye(eye, target);
+        assert!(!b.blocked(p));
+        assert!(p.z > 4.3 && p.z < 5.0, "p = {p:?}");
+        // Eye in the open stays put.
+        let open = Vec3::new(20.0, 3.0, 20.0);
+        assert_eq!(b.clear_eye(open, target), open);
+        // The line to the target is blocked too: the eye rises above the box.
+        let eye = Vec3::new(2.0, 5.5, 2.0);
+        let target = Vec3::new(2.0, 5.5, 3.0);
+        let p = b.clear_eye(eye, target);
+        assert!(!b.blocked(p));
+        assert!(p.y > 6.3 && p.y < 7.5, "p = {p:?}");
+        // A clear gap toward the target, then another blocker on the view
+        // line: the eye rises instead of sliding down to the ground.
+        let mut c = EyeBlockers::default();
+        c.set(
+            vec![
+                (Vec3::new(0.0, 0.0, 0.0), Vec3::new(4.0, 6.0, 4.0)),
+                (Vec3::new(0.0, 0.0, 18.0), Vec3::new(4.0, 6.0, 22.0)),
+            ],
+            (2, 2),
+        );
+        let eye = Vec3::new(2.0, 3.0, 2.0);
+        let target = Vec3::new(2.0, 3.0, 20.0);
+        let p = c.clear_eye(eye, target);
+        assert!(!c.blocked(p));
+        assert!(p.y > 6.3 && p.y < 7.5, "p = {p:?}");
+    }
 
     #[test]
     fn look_direction_round_trips_through_angles() {

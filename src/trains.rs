@@ -301,14 +301,16 @@ impl TrainSpec {
         let powered = vehicle.kind.is_powered();
         let mass_t = o.mass_t.unwrap_or_else(|| (self.mass_kg / 1000.0) / n);
         p.mass_kg = (mass_t * 1000.0).max(1000.0);
-        p.power_w = o
-            .power_kw
-            .map(|k| k * 1000.0)
-            .unwrap_or(if powered { self.power_kw * 1000.0 / powered_vehicles } else { 0.0 });
-        p.max_tractive_force_n = o
-            .max_tractive_kn
-            .map(|k| k * 1000.0)
-            .unwrap_or(if powered { self.max_tractive_kn * 1000.0 / powered_vehicles } else { 0.0 });
+        p.power_w = o.power_kw.map(|k| k * 1000.0).unwrap_or(if powered {
+            self.power_kw * 1000.0 / powered_vehicles
+        } else {
+            0.0
+        });
+        p.max_tractive_force_n = o.max_tractive_kn.map(|k| k * 1000.0).unwrap_or(if powered {
+            self.max_tractive_kn * 1000.0 / powered_vehicles
+        } else {
+            0.0
+        });
         p.max_braking_force_n = o
             .max_brake_kn
             .map(|k| k * 1000.0)
@@ -338,11 +340,13 @@ impl TrainSpec {
             _ => BearingType::Friction,
         };
 
-        let bogie_count = o.bogie_count.unwrap_or(if self.kind == TrainKind::Shunter && self.vehicles.len() == 1 {
-            1
-        } else {
-            2
-        });
+        let bogie_count = o.bogie_count.unwrap_or(
+            if self.kind == TrainKind::Shunter && self.vehicles.len() == 1 {
+                1
+            } else {
+                2
+            },
+        );
         p.bogie_count = bogie_count.max(1);
         p.bogie_centre_length_m = o
             .bogie_centre_length_m
@@ -387,7 +391,12 @@ impl TrainSpec {
             .davis_a_n
             .unwrap_or_else(|| davis_a_value(p.bearing_type, p.mass_kg, p.axle_offsets_m.len()));
         p.davis_b_n_per_ms = o.davis_b_n_per_ms.unwrap_or_else(|| {
-            davis_b_value(p.bearing_type, p.mass_kg, p.axle_offsets_m.len(), p.wagon_type)
+            davis_b_value(
+                p.bearing_type,
+                p.mass_kg,
+                p.axle_offsets_m.len(),
+                p.wagon_type,
+            )
         });
         p.davis_c_n_per_ms2 = o
             .davis_c_n_per_ms2

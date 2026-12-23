@@ -65,11 +65,7 @@ pub fn update_menu_labels(
         route.and_then(|r| r.activities.get(settings.selected_activity - 1))
     };
     let train = trains.trains.get(settings.selected_train);
-    let clean_name = |name: &str| {
-        name.replace(" (OpenRails)", "")
-            .trim()
-            .to_string()
-    };
+    let clean_name = |name: &str| name.replace(" (OpenRails)", "").trim().to_string();
 
     for (mut text, mut color, label) in &mut labels {
         match label {
@@ -131,18 +127,13 @@ pub fn update_menu_labels(
                         activity.description.clone()
                     }
                     Some(_) => "No description in the activity file.".to_string(),
-                    None => {
-                        "Free drive. Pick a start point and direction. No schedule is forced."
-                            .to_string()
-                    }
+                    None => "Free drive. Pick a start point and direction. No schedule is forced."
+                        .to_string(),
                 };
             }
             MenuLabel::DetailsTrainTitle => {
                 text.0 = match train {
-                    Some(train) => format!(
-                        "Locomotive / consist: {}",
-                        clean_name(&train.name)
-                    ),
+                    Some(train) => format!("Locomotive / consist: {}", clean_name(&train.name)),
                     None => "Locomotive / consist: (none)".to_string(),
                 };
             }
@@ -350,13 +341,23 @@ pub(crate) fn load_saved_session(
         .iter()
         .position(|r| r.name == data.route_name)
         .or_else(|| (data.route_index < routes.routes.len()).then_some(data.route_index))
-        .ok_or_else(|| format!("Saved route '{}' is not in the route list.", data.route_name))?;
+        .ok_or_else(|| {
+            format!(
+                "Saved route '{}' is not in the route list.",
+                data.route_name
+            )
+        })?;
     let train_index = trains
         .trains
         .iter()
         .position(|t| t.name == data.train_name)
         .or_else(|| (data.train_index < trains.trains.len()).then_some(data.train_index))
-        .ok_or_else(|| format!("Saved train '{}' is not in the train list.", data.train_name))?;
+        .ok_or_else(|| {
+            format!(
+                "Saved train '{}' is not in the train list.",
+                data.train_name
+            )
+        })?;
     settings.selected_route = route_index;
     settings.selected_train = train_index;
     data.apply_settings(settings);
@@ -716,25 +717,25 @@ pub(super) fn apply_action(action: MenuAction, ctx: &mut ActionCtx) {
             rescan_folder(settings, routes, trains, scan);
         }
         MenuAction::CancelFolder => {}
+        MenuAction::OpenWorldMap => {
+            *screen = MenuScreen::OpenWorldMap;
+            dirty.changed();
+        }
         MenuAction::Start => next.set(AppState::Loading),
-        MenuAction::ResumeSaved => match load_saved_session(
-            settings,
-            routes,
-            trains,
-            ctx.pending,
-            ctx.slot,
-        ) {
-            Ok(()) => {
-                ctx.paused.0 = false;
-                next.set(AppState::Loading);
+        MenuAction::ResumeSaved => {
+            match load_saved_session(settings, routes, trains, ctx.pending, ctx.slot) {
+                Ok(()) => {
+                    ctx.paused.0 = false;
+                    next.set(AppState::Loading);
+                }
+                Err(error) => {
+                    warn!("Resume refused: {error}");
+                    ctx.slot.summary = None;
+                    ctx.slot.error = Some(error.clone());
+                    ctx.notice.0 = format!("Resume refused: {error}");
+                }
             }
-            Err(error) => {
-                warn!("Resume refused: {error}");
-                ctx.slot.summary = None;
-                ctx.slot.error = Some(error.clone());
-                ctx.notice.0 = format!("Resume refused: {error}");
-            }
-        },
+        }
         MenuAction::SaveSession => {
             save_session(
                 settings, ctx.track, ctx.state, ctx.rig, ctx.clock, ctx.notice, ctx.slot,
@@ -1189,6 +1190,10 @@ pub fn menu_keyboard(
                 rescan_folder(&mut settings, &mut routes, &mut trains, &mut scan);
                 changed = true;
             }
+        }
+        MenuScreen::OpenWorldMap => {
+            // The map screen handles its own keys and pointer input.
+            for _ in wheel.read() {}
         }
         MenuScreen::Browser => {
             let mut ui_changed = false;

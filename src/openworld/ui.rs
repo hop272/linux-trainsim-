@@ -1,0 +1,1605 @@
+//! Open World map screen: full-screen map, search, start and end picker,
+//! route preview, train choice and the Start Driving button.
+//!
+//! The screen is built inside the main menu (`MenuScreen::OpenWorldMap`) and
+//! uses its own look, separate from the OpenRails-style main menu.
+
+use bevy::asset::RenderAssetUsages;
+use bevy::input::ButtonInput;
+use bevy::input::keyboard::{Key, KeyboardInput};
+use bevy::input::mouse::MouseWheel;
+use bevy::prelude::*;
+use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat};
+use bevy::ui::widget::{ImageNode, NodeImageMode};
+use bevy::ui_widgets::{Activate, ActivateOnPress, Button};
+use bevy::window::PrimaryWindow;
+
+use crate::menu::{MenuDirty, MenuScreen};
+use crate::openworld::basemap::Basemap;
+use crate::openworld::fetch::{FetchPurpose, FetchResult, NetClient, NetJob};
+use crate::openworld::graph::{DRIVE_SNAP_STATION_M, plan_route};
+use crate::openworld::map::{
+    MAP_H, MAP_W, OpenWorldUi, PickTarget, PreviewState, View, lonlat_to_merc,
+};
+use crate::openworld::map_data::{Bbox, TILE_DEG, haversine_m};
+use crate::openworld::{
+    DEM_CREDIT, LatLon, NATURAL_EARTH_CREDIT, NOMINATIM_CREDIT, OSM_CREDIT, PlacePoint,
+    SHORT_CREDITS,
+};
+use crate::settings::Settings;
+use crate::trains::TrainCatalog;
+use crate::ui_theme::{bold_font, text_font};
+
+/// True once the driving session builder exists. Until then Start Driving
+/// stays disabled with a clear note so it can never start a broken session.
+pub const DRIVE_READY: bool = true;
+
+const BG: Color = Color::srgb(0.047, 0.078, 0.110);
+const PANEL: Color = Color::srgb(0.075, 0.114, 0.152);
+const PANEL_LINE: Color = Color::srgb(0.165, 0.235, 0.300);
+const TOP_BAR: Color = Color::srgb(0.063, 0.100, 0.137);
+const FIELD: Color = Color::srgb(0.035, 0.063, 0.090);
+const BTN: Color = Color::srgb(0.118, 0.180, 0.235);
+const BTN_ACTIVE: Color = Color::srgb(0.090, 0.420, 0.620);
+const BTN_START: Color = Color::srgb(0.110, 0.560, 0.330);
+const BTN_OFF: Color = Color::srgb(0.130, 0.160, 0.190);
+const TEXT: Color = Color::srgb(0.902, 0.933, 0.961);
+const TEXT_DIM: Color = Color::srgb(0.560, 0.640, 0.720);
+const TEXT_GOOD: Color = Color::srgb(0.420, 0.900, 0.600);
+const TEXT_WARN: Color = Color::srgb(1.0, 0.760, 0.360);
+const TEXT_ERROR: Color = Color::srgb(1.0, 0.440, 0.400);
+
+#[derive(Resource, Default)]
+pub struct MapBasemap(pub Option<std::sync::Arc<Basemap>>);
+
+/// Map image painter worker. The UI thread puts the newest scene in `latest`
+/// and wakes the thread; the thread paints the pixels and sends the finished
+/// buffer back, so pan and zoom never wait for a repaint. Only the newest
+/// scene is kept: stale drag positions are skipped instead of queued.
+#[derive(Resource)]
+pub struct MapPainter {
+    pub latest: std::sync::Arc<(std::sync::Mutex<MapPaintSlot>, std::sync::Condvar)>,
+    pub rx: std::sync::Mutex<std::sync::mpsc::Receiver<Vec<u8>>>,
+    /// A scene is being painted; do not submit another one until it returns.
+    pub busy: bool,
+    /// Shared rail snapshot, rebuilt only when the rail data changes.
+    rail: Option<std::sync::Arc<crate::openworld::map_data::RailData>>,
+    rail_key: (usize, usize, usize),
+}
+
+pub struct MapPaintSlot {
+    pub latest: Option<crate::openworld::map::MapScene>,
+}
+
+impl Default for MapPainter {
+    fn default() -> Self {
+        use std::sync::{Arc, Condvar, Mutex};
+        let latest = Arc::new((Mutex::new(MapPaintSlot { latest: None }), Condvar::new()));
+        let (tx, rx) = std::sync::mpsc::channel::<Vec<u8>>();
+        let worker = latest.clone();
+        let _ = std::thread::Builder::new()
+            .name("ow-mappaint".into())
+            .spawn(move || {
+                loop {
+                    let scene = {
+                        let (lock, cv) = &*worker;
+                        let mut slot = lock.lock().unwrap_or_else(|e| e.into_inner());
+                        while slot.latest.is_none() {
+                            slot = cv.wait(slot).unwrap_or_else(|e| e.into_inner());
+                        }
+                        slot.latest.take().unwrap()
+                    };
+                    let mut out =
+                        vec![0u8; crate::openworld::map::MAP_W * crate::openworld::map::MAP_H * 4];
+                    crate::openworld::map::paint(&scene, &mut out);
+                    if tx.send(out).is_err() {
+                        break;
+                    }
+                }
+            });
+        Self {
+            latest,
+            rx: Mutex::new(rx),
+            busy: false,
+            rail: None,
+            rail_key: (usize::MAX, usize::MAX, usize::MAX),
+        }
+    }
+}
+
+impl MapPainter {
+    /// Hand a scene to the worker thread. Returns false when a paint is
+    /// already in flight (the caller keeps `image_dirty` set).
+    pub fn submit(&mut self, mut scene: crate::openworld::map::MapScene) -> bool {
+        if self.busy {
+            return false;
+        }
+        // Share the rail snapshot between repaints until the data changes.
+        let key = (
+            scene.rail.ways.len(),
+            scene.rail.stations.len(),
+            scene.rail.places.len(),
+        );
+        if self.rail_key != key || self.rail.is_none() {
+            self.rail = Some(scene.rail.clone());
+            self.rail_key = key;
+        }
+        if let Some(rail) = &self.rail {
+            scene.rail = rail.clone();
+        }
+        let (lock, cv) = &*self.latest;
+        let mut slot = lock.lock().unwrap_or_else(|e| e.into_inner());
+        slot.latest = Some(scene);
+        cv.notify_one();
+        self.busy = true;
+        true
+    }
+
+    /// Take the newest finished buffer, if any.
+    pub fn take(&mut self) -> Option<Vec<u8>> {
+        let rx = self.rx.lock().unwrap_or_else(|e| e.into_inner());
+        let mut newest = None;
+        while let Ok(buf) = rx.try_recv() {
+            newest = Some(buf);
+        }
+        if newest.is_some() {
+            self.busy = false;
+        }
+        newest
+    }
+}
+
+/// Basemap load in progress. The file read and parse run on a worker thread
+/// so the map screen never blocks the UI thread when it first opens.
+#[derive(Resource, Default)]
+pub struct MapBasemapLoading(
+    pub std::sync::Mutex<Option<std::sync::mpsc::Receiver<Option<Basemap>>>>,
+);
+
+#[derive(Component)]
+pub struct MapViewport;
+
+#[derive(Component)]
+pub struct MapButton {
+    pub action: MapAction,
+    pub active: bool,
+}
+
+#[derive(Component, Clone, Copy, PartialEq, Eq)]
+pub enum MapLabel {
+    StartText,
+    EndText,
+    PickHint,
+    SearchText,
+    SearchHint,
+    SearchResults,
+    PreviewText,
+    WarningText,
+    StatusText,
+    StartHint,
+    Credits,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MapAction {
+    Back,
+    SetStart,
+    SetEnd,
+    Swap,
+    Clear,
+    Search,
+    SearchResult(usize),
+    ZoomIn,
+    ZoomOut,
+    Shortcut(usize),
+    Train(usize),
+    StartDriving,
+}
+
+trait PxVal {
+    fn val(self) -> f32;
+}
+impl PxVal for f32 {
+    fn val(self) -> f32 {
+        self
+    }
+}
+impl PxVal for i32 {
+    fn val(self) -> f32 {
+        self as f32
+    }
+}
+impl PxVal for u32 {
+    fn val(self) -> f32 {
+        self as f32
+    }
+}
+fn px(v: impl PxVal) -> Val {
+    Val::Px(v.val())
+}
+fn pct(v: impl PxVal) -> Val {
+    Val::Percent(v.val())
+}
+
+fn map_button(
+    parent: &mut ChildSpawnerCommands,
+    label: &str,
+    action: MapAction,
+    active: bool,
+    bg: Color,
+    width: Val,
+    height: f32,
+    size: f32,
+    bold: bool,
+) {
+    parent
+        .spawn((
+            Button,
+            ActivateOnPress,
+            MapButton { action, active },
+            Node {
+                width,
+                height: px(height),
+                padding: UiRect::axes(px(8), px(1)),
+                justify_content: JustifyContent::Center,
+                align_items: AlignItems::Center,
+                border: UiRect::all(px(1)),
+                flex_shrink: 0.0,
+                overflow: Overflow::clip(),
+                ..default()
+            },
+            BackgroundColor(bg),
+            BorderColor::all(if active {
+                Color::srgb(0.35, 0.75, 0.95)
+            } else {
+                PANEL_LINE
+            }),
+        ))
+        .with_children(|b| {
+            b.spawn((
+                Text::new(label),
+                if bold {
+                    bold_font(size)
+                } else {
+                    text_font(size)
+                },
+                TextColor(TEXT),
+            ));
+        });
+}
+
+fn label(parent: &mut ChildSpawnerCommands, id: MapLabel, text: &str, size: f32, colour: Color) {
+    parent.spawn((
+        id,
+        Text::new(text),
+        text_font(size),
+        TextColor(colour),
+        Node {
+            width: pct(100),
+            ..default()
+        },
+    ));
+}
+
+fn caption(parent: &mut ChildSpawnerCommands, text: &str) {
+    parent.spawn((
+        Text::new(text),
+        bold_font(10.5),
+        TextColor(TEXT_DIM),
+        Node {
+            margin: UiRect::top(px(3)),
+            ..default()
+        },
+    ));
+}
+
+/// Build the full-screen map screen inside the menu root.
+pub fn build_map_screen(
+    root: &mut ChildSpawnerCommands,
+    ui: &OpenWorldUi,
+    trains: &TrainCatalog,
+    settings: &Settings,
+) {
+    root.spawn((
+        Node {
+            width: pct(100),
+            height: pct(100),
+            flex_direction: FlexDirection::Column,
+            ..default()
+        },
+        BackgroundColor(BG),
+    ))
+    .with_children(|screen| {
+        // Top bar.
+        screen
+            .spawn((
+                Node {
+                    width: pct(100),
+                    height: px(40),
+                    flex_direction: FlexDirection::Row,
+                    align_items: AlignItems::Center,
+                    column_gap: px(10),
+                    padding: UiRect::axes(px(12), px(2)),
+                    flex_shrink: 0.0,
+                    ..default()
+                },
+                BackgroundColor(TOP_BAR),
+                BorderColor::all(PANEL_LINE),
+            ))
+            .with_children(|bar| {
+                bar.spawn((
+                    Text::new("OPEN WORLD MODE"),
+                    bold_font(16.0),
+                    TextColor(TEXT),
+                ));
+                bar.spawn((
+                    Text::new("Real map · real railway · built live while you drive"),
+                    text_font(11.0),
+                    TextColor(TEXT_DIM),
+                    Node {
+                        flex_grow: 1.0,
+                        margin: UiRect::left(px(6)),
+                        ..default()
+                    },
+                ));
+                map_button(bar, "Back to Menu", MapAction::Back, false, BTN, px(118.0), 26.0, 12.0, false);
+            });
+
+        // Body: map on the left, panel on the right.
+        screen
+            .spawn(Node {
+                width: pct(100),
+                flex_grow: 1.0,
+                flex_direction: FlexDirection::Row,
+                column_gap: px(8),
+                padding: UiRect::all(px(8)),
+                overflow: Overflow::clip(),
+                ..default()
+            })
+            .with_children(|body| {
+                // Map view.
+                body.spawn(Node {
+                    flex_grow: 1.0,
+                    flex_basis: px(0),
+                    height: pct(100),
+                    position_type: PositionType::Relative,
+                    border: UiRect::all(px(1)),
+                    overflow: Overflow::clip(),
+                    ..default()
+                })
+                .insert(BorderColor::all(PANEL_LINE))
+                .with_children(|map| {
+                    if let Some(handle) = ui.image.clone() {
+                        map.spawn((
+                            MapViewport,
+                            Node {
+                                width: pct(100),
+                                height: pct(100),
+                                ..default()
+                            },
+                            ImageNode {
+                                image: handle,
+                                image_mode: NodeImageMode::Stretch,
+                                ..default()
+                            },
+                        ));
+                    } else {
+                        map.spawn((
+                            MapViewport,
+                            Node {
+                                width: pct(100),
+                                height: pct(100),
+                                ..default()
+                            },
+                            BackgroundColor(BG),
+                        ));
+                    }
+                    map.spawn((
+                        Text::new("Drag to pan · wheel to zoom · search or click the map to set start and end"),
+                        text_font(10.5),
+                        TextColor(Color::srgb(0.85, 0.90, 0.95)),
+                        Node {
+                            position_type: PositionType::Absolute,
+                            left: px(10),
+                            bottom: px(8),
+                            ..default()
+                        },
+                        BackgroundColor(Color::srgba(0.02, 0.04, 0.06, 0.72)),
+                    ));
+                    // Zoom buttons over the map, top right.
+                    map.spawn(Node {
+                        position_type: PositionType::Absolute,
+                        right: px(8),
+                        top: px(8),
+                        flex_direction: FlexDirection::Column,
+                        row_gap: px(4),
+                        ..default()
+                    })
+                    .with_children(|z| {
+                        map_button(z, "+", MapAction::ZoomIn, false, BTN, px(30.0), 28.0, 16.0, true);
+                        map_button(z, "–", MapAction::ZoomOut, false, BTN, px(30.0), 28.0, 16.0, true);
+                    });
+                });
+
+                // Right panel.
+                body.spawn((
+                    Node {
+                        width: px(398),
+                        height: pct(100),
+                        flex_direction: FlexDirection::Column,
+                        row_gap: px(4),
+                        padding: UiRect::all(px(9)),
+                        border: UiRect::all(px(1)),
+                        overflow: Overflow::clip(),
+                        flex_shrink: 0.0,
+                        ..default()
+                    },
+                    BackgroundColor(PANEL),
+                    BorderColor::all(PANEL_LINE),
+                ))
+                .with_children(|panel| {
+                    caption(panel, "ROUTE");
+                    label(panel, MapLabel::StartText, "", 12.0, TEXT);
+                    label(panel, MapLabel::EndText, "", 12.0, TEXT);
+                    panel
+                        .spawn(Node {
+                            flex_direction: FlexDirection::Row,
+                            column_gap: px(5),
+                            ..default()
+                        })
+                        .with_children(|row| {
+                            map_button(
+                                row,
+                                "Set start",
+                                MapAction::SetStart,
+                                ui.pick == Some(PickTarget::Start),
+                                if ui.pick == Some(PickTarget::Start) { BTN_ACTIVE } else { BTN },
+                                px(86.0),
+                                25.0,
+                                12.0,
+                                false,
+                            );
+                            map_button(
+                                row,
+                                "Set end",
+                                MapAction::SetEnd,
+                                ui.pick == Some(PickTarget::End),
+                                if ui.pick == Some(PickTarget::End) { BTN_ACTIVE } else { BTN },
+                                px(80.0),
+                                25.0,
+                                12.0,
+                                false,
+                            );
+                            map_button(row, "Swap", MapAction::Swap, false, BTN, px(56.0), 25.0, 12.0, false);
+                            map_button(row, "Clear", MapAction::Clear, false, BTN, px(56.0), 25.0, 12.0, false);
+                        });
+                    label(panel, MapLabel::PickHint, "", 11.0, TEXT_WARN);
+
+                    caption(panel, "SEARCH (OPENSTREETMAP NOMINATIM)");
+                    panel
+                        .spawn(Node {
+                            flex_direction: FlexDirection::Row,
+                            column_gap: px(5),
+                            align_items: AlignItems::Center,
+                            ..default()
+                        })
+                        .with_children(|row| {
+                            row.spawn((
+                                Node {
+                                    flex_grow: 1.0,
+                                    height: px(26),
+                                    padding: UiRect::axes(px(7), px(2)),
+                                    align_items: AlignItems::Center,
+                                    border: UiRect::all(px(1)),
+                                    overflow: Overflow::clip(),
+                                    ..default()
+                                },
+                                BackgroundColor(FIELD),
+                                BorderColor::all(PANEL_LINE),
+                            ))
+                            .with_children(|field| {
+                                field.spawn((
+                                    MapLabel::SearchText,
+                                    Text::new(""),
+                                    text_font(12.0),
+                                    TextColor(TEXT),
+                                ));
+                            });
+                            map_button(row, "Search", MapAction::Search, false, BTN_ACTIVE, px(66.0), 26.0, 12.0, false);
+                        });
+                    label(panel, MapLabel::SearchHint, "Type a place or station, then press Enter.", 10.5, TEXT_DIM);
+                    if ui.search_results.is_empty() {
+                        panel.spawn((
+                            MapLabel::SearchResults,
+                            Text::new(""),
+                            text_font(11.0),
+                            TextColor(TEXT),
+                            Node {
+                                width: pct(100),
+                                ..default()
+                            },
+                        ));
+                    } else {
+                        for (i, result) in ui.search_results.iter().take(4).enumerate() {
+                            let name = format!(
+                                "{}  ({}) — {}",
+                                result.name,
+                                if result.kind.is_empty() { "place" } else { &result.kind },
+                                truncate(&result.display_name, 52)
+                            );
+                            map_button(
+                                panel,
+                                &name,
+                                MapAction::SearchResult(i),
+                                false,
+                                BTN,
+                                pct(100),
+                                23.0,
+                                11.0,
+                                false,
+                            );
+                        }
+                    }
+
+                    caption(panel, "ROUTE PREVIEW");
+                    label(panel, MapLabel::PreviewText, "", 11.5, TEXT);
+                    label(panel, MapLabel::WarningText, "", 11.0, TEXT_WARN);
+
+                    caption(panel, "SHORTCUTS");
+                    panel
+                        .spawn(Node {
+                            flex_direction: FlexDirection::Row,
+                            flex_wrap: FlexWrap::Wrap,
+                            column_gap: px(5),
+                            row_gap: px(4),
+                            ..default()
+                        })
+                        .with_children(|row| {
+                            for (i, pin) in ui.pins.iter().take(4).enumerate() {
+                                map_button(row, &pin.name, MapAction::Shortcut(i), false, BTN, Val::Auto, 24.0, 11.5, false);
+                            }
+                        });
+
+                    caption(panel, "TRAIN");
+                    panel
+                        .spawn(Node {
+                            flex_direction: FlexDirection::Row,
+                            flex_wrap: FlexWrap::Wrap,
+                            column_gap: px(4),
+                            row_gap: px(3),
+                            ..default()
+                        })
+                        .with_children(|row| {
+                            for (i, train) in trains.trains.iter().enumerate() {
+                                let selected = i == settings.selected_train;
+                                map_button(
+                                    row,
+                                    &truncate(&train.name, 26),
+                                    MapAction::Train(i),
+                                    selected,
+                                    if selected { BTN_ACTIVE } else { BTN },
+                                    Val::Auto,
+                                    23.0,
+                                    11.0,
+                                    selected,
+                                );
+                            }
+                        });
+
+                    let ready = DRIVE_READY && ui.can_start(!trains.trains.is_empty());
+                    panel
+                        .spawn(Node {
+                            margin: UiRect::top(px(4)),
+                            width: pct(100),
+                            ..default()
+                        })
+                        .with_children(|row| {
+                            map_button(
+                                row,
+                                "START DRIVING",
+                                MapAction::StartDriving,
+                                ready,
+                                if ready { BTN_START } else { BTN_OFF },
+                                pct(100),
+                                34.0,
+                                14.5,
+                                true,
+                            );
+                        });
+                    label(panel, MapLabel::StartHint, "", 10.5, TEXT_DIM);
+                    label(panel, MapLabel::StatusText, "", 11.0, TEXT_ERROR);
+
+                    panel.spawn(Node {
+                        flex_grow: 1.0,
+                        ..default()
+                    });
+                    label(
+                        panel,
+                        MapLabel::Credits,
+                        &format!(
+                            "{OSM_CREDIT}\n{NOMINATIM_CREDIT}  ·  {NATURAL_EARTH_CREDIT}\n{DEM_CREDIT}"
+                        ),
+                        9.5,
+                        TEXT_DIM,
+                    );
+                });
+            });
+    });
+}
+
+fn truncate(text: &str, max_chars: usize) -> String {
+    if text.chars().count() <= max_chars {
+        text.to_string()
+    } else {
+        let mut out: String = text.chars().take(max_chars.saturating_sub(1)).collect();
+        out.push('…');
+        out
+    }
+}
+
+// --- Resource setup ---------------------------------------------------------
+
+/// Load the basemap and create the map image the first time the menu needs
+/// it. Runs before the menu refresh so the screen can use the image handle.
+pub fn ensure_map_resources(
+    mut images: ResMut<Assets<Image>>,
+    mut ui: ResMut<OpenWorldUi>,
+    mut base: ResMut<MapBasemap>,
+    mut loading: ResMut<MapBasemapLoading>,
+) {
+    if ui.image.is_none() {
+        let image = Image::new_fill(
+            Extent3d {
+                width: MAP_W as u32,
+                height: MAP_H as u32,
+                depth_or_array_layers: 1,
+            },
+            TextureDimension::D2,
+            &[12, 24, 38, 255],
+            TextureFormat::Rgba8UnormSrgb,
+            RenderAssetUsages::MAIN_WORLD | RenderAssetUsages::RENDER_WORLD,
+        );
+        ui.image = Some(images.add(image));
+        ui.image_dirty = true;
+    }
+    if base.0.is_none() {
+        let mut slot = loading.0.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(rx) = slot.as_ref() {
+            match rx.try_recv() {
+                Ok(loaded) => {
+                    let ok = loaded.is_some();
+                    base.0 = loaded.map(std::sync::Arc::new);
+                    *slot = None;
+                    ui.image_dirty = true;
+                    super::timing(if ok {
+                        "basemap ready"
+                    } else {
+                        "basemap failed"
+                    });
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    *slot = None;
+                }
+            }
+        } else {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let _ = std::thread::Builder::new()
+                .name("ow-basemap".into())
+                .spawn(move || {
+                    let _ = tx.send(Basemap::load());
+                });
+            *slot = Some(rx);
+        }
+    }
+    if ui.pins.is_empty() {
+        ui.pins = crate::openworld::builtin_pins();
+        ui.dirty_text = true;
+    }
+}
+
+// --- Actions ----------------------------------------------------------------
+
+fn start_search(ui: &mut OpenWorldUi, net: &NetClient) {
+    let query = ui.search_query.trim().to_string();
+    if query.is_empty() {
+        ui.search_error = "Type a place or station name first.".to_string();
+        return;
+    }
+    if ui.search_loading {
+        return;
+    }
+    ui.search_loading = true;
+    ui.search_error.clear();
+    ui.search_results.clear();
+    net.send(NetJob::Search { query });
+}
+
+fn focus_on(ui: &mut OpenWorldUi, p: LatLon, zoom: f64) {
+    ui.view.center = lonlat_to_merc(p.lon, p.lat);
+    ui.view.center = crate::openworld::map::clamp_center(
+        ui.view.center,
+        crate::openworld::map::zoom_to_span(zoom),
+    );
+    ui.view.zoom = zoom;
+    ui.image_dirty = true;
+}
+
+/// Handle clicks on map screen buttons.
+#[allow(clippy::too_many_arguments)]
+pub fn on_map_activate(
+    activate: On<Activate>,
+    buttons: Query<&MapButton>,
+    mut ui: ResMut<OpenWorldUi>,
+    net: Res<NetClient>,
+    mut settings: ResMut<Settings>,
+    trains: Res<TrainCatalog>,
+    mut screen: ResMut<MenuScreen>,
+    mut dirty: ResMut<MenuDirty>,
+    mut kind: ResMut<crate::openworld::SessionKind>,
+    mut next: ResMut<NextState<crate::AppState>>,
+    time: Res<Time>,
+) {
+    let Ok(button) = buttons.get(activate.entity) else {
+        return;
+    };
+    match button.action {
+        MapAction::Back => {
+            *screen = MenuScreen::Main;
+            dirty.0 = true;
+            ui.pick = None;
+            ui.dragging = None;
+            ui.status.clear();
+        }
+        MapAction::SetStart => {
+            ui.pick = if ui.pick == Some(PickTarget::Start) {
+                None
+            } else {
+                Some(PickTarget::Start)
+            };
+            ui.image_dirty = true;
+            ui.dirty_text = true;
+        }
+        MapAction::SetEnd => {
+            ui.pick = if ui.pick == Some(PickTarget::End) {
+                None
+            } else {
+                Some(PickTarget::End)
+            };
+            ui.image_dirty = true;
+            ui.dirty_text = true;
+        }
+        MapAction::Swap => {
+            let old_start = ui.start.take();
+            let old_end = ui.end.take();
+            ui.start = old_end;
+            ui.end = old_start;
+            ui.preview_key = None;
+            ui.image_dirty = true;
+            ui.dirty_text = true;
+        }
+        MapAction::Clear => {
+            ui.start = None;
+            ui.end = None;
+            ui.pick = None;
+            ui.preview = PreviewState::Idle;
+            ui.preview_key = None;
+            ui.search_marker = None;
+            ui.status.clear();
+            ui.image_dirty = true;
+            ui.dirty_text = true;
+        }
+        MapAction::Search => start_search(&mut ui, &net),
+        MapAction::SearchResult(i) => {
+            if let Some(result) = ui.search_results.get(i).cloned() {
+                ui.search_marker = Some(result.pos);
+                let zoom = ui.view.zoom.max(13.0);
+                focus_on(&mut ui, result.pos, zoom);
+                ui.last_view_change = time.elapsed_secs() as f64;
+                let target = match ui.pick {
+                    Some(t) => t,
+                    None if ui.start.is_none() => PickTarget::Start,
+                    None => PickTarget::End,
+                };
+                ui.set_point(target, result.pos);
+                let point = match target {
+                    PickTarget::Start => ui.start.as_mut(),
+                    PickTarget::End => ui.end.as_mut(),
+                };
+                if let Some(point) = point {
+                    if point.name.is_empty() {
+                        point.name = result.name.clone();
+                    }
+                }
+                ui.search_results.clear();
+                ui.dirty_text = true;
+            }
+        }
+        MapAction::ZoomIn => {
+            ui.view.zoom_at(1.0, Some((0.5, 0.5)));
+            ui.last_view_change = time.elapsed_secs() as f64;
+            ui.image_dirty = true;
+        }
+        MapAction::ZoomOut => {
+            ui.view.zoom_at(-1.0, Some((0.5, 0.5)));
+            ui.last_view_change = time.elapsed_secs() as f64;
+            ui.image_dirty = true;
+        }
+        MapAction::Shortcut(i) => {
+            if let Some(pin) = ui.pins.get(i).cloned() {
+                let start = LatLon::new(pin.start.0, pin.start.1);
+                let end = LatLon::new(pin.end.0, pin.end.1);
+                ui.start = Some(PlacePoint {
+                    picked: start,
+                    snapped: start,
+                    name: if pin.start_name.is_empty() {
+                        "Start".to_string()
+                    } else {
+                        pin.start_name.clone()
+                    },
+                    snap_m: f64::NAN,
+                });
+                ui.end = Some(PlacePoint {
+                    picked: end,
+                    snapped: end,
+                    name: if pin.end_name.is_empty() {
+                        "End".to_string()
+                    } else {
+                        pin.end_name.clone()
+                    },
+                    snap_m: f64::NAN,
+                });
+                ui.pick = None;
+                ui.preview = PreviewState::Idle;
+                ui.preview_key = None;
+                ui.status.clear();
+                let mid = LatLon::new((start.lat + end.lat) * 0.5, (start.lon + end.lon) * 0.5);
+                let dist_km = haversine_m(start, end) / 1000.0;
+                let zoom = (dist_km * 2.2).max(0.6).log2();
+                focus_on(&mut ui, mid, zoom.clamp(8.5, 13.0));
+                ui.last_view_change = time.elapsed_secs() as f64;
+                ui.dirty_text = true;
+            }
+        }
+        MapAction::Train(i) => {
+            if i < trains.trains.len() {
+                settings.selected_train = i;
+                ui.dirty_text = true;
+                dirty.0 = true;
+            }
+        }
+        MapAction::StartDriving => {
+            if ui.can_start(!trains.trains.is_empty()) && DRIVE_READY {
+                ui.fail_start(String::new());
+                if let (Some(a), Some(b)) = (ui.start.as_ref(), ui.end.as_ref()) {
+                    crate::openworld::save_last_area(a.snapped, b.snapped);
+                }
+                *kind = crate::openworld::SessionKind::OpenWorld;
+                *screen = MenuScreen::Main;
+                dirty.0 = true;
+                next.set(crate::AppState::Loading);
+            } else if matches!(&ui.preview, PreviewState::Failed(_))
+                || ui.start.is_none()
+                || ui.end.is_none()
+            {
+                ui.status =
+                    "Set a start and an end on a connected standard gauge line first.".to_string();
+            } else if let PreviewState::Ready(plan) = &ui.preview {
+                if !plan.can_drive() {
+                    ui.status = format!(
+                        "The start point is {:.0} m and the end point is {:.0} m from the nearest track. The limit to start driving is {:.0} m.",
+                        plan.start_snap_m, plan.end_snap_m, DRIVE_SNAP_STATION_M
+                    );
+                }
+            }
+        }
+    }
+}
+
+// --- Per-frame map systems --------------------------------------------------
+
+/// One map frame: pointer, zoom, keyboard, network results, requests and
+/// image redraw. Runs only while the menu is open.
+#[allow(clippy::too_many_arguments)]
+pub fn map_frame(
+    time: Res<Time>,
+    mut ui: ResMut<OpenWorldUi>,
+    base: Res<MapBasemap>,
+    mut painter: ResMut<MapPainter>,
+    mut images: ResMut<Assets<Image>>,
+    net: Res<NetClient>,
+    mut screen: ResMut<MenuScreen>,
+    mut dirty: ResMut<MenuDirty>,
+    window: Query<&Window, With<PrimaryWindow>>,
+    viewport: Query<(&ComputedNode, &UiGlobalTransform), With<MapViewport>>,
+    mouse: Res<ButtonInput<MouseButton>>,
+    mut wheel: MessageReader<MouseWheel>,
+    mut keys: MessageReader<KeyboardInput>,
+) {
+    // Viewport rectangle in logical window pixels. Bevy UI's global
+    // transform stores the node centre in physical pixels.
+    ui.map_rect = viewport.iter().next().map(|(node, tf)| {
+        let inv = node.inverse_scale_factor;
+        let size = node.size() * inv;
+        let (_, _, center) = tf.to_scale_angle_translation();
+        let center = center * inv;
+        (
+            center.x - size.x * 0.5,
+            center.y - size.y * 0.5,
+            center.x + size.x * 0.5,
+            center.y + size.y * 0.5,
+        )
+    });
+
+    let on_map = *screen == MenuScreen::OpenWorldMap;
+    {
+        static MAP_SEEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if on_map && !MAP_SEEN.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            super::timing("map screen open");
+        }
+    }
+    let mut go_back = false;
+    let now = time.elapsed_secs() as f64;
+    let cursor = window.iter().next().and_then(|w| w.cursor_position());
+    let rect = ui.map_rect;
+    let rect_wh = rect.map(|r| ((r.2 - r.0).max(1.0), (r.3 - r.1).max(1.0)));
+    let cursor_norm = |c: Vec2, r: (f32, f32, f32, f32), wh: (f32, f32)| -> Option<(f64, f64)> {
+        if c.x < r.0 || c.x > r.2 || c.y < r.1 || c.y > r.3 {
+            return None;
+        }
+        Some((((c.x - r.0) / wh.0) as f64, ((c.y - r.1) / wh.1) as f64))
+    };
+
+    if on_map {
+        // Mouse wheel zoom around the cursor.
+        for ev in wheel.read() {
+            if let (Some(c), Some(r), Some(wh)) = (cursor, rect, rect_wh) {
+                if let Some(anchor) = cursor_norm(c, r, wh) {
+                    let delta = match ev.unit {
+                        bevy::input::mouse::MouseScrollUnit::Line => ev.y as f64 * 0.6,
+                        bevy::input::mouse::MouseScrollUnit::Pixel => ev.y as f64 * 0.02,
+                    };
+                    if delta.abs() > 1e-6 {
+                        ui.view.zoom_at(delta, Some(anchor));
+                        ui.last_view_change = now;
+                        ui.image_dirty = true;
+                    }
+                }
+            }
+        }
+        // Pan with a left-button drag; a click without drag sets a point.
+        if let (Some(c), Some(r), Some(wh)) = (cursor, rect, rect_wh) {
+            let inside = cursor_norm(c, r, wh).is_some();
+            if mouse.just_pressed(MouseButton::Left) && inside {
+                ui.dragging = Some((c, c, false));
+            }
+            if mouse.pressed(MouseButton::Left) {
+                if let Some((press, last, moved)) = ui.dragging {
+                    if moved {
+                        let delta = c - last;
+                        if delta.length() > 0.0 {
+                            ui.view
+                                .pan_norm((delta.x / wh.0) as f64, (delta.y / wh.1) as f64);
+                            ui.last_view_change = now;
+                            ui.image_dirty = true;
+                        }
+                        ui.dragging = Some((press, c, true));
+                    } else if (c - press).length() > 5.0 {
+                        ui.dragging = Some((press, c, true));
+                    }
+                }
+            }
+            if mouse.just_released(MouseButton::Left) {
+                if let Some((_, _, moved)) = ui.dragging.take() {
+                    if !moved {
+                        if let Some((u, v)) = cursor_norm(c, r, wh) {
+                            if let Some(target) = ui.pick {
+                                let p = ui.view.lonlat_at_norm(u, v);
+                                ui.set_point(target, p);
+                                ui.last_view_change = now;
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            ui.dragging = None;
+        }
+        // Keyboard: search text, Enter to search, Backspace, Escape to go back.
+        let mut trigger_search = false;
+        for ev in keys.read() {
+            if ev.state != bevy::input::ButtonState::Pressed {
+                continue;
+            }
+            if ev.repeat && !matches!(ev.logical_key, Key::Backspace) {
+                continue;
+            }
+            match &ev.logical_key {
+                Key::Character(text) => {
+                    for ch in text.chars() {
+                        if (ch.is_ascii_alphanumeric() || " -'&.,/".contains(ch))
+                            && ui.search_query.chars().count() < 64
+                        {
+                            ui.search_query.push(ch);
+                            ui.dirty_text = true;
+                        }
+                    }
+                }
+                Key::Space => {
+                    if ui.search_query.chars().count() < 64 {
+                        ui.search_query.push(' ');
+                        ui.dirty_text = true;
+                    }
+                }
+                Key::Backspace => {
+                    ui.search_query.pop();
+                    ui.dirty_text = true;
+                }
+                Key::Enter => trigger_search = true,
+                Key::Escape => go_back = true,
+                _ => {}
+            }
+        }
+        if trigger_search {
+            start_search(&mut ui, &net);
+        }
+    } else {
+        // Drain input so it does not pile up while another screen is open.
+        for _ in wheel.read() {}
+        for _ in keys.read() {}
+        ui.dragging = None;
+    }
+
+    // Network results.
+    for result in net.poll() {
+        match result {
+            FetchResult::Rail {
+                bbox,
+                purpose,
+                result,
+                cached,
+            } => match result {
+                Ok(data) => {
+                    match purpose {
+                        FetchPurpose::Map => {
+                            ui.rail_loading = false;
+                            ui.rail_error.clear();
+                            ui.map_rail_pending = false;
+                            ui.rail_failures = 0;
+                            let _ = bbox;
+                            super::timing(&format!(
+                                "rail result (map) cached={cached} ways={} stations={}",
+                                data.ways.len(),
+                                data.stations.len()
+                            ));
+                            ui.rail.merge(data);
+                        }
+                        FetchPurpose::Preview => {
+                            // One route can cross more than one tile: fetch
+                            // the next missing tile, and plan as soon as every
+                            // tile of the route is in the merged rail data.
+                            super::timing(&format!(
+                                "rail result (preview) cached={cached} ways={} stations={}",
+                                data.ways.len(),
+                                data.stations.len()
+                            ));
+                            ui.rail.merge(data);
+                            let (line, rest) = match (ui.start.as_ref(), ui.end.as_ref()) {
+                                (Some(s), Some(e)) => route_tiles(s.picked, e.picked),
+                                _ => (Vec::new(), Vec::new()),
+                            };
+                            // First the tiles along the straight line between
+                            // the two clicks. When those are in, plan at once.
+                            // Only if no path is found yet (the track curves
+                            // into a tile beside the line) ask for the other
+                            // tiles of the box around the route.
+                            let next = line
+                                .iter()
+                                .chain(rest.iter())
+                                .find(|t| !ui.rail.covers(t))
+                                .copied();
+                            let line_done = line.iter().all(|t| ui.rail.covers(t));
+                            if !line_done {
+                                let t = next.unwrap_or(line[0]);
+                                super::timing(&format!(
+                                    "rail job sent (preview next tile) {:.2},{:.2},{:.2},{:.2}",
+                                    t.south, t.west, t.north, t.east
+                                ));
+                                net.send(NetJob::Rail {
+                                    bbox: t,
+                                    purpose: FetchPurpose::Preview,
+                                });
+                            } else {
+                                ui.preview_rail = ui.rail.clone();
+                                super::timing("preview start");
+                                recompute_preview(&mut ui);
+                                let fallback = if matches!(&ui.preview, PreviewState::Failed(_)) {
+                                    rest.iter().find(|t| !ui.rail.covers(t)).copied()
+                                } else {
+                                    None
+                                };
+                                if let Some(t) = fallback {
+                                    super::timing(&format!(
+                                        "rail job sent (preview fallback tile) {:.2},{:.2},{:.2},{:.2}",
+                                        t.south, t.west, t.north, t.east
+                                    ));
+                                    // Keep showing "loading" while the next
+                                    // tile is on its way; the map does not
+                                    // flash an error for a route that may
+                                    // still be found.
+                                    ui.preview = PreviewState::Loading;
+                                    ui.preview_pending = true;
+                                    net.send(NetJob::Rail {
+                                        bbox: t,
+                                        purpose: FetchPurpose::Preview,
+                                    });
+                                } else {
+                                    ui.preview_pending = false;
+                                    if cached {
+                                        ui.status.clear();
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    ui.image_dirty = true;
+                    ui.dirty_text = true;
+                }
+                Err(error) => match purpose {
+                    FetchPurpose::Map => {
+                        ui.rail_loading = false;
+                        ui.map_rail_pending = false;
+                        ui.map_rail_key = None;
+                        // Wait longer before trying the public server again
+                        // so a busy service is not hammered.
+                        ui.rail_failures = ui.rail_failures.saturating_add(1);
+                        let extra = 2.0 + 3.0 * (ui.rail_failures.min(6) as f64 - 1.0).max(0.0);
+                        ui.last_view_change = now + extra;
+                        ui.rail_error = error;
+                        ui.dirty_text = true;
+                    }
+                    FetchPurpose::Preview => {
+                        ui.preview_pending = false;
+                        ui.preview = PreviewState::Failed(error);
+                        ui.dirty_text = true;
+                    }
+                },
+            },
+            FetchResult::Search { query, result, .. } => {
+                if query == ui.search_query.trim() || ui.search_loading {
+                    ui.search_loading = false;
+                    match result {
+                        Ok(results) => {
+                            ui.search_results = results;
+                            ui.search_error = if ui.search_results.is_empty() {
+                                "No place or station found. Try another name.".to_string()
+                            } else {
+                                String::new()
+                            };
+                            dirty.0 = true;
+                        }
+                        Err(error) => {
+                            ui.search_results.clear();
+                            ui.search_error = error;
+                            ui.dirty_text = true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if !on_map {
+        return;
+    }
+    if go_back {
+        *screen = MenuScreen::Main;
+        dirty.0 = true;
+        ui.pick = None;
+        ui.dragging = None;
+        return;
+    }
+
+    // Visible rail overlay: one small tile around the centre of the view
+    // (0.25 degree, about 28 x 17 km), fetched after a short pause. One
+    // tile is a fast Overpass reply, it is kept in the disk cache, and it is
+    // the same tile the route preview asks for, so a route inside the view
+    // needs no second fetch. Panning to another tile fetches that tile.
+    if ui.view.zoom >= 8.5 && !ui.map_rail_pending && now - ui.last_view_change > 0.2 {
+        let c = ui.view.lonlat_at_norm(0.5, 0.5);
+        let tile = Bbox::tile_at(c.lat, c.lon, TILE_DEG);
+        let key = tile.key();
+        if ui.map_rail_key != Some(key) {
+            ui.map_rail_key = Some(key);
+            if !ui.rail.covers(&tile) {
+                ui.map_rail_pending = true;
+                ui.rail_loading = true;
+                ui.rail_error.clear();
+                super::timing(&format!(
+                    "rail job sent (map) tile {:.2},{:.2},{:.2},{:.2}",
+                    tile.south, tile.west, tile.north, tile.east
+                ));
+                net.send(NetJob::Rail {
+                    bbox: tile,
+                    purpose: FetchPurpose::Map,
+                });
+            }
+        }
+    }
+
+    // Route preview request.
+    if let (Some(start), Some(end)) = (ui.start.as_ref(), ui.end.as_ref()) {
+        let (sp, ep) = (start.picked, end.picked);
+        let key = (
+            (sp.lat * 1e4).round() as i64,
+            (sp.lon * 1e4).round() as i64,
+            (ep.lat * 1e4).round() as i64,
+            (ep.lon * 1e4).round() as i64,
+            1,
+        );
+        if ui.preview_key != Some(key) && !ui.preview_pending {
+            ui.preview_key = Some(key);
+            // Plan on the rail tiles that hold the route: usually the tile
+            // the map already asked for, so the route is ready at once.
+            let (line, _rest) = route_tiles(sp, ep);
+            let missing: Vec<Bbox> = line.into_iter().filter(|t| !ui.rail.covers(t)).collect();
+            if missing.is_empty() {
+                ui.preview = PreviewState::Idle;
+                super::timing("preview start");
+                recompute_preview(&mut ui);
+            } else {
+                ui.preview = PreviewState::Loading;
+                ui.preview_pending = true;
+                super::timing(&format!(
+                    "rail job sent (preview) {} tile(s) missing, first {:.2},{:.2},{:.2},{:.2}",
+                    missing.len(),
+                    missing[0].south,
+                    missing[0].west,
+                    missing[0].north,
+                    missing[0].east
+                ));
+                net.send(NetJob::Rail {
+                    bbox: missing[0],
+                    purpose: FetchPurpose::Preview,
+                });
+            }
+            ui.dirty_text = true;
+        }
+    } else if ui.preview_key.is_some() {
+        ui.preview_key = None;
+        ui.preview = PreviewState::Idle;
+        ui.preview_pending = false;
+        ui.image_dirty = true;
+    }
+
+    // Redraw the map image when something changed. The pixels are painted
+    // on the worker thread (ow-mappaint): the UI thread only hands over a
+    // snapshot of the view and takes the newest finished buffer, so a drag
+    // or a zoom never waits for a repaint. The 20 fps limit is only a
+    // fallback while dragging: one paint is in flight at a time.
+    if let Some(buf) = painter.take() {
+        if let Some(handle) = ui.image.clone() {
+            if let Some(mut img) = images.get_mut(&handle) {
+                img.data = Some(buf);
+            }
+        }
+    }
+    if ui.image_dirty
+        && !painter.busy
+        && ui.image.is_some()
+        && (ui.dragging.is_none() || now - ui.last_paint >= 0.05)
+    {
+        let preview = match &ui.preview {
+            PreviewState::Ready(plan) => Some(std::sync::Arc::new(plan.clone())),
+            _ => None,
+        };
+        let scene = crate::openworld::map::MapScene {
+            view: ui.view,
+            base: base.0.clone(),
+            rail: std::sync::Arc::new(ui.rail.clone()),
+            preview,
+            start: ui.start.as_ref().map(|s| s.snapped),
+            end: ui.end.as_ref().map(|s| s.snapped),
+            marker: ui.search_marker,
+        };
+        if painter.submit(scene) {
+            ui.image_dirty = false;
+            ui.last_paint = now;
+        }
+    }
+}
+
+fn recompute_preview(ui: &mut OpenWorldUi) {
+    let (Some(start), Some(end)) = (ui.start.as_ref(), ui.end.as_ref()) else {
+        ui.preview = PreviewState::Idle;
+        return;
+    };
+    let start_name = display_name(start, "start");
+    let end_name = display_name(end, "end");
+    let (sp, ep) = (start.picked, end.picked);
+    // Plan on the merged rail data so the preview box always contains the
+    // needed ways and stations.
+    let data = ui.rail.clone();
+    match plan_route(&data, sp, ep, &start_name, &end_name) {
+        Ok(plan) => {
+            if let Some(s) = ui.start.as_mut() {
+                s.snapped = plan.start;
+                s.snap_m = plan.start_snap_m;
+                if s.name.is_empty() {
+                    s.name = plan
+                        .stations
+                        .first()
+                        .cloned()
+                        .unwrap_or_else(|| start_name.clone());
+                }
+            }
+            if let Some(e) = ui.end.as_mut() {
+                e.snapped = plan.end;
+                e.snap_m = plan.end_snap_m;
+                if e.name.is_empty() {
+                    e.name = plan
+                        .stations
+                        .last()
+                        .cloned()
+                        .unwrap_or_else(|| end_name.clone());
+                }
+            }
+            ui.status.clear();
+            ui.preview = PreviewState::Ready(plan);
+            super::timing(&format!(
+                "preview ready: {:.2} km, {} station(s), snap {:.0} m / {:.0} m; START DRIVING {}",
+                ui.preview.plan().map(|p| p.length_km()).unwrap_or(0.0),
+                ui.preview.plan().map(|p| p.stations.len()).unwrap_or(0),
+                ui.preview.plan().map(|p| p.start_snap_m).unwrap_or(0.0),
+                ui.preview.plan().map(|p| p.end_snap_m).unwrap_or(0.0),
+                if ui.preview.plan().map(|p| p.can_drive()).unwrap_or(false) {
+                    "on"
+                } else {
+                    "off"
+                }
+            ));
+        }
+        Err(error) => {
+            let message = error.message(&start_name, &end_name);
+            super::timing(&format!(
+                "preview failed; START DRIVING stays off: {message}"
+            ));
+            ui.preview = PreviewState::Failed(message);
+        }
+    }
+    ui.image_dirty = true;
+    ui.dirty_text = true;
+}
+
+/// The rail tiles that a route needs. The first list holds the tiles that
+/// the straight line between the two points crosses, in travel order: a
+/// long route asks for these first and not for every tile in the box
+/// around it, so the number of requests stays small. Tiles next to the
+/// line are added when the line runs within 0.01 degrees of a tile edge,
+/// because the track can curve either way. The second list holds the other
+/// tiles of the box around the route, used only when no path is found yet.
+fn route_tiles(a: crate::openworld::LatLon, b: crate::openworld::LatLon) -> (Vec<Bbox>, Vec<Bbox>) {
+    let steps = ((haversine_m(a, b) / 3000.0).ceil() as usize).clamp(1, 400);
+    let mut line: Vec<Bbox> = Vec::new();
+    let mut add = |lat: f64, lon: f64| {
+        let tile = Bbox::tile_at(lat, lon, TILE_DEG);
+        let mut lats = vec![tile];
+        if lat - tile.south < 0.01 {
+            lats.push(Bbox::tile_at(tile.south - 0.001, lon, TILE_DEG));
+        }
+        if tile.north - lat < 0.01 {
+            lats.push(Bbox::tile_at(tile.north + 0.001, lon, TILE_DEG));
+        }
+        for t in lats {
+            let mut boxes = vec![t];
+            if lon - t.west < 0.01 {
+                boxes.push(Bbox::tile_at(lat, t.west - 0.001, TILE_DEG));
+            }
+            if t.east - lon < 0.01 {
+                boxes.push(Bbox::tile_at(lat, t.east + 0.001, TILE_DEG));
+            }
+            for x in boxes {
+                if !line.contains(&x) {
+                    line.push(x);
+                }
+            }
+        }
+    };
+    for i in 0..=steps {
+        let t = i as f64 / steps as f64;
+        add(a.lat + (b.lat - a.lat) * t, a.lon + (b.lon - a.lon) * t);
+    }
+    let dist = haversine_m(a, b) / 1000.0;
+    let margin = (dist / 111.0 * 0.05).clamp(0.02, 0.1);
+    let rest: Vec<Bbox> = Bbox::around(a, b, margin)
+        .tiles(TILE_DEG)
+        .into_iter()
+        .filter(|t| !line.contains(t))
+        .collect();
+    (line, rest)
+}
+
+pub fn display_name(point: &PlacePoint, fallback: &str) -> String {
+    if point.name.trim().is_empty() {
+        fallback.to_string()
+    } else {
+        point.name.clone()
+    }
+}
+
+/// Refresh the map screen text labels.
+pub fn update_map_labels(
+    ui: Res<OpenWorldUi>,
+    trains: Res<TrainCatalog>,
+    mut labels: Query<(&mut Text, &mut TextColor, &MapLabel)>,
+) {
+    let ready = DRIVE_READY && ui.can_start(!trains.trains.is_empty());
+    for (mut text, mut color, id) in &mut labels {
+        let (new_text, new_color) = match id {
+            MapLabel::StartText => {
+                let s = match &ui.start {
+                    None => "Start: not set — click Set start, then click the map".to_string(),
+                    Some(p) if ui.pick == Some(PickTarget::Start) => {
+                        format!(
+                            "Start: {} — click the map to move it",
+                            display_name(p, "start")
+                        )
+                    }
+                    Some(p) if p.name.is_empty() => {
+                        format!(
+                            "Start: map point ({:.4}, {:.4})",
+                            p.picked.lat, p.picked.lon
+                        )
+                    }
+                    Some(p) => format!("Start: {}", display_name(p, "start")),
+                };
+                (s, TEXT)
+            }
+            MapLabel::EndText => {
+                let s = match &ui.end {
+                    None => "End: not set — click Set end, then click the map".to_string(),
+                    Some(p) if ui.pick == Some(PickTarget::End) => {
+                        format!("End: {} — click the map to move it", display_name(p, "end"))
+                    }
+                    Some(p) if p.name.is_empty() => {
+                        format!("End: map point ({:.4}, {:.4})", p.picked.lat, p.picked.lon)
+                    }
+                    Some(p) => format!("End: {}", display_name(p, "end")),
+                };
+                (s, TEXT)
+            }
+            MapLabel::PickHint => {
+                let s = match ui.pick {
+                    Some(PickTarget::Start) => "Click the map to set the START point.".to_string(),
+                    Some(PickTarget::End) => "Click the map to set the END point.".to_string(),
+                    None => String::new(),
+                };
+                (s, TEXT_WARN)
+            }
+            MapLabel::SearchText => {
+                if ui.search_query.is_empty() {
+                    ("Type here…".to_string(), TEXT_DIM)
+                } else if ui.search_loading {
+                    (format!("{}  (searching…)", ui.search_query), TEXT_DIM)
+                } else {
+                    (ui.search_query.clone(), TEXT)
+                }
+            }
+            MapLabel::SearchHint => {
+                if !ui.search_error.is_empty() {
+                    (ui.search_error.clone(), TEXT_ERROR)
+                } else if ui.search_loading {
+                    ("Searching OpenStreetMap Nominatim…".to_string(), TEXT_DIM)
+                } else if !ui.search_results.is_empty() {
+                    (
+                        "Click a result to move the map and set the next point.".to_string(),
+                        TEXT_DIM,
+                    )
+                } else {
+                    (
+                        "Type a place or station, then press Enter or Search.".to_string(),
+                        TEXT_DIM,
+                    )
+                }
+            }
+            MapLabel::SearchResults => (String::new(), TEXT),
+            MapLabel::PreviewText => match &ui.preview {
+                PreviewState::Idle => (
+                    "Set a start and an end to see the real railway route between them."
+                        .to_string(),
+                    TEXT_DIM,
+                ),
+                PreviewState::Loading => ("Loading map data for this route…".to_string(), TEXT_DIM),
+                PreviewState::Failed(_) => ("No drivable route.".to_string(), TEXT_ERROR),
+                PreviewState::Ready(plan) => {
+                    let stations = if plan.stations.is_empty() {
+                        "none tagged nearby".to_string()
+                    } else {
+                        plan.stations.join("  →  ")
+                    };
+                    let speed = plan
+                        .maxspeed_kmh
+                        .map(|v| format!("{:.0} km/h", v))
+                        .unwrap_or_else(|| "not tagged".to_string());
+                    let mut lines = vec![
+                        format!(
+                            "Length: {:.2} km by rail  ·  {} track(s)  ·  {} OSM way(s)",
+                            plan.length_km(),
+                            plan.tracks_max,
+                            plan.way_count
+                        ),
+                        format!("Stations: {}", stations),
+                        format!(
+                            "Snap: start {:.0} m, end {:.0} m  ·  speed tag: {}",
+                            plan.start_snap_m, plan.end_snap_m, speed
+                        ),
+                        format!(
+                            "Electrified: {} ({:.0}%)",
+                            if plan.electrified {
+                                "yes"
+                            } else {
+                                "partly or no"
+                            },
+                            plan.electrified_fraction * 100.0
+                        ),
+                    ];
+                    if !plan.can_drive() {
+                        lines.push(format!(
+                            "The start point is {:.0} m and the end point is {:.0} m from the nearest track. The limit to start driving is {:.0} m. Pick a closer point or a station.",
+                            plan.start_snap_m, plan.end_snap_m, DRIVE_SNAP_STATION_M
+                        ));
+                    }
+                    (lines.join("\n"), TEXT)
+                }
+            },
+            MapLabel::WarningText => {
+                let mut parts: Vec<String> = Vec::new();
+                match &ui.preview {
+                    PreviewState::Failed(message) => {
+                        parts.push(message.clone());
+                    }
+                    PreviewState::Ready(plan) => {
+                        for w in &plan.warnings {
+                            parts.push(w.clone());
+                        }
+                    }
+                    _ => {}
+                }
+                if !ui.rail_error.is_empty() {
+                    parts.push(format!("Map data: {}", ui.rail_error));
+                }
+                if ui.rail_loading && ui.rail_error.is_empty() {
+                    parts.push("Loading railway map data…".to_string());
+                }
+                let colour = if parts.iter().any(|p| p.starts_with("Map data:")) {
+                    TEXT_ERROR
+                } else {
+                    TEXT_WARN
+                };
+                (parts.join("\n"), colour)
+            }
+            MapLabel::StartHint => {
+                let s = if ui.can_start(!trains.trains.is_empty()) && !DRIVE_READY {
+                    "Route is ready. The world builder arrives in the next stage of this branch."
+                        .to_string()
+                } else if ready {
+                    "The world is built on this computer while you drive. Data is fetched only for this route and saved in the local cache.".to_string()
+                } else if matches!(ui.preview, PreviewState::Ready(_)) {
+                    "Start Driving is off until both ends are on connected standard gauge track."
+                        .to_string()
+                } else {
+                    "The world is built on this computer while you drive. Data is fetched only for this route and saved in the local cache.".to_string()
+                };
+                (s, TEXT_DIM)
+            }
+            MapLabel::StatusText => (ui.status.clone(), TEXT_ERROR),
+            MapLabel::Credits => (SHORT_CREDITS.to_string(), TEXT_DIM),
+        };
+        if text.0 != new_text {
+            text.0 = new_text;
+        }
+        if color.0 != new_color {
+            color.0 = new_color;
+        }
+    }
+}

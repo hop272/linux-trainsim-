@@ -11,8 +11,8 @@ use bevy::{light::NotShadowCaster, prelude::*};
 use std::f32::consts::PI;
 
 use crate::{
+    openrails::route_sky::{RouteEnvironment, RouteSkyLayer, RouteSkyState},
     route::TrackPath,
-    route_sky::{RouteEnvironment, RouteSkyLayer, RouteSkyState},
     settings::{Quality, SessionEntity, Settings, Weather, format_time_of_day},
     world::{MainCamera, NightLamp, SkyDome, SunLight},
 };
@@ -496,6 +496,7 @@ pub struct SkyResources<'w> {
 #[allow(clippy::too_many_arguments)]
 pub fn update_environment(
     time: Res<Time>,
+    kind: Res<crate::openworld::SessionKind>,
     settings: Res<Settings>,
     track: Res<TrackPath>,
     route_sky: Option<Res<RouteSkyState>>,
@@ -554,6 +555,11 @@ pub fn update_environment(
         ),
     >,
 ) {
+    if *kind == crate::openworld::SessionKind::OpenWorld {
+        // Open World sets its own sun, sky, fog and ambient light from the
+        // real solar position (see `openworld::sky`).
+        return;
+    }
     let SkyResources {
         mut clear,
         mut ambient,

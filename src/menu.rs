@@ -8,8 +8,7 @@ pub use bevy::ui::BorderColor;
 use std::path::{Path, PathBuf};
 
 use crate::{
-    route::RouteCatalog, save::SaveSlotState, settings::Settings, trains::TrainCatalog,
-    ui_theme::*,
+    route::RouteCatalog, save::SaveSlotState, settings::Settings, trains::TrainCatalog, ui_theme::*,
 };
 
 #[derive(Resource, Default, Debug, Clone, Copy, PartialEq, Eq)]
@@ -21,6 +20,8 @@ pub enum MenuScreen {
     Browser,
     /// Key Commands page.
     Help,
+    /// Open World Mode: live map, route picker and train choice.
+    OpenWorldMap,
 }
 
 #[derive(Resource, Default, Debug)]
@@ -142,6 +143,7 @@ enum MenuAction {
     ToggleHelp,
     ReportPage(i32),
     ReportClose,
+    OpenWorldMap,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -350,6 +352,7 @@ pub fn enter_menu(
     }
     *screen = MenuScreen::Main;
     dirty.0 = true;
+    commands.insert_resource(crate::openworld::SessionKind::Routes);
     commands.spawn((MenuCamera, Camera2d));
 }
 
@@ -604,6 +607,7 @@ pub fn refresh_menu(
     browser: Res<FolderBrowser>,
     mut combos: ResMut<combo::ComboState>,
     roots: Query<Entity, With<MenuRoot>>,
+    open_world: Res<crate::openworld::map::OpenWorldUi>,
 ) {
     if !dirty.0 {
         return;
@@ -636,6 +640,9 @@ pub fn refresh_menu(
             MenuScreen::Settings => build_settings(root),
             MenuScreen::Browser => build_browser(root, &browser),
             MenuScreen::Help => build_help(root),
+            MenuScreen::OpenWorldMap => {
+                crate::openworld::ui::build_map_screen(root, &open_world, &trains, &settings)
+            }
         });
 }
 
@@ -647,10 +654,10 @@ impl MenuDirty {
 
 // --- Submodules -------------------------------------------------------------
 
-#[path = "menu_combo.rs"]
-pub(crate) mod combo;
 #[path = "menu_actions.rs"]
 pub(crate) mod actions;
+#[path = "menu_combo.rs"]
+pub(crate) mod combo;
 #[path = "menu_pause.rs"]
 mod pause;
 #[path = "menu_settings_ui.rs"]
@@ -670,4 +677,6 @@ pub use actions::{
     update_menu_labels,
 };
 pub use combo::ComboState;
-pub use pause::{driving_keys, pause_keys, sync_pause_ui, toggle_pause, update_pause_button_colors};
+pub use pause::{
+    driving_keys, pause_keys, sync_pause_ui, toggle_pause, update_pause_button_colors,
+};

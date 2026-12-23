@@ -1,0 +1,285 @@
+# Open World mode
+
+Open World mode is a driving mode of `linux-trainsim` with no fixed route
+files. You pick any start and end on the railway network, pick a train, and
+the game builds the world around the line from real open data while you
+drive. The line can be any connected standard gauge line in
+OpenStreetMap, in any country the map data covers.
+
+The world is streamed in 400 m chunks along the line. Each chunk holds the
+terrain and track under and beside the train, the nearby railway lines,
+buildings, roads, walls and fences, street lamps, platforms, signals,
+catenary and water. A chunk stays in memory for a while after the train
+passes it.
+
+## Start a drive
+
+1. In the main menu choose **Open World Mode**. The map opens on the area of
+   the last route you started (or on Scotland on the very first run).
+2. Find a place: type in the search box and press Enter, or drag the map
+   (mouse) and use the wheel to zoom.
+3. Choose **Set start**, then click the map or a station. Choose **Set end**
+   and do the same. Both points snap to the nearest standard gauge line.
+4. The map shows the route preview: length, track count, OSM ways, how far
+   each point snapped and how much of the line is tagged electrified.
+   **Swap** swaps the two points; **Clear** removes them.
+5. Pick a train from the list under the map. All trains in the game catalog
+   can be used on any route.
+6. Choose **Start Driving**. The game fetches the map and elevation data it
+   needs (saved in a local cache), builds the first chunks and starts the
+   session.
+
+Data sources: OpenStreetMap (Overpass API) for the line, buildings, roads
+and land cover; OpenStreetMap Nominatim for the search; Natural Earth for
+the map background; Copernicus DEM GLO-30 for ground heights.
+
+## Controls
+
+The normal driving and camera keys work in Open World mode:
+
+- `W` / `S` throttle up / down, `D` brake apply, `A` brake release,
+  `R` reverser, `Space` horn, `O` mute.
+- `1` cab, `2` chase, `3` side, `4` overhead, `5` trackside, `6` free
+  camera. `C` switches cab / chase. `B` snaps the chase camera behind the
+  train. Right mouse looks and orbits; the wheel zooms the free camera.
+- `Esc` pauses. The pause menu has the content report (`F10`) and the
+  key list (`F1`). `F12` hides or shows the on-screen display.
+
+Map screen: mouse drag pans, wheel zooms, click sets the point that is
+being picked; `Enter` in the search box runs the search.
+
+## Settings
+
+- **Time and date**: `F7` / `F8` move the time by 30 minutes. To set a
+  moment at startup, use `OW_TIME=YYYY-MM-DDTHH:MM` (local time). The sun,
+  sky, shadows and ambient light follow it.
+- **FPS counter**: `F3` turns the frame counter on or off.
+- **Ray tracing**: ray-traced water and glass reflections run when the
+  graphics card can do the compute pass. The Options menu (`G`) quality
+  level is the switch: in Open World the reflection pass is off at Low and
+  on at Medium and High; it reads the level when a drive starts, so start
+  the drive again after a change. `OW_RT=0` turns the pass off for a run
+  and `OW_RT=1` forces it on; with the pass off the water uses a plain sky
+  reflection.
+- **Weather**: `Y` shows the next weather state.
+- **Graphics quality**: Options menu, `G`; sharpening `S`, strength `Z`/`X`.
+
+Other environment variables: `OW_RT_TILES` and `OW_RT_PX` set the ray
+tracing tile grid; `LINUX_TRAINSIM_OPENWORLD_DIR` moves the cache folder.
+
+## Graphics features
+
+- **Terrain**: Copernicus DEM height inside the corridor, shaped around
+  the line so the track sits on a cutting or an embankment with a gentle
+  slope, never a wall. The ground height is the mean of three rings around
+  the point, each taking the second lowest of sixteen samples on a 100 m
+  ring plus the centre, so ground under trees and buildings (where the
+  DEM sits at canopy or roof height) stays closer to the true ground.
+  Lakes get a flat water level and a carved bed; rivers follow the valley.
+  Land under a still-water outline is carved from the water's bounding
+  circle: inside 0.9 of the radius the bed sits 0.8 m below the water
+  level, then a 6.5 m lip sits 0.12 m below it, then a 40 m apron blends
+  back to the normal ground, so a pond is never buried by grass. Each
+  terrain chunk picks its building pads and water beds by world overlap
+  with its own terrain rectangle, so a neighbouring chunk that also draws
+  ground over a pond carves it the same way. Roads, street furniture,
+  walls, fences, guard rails, gantries and vegetation use the same carved
+  surface, so nothing stands on the raw DEM height above a carved shore,
+  and a bridge deck gets abutment blocks down to the ground at both ends. A terrain chunk builds
+  its height field from DEM sub-tiles held as a flat slot list with no
+  header copy, so the 360 m width and the dense height ring stay cheap:
+  52 to 73 ms per chunk in a debug build on the test machine (147 to
+  158 ms per chunk at 420 m before this change). The ground material
+  blends five photo layers (grass, meadow, soil, rock, gravel) by
+  OpenStreetMap land cover and slope.
+- **Track**: real rail profile, sleepers, ballast shoulder, catenary masts,
+  wires and droppers, signals, platforms, and switch rails where another
+  line joins the driven line. Every other railway line near the route is
+  drawn too: loops, sidings and yards in a duller tone, disused lines rusty
+  and overgrown, each with textured ballast, sleepers and rails.
+- **Buildings**: each building stands flat on a levelled pad under its own
+  OpenStreetMap footprint, with windows, doors, roofs and chimneys. A
+  building whose footprint contains the line becomes an over-track shed
+  with its ends open toward the platforms, so the line stays in sight.
+- **Streets and lineside**: roads with width from `width` or `lanes`,
+  surface from `surface`, footpaths and cycleways, bridges, walls,
+  retaining walls, fences, guard rails, hedges, street lamps, benches,
+  shelters, bins, cycle stands, post boxes, fountains, gantries, a
+  crossing deck where a road crosses the line, and shop buildings.
+- **Vegetation**: trees, conifers, bushes, hedges and grass tufts as alpha
+  cards. Trees come from mapped trees, tree rows, woods, scrub and
+  orchards. All cards go through one foliage material with no mirror
+  sheen; the fragment stage mixes a strong share of the leaf colour with
+  the lit result, so leaves keep their colour in shade and at a grazing
+  angle. Wind sway is off for now (see the limits below).
+- **Water**: lake, pond and river surfaces with ripples, sheen, sun
+  glitter and a teal depth colour; from above the surface adds a soft sky
+  sheen, so steep views read as blue-green water; rivers flow down the
+  valley. The water material is two-sided like glass; with a single-sided
+  pipeline the sheet never drew at all.
+- **Sky**: physical sky colour, sun direction, fog and shadows for the set
+  time and date.
+
+## Texture credits
+
+- PBR photo textures in `assets/openworld/textures/`: asphalt, ballast,
+  bark, brick, concrete, dirt, forest floor, grass, gravel, meadow, metal,
+  render, rock, roof tiles, rust, slate, soil, stone, wood —
+  **VasTexture (CC0 1.0)**, samples from Zenodo record 12629301.
+- Leaf and grass cards (`foliage_broad.png`, `foliage_conifer.png`,
+  `grass_card.png`): cut from the same VasTexture CC0 photos.
+- Map background: Natural Earth (public domain).
+- Map and line data: © OpenStreetMap contributors, ODbL 1.0.
+- Search: OpenStreetMap Nominatim.
+- Elevation: Copernicus DEM GLO-30 © DLR e.V. 2010-2014, Airbus DS GmbH,
+  ESA.
+
+See `CREDITS.md` for the libraries, shaders and fonts.
+
+## Build and run
+
+Needs Rust (edition 2024 toolchain), a Vulkan driver, X11 or Wayland and
+the usual system libraries listed in `CREDITS.md`.
+
+```
+cargo build --release
+./target/release/linux-trainsim
+```
+
+Choose **Open World Mode** in the main menu. The cache lives in
+`$XDG_DATA_HOME/linux-trainsim/openworld` (usually
+`~/.local/share/linux-trainsim/openworld`): rail data, corridor data, DEM
+tiles and the last route area. Nothing is written into the repository.
+
+Automatic proof shots for development: set `OW_AUTO_DIR` to a folder and
+start the game. It plans the route given by `OW_AUTO_FROM_LAT/LON` and
+`OW_AUTO_TO_LAT/LON` (default: Stirling to Dunblane), saves four views
+(chase, driver eye, tree line, water) and exits. Extra views:
+`OW_AUTO_CHASE_S=40,1600` (chase at those metre marks),
+`OW_AUTO_LINESIDE_S=339,7500` with `OW_AUTO_LINESIDE_SIDE=1` (or `-1`),
+`OW_AUTO_LINESIDE_DIST=25` and `OW_AUTO_LINESIDE_HEIGHT=8` (lineside views),
+`OW_AUTO_ONLY=01,05` (prefix list of views to keep), `OW_AUTO_SETTLE=3`
+(frames to wait per view) and `OW_AUTO_AHEAD=1500` (metres of chunks
+ahead). `OW_MAP_SHOT=<dir>` with optional `OW_MAP_ZOOM=13` opens the map,
+saves `map.png` and exits. `OW_NO_MIPS=1` and `OW_ANISO=1` shorten
+software Vulkan proof runs.
+
+## Limits
+
+- The world is built within about 240 m of the line and the terrain within
+  about 360 m; beyond that only fog and sky remain.
+- In dense woodland and dense city the DEM can sit at canopy or roof
+  height. The ground filter lowers it toward the true ground, but a small
+  pond in deep cover can still sit in a hollow.
+- The first drive over an area needs network access (Overpass, Nominatim,
+  DEM and map tiles) unless the cache already holds that area.
+- Other railway lines are drawn as fixed tracks. Junctions and crossovers
+  where they meet the driven line show switch rails in the world, but the
+  points are not movable.
+- The automatic water shot places the eye over the largest still water in
+  the corridor. At Stirling to Dunblane that is a 22 x 34 m pond at s 7570.
+  The pond sheet shows in the level 04_water view as a flat blue sheet with
+  ripple sheen and a sun glint, and from overhead inside the carved bowl.
+  Mapped walls, fences, guard rails, gantries and plants that fall inside a
+  still water outline (or within 2 m of its shore) are dropped: the fence
+  and guard rail break on the dry parts and carry on across the water, wall
+  blocks in water are left out. The wall line that used to stand in the
+  pond is gone; the remaining walls stand on the grass outside it.
+- Still water shore: a small pond (radius up to 30 m) is carved by its
+  bounding circle, so a coarse grid cannot slip between its outline points.
+  A long lake is carved by its own outline: bed inside the outline, a flat
+  lip 6.5 m wide just below the water, then the bank rises to the DEM over
+  a 40 m apron. The Rannoch to Corrour lake (398 m radius) overhead view
+  at s 3358 now shows the lake sheet following the real shore with grass
+  banks; the steep dark pit and the circular bowl with its straight rim
+  are gone.
+- Vegetation: all leaf cards (broadleaf, conifer, bush, grass tufts) go
+  through one foliage material with one fragment shader. The pale
+  blue-white half of each tree came from the wind vertex shader: with its
+  displacement running, part of every tree was drawn a second time at the
+  undisplaced position in pale sky colour (magenta test fragment, hidden
+  kinds, a plain StandardMaterial and a default vertex shader were tried
+  one by one; the pale part disappeared with the default vertex shader and
+  with the displacement switched off). The foliage material now uses the
+  standard PBR vertex shader, so every card on both sides reads leaf
+  colour; wind sway of the cards is off until the second draw is found.
+- The choose-route map: `OW_MAP_SHOT` opens the map screen itself, the
+  basemap loads on a worker thread, and the map image is painted on a
+  worker thread (`ow-mappaint`): the UI thread hands over a scene shot
+  (view, basemap, rail data, preview, pins) and takes the newest finished
+  buffer; one paint is in flight at a time and the 20 fps drag limit is
+  only a fallback. Town labels keep 7 px and 5 px gaps, and a label slides
+  inward or moves to the other side so it stays inside the canvas. The
+  zoom 13 shot (the zoom the map opens on for Stirling to Dunblane) shows
+  the rail overlay and town labels, none touching and none cut. Pan
+  smoothness was not measured (software renderer, no pan input in a shot).
+- Start screen load: the rail data is fetched in tiles of 0.25 degrees
+  (about 28 x 17 km), one tile around the centre of the map view and the
+  tile(s) that hold the chosen route. The same place always maps to the
+  same tile, so each tile is one small JSON file in the user cache folder
+  (`~/.cache/linux-trainsim/openworld/map/rail`); the basemap and the DEM
+  cache stay where they were. The map and the route preview ask for the
+  same tile, so a route inside the view needs no second fetch, and the
+  preview/route job runs on a high lane ahead of map tiles. The route
+  preview is planned as soon as its tiles are in the merged rail data, and
+  START DRIVING depends only on that plan. Overpass requests have a 10 s
+  limit and a short connect limit; the mirrors are tried one after the
+  other (overpass-api.de first, where the other mirrors often time out or
+  answer with an error page), an empty `elements` reply counts as a failed
+  mirror, and only the first two mirrors get a second try after a 1 s
+  pause, so a dead mirror costs one timeout and not minutes.
+  Measured with the release binary on this VM (software Vulkan, map screen
+  opened by `OW_MAP_SHOT` + `OW_MAP_PICK`; times from the `OW_TIMING=1`
+  log): cold cache, Stirling to Dunblane: map open 0.00 s, basemap ready
+  0.00 s, rail tile asked at 0.23 s, Overpass reply after 0.76 s, rails on
+  the map 1.02 s, route preview ready and START DRIVING on 1.02 s. Warm
+  cache, same route: rail cache hit 0.41 s, route ready 0.60 s. Second
+  corridor, cold cache, Zürich HB to Winterthur (27.6 km rail, two tiles,
+  a town-dense tile of 4.9 MB): first tile 1.15 s, second mirror answered
+  the second tile in 2.61 s after mirror 1 gave HTTP 502, route ready
+  5.12 s. Before this change one launch fetched a bbox of the whole
+  visible view (up to about 500 km wide at zoom 8.5) for the map and a
+  second, different bbox for the route preview, in one queue, with a 70 s
+  limit and up to eight tries, and a bbox that changed with the view
+  missed the cache: minutes of grey START DRIVING.
+- Route snap: a click snaps to the nearest point ON the track, not to a
+  vertex. Each segment of the nearby edges is projected on a local flat
+  grid, the projection is clamped to the segment, and that point is
+  inserted as a real vertex by splitting the edge. Up to eight nearby
+  edges are tried for each click (nearest first) and the pair with the
+  smallest snap distance wins; path cost only breaks ties (one kilometre
+  of track counts as one metre of snap). The route starts and ends
+  exactly at the two snapped points. The station node gives the map
+  search its name but never moves the click; snap distance is the true
+  distance from the click to the snapped point. Start Driving needs both
+  ends within 250 m of a standard gauge track; a farther click gives the
+  real distance and the limit in the message. Measured on the real map
+  data (release binary, `OW_MAP_PICK`): a click at (56.3920, -3.4345) at
+  Perth gave snap 240 m with the old vertex snap and 66 m with the new
+  one, which is the true distance to the track; a click on the Perth
+  station platform to the Stirling platform gives snap 22 m / 3 m,
+  53.07 km, 5 stations (Perth, Gleneagles, Dunblane, Bridge of Allan,
+  Stirling) and START DRIVING on. A route that runs through tiles beside
+  the straight line between the clicks (as Perth to Stirling does at the
+  tile corner near 56.25, -3.75) is found by a fallback: after the tiles
+  along the line are in, the other tiles of the box around the route are
+  fetched until a path exists. Load times with the new snap code: warm
+  cache Stirling to Dunblane 0.65 s (rail cache hit 0.44 s), warm Perth
+  to Stirling (five tiles) 0.74 s; cold one-tile load 1.02 s when the
+  first mirror answered, and 10.6 s on a later run when the first mirror
+  said "at capacity" (HTTP 502) and the second mirror took 9.8 s.
+- Luzern to Küssnacht am Rigi (Switzerland, 16.91 km planned with 8
+  stations) was built from network data with no manual setup: track,
+  ground, buildings on levelled pads, green trees on both sides, a lake
+  sheet by the line and flat-roofed town buildings were seen. The first
+  chase shot (s 40) sat inside a building beside the track at Luzern; the
+  chase view at s 3000 and the lineside view at s 5000 were taken.
+- The Paris Nord shed interior and a shaded London view were not shot:
+  the Paris Nord to La Plaine corridor planned (4.71 km, 6 stations) but
+  the Overpass feature fetch failed with HTTP 504 (gateway timeout), and
+  no retry or London run fit in the remaining time.
+- The ray tracing pass only reflects the screen scene in coarse tiles on
+  the graphics card; the CPU software renderer used for the proof shots
+  cannot run it, so the shots show the plain sky reflection.
+- The proof shots were made with a software Vulkan renderer (llvmpipe).
+  Frame times on a real graphics card were not measured.

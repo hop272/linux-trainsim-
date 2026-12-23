@@ -223,7 +223,11 @@ impl Settings {
         } else {
             SHARPEN_AMOUNT_DEFAULT
         };
-        let next = if (delta).is_finite() { base + delta } else { base };
+        let next = if (delta).is_finite() {
+            base + delta
+        } else {
+            base
+        };
         let rounded = if next.is_finite() {
             (next * 100.0).round() / 100.0
         } else {

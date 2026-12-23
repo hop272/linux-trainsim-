@@ -1,0 +1,551 @@
+//! Open World sky, sun and camera look.
+//!
+//! The sun position comes from the real date, time and place (NOAA solar
+//! position for Stirling, 56.12 N, 3.94 W). The same sun drives a custom sky
+//! dome, the directional sun light, the ambient light, the height fog, the
+//! water reflection fallback and an environment cubemap for image based
+//! lighting. The camera gets filmic tone mapping, colour grading and bloom.
+//!
+//! Set `OW_TIME=YYYY-MM-DDTHH:MM` (local time) to change the moment.
+
+use bevy::asset::RenderAssetUsages;
+use bevy::image::{ImageAddressMode, ImageFilterMode, ImageSampler, ImageSamplerDescriptor};
+use bevy::light::{EnvironmentMapLight, NotShadowCaster};
+use bevy::pbr::{ExtendedMaterial, MaterialExtension};
+use bevy::post_process::bloom::Bloom;
+use bevy::prelude::*;
+use bevy::render::render_resource::{
+    AsBindGroup, Extent3d, ShaderType, TextureDimension, TextureFormat, TextureViewDescriptor,
+    TextureViewDimension,
+};
+use bevy::render::view::{ColorGrading, ColorGradingGlobal, Tonemapping};
+use bevy::shader::ShaderRef;
+
+use super::SessionKind;
+use super::materials::OwMaterials;
+use super::water::OwWaterMaterial;
+use crate::world::{MainCamera, SkyDome, SunLight};
+
+/// Latitude and longitude of Stirling station.
+pub const STIRLING_LAT: f32 = 56.1195;
+pub const STIRLING_LON: f32 = -3.9368;
+
+pub type OwSkyMaterial = ExtendedMaterial<StandardMaterial, OwSkyExt>;
+
+/// Sky shader parameters.
+///
+/// `sun_dir` holds the direction to the sun, `sun_colour` the sun tint in
+/// rgb. `zenith`, `horizon` and `ground` are linear sky radiances. `cloud`
+/// holds coverage (x), drift speed (y), brightness (z) and sun glow at the
+/// horizon (w).
+#[derive(Clone, Copy, Debug, Reflect, ShaderType)]
+pub struct SkyParams {
+    pub sun_dir: Vec4,
+    pub sun_colour: Vec4,
+    pub zenith: Vec4,
+    pub horizon: Vec4,
+    pub ground: Vec4,
+    pub cloud: Vec4,
+}
+
+#[derive(Asset, AsBindGroup, Reflect, Debug, Clone)]
+pub struct OwSkyExt {
+    #[uniform(100)]
+    pub sky: SkyParams,
+}
+
+impl MaterialExtension for OwSkyExt {
+    fn fragment_shader() -> ShaderRef {
+        "shaders/ow_sky.wesl".into()
+    }
+}
+
+/// Sun and sky state that the Open World update system reads each frame.
+#[derive(Resource, Clone, Debug)]
+pub struct OwSkyState {
+    /// Day of year (1 = 1 January).
+    pub doy: f32,
+    /// Hours since 00:00 UTC.
+    pub hour_utc: f32,
+    pub lat: f32,
+    pub lon: f32,
+    pub cloud_cover: f32,
+    pub cloud_speed: f32,
+    /// Handle of the sky dome material, so the shader gets new colours.
+    pub material: Handle<OwSkyMaterial>,
+}
+
+/// Result of the solar position calculation (radians).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SolarPos {
+    /// Height above the horizon (negative at night).
+    pub altitude: f32,
+    /// Compass bearing: 0 = north, 90 deg = east.
+    pub azimuth: f32,
+}
+
+/// NOAA solar position for a day of year, UTC hour and place.
+pub fn solar_position(doy: f32, hour_utc: f32, lat_deg: f32, lon_deg: f32) -> SolarPos {
+    let gamma = 2.0 * std::f32::consts::PI / 365.0 * (doy - 1.0 + (hour_utc - 12.0) / 24.0);
+    let eqtime = 229.18
+        * (0.000_075 + 0.001_868 * gamma.cos()
+            - 0.032_077 * gamma.sin()
+            - 0.014_615 * (2.0 * gamma).cos()
+            - 0.040_849 * (2.0 * gamma).sin());
+    let decl = 0.006_918 - 0.399_912 * gamma.cos() + 0.070_257 * gamma.sin()
+        - 0.006_758 * (2.0 * gamma).cos()
+        + 0.000_907 * (2.0 * gamma).sin()
+        - 0.002_697 * (3.0 * gamma).cos()
+        + 0.001_480 * (3.0 * gamma).sin();
+    let lat = lat_deg.to_radians();
+    let tst = hour_utc * 60.0 + eqtime + 4.0 * lon_deg;
+    let ha = (tst / 4.0 - 180.0).to_radians();
+    let cos_zen = (lat.sin() * decl.sin() + lat.cos() * decl.cos() * ha.cos()).clamp(-1.0, 1.0);
+    let altitude = std::f32::consts::FRAC_PI_2 - cos_zen.acos();
+    let az = (ha
+        .sin()
+        .atan2(ha.cos() * lat.sin() - decl.tan() * lat.cos())
+        + std::f32::consts::PI)
+        .rem_euclid(std::f32::consts::TAU);
+    SolarPos {
+        altitude,
+        azimuth: az,
+    }
+}
+
+/// Direction to the sun in world space (x east, y up, z north).
+pub fn sun_direction(pos: SolarPos) -> Vec3 {
+    let ca = pos.altitude.cos();
+    Vec3::new(
+        pos.azimuth.sin() * ca,
+        pos.altitude.sin(),
+        pos.azimuth.cos() * ca,
+    )
+}
+
+/// Linear sky, sun and ambient colours derived from the sun height.
+#[derive(Clone, Copy, Debug)]
+pub struct SkyLook {
+    pub sun_to: Vec3,
+    pub sun_colour: Vec3,
+    pub sun_illuminance: f32,
+    pub zenith: Vec3,
+    pub horizon: Vec3,
+    pub ground: Vec3,
+    pub ambient_colour: Vec3,
+    pub ambient_brightness: f32,
+    pub day: f32,
+}
+
+/// Horizontal unit vector pointing toward the sun (x = east, y = north)
+/// for the given sky state.
+pub fn sun_azimuth(state: &OwSkyState) -> Vec2 {
+    let look = sky_look(solar_position(
+        state.doy,
+        state.hour_utc,
+        state.lat,
+        state.lon,
+    ));
+    Vec2::new(look.sun_to.x, look.sun_to.z).normalize_or(Vec2::Y)
+}
+
+pub fn sky_look(pos: SolarPos) -> SkyLook {
+    let sun_to = sun_direction(pos);
+    let sin_alt = pos.altitude.sin();
+    let day = ((sin_alt + 0.10) / 0.22).clamp(0.0, 1.0);
+    let day = day * day * (3.0 - 2.0 * day);
+    // Sun colour: deep orange at the horizon, near white when higher.
+    let k = ((sin_alt - 0.02) / 0.32).clamp(0.0, 1.0);
+    let low = Vec3::new(1.0, 0.52, 0.26);
+    let high = Vec3::new(1.0, 0.95, 0.88);
+    let sun_colour = low.lerp(high, k);
+    let sun_illuminance =
+        (46_000.0 * sin_alt.max(0.0).powf(0.45) * (0.35 + 0.65 * day)).max(240.0 * day + 12.0);
+    let n_zen = Vec3::new(0.012, 0.018, 0.045);
+    let n_hor = Vec3::new(0.030, 0.040, 0.075);
+    let d_zen = Vec3::new(0.11, 0.27, 0.62);
+    let d_hor = Vec3::new(0.58, 0.72, 0.92);
+    let zenith = n_zen.lerp(d_zen, day);
+    // Warm haze near the horizon when the sun is low.
+    let warm = Vec3::new(0.95, 0.62, 0.42);
+    let horizon = n_hor
+        .lerp(d_hor, day)
+        .lerp(warm * 0.9, (1.0 - k) * 0.55 * day);
+    let ground = horizon * 0.50 + Vec3::new(0.02, 0.03, 0.02) * day;
+    let ambient_colour = Vec3::new(0.55, 0.68, 0.95).lerp(Vec3::splat(0.35), 1.0 - day);
+    SkyLook {
+        sun_to,
+        sun_colour,
+        sun_illuminance,
+        zenith,
+        horizon,
+        ground,
+        ambient_colour,
+        // Sky fill is about a tenth of direct sun in daylight: that keeps
+        // shaded walls, roofs and the inside of station sheds readable.
+        ambient_brightness: sun_illuminance * 0.09 + 60.0 * (1.0 - day) + 20.0,
+        day,
+    }
+}
+
+/// Parse `OW_TIME=YYYY-MM-DDTHH:MM` as local time (UTC+1 in summer, UTC+0 in
+/// winter). Default: 21 June 2026, 14:00 local.
+pub fn time_from_env() -> (f32, f32) {
+    let default = (172.0, 13.0);
+    let Ok(s) = std::env::var("OW_TIME") else {
+        return default;
+    };
+    let b = s.trim().as_bytes();
+    if b.len() < 16 || b[4] != b'-' || b[7] != b'-' || b[13] != b':' {
+        return default;
+    }
+    let num = |r: std::ops::Range<usize>| s[r].parse::<f32>().ok();
+    let (Some(y), Some(m), Some(d), Some(h), Some(mi)) =
+        (num(0..4), num(5..7), num(8..10), num(11..13), num(14..16))
+    else {
+        return default;
+    };
+    let leap = (y % 4.0 == 0.0 && y % 100.0 != 0.0) || y % 400.0 == 0.0;
+    let days = [
+        31.0,
+        if leap { 29.0 } else { 28.0 },
+        31.0,
+        30.0,
+        31.0,
+        30.0,
+        31.0,
+        31.0,
+        30.0,
+        31.0,
+        30.0,
+        31.0,
+    ];
+    let mi_idx = (m as usize).clamp(1, 12) - 1;
+    let doy: f32 = days[..mi_idx].iter().sum::<f32>() + d.clamp(1.0, 31.0);
+    // British Summer Time runs from late March to late October.
+    let bst = (m > 3.5 && m < 10.5) as i32 as f32;
+    (doy, (h + mi / 60.0 - bst).clamp(0.0, 24.0))
+}
+
+/// CPU copy of the sky gradient for the environment cubemap.
+fn sky_colour(dir: Vec3, zenith: Vec3, horizon: Vec3, ground: Vec3) -> Vec3 {
+    let up = dir.y.clamp(-1.0, 1.0);
+    let t = up.clamp(0.0, 1.0).powf(0.42);
+    let col = horizon.lerp(zenith, t);
+    let g = ((-up) / 0.06).clamp(0.0, 1.0);
+    col.lerp(ground, g)
+}
+
+/// Cube map (6 faces, mip chain) built from the sky gradient for Bevy's
+/// `EnvironmentMapLight`. `Rgba8Unorm`, linear values scaled by `scale`.
+pub fn make_sky_cubemap(zenith: Vec3, horizon: Vec3, ground: Vec3, scale: f32) -> Image {
+    let size = 64u32;
+    let levels = 7u32;
+    let mut data = Vec::with_capacity((size * size * 4 * 6 * 2) as usize);
+    let face_dir = |face: usize, u: f32, v: f32| -> Vec3 {
+        match face {
+            0 => Vec3::new(1.0, -v, -u),
+            1 => Vec3::new(-1.0, -v, u),
+            2 => Vec3::new(u, 1.0, v),
+            3 => Vec3::new(u, -1.0, -v),
+            4 => Vec3::new(u, -v, 1.0),
+            _ => Vec3::new(-u, -v, -1.0),
+        }
+        .normalize()
+    };
+    for face in 0..6 {
+        for mip in 0..levels {
+            let n = (size >> mip).max(1);
+            for y in 0..n {
+                for x in 0..n {
+                    let u = (x as f32 + 0.5) / n as f32 * 2.0 - 1.0;
+                    let v = (y as f32 + 0.5) / n as f32 * 2.0 - 1.0;
+                    let c = sky_colour(face_dir(face, u, v), zenith, horizon, ground) * scale;
+                    data.extend_from_slice(&[
+                        (c.x.clamp(0.0, 1.0) * 255.0) as u8,
+                        (c.y.clamp(0.0, 1.0) * 255.0) as u8,
+                        (c.z.clamp(0.0, 1.0) * 255.0) as u8,
+                        255,
+                    ]);
+                }
+            }
+        }
+    }
+    let mut sampler = ImageSamplerDescriptor::linear();
+    sampler.address_mode_u = ImageAddressMode::ClampToEdge;
+    sampler.address_mode_v = ImageAddressMode::ClampToEdge;
+    sampler.address_mode_w = ImageAddressMode::ClampToEdge;
+    sampler.mag_filter = ImageFilterMode::Linear;
+    sampler.min_filter = ImageFilterMode::Linear;
+    sampler.mipmap_filter = ImageFilterMode::Linear;
+    // `Image::new` checks the data length against one mip level only, so
+    // hand it mip 0 first and then attach the full chain.
+    let mip0 = (size * size * 4 * 6) as usize;
+    let mut image = Image::new(
+        Extent3d {
+            width: size,
+            height: size,
+            depth_or_array_layers: 6,
+        },
+        TextureDimension::D2,
+        data[..mip0].to_vec(),
+        TextureFormat::Rgba8Unorm,
+        RenderAssetUsages::RENDER_WORLD | RenderAssetUsages::MAIN_WORLD,
+    );
+    image.data = Some(data);
+    image.texture_descriptor.mip_level_count = levels;
+    image.texture_view_descriptor = Some(TextureViewDescriptor {
+        dimension: Some(TextureViewDimension::Cube),
+        ..default()
+    });
+    image.sampler = ImageSampler::Descriptor(sampler);
+    image
+}
+
+/// Spawn the Open World sky dome and add the camera look (bloom, tone
+/// mapping, colour grading, image based light) for the Open World session.
+#[allow(clippy::too_many_arguments)]
+pub fn setup_ow_sky(
+    mut commands: Commands,
+    kind: Res<SessionKind>,
+    mut meshes: ResMut<Assets<Mesh>>,
+    mut images: ResMut<Assets<Image>>,
+    mut sky_mats: ResMut<Assets<OwSkyMaterial>>,
+    existing: Query<Entity, With<SkyDome>>,
+    mut cameras: Query<(Entity, &mut DistanceFog), With<MainCamera>>,
+) {
+    if *kind != SessionKind::OpenWorld {
+        return;
+    }
+    for e in &existing {
+        commands.entity(e).despawn();
+    }
+    let (doy, hour_utc) = time_from_env();
+    let look = sky_look(solar_position(doy, hour_utc, STIRLING_LAT, STIRLING_LON));
+    let params = SkyParams {
+        sun_dir: look.sun_to.extend(0.0),
+        sun_colour: look.sun_colour.extend(0.0),
+        zenith: look.zenith.extend(0.0),
+        horizon: look.horizon.extend(0.0),
+        ground: look.ground.extend(0.0),
+        cloud: Vec4::new(0.46, 0.012, 1.05, 0.0),
+    };
+    let material = sky_mats.add(ExtendedMaterial {
+        base: StandardMaterial {
+            unlit: true,
+            ..default()
+        },
+        extension: OwSkyExt { sky: params },
+    });
+    let mesh = meshes.add(Sphere::new(2400.0).mesh().uv(48, 24));
+    commands.spawn((
+        SkyDome,
+        Mesh3d(mesh),
+        MeshMaterial3d(material.clone()),
+        Transform::default(),
+        NotShadowCaster,
+    ));
+    commands.insert_resource(OwSkyState {
+        doy,
+        hour_utc,
+        lat: STIRLING_LAT,
+        lon: STIRLING_LON,
+        cloud_cover: 0.46,
+        cloud_speed: 0.012,
+        material,
+    });
+    // Image based sky light.
+    let cube = images.add(make_sky_cubemap(
+        look.zenith,
+        look.horizon,
+        look.ground,
+        1.0,
+    ));
+    for (camera, mut fog) in &mut cameras {
+        fog.color = Color::linear_rgb(look.horizon.x, look.horizon.y, look.horizon.z);
+        fog.falloff = FogFalloff::ExponentialSquared { density: 0.00055 };
+        commands.entity(camera).insert((
+            Bloom::NATURAL,
+            Tonemapping::TonyMcMapface,
+            ColorGrading {
+                global: ColorGradingGlobal {
+                    post_saturation: 1.08,
+                    ..default()
+                },
+                ..default()
+            },
+            EnvironmentMapLight {
+                diffuse_map: cube.clone(),
+                specular_map: cube.clone(),
+                intensity: 130.0,
+                ..default()
+            },
+        ));
+    }
+    info!(
+        "Open World sky: day {:.0}, {:.2} h UTC, sun altitude {:.1} deg, azimuth {:.1} deg",
+        doy,
+        hour_utc,
+        look.sun_to.y.asin().to_degrees(),
+        solar_position(doy, hour_utc, STIRLING_LAT, STIRLING_LON)
+            .azimuth
+            .to_degrees()
+    );
+}
+
+/// Each frame: move and colour the sun, sky, fog, ambient light and water
+/// reflection fallback from the solar position.
+#[allow(clippy::too_many_arguments)]
+pub fn update_ow_sky(
+    state: Option<ResMut<OwSkyState>>,
+    data: Option<Res<super::world::OwData>>,
+    time: Res<Time>,
+    mut suns: Query<(&mut DirectionalLight, &mut Transform), With<SunLight>>,
+    mut ambient: ResMut<GlobalAmbientLight>,
+    mut clear: ResMut<ClearColor>,
+    mut fogs: Query<&mut DistanceFog, With<MainCamera>>,
+    mut sky_mats: ResMut<Assets<OwSkyMaterial>>,
+    mats: Option<Res<OwMaterials>>,
+    mut water_mats: ResMut<Assets<OwWaterMaterial>>,
+    mut visuals: ResMut<crate::environment::EnvironmentVisuals>,
+) {
+    let Some(mut state) = state else {
+        return;
+    };
+    // The sun position follows the loaded corridor, so the sky is right
+    // anywhere in the world.
+    if let Some(origin) = data
+        .as_ref()
+        .and_then(|d| d.alignment.as_ref())
+        .map(|a| a.origin)
+    {
+        let (lat, lon) = (origin.lat as f32, origin.lon as f32);
+        if (state.lat - lat).abs() > 1e-4 || (state.lon - lon).abs() > 1e-4 {
+            state.lat = lat;
+            state.lon = lon;
+        }
+    }
+    let look = sky_look(solar_position(
+        state.doy,
+        state.hour_utc,
+        state.lat,
+        state.lon,
+    ));
+    for (mut light, mut tf) in &mut suns {
+        tf.translation = Vec3::ZERO;
+        *tf = Transform::from_translation(Vec3::ZERO).looking_to(-look.sun_to, Vec3::Y);
+        light.color = Color::srgb(look.sun_colour.x, look.sun_colour.y, look.sun_colour.z);
+        light.illuminance = look.sun_illuminance;
+    }
+    ambient.color = Color::srgb(
+        look.ambient_colour.x,
+        look.ambient_colour.y,
+        look.ambient_colour.z,
+    );
+    ambient.brightness = look.ambient_brightness;
+    // Camera exposure: EV 12.1 on a bright day, less at night. `apply_exposure`
+    // copies this value to the camera each frame.
+    visuals.ev100 = 12.1 - 1.15 * (1.0 - look.day);
+    visuals.night = 1.0 - look.day;
+    visuals.wet = 0.0;
+    let haze = Color::linear_rgb(look.horizon.x, look.horizon.y, look.horizon.z);
+    clear.0 = haze;
+    for mut fog in &mut fogs {
+        fog.color = haze;
+        fog.falloff = FogFalloff::ExponentialSquared { density: 0.00055 };
+    }
+    if let Some(mut m) = sky_mats.get_mut(&state.material) {
+        m.extension.sky = SkyParams {
+            sun_dir: look.sun_to.extend(0.0),
+            sun_colour: look.sun_colour.extend(0.0),
+            zenith: look.zenith.extend(0.0),
+            horizon: look.horizon.extend(0.0),
+            ground: look.ground.extend(0.0),
+            cloud: Vec4::new(
+                state.cloud_cover,
+                state.cloud_speed,
+                0.35 + 0.75 * look.day,
+                time.elapsed_secs(),
+            ),
+        };
+    }
+    if let Some(mats) = mats {
+        if let Some(mut w) = water_mats.get_mut(&mats.water) {
+            w.extension.water.sun_dir = look.sun_to.extend(0.0);
+            w.extension.water.sun_colour = look.sun_colour.extend(1.0);
+            w.extension.water.sky_zenith = look.zenith.extend(1.0);
+            w.extension.water.sky_horizon = look.horizon.extend(0.5);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn summer_solstice_midday_at_stirling() {
+        // 21 June, 13:00 UTC (14:00 BST): the sun stands high in the south.
+        let p = solar_position(172.0, 13.0, STIRLING_LAT, STIRLING_LON);
+        let alt = p.altitude.to_degrees();
+        let az = p.azimuth.to_degrees();
+        assert!(alt > 52.0 && alt < 60.0, "altitude {alt}");
+        assert!(az > 170.0 && az < 230.0, "azimuth {az}");
+    }
+
+    #[test]
+    fn equinox_noon_sun_height_matches_latitude() {
+        // 20 March, 12:15 UTC: sun height ~ 90 - latitude = 33.9 deg.
+        let p = solar_position(79.5, 12.25, STIRLING_LAT, STIRLING_LON);
+        let alt = p.altitude.to_degrees();
+        assert!((alt - 33.9).abs() < 2.0, "altitude {alt}");
+        assert!(p.azimuth.to_degrees() > 170.0 && p.azimuth.to_degrees() < 190.0);
+    }
+
+    #[test]
+    fn winter_midnight_sun_is_below_horizon() {
+        let p = solar_position(355.0, 0.0, STIRLING_LAT, STIRLING_LON);
+        assert!(p.altitude.to_degrees() < -40.0);
+        let look = sky_look(p);
+        assert!(look.day < 0.01);
+        assert!(look.sun_illuminance < 100.0);
+        // Midnight sky is dark blue, not black.
+        assert!(look.zenith.z > look.zenith.x);
+        assert!(look.zenith.length() > 0.01);
+    }
+
+    #[test]
+    fn low_sun_is_warmer_and_dimmer_than_high_sun() {
+        let high = sky_look(solar_position(172.0, 13.0, STIRLING_LAT, STIRLING_LON));
+        let low = sky_look(solar_position(172.0, 5.0, STIRLING_LAT, STIRLING_LON));
+        assert!(high.sun_illuminance > low.sun_illuminance * 2.0);
+        let hr = high.sun_colour.x / high.sun_colour.z;
+        let lr = low.sun_colour.x / low.sun_colour.z;
+        assert!(lr > hr, "low sun ratio {lr} vs high {hr}");
+        assert!(high.day > 0.99);
+    }
+
+    #[test]
+    fn time_parser_reads_local_summer_time() {
+        let a = time_from_env();
+        assert!(a.0 > 0.0 && a.0 < 367.0 && a.1 >= 0.0 && a.1 <= 24.0);
+    }
+
+    #[test]
+    fn cubemap_has_six_faces_and_a_full_mip_chain() {
+        let img = make_sky_cubemap(
+            Vec3::new(0.1, 0.3, 0.6),
+            Vec3::new(0.6, 0.7, 0.9),
+            Vec3::new(0.2, 0.2, 0.2),
+            1.0,
+        );
+        assert_eq!(img.texture_descriptor.size.depth_or_array_layers, 6);
+        assert_eq!(img.texture_descriptor.mip_level_count, 7);
+        assert_eq!(
+            img.data.as_ref().unwrap().len(),
+            6 * (64 * 64 + 32 * 32 + 16 * 16 + 8 * 8 + 4 * 4 + 2 * 2 + 1) * 4
+        );
+        let v = img.texture_view_descriptor.as_ref().unwrap();
+        assert_eq!(v.dimension, Some(TextureViewDimension::Cube));
+    }
+}

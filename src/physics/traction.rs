@@ -274,8 +274,12 @@ mod tests {
         assert_eq!(traction_force_n(&p, 1.0, 40.0), 0.0);
         // Within 0.05 m/s of max speed the linear cutoff applies.
         let near = traction_force_n(&p, 1.0, p.max_speed_mps - 0.02);
-        let near_expected: f32 = (20.0_f32 * 0.02 * 409_000.0).min(p.power_w / (p.max_speed_mps - 0.02));
-        assert!((near - near_expected).abs() < 1.0, "near {near} expected {near_expected}");
+        let near_expected: f32 =
+            (20.0_f32 * 0.02 * 409_000.0).min(p.power_w / (p.max_speed_mps - 0.02));
+        assert!(
+            (near - near_expected).abs() < 1.0,
+            "near {near} expected {near_expected}"
+        );
     }
 
     #[test]
@@ -367,9 +371,15 @@ mod tests {
         let wet_mu = adhesion_coefficient(0.0, Weather::Rain, 1.0);
         assert!((wet_mu - raw0 * 0.8).abs() < 0.002, "wet mu {wet_mu}");
         let wet_grip = grip_force_n(&p, 0.0, Weather::Rain);
-        assert!((wet_grip / 1000.0 - 337.8).abs() < 2.0, "wet grip {wet_grip}");
+        assert!(
+            (wet_grip / 1000.0 - 337.8).abs() < 2.0,
+            "wet grip {wet_grip}"
+        );
         let snow_grip = grip_force_n(&p, 0.0, Weather::Snow);
-        assert!((snow_grip / 1000.0 - 253.4).abs() < 2.0, "snow grip {snow_grip}");
+        assert!(
+            (snow_grip / 1000.0 - 253.4).abs() < 2.0,
+            "snow grip {snow_grip}"
+        );
         assert!(dry_grip > wet_grip && wet_grip > snow_grip);
         // Weather grip is the limit when the force target is higher.
         let wet_available = available_traction_force_n(&p, 1.0, 0.0, Weather::Rain, 1.0);

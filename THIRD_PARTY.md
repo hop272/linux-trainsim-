@@ -31,6 +31,17 @@ Liberation is a trademark of Red Hat, Inc. The full licence text is in
 - `src/shaders/fsr.wesl`: derived from AMD FidelityFX FSR1 `ffx_fsr1.h`.
   Licence: MIT. Copyright (C) 2021 Advanced Micro Devices, Inc.
 
+## VasTexture PBR texture sets
+
+`assets/openworld/textures/*.jpg` and `*.png` are optimised copies (512 px,
+resized and recompressed) of CC0 PBR materials from the VasTexture dataset
+(https://sites.google.com/view/infinitexture/home). Licence: CC0 1.0
+Universal, https://creativecommons.org/publicdomain/zero/1.0/. Sources:
+Hugging Face `FlyingFrog/VastTextures` and Zenodo record 12629301. The exact
+archive and folder for each committed set is listed in `CREDITS.md`. The
+alpha cards are cut from the same CC0 photos with our own mask. No zips or
+unpacked sets are included.
+
 ## Sample route texture marker
 
 `assets/openrails/SampleLine/textures/CC0.txt` is a loader requirement for the

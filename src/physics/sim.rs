@@ -126,7 +126,10 @@ impl TrainRuntime {
             if i > 0 {
                 let prev = &self.cars[i - 1].physics;
                 let cur = &self.cars[i].physics;
-                let r0 = cur.coupler.zero_length_m().max(prev.coupler.zero_length_m());
+                let r0 = cur
+                    .coupler
+                    .zero_length_m()
+                    .max(prev.coupler.zero_length_m());
                 s -= (prev.coupler_face_length_m + cur.coupler_face_length_m) * 0.5 + r0;
             }
             self.cars[i].s_m = s;
@@ -196,15 +199,7 @@ impl TrainRuntime {
             let car = &mut self.cars[i];
             let mut tilt = car.tilt_state;
             let v = speed_for_placement[i];
-            let frame = place_car(
-                &car.physics,
-                track,
-                car.s_m,
-                v,
-                direction,
-                dt,
-                &mut tilt,
-            );
+            let frame = place_car(&car.physics, track, car.s_m, v, direction, dt, &mut tilt);
             car.tilt_state = tilt;
             car.frame = Some(frame);
         }
@@ -219,14 +214,7 @@ impl TrainRuntime {
     ///
     /// `throttle` is 0..1, `direction` is +1 for forward and -1 for reverse
     /// (0 means neutral), and `brake` is the automatic brake handle 0..1.
-    pub fn step(
-        &mut self,
-        dt: f32,
-        track: &TrackPath,
-        throttle: f32,
-        direction: f32,
-        brake: f32,
-    ) {
+    pub fn step(&mut self, dt: f32, track: &TrackPath, throttle: f32, direction: f32, brake: f32) {
         if self.cars.is_empty() || dt <= 0.0 {
             return;
         }
@@ -292,8 +280,7 @@ impl TrainRuntime {
             // Brakes from the air system and skid rule.
             let cyl = self.air.brake_cylinder_psi(i);
             let retard = brake_retard_force_n(phys, cyl, abs_v, 1.0);
-            let (brake_force, skid) =
-                skid_limited_force(phys, retard, abs_v, self.wagon_friction);
+            let (brake_force, skid) = skid_limited_force(phys, retard, abs_v, self.wagon_friction);
             car.brake_force_n = brake_force;
             car.brake_skid = skid && abs_v > 0.01;
             car.skid_limited = skid;
@@ -393,11 +380,7 @@ impl TrainRuntime {
         let mut any_slip = false;
         let mut any_skid = false;
         for i in 0..n {
-            let coupler_f = solved
-                .car_coupler_forces_n
-                .get(i)
-                .copied()
-                .unwrap_or(0.0);
+            let coupler_f = solved.car_coupler_forces_n.get(i).copied().unwrap_or(0.0);
             let car = &mut self.cars[i];
             car.coupler_force_n = coupler_f;
             let mass = car.physics.mass_kg.max(1.0);
@@ -532,8 +515,8 @@ impl TrainRuntime {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::route::TrackPath;
     use crate::physics::placement::place_car;
+    use crate::route::TrackPath;
 
     fn flat_track() -> TrackPath {
         TrackPath::from_parts(
@@ -592,7 +575,11 @@ mod tests {
             g_before,
             rt.cars[0].s_m
         );
-        assert!(rt.cars[0].speed_mps < -1.0, "speed {}", rt.cars[0].speed_mps);
+        assert!(
+            rt.cars[0].speed_mps < -1.0,
+            "speed {}",
+            rt.cars[0].speed_mps
+        );
     }
 
     #[test]
@@ -608,7 +595,10 @@ mod tests {
         // The fitted body pitch makes the bogies follow the rail height.
         let frame = rt.cars[0].frame.as_ref().unwrap();
         assert!((frame.pitch_rad.to_degrees() - 1.031).abs() < 0.005);
-        assert!((rt.cars[0].resistance_force_n - resistance_n(&rt.cars[0].physics, 0.0, 20.0)).abs() < 1.0);
+        assert!(
+            (rt.cars[0].resistance_force_n - resistance_n(&rt.cars[0].physics, 0.0, 20.0)).abs()
+                < 1.0
+        );
 
         // A car at rest on the grade must not roll uphill; it rolls back
         // once gravity beats the starting resistance.
@@ -707,7 +697,11 @@ mod tests {
             assert!(car.speed_mps > 1.0, "speed {}", car.speed_mps);
         }
         // Couplers transfer the pull: trailing cars carry a tension force.
-        assert!(rt.couplers[0].force_n < 0.0, "coupler 0 {}", rt.couplers[0].force_n);
+        assert!(
+            rt.couplers[0].force_n < 0.0,
+            "coupler 0 {}",
+            rt.couplers[0].force_n
+        );
     }
 
     #[test]
@@ -781,7 +775,10 @@ mod tests {
         for _ in 0..20 {
             rt_rain.step(0.05, &track, 0.8, 1.0, 0.0);
         }
-        assert!(!rt_rain.cars[0].wheel_slipping, "rain grip covers 80% throttle");
+        assert!(
+            !rt_rain.cars[0].wheel_slipping,
+            "rain grip covers 80% throttle"
+        );
         let rain_grip = grip_force_n(&rt_rain.cars[0].physics, 0.0, Weather::Rain);
         assert!(rain_grip < grip_force_n(&loco, 0.0, Weather::Clear));
 
@@ -791,7 +788,10 @@ mod tests {
         for _ in 0..20 {
             rt_snow.step(0.05, &track, 1.0, 1.0, 0.0);
         }
-        assert!(rt_snow.any_wheel_slip, "snow rail must slip at full throttle");
+        assert!(
+            rt_snow.any_wheel_slip,
+            "snow rail must slip at full throttle"
+        );
         assert!(rt_snow.cars[0].traction_force_n < dry_force);
         // OpenRails simple adhesion caps traction at the snow grip; it must
         // not collapse to zero while the throttle stays high.
@@ -802,7 +802,10 @@ mod tests {
         );
         // Traction was computed at the speed before the last integration step.
         assert!((rt_snow.cars[0].traction_force_n - snow_grip).abs() < 5_000.0);
-        assert!(rt_snow.cars[0].speed_mps > 0.0, "snow train must still pull away");
+        assert!(
+            rt_snow.cars[0].speed_mps > 0.0,
+            "snow train must still pull away"
+        );
     }
 
     #[test]
@@ -822,7 +825,11 @@ mod tests {
         for _ in 0..100 {
             rt.step(0.05, &track, 0.4, 1.0, 0.0);
         }
-        assert!(rt.cars[0].speed_mps > 1.0, "snow train should pull away: {}", rt.cars[0].speed_mps);
+        assert!(
+            rt.cars[0].speed_mps > 1.0,
+            "snow train should pull away: {}",
+            rt.cars[0].speed_mps
+        );
         assert!(!rt.cars[0].wheel_slipping);
         // Full throttle slips at low speed, but simple adhesion still applies
         // grip force, so it keeps pulling instead of staying still.
@@ -835,7 +842,10 @@ mod tests {
             slipped |= rt_full.cars[0].wheel_slipping;
         }
         assert!(slipped, "snow full throttle should slip at start");
-        assert!(rt_full.cars[0].speed_mps > 1.0, "full throttle must still pull at grip");
+        assert!(
+            rt_full.cars[0].speed_mps > 1.0,
+            "full throttle must still pull at grip"
+        );
     }
 
     #[test]
@@ -858,6 +868,8 @@ mod tests {
         let direct = place_car(&p, &track, 700.0, 0.0, 1.0, 0.02, &mut tilt);
         assert!((frame.position - direct.position).length() < 1e-4);
         assert!((frame.pitch_rad - direct.pitch_rad).abs() < 1e-5);
-        assert!((frame.position.y - (track.sample(700.0).position.y + REFERENCE_HEIGHT_M)).abs() < 1e-3);
+        assert!(
+            (frame.position.y - (track.sample(700.0).position.y + REFERENCE_HEIGHT_M)).abs() < 1e-3
+        );
     }
 }

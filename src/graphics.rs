@@ -405,7 +405,6 @@ pub fn update_effects(
             0.46
         };
     }
-
 }
 
 /// Wet-weather look: rails glisten, ballast and sleepers darken and lose a

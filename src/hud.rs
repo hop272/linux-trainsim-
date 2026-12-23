@@ -205,11 +205,7 @@ fn hud_row(parent: &mut ChildSpawnerCommands, caption: &str, value: &str, field:
 
 /// Driving keys for the HUD options: F3 turns the FPS counter on or off,
 /// Z turns the electric supply warning override on or off.
-pub fn hud_input(
-    keys: Res<ButtonInput<KeyCode>>,
-    time: Res<Time>,
-    mut hud: ResMut<HudState>,
-) {
+pub fn hud_input(keys: Res<ButtonInput<KeyCode>>, time: Res<Time>, mut hud: ResMut<HudState>) {
     let dt = time.delta_secs();
     if dt.is_finite() && dt > 0.0 {
         let instant = 1.0 / dt.clamp(0.0001, 0.25);
@@ -221,10 +217,7 @@ pub fn hud_input(
     }
     if keys.just_pressed(KeyCode::F3) {
         hud.show_fps = !hud.show_fps;
-        info!(
-            "FPS counter: {}",
-            if hud.show_fps { "on" } else { "off" }
-        );
+        info!("FPS counter: {}", if hud.show_fps { "on" } else { "off" });
     }
     if keys.just_pressed(KeyCode::KeyZ) {
         hud.electric_override = !hud.electric_override;
@@ -509,7 +502,12 @@ pub fn update_hud(
     // own clock and the F7/F8 time controls, and is saved with the session.
     let hours = settings.time_of_day.rem_euclid(24.0);
     let secs = (hours * 3600.0).floor() as u32 % (24 * 3600);
-    let time_text = format!("{:02}:{:02}:{:02}", secs / 3600, (secs / 60) % 60, secs % 60);
+    let time_text = format!(
+        "{:02}:{:02}:{:02}",
+        secs / 3600,
+        (secs / 60) % 60,
+        secs % 60
+    );
 
     let limit_text = match next {
         Some((distance, limit, _)) if current_limit > 0.0 => format!(
@@ -585,7 +583,8 @@ pub fn update_hud(
     let grade = sample.grade_percent;
     let at_front_limit = state.s_front >= track.length - 0.05;
     let at_rear_limit = state.s_front <= state.lower_bound() + 0.05;
-    let status_text = if at_front_limit && state.throttle > 0 && state.reverser != Reverser::Reverse {
+    let status_text = if at_front_limit && state.throttle > 0 && state.reverser != Reverser::Reverse
+    {
         format!(
             "END OF LINE  |  {}  |  {}  |  Grade {:+.1}%",
             state.reverser.label(),
@@ -669,16 +668,8 @@ pub fn update_hud(
     } else {
         HUD_TEXT
     };
-    let throttle_colour = if throttle_on > 0 {
-        HUD_TEXT
-    } else {
-        HUD_DIM
-    };
-    let brake_colour = if brake_on > 0 {
-        HUD_TEXT
-    } else {
-        HUD_DIM
-    };
+    let throttle_colour = if throttle_on > 0 { HUD_TEXT } else { HUD_DIM };
+    let brake_colour = if brake_on > 0 { HUD_TEXT } else { HUD_DIM };
 
     let fps_text = format!("FPS {:.0}", hud.fps.max(0.0));
 
@@ -788,10 +779,7 @@ pub fn update_message_line(
 pub fn update_hud_visibility(
     hidden: Res<UiHidden>,
     paused: Res<crate::settings::Paused>,
-    mut roots: Query<
-        &mut Visibility,
-        Or<(With<HudRoot>, With<MapRoot>)>,
-    >,
+    mut roots: Query<&mut Visibility, Or<(With<HudRoot>, With<MapRoot>)>>,
 ) {
     for mut visibility in &mut roots {
         *visibility = if hidden.0 || paused.0 {
