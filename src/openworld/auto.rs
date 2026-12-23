@@ -527,12 +527,12 @@ pub fn auto_shoot(
             // Keep the eye over the water itself, only a short step back from
             // the centre: a bank can be a steep hill, and an eye on the bank
             // would sit inside the slope instead of above the water.
-            let lift = (extent * 0.7).min(40.0);
-            let eye = Vec3::new(c.x - view_dir.x * lift, c.y + 6.0, c.z - view_dir.y * lift);
+            let lift = (extent * 0.22).min(14.0);
+            let eye = Vec3::new(c.x - view_dir.x * lift, c.y + 7.0, c.z - view_dir.y * lift);
             let look = Vec3::new(
-                c.x + view_dir.x * extent * 0.6,
-                c.y + 0.5,
-                c.z + view_dir.y * extent * 0.6,
+                c.x + view_dir.x * back * 0.5,
+                c.y,
+                c.z + view_dir.y * back * 0.5,
             );
             let area = half_w * half_h;
             info!(
