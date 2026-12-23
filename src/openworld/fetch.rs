@@ -17,8 +17,8 @@ use crate::openworld::LatLon;
 use crate::openworld::data_dir;
 use crate::openworld::map_data::{
     Bbox, Place, RailData, RailTags, RailWay, STATION_ON_DEAD_LINE_M, SearchResult, Station,
-    TILE_DEG, hangs_only_on_dead_line, is_rail_line_kind, parse_gauge_mm, parse_maxspeed_kmh,
-    rail_feature_is_live,
+    TILE_DEG, hangs_only_on_dead_line, is_bridge_tag, is_rail_line_kind, is_tunnel_tag,
+    parse_gauge_mm, parse_height_m, parse_maxspeed_kmh, rail_feature_is_live,
 };
 
 pub const USER_AGENT: &str =
@@ -484,8 +484,13 @@ pub fn parse_overpass_rail(json: &str, bbox: Bbox) -> Result<RailData, String> {
                 maxspeed_kmh,
                 usage: tag(tags, "usage").unwrap_or("").to_string(),
                 service: tag(tags, "service").unwrap_or("").to_string(),
-                bridge: is_yes(tag(tags, "bridge")),
-                tunnel: is_yes(tag(tags, "tunnel")),
+                bridge: is_bridge_tag(tag(tags, "bridge"))
+                    || tag(tags, "man_made") == Some("bridge"),
+                tunnel: is_tunnel_tag(tag(tags, "tunnel")) || is_yes(tag(tags, "covered")),
+                cutting: is_yes(tag(tags, "cutting")),
+                embankment: is_yes(tag(tags, "embankment")),
+                height_m: parse_height_m(tag(tags, "height"))
+                    .or_else(|| parse_height_m(tag(tags, "bridge:height"))),
                 layer: parse_layer(tag(tags, "layer")),
                 way_id: id,
             };

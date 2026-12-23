@@ -11,7 +11,7 @@ use bevy::prelude::*;
 
 use super::corridor::{AreaKind, RoadKind, TreeKind, WaterKind};
 use super::dem::DemCache;
-use super::route_build::{Alignment, from_local};
+use super::route_build::{AlignStructureKind, Alignment, from_local};
 use super::world::{
     BALLAST_DEPTH_M, BALLAST_HALF_W, CONTACT_WIRE_HEIGHT_M, MESSENGER_WIRE_HEIGHT_M, OwFeatures,
     RAIL_HALF_SPACING_M, SLEEPER_LEN_M, SLEEPER_SPACING_M, TERRAIN_HALF_WIDTH_M,
@@ -324,7 +324,7 @@ pub(crate) fn terrain_height(alignment: &Alignment, dem: &mut DemCache, p: Vec2)
             best_i = k;
         }
     }
-    let mut best = (best_d2.sqrt(), 0.0f32);
+    let mut best = (best_d2.sqrt(), 0.0f32, alignment.samples[best_i].s_m);
     for (a, b) in [
         (best_i.saturating_sub(1), best_i),
         (best_i, (best_i + 1).min(n - 1)),
@@ -333,6 +333,7 @@ pub(crate) fn terrain_height(alignment: &Alignment, dem: &mut DemCache, p: Vec2)
             best = (
                 p.distance(alignment.samples[a].local),
                 alignment.samples[a].elev_m - alignment.base_elev_m,
+                alignment.samples[a].s_m,
             );
             break;
         }
@@ -349,10 +350,32 @@ pub(crate) fn terrain_height(alignment: &Alignment, dem: &mut DemCache, p: Vec2)
         if d < best.0 {
             let ya = alignment.samples[a].elev_m - alignment.base_elev_m;
             let yb = alignment.samples[b].elev_m - alignment.base_elev_m;
-            best = (d, ya + (yb - ya) * t);
+            let sa = alignment.samples[a].s_m;
+            let sb = alignment.samples[b].s_m;
+            best = (d, ya + (yb - ya) * t, sa + (sb - sa) * t);
         }
     }
-    let (d, rail) = best;
+    let (d, rail, s) = best;
+    // Structures from the OSM tags. On a bridge or in a tunnel the ground
+    // stays as the DEM says: the deck spans the valley (no embankment cone
+    // fills it) and the bore goes under the hill (no trench is cut over it).
+    // A cutting or an embankment has steeper side slopes than the default
+    // gentle blend.
+    let mut slope_div = 4.0f32;
+    let mut min_width = 26.0f32;
+    if let Some(st) = alignment.structure_at(s) {
+        match st.kind {
+            AlignStructureKind::Bridge | AlignStructureKind::Tunnel => return raw,
+            AlignStructureKind::Cutting => {
+                slope_div = 1.4;
+                min_width = 8.0;
+            }
+            AlignStructureKind::Embankment => {
+                slope_div = 1.2;
+                min_width = 8.0;
+            }
+        }
+    }
     // Top of the trackbed soil, just below the ballast.
     let bed = rail - BALLAST_DEPTH_M - 0.55;
     let delta = raw - bed;
@@ -360,7 +383,7 @@ pub(crate) fn terrain_height(alignment: &Alignment, dem: &mut DemCache, p: Vec2)
     // over at least 26 m: a cutting or an embankment, never a wall. A 30 m
     // surface model holds roofs, bridges and tree tops; this keeps them from
     // burying the line at large stations.
-    let width = (delta.abs() * 4.0).clamp(26.0, 220.0);
+    let width = (delta.abs() * slope_div).clamp(min_width, 220.0);
     let t = ((d - 3.4) / width).clamp(0.0, 1.0);
     let smooth = t * t * (3.0 - 2.0 * t);
     bed + delta * smooth

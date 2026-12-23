@@ -330,6 +330,10 @@ const BORDER: [u8; 3] = [92, 104, 112];
 const RAIL_MAIN: [u8; 3] = [232, 196, 120];
 const RAIL_LIGHT: [u8; 3] = [240, 150, 70];
 const RAIL_GREY: [u8; 3] = [130, 138, 146];
+/// Bridge casing: the dark outline drawn under a rail across a bridge.
+const RAIL_CASING: [u8; 3] = [8, 14, 20];
+/// A tunnel line is darker and dashed.
+const RAIL_TUNNEL: [u8; 3] = [52, 60, 74];
 const ROUTE: [u8; 3] = [70, 210, 255];
 const PIN_START: [u8; 3] = [80, 230, 120];
 const PIN_END: [u8; 3] = [255, 90, 80];
@@ -450,6 +454,47 @@ impl Canvas<'_> {
                 i += 2;
             }
         }
+    }
+}
+
+/// Draw a polyline as a dashed line: `dash` pixels on, `gap` pixels off,
+/// with the dash phase carried along the whole line.
+fn dashed_polyline(
+    c: &mut Canvas<'_>,
+    pts: &[(f32, f32)],
+    colour: [u8; 3],
+    width: f32,
+    dash: f32,
+    gap: f32,
+) {
+    let period = (dash + gap).max(0.5);
+    let mut acc = 0.0f32;
+    for pair in pts.windows(2) {
+        let (a, b) = (pair[0], pair[1]);
+        let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+        let len = (dx * dx + dy * dy).sqrt();
+        if len < 0.01 {
+            continue;
+        }
+        let mut t0 = 0.0f32;
+        while t0 < len {
+            let phase = (acc + t0) % period;
+            let (t1, on) = if phase < dash {
+                ((t0 + (dash - phase)).min(len), true)
+            } else {
+                ((t0 + (period - phase)).min(len), false)
+            };
+            if on {
+                let p0 = (a.0 + dx * (t0 / len), a.1 + dy * (t0 / len));
+                let p1 = (a.0 + dx * (t1 / len), a.1 + dy * (t1 / len));
+                c.line(p0, p1, colour, width);
+            }
+            if t1 <= t0 {
+                break;
+            }
+            t0 = t1;
+        }
+        acc += len;
     }
 }
 
@@ -580,8 +625,19 @@ pub fn paint(scene: &MapScene, out: &mut [u8]) {
                 "tram" | "subway" | "narrow_gauge" => (RAIL_GREY, 0.9),
                 _ => (RAIL_GREY, 0.9),
             };
-            for pair in pts.windows(2) {
-                c.line(pair[0], pair[1], colour, width);
+            let tunnel = way.tags.is_tunnel();
+            let bridge = way.tags.is_bridge();
+            if bridge && !tunnel {
+                for pair in pts.windows(2) {
+                    c.line(pair[0], pair[1], RAIL_CASING, width + 3.2);
+                }
+            }
+            if tunnel {
+                dashed_polyline(&mut c, &pts, RAIL_TUNNEL, width, 6.0, 4.0);
+            } else {
+                for pair in pts.windows(2) {
+                    c.line(pair[0], pair[1], colour, width);
+                }
             }
         }
     }

@@ -18,6 +18,7 @@ use super::map_data::{
     STATION_ON_DEAD_LINE_M, Station, hangs_only_on_dead_line, has_dead_rail_key, near_lines_m,
     near_rail_ways_m, parse_gauge_mm, parse_maxspeed_kmh, rail_feature_is_live,
 };
+use super::map_data::{is_bridge_tag, is_tunnel_tag, parse_height_m};
 
 /// Railway way kinds that are fetched (drivable and not drivable).
 pub const RAIL_KINDS: &str = "rail|light_rail|narrow_gauge|tram|subway|disused|abandoned|dismantled|razed|preserved|construction";
@@ -424,7 +425,9 @@ fn cache_read_corridor(path: &PathBuf) -> Option<String> {
     let bytes = std::fs::read(path).ok()?;
     let mut out = String::new();
     flate2::read::ZlibDecoder::new(&bytes[..])
-        .take(64 * 1024 * 1024)
+        // A large corridor reply (a 20 km line with a big town) can pass
+        // 64 MB as plain JSON; keep room so the cache still hits next time.
+        .take(256 * 1024 * 1024)
         .read_to_string(&mut out)
         .ok()?;
     Some(out)
@@ -859,8 +862,13 @@ pub fn parse_overpass_corridor(json: &str, bbox: Bbox) -> Result<CorridorData, S
                     maxspeed_kmh: tag(tags, "maxspeed").and_then(parse_maxspeed_kmh),
                     usage: tag(tags, "usage").unwrap_or("").to_string(),
                     service: tag(tags, "service").unwrap_or("").to_string(),
-                    bridge: is_yes(tag(tags, "bridge")),
-                    tunnel: is_yes(tag(tags, "tunnel")),
+                    bridge: is_bridge_tag(tag(tags, "bridge"))
+                        || tag(tags, "man_made") == Some("bridge"),
+                    tunnel: is_tunnel_tag(tag(tags, "tunnel")) || is_yes(tag(tags, "covered")),
+                    cutting: is_yes(tag(tags, "cutting")),
+                    embankment: is_yes(tag(tags, "embankment")),
+                    height_m: parse_height_m(tag(tags, "height"))
+                        .or_else(|| parse_height_m(tag(tags, "bridge:height"))),
                     layer: parse_layer(tag(tags, "layer")),
                     way_id: id,
                 };

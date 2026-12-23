@@ -175,7 +175,7 @@ impl AutoShots {
             Shot {
                 name: "02_driver_eye".into(),
                 mode: ShotMode::Driver,
-                s: 20.0,
+                s: env_s("OW_AUTO_DRIVER_S").unwrap_or(20.0),
                 frac: 0.0,
             },
             Shot {

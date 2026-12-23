@@ -306,6 +306,52 @@ software Vulkan proof runs.
   Stirling (5 tiles) 0.88 s; Luzern tile cold (1.17 MB, mirror 1) rails
   on the map at 1.53 s, route ready 1.63 s; cold Perth to Stirling 21 s
   on a run where mirror 1 said "at capacity" and mirror 2 timed out.
+- Bridges, tunnels, cuttings and embankments come from the tags on the rail
+  ways, everywhere (no place names): a way is a bridge when `bridge=yes`,
+  `viaduct` or `aqueduct`, or `man_made=bridge`, is set and `layer` is not
+  below 0; a tunnel when `tunnel=yes`, `building_passage` or `covered`, or
+  `covered=yes`, is set and `layer` is not above 0. `cutting=yes` and
+  `embankment=yes` mark cuts and banks. Dead lines with these tags never
+  load (shared dead-line filter). `height` or `bridge:height` (metres or
+  feet) sets the deck clearance, clamped to 2.5-60 m. The route builder
+  (`route_build::apply_structures`) finds the runs of tagged ways under the
+  route and sets the rail level straight from end to end across each bridge
+  and tunnel (so the line spans the valley or goes under the hill instead
+  of following the ground), lifts a bridge to at least its tagged height
+  above the lowest ground under the span, and ramps the approach at 2.5%
+  into it. A tunnel runs from portal to portal where the hill covers the
+  bore (rail + 6.9 m); the open ends of the way are a cutting. The terrain
+  (`mesh::terrain_height`) keeps the raw DEM under a bridge and over a
+  tunnel (no embankment cone under a bridge, no trench over a tunnel,
+  buildings above a tunnel stay where they are) and gives a cutting or an
+  embankment steeper side slopes. The chunk builder (`build_structures`)
+  adds the geometry: a concrete deck under the rails with parapets, an
+  abutment at each end and piers where the span is over 2 m above the
+  ground; a dark arched bore (6.6 m high over the rail, walls +-2.9 m)
+  with a stone portal ring, reveal and wing walls at each end; no masts
+  inside a tunnel. The map paints a dark casing under a rail across a
+  bridge and a darker dashed line for a tunnel (`map::dashed_polyline`).
+  Real OSM data, Perth to Stirling (53.07 km corridor, 17.23 km Luzern to
+  Kussnacht): 42 structures on Perth to Stirling (40 bridges, 2 tunnels:
+  Moncrieffe Tunnel 740 m at 2.14-2.88 km and Kippenross Tunnel at
+  46.14-46.22 km; the tallest viaduct 7.3 m at 22.44-22.60 km, the
+  longest bridge 13.2 m at 46.34-46.42 km over water) and 20 structures on
+  Luzern to Kussnacht (bridges up to 14.3 m high and 3 tunnels up to
+  1.84 km). Fixture `ow_rail_structures.json` has a bridge, a viaduct, a
+  tunnel, a cutting, an embankment, a covered way, an aqueduct, a
+  man_made=bridge and a building passage, each in live and dead form, plus
+  layer-rule and height-clamp cases. Geometry cost, measured: the
+  structure builder adds 1520 triangles for the water bridge and 1400 for
+  the viaduct chunk, 2480-3600 for tunnel chunks with portals (of 42k-91k
+  triangles in the chunk) and takes 0 ms (under 1 ms) per chunk. Frame
+  average in the software renderer (lavapipe, 1280x720, ray tracing off):
+  670-850 ms, the same range as chunks without structures; that is the
+  software renderer, not the geometry. The corridor cache read limit went
+  from 64 MB to 256 MB: a 53 km corridor reply is about 80 MB as plain
+  JSON, so the cache hit failed and the game fetched it again. Warm runs:
+  Perth to Stirling with the corridor and tiles cached starts shots in
+  36-51 s (including software-rendered frames); a cold corridor fetch
+  took 13.8 s when mirror 1 answered.
 - Luzern to Küssnacht am Rigi (Switzerland, 16.91 km planned with 8
   stations) was built from network data with no manual setup: track,
   ground, buildings on levelled pads, green trees on both sides, a lake
