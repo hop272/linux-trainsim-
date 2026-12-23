@@ -16,8 +16,9 @@ use std::time::Duration;
 use crate::openworld::LatLon;
 use crate::openworld::data_dir;
 use crate::openworld::map_data::{
-    Bbox, Place, RailData, RailTags, RailWay, SearchResult, Station, TILE_DEG, parse_gauge_mm,
-    parse_maxspeed_kmh,
+    Bbox, Place, RailData, RailTags, RailWay, STATION_ON_DEAD_LINE_M, SearchResult, Station,
+    TILE_DEG, hangs_only_on_dead_line, is_rail_line_kind, parse_gauge_mm, parse_maxspeed_kmh,
+    rail_feature_is_live,
 };
 
 pub const USER_AGENT: &str =
@@ -424,6 +425,7 @@ pub fn parse_overpass_rail(json: &str, bbox: Bbox) -> Result<RailData, String> {
         .and_then(|e| e.as_array())
         .ok_or_else(|| "Overpass response has no elements".to_string())?;
     let mut data = RailData::default();
+    let mut dead_lines: Vec<Vec<LatLon>> = Vec::new();
     for el in elements {
         let kind = el.get("type").and_then(|v| v.as_str()).unwrap_or("");
         let id = el.get("id").and_then(|v| v.as_i64()).unwrap_or(0);
@@ -447,6 +449,18 @@ pub fn parse_overpass_rail(json: &str, bbox: Bbox) -> Result<RailData, String> {
                 }
             }
             if points.len() < 2 {
+                continue;
+            }
+            // Shared filter: a line that is not in use never loads. Keep
+            // its geometry so the station labels that belong only to it are
+            // dropped as well.
+            if !rail_feature_is_live(|k| tag(tags, k)) {
+                dead_lines.push(points);
+                continue;
+            }
+            // A platform, signal or other rail feature is not a line: only
+            // line kinds become map rail ways.
+            if !is_rail_line_kind(railway) {
                 continue;
             }
             let (gauge_mm, gauge_odd) = match tag(tags, "gauge") {
@@ -484,7 +498,9 @@ pub fn parse_overpass_rail(json: &str, bbox: Bbox) -> Result<RailData, String> {
                 continue;
             };
             if let Some(railway) = tag(tags, "railway") {
-                if railway == "station" || railway == "halt" {
+                if (railway == "station" || railway == "halt")
+                    && rail_feature_is_live(|k| tag(tags, k))
+                {
                     data.stations.push(Station {
                         name: tag(tags, "name").unwrap_or("Station").to_string(),
                         pos: LatLon::new(lat, lon),
@@ -511,6 +527,13 @@ pub fn parse_overpass_rail(json: &str, bbox: Bbox) -> Result<RailData, String> {
                 }
             }
         }
+    }
+    // Station labels that sit only on a dead line are dropped: an open
+    // station has a live track within reach and stays.
+    if !dead_lines.is_empty() {
+        data.stations.retain(|s| {
+            !hangs_only_on_dead_line(s.pos, &dead_lines, &data.ways, STATION_ON_DEAD_LINE_M)
+        });
     }
     data.boxes = vec![bbox];
     Ok(data)
@@ -654,7 +677,9 @@ mod tests {
         ]}"#;
         let bbox = Bbox::new(55.9, -3.1, 56.1, -2.9);
         let data = parse_overpass_rail(json, bbox).unwrap();
-        assert_eq!(data.ways.len(), 2);
+        // The disused way (id 43) is dropped by the shared filter.
+        assert_eq!(data.ways.len(), 1);
+        assert!(data.ways.iter().all(|w| w.tags.way_id != 43));
         let w = &data.ways[0];
         assert_eq!(w.tags.name, "Test Line");
         assert_eq!(w.tags.gauge_mm, Some(1435.0));
@@ -663,7 +688,6 @@ mod tests {
         assert_eq!(w.tags.tracks, Some(2));
         assert_eq!(w.tags.maxspeed_kmh.unwrap().round(), 97.0);
         assert!(w.tags.bridge);
-        assert!(!data.ways[1].tags.is_drivable());
         assert_eq!(data.stations.len(), 1);
         assert_eq!(data.stations[0].name, "Alpha");
         assert!(data.covers(&bbox));

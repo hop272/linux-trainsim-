@@ -167,10 +167,18 @@ pub fn build_alignment(
     // Automatic junction detection on the corridor rail ways, then turnout
     // geometry on the driven route. Without rail ways (tests) the plan is
     // used as-is.
-    let route_points: Vec<LatLon> = if corridor.rail.ways.is_empty() {
+    // Only lines in use take part in junction detection.
+    let live: Vec<super::map_data::RailWay> = corridor
+        .rail
+        .ways
+        .iter()
+        .filter(|w| w.tags.is_live())
+        .cloned()
+        .collect();
+    let route_points: Vec<LatLon> = if live.is_empty() {
         plan.points.clone()
     } else {
-        let detection = super::junction::detect(&corridor.rail.ways);
+        let detection = super::junction::detect(&live);
         super::turnout::apply_detection_to_route(&plan.points, &detection)
     };
     let (points, _, total) = resample_polyline(&route_points, ALIGN_STEP_M)?;

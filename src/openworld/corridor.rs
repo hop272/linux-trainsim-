@@ -14,7 +14,9 @@ use super::LatLon;
 use super::data_dir;
 use super::fetch::{http_post_overpass, is_yes, parse_layer, tag};
 use super::map_data::{
-    Bbox, RailData, RailTags, RailWay, Station, parse_gauge_mm, parse_maxspeed_kmh,
+    Bbox, PLATFORM_ON_DEAD_LINE_M, RAIL_NODE_ON_DEAD_LINE_M, RailData, RailTags, RailWay,
+    STATION_ON_DEAD_LINE_M, Station, hangs_only_on_dead_line, has_dead_rail_key, near_lines_m,
+    near_rail_ways_m, parse_gauge_mm, parse_maxspeed_kmh, rail_feature_is_live,
 };
 
 /// Railway way kinds that are fetched (drivable and not drivable).
@@ -691,6 +693,10 @@ pub fn parse_overpass_corridor(json: &str, bbox: Bbox) -> Result<CorridorData, S
     };
     let mut seen_rail: HashSet<i64> = HashSet::new();
     let mut seen_station: HashSet<(String, i64, i64)> = HashSet::new();
+    // Geometry of every dead line that was dropped. The platforms, signals,
+    // masts, buffer stops and station labels that sit only on these lines
+    // are dropped as well, at the end of the parse.
+    let mut dead_lines: Vec<Vec<LatLon>> = Vec::new();
 
     for el in elements {
         let kind = el.get("type").and_then(|v| v.as_str()).unwrap_or("");
@@ -708,7 +714,9 @@ pub fn parse_overpass_corridor(json: &str, bbox: Bbox) -> Result<CorridorData, S
             };
             let pos = LatLon::new(lat, lon);
             if let Some(railway) = tag(tags, "railway") {
+                let live = rail_feature_is_live(|k| tag(tags, k));
                 match railway {
+                    _ if !live => {}
                     "station" | "halt" => {
                         let name = tag(tags, "name").unwrap_or("Station").to_string();
                         let key = (
@@ -792,9 +800,21 @@ pub fn parse_overpass_corridor(json: &str, bbox: Bbox) -> Result<CorridorData, S
             continue;
         }
 
+        // A way tagged only with a dead key (`abandoned:railway=rail` and
+        // the like) is a dead line too: never load it, but remember where
+        // it is.
+        if tag(tags, "railway").is_none() && has_dead_rail_key(|k| tag(tags, k)) {
+            dead_lines.push(points);
+            continue;
+        }
+
         // Railway lines.
         if let Some(railway) = tag(tags, "railway") {
             if railway == "platform" {
+                if !rail_feature_is_live(|k| tag(tags, k)) {
+                    dead_lines.push(points);
+                    continue;
+                }
                 let closed = points.len() >= 4
                     && (points[0].lat - points[points.len() - 1].lat).abs() < 1e-9
                     && (points[0].lon - points[points.len() - 1].lon).abs() < 1e-9;
@@ -810,6 +830,13 @@ pub fn parse_overpass_corridor(json: &str, bbox: Bbox) -> Result<CorridorData, S
                     area: closed,
                 });
                 continue;
+            }
+            if RAIL_KINDS.split('|').any(|k| k == railway) {
+                // Shared filter: a line that is not in use never loads.
+                if !rail_feature_is_live(|k| tag(tags, k)) {
+                    dead_lines.push(points);
+                    continue;
+                }
             }
             if RAIL_KINDS.split('|').any(|k| k == railway) && seen_rail.insert(id) {
                 let (gauge_mm, gauge_odd) = match tag(tags, "gauge") {
@@ -1001,6 +1028,29 @@ pub fn parse_overpass_corridor(json: &str, bbox: Bbox) -> Result<CorridorData, S
                 });
             }
         }
+    }
+    // Drop the platforms, signals, masts, buffer stops and station labels
+    // that sit only on a dropped dead line. An open station or platform
+    // with a live track within reach stays.
+    if !dead_lines.is_empty() {
+        let live = &data.rail.ways;
+        data.rail
+            .stations
+            .retain(|s| !hangs_only_on_dead_line(s.pos, &dead_lines, live, STATION_ON_DEAD_LINE_M));
+        data.rail_nodes.retain(|n| {
+            !hangs_only_on_dead_line(n.pos, &dead_lines, live, RAIL_NODE_ON_DEAD_LINE_M)
+        });
+        data.platforms.retain(|pf| {
+            let near_dead = pf
+                .points
+                .iter()
+                .any(|p| near_lines_m(*p, &dead_lines, PLATFORM_ON_DEAD_LINE_M));
+            let near_live = pf
+                .points
+                .iter()
+                .any(|p| near_rail_ways_m(*p, live, PLATFORM_ON_DEAD_LINE_M));
+            !(near_dead && !near_live)
+        });
     }
     data.rail.boxes = vec![bbox];
     Ok(data)

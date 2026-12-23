@@ -21,7 +21,7 @@ use super::builder::{Receiver as RtReceiver, build_photo_chunk};
 use super::corridor::{CorridorData, TreeKind};
 use super::dem::DemCache;
 use super::graph::RoutePlan;
-use super::map_data::Bbox;
+use super::map_data::{Bbox, RailWay};
 use super::materials::{OwMaterials, Surface};
 use super::route_build::{self, Alignment, dem_height, from_local, to_local};
 use super::{LatLon, SessionKind};
@@ -696,9 +696,19 @@ pub fn project_features(
     // curves, and add the missing main line where the driven route takes a
     // branch.
     let route_local: Vec<Vec2> = alignment.samples.iter().map(|s| s.local).collect();
-    let plan = super::turnout_world::plan(&corridor.rail.ways, origin, &route_local);
+    // Shared filter again: only lines in use reach the world. Dead lines
+    // are already dropped at parse time; this keeps any other source of
+    // rail ways safe too (no ballast, rails or sleepers for a dead line).
+    let live_ways: Vec<RailWay> = corridor
+        .rail
+        .ways
+        .iter()
+        .filter(|w| w.tags.is_live())
+        .cloned()
+        .collect();
+    let plan = super::turnout_world::plan(&live_ways, origin, &route_local);
     let mut raw_rails: Vec<(i64, Vec<Vec2>, u8)> = Vec::new();
-    for w in &corridor.rail.ways {
+    for w in &live_ways {
         if w.points.len() < 2 {
             continue;
         }
