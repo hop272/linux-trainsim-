@@ -268,6 +268,44 @@ software Vulkan proof runs.
   to Stirling (five tiles) 0.74 s; cold one-tile load 1.02 s when the
   first mirror answered, and 10.6 s on a later run when the first mirror
   said "at capacity" (HTTP 502) and the second mirror took 9.8 s.
+- Dead lines never load. One shared filter in `map_data`
+  (`rail_feature_is_live` for raw OSM tags, `RailTags::is_live` for a way)
+  sits in front of every entry point of OSM rail data: the map rail tiles
+  (`fetch::parse_overpass_rail`), the corridor fetch for the world builder
+  (`corridor::parse_overpass_corridor`), the map painter, the world
+  project (`world::project_features`), junction/turnout detection
+  (`junction::detect` and `route_build::build_alignment`) and route
+  planning (`graph::plan_route`, through `is_drivable`). A way is dropped
+  when `railway` is `abandoned`, `disused`, `dismantled`, `razed`,
+  `removed`, `lifted`, `proposed` or `construction`, when it carries
+  `abandoned:railway=*`, `disused:railway=*`, `razed:railway=*`,
+  `construction:railway=*`, `proposed:railway=*`, `dismantled:railway=*`
+  or `removed:railway=*`, or when `abandoned=yes` / `disused=yes` and the
+  like is set. Kept: `rail`, `light_rail`, `narrow_gauge`, `preserved`,
+  `tram`, `subway`, sidings, loops, yards and depots with a live
+  `railway` tag, and tunnels and bridges in use. A node with a dead tag
+  (`railway=disused`, `disused:railway=station`, ...) is not a live track
+  or station. Features hanging off a dropped way are dropped too: a
+  signal, switch, buffer stop, catenary mast or platform within reach of a
+  dead line (12 m for rail nodes, 15 m for platforms) and not within the
+  same reach of a live track, and a station label within 250 m of a dead
+  line with no live track within 250 m. An open station with a live track
+  in reach is unchanged. Real counts, from the cached Overpass rail tile
+  replies for Stirling, Perth and Luzern (7 tiles, counted with the old
+  rule "keep every fetched rail way" and the new rule): 3056 rail ways
+  before, 2227 after, 829 dropped (abandoned 127, razed 64, dismantled 4,
+  disused 49, plus the key forms abandoned:railway 331, razed:railway 159,
+  disused:railway 93, abandoned:railway with razed:railway 2); in the
+  Luzern tile 1366 ways became 1262, in the Perth tile 2122 became 1209
+  across its four tiles. Station counts stayed the same except one Luzern
+  label ("Kriens (Sonnenbergbahn)", the valley halt of a funicular with
+  no live track within 1.9 km), which is dropped. The live track is the
+  same: Perth to Stirling still plans 53.07 km, 5 stations, snap 22 m /
+  3 m, START DRIVING on; Luzern to Emmenbrücke plans 4.91 km, 4 stations,
+  snap 11 m / 12 m. Load times with the filter: warm cache Perth to
+  Stirling (5 tiles) 0.88 s; Luzern tile cold (1.17 MB, mirror 1) rails
+  on the map at 1.53 s, route ready 1.63 s; cold Perth to Stirling 21 s
+  on a run where mirror 1 said "at capacity" and mirror 2 timed out.
 - Luzern to Küssnacht am Rigi (Switzerland, 16.91 km planned with 8
   stations) was built from network data with no manual setup: track,
   ground, buildings on levelled pads, green trees on both sides, a lake

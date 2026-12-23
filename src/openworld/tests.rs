@@ -594,3 +594,323 @@ fn geometry_helpers() {
     assert!(!point_in_poly(Vec2::new(3.0, 3.0), &l));
     assert!(!point_in_poly(Vec2::new(-1.0, 1.0), &l));
 }
+
+// --- Dead lines never load --------------------------------------------------
+
+fn dead_branch_fixture() -> &'static str {
+    include_str!("testdata/ow_rail_dead_branch.json")
+}
+
+fn dead_branch_points() -> Vec<LatLon> {
+    [
+        (56.0110, -2.9980),
+        (56.0120, -2.9960),
+        (56.0130, -2.9940),
+        (56.0140, -2.9920),
+        (56.0150, -2.9900),
+        (56.0160, -2.9880),
+        (56.0130, -2.9970),
+        (56.0140, -2.9950),
+        (56.0160, -2.9915),
+        (56.0150, -2.9930),
+    ]
+    .iter()
+    .map(|(lat, lon)| LatLon::new(*lat, *lon))
+    .collect()
+}
+
+/// The one shared rule: every dead tag form is dropped, every live one kept.
+#[test]
+fn rail_filter_rule_drops_every_dead_tag_form_and_keeps_the_live_ones() {
+    use super::map_data::rail_feature_is_live;
+    let live = |pairs: &[(&'static str, &'static str)]| {
+        rail_feature_is_live(|k| pairs.iter().find(|(a, _)| *a == k).map(|(_, v)| *v))
+    };
+    // Live lines: rail, light rail, narrow gauge, preserved, sidings, yards,
+    // tunnels, bridges.
+    for pairs in [
+        &[("railway", "rail")][..],
+        &[("railway", "light_rail")],
+        &[("railway", "narrow_gauge"), ("gauge", "1000")],
+        &[("railway", "preserved")],
+        &[("railway", "rail"), ("service", "yard")],
+        &[("railway", "rail"), ("service", "siding")],
+        &[("railway", "rail"), ("service", "spur")],
+        &[("railway", "rail"), ("tunnel", "yes")],
+        &[("railway", "rail"), ("bridge", "yes")],
+        &[("railway", "rail"), ("disused", "no")],
+        &[("railway", "station")],
+        &[("railway", "halt")],
+        &[("railway", "platform")],
+        &[("railway", "signal")],
+        &[("railway", "switch")],
+    ] {
+        assert!(live(pairs), "must stay live: {pairs:?}");
+    }
+    // Dead forms: every railway kind and every dead key.
+    for pairs in [
+        &[("railway", "abandoned")][..],
+        &[("railway", "disused")],
+        &[("railway", "dismantled")],
+        &[("railway", "razed")],
+        &[("railway", "proposed")],
+        &[("railway", "construction")],
+        &[("railway", "rail"), ("disused:railway", "rail")],
+        &[("railway", "rail"), ("abandoned:railway", "rail")],
+        &[("railway", "rail"), ("razed:railway", "rail")],
+        &[("railway", "rail"), ("construction:railway", "rail")],
+        &[("abandoned:railway", "rail")],
+        &[("disused:railway", "station")],
+        &[("railway", "station"), ("disused:railway", "station")],
+        &[("railway", "halt"), ("abandoned:railway", "halt")],
+        &[("railway", "platform"), ("disused", "yes")],
+        &[("railway", "rail"), ("disused", "yes")],
+        &[
+            ("railway", "rail"),
+            ("service", "siding"),
+            ("disused", "yes"),
+        ],
+    ] {
+        assert!(!live(pairs), "must be dropped: {pairs:?}");
+    }
+}
+
+/// Map tiles: the dead branch gives no way, no station label and no route
+/// edge; every live line (main, yard, siding, preserved, light rail, narrow
+/// gauge, bridge) stays. No junction or turnout sits on the dead branch.
+#[test]
+fn dead_branch_gives_no_map_line_no_station_and_no_route_edge() {
+    use super::fetch::parse_overpass_rail;
+    use super::junction::detect;
+    let bbox = Bbox::new(56.0, -3.01, 56.03, -2.98);
+    let data = parse_overpass_rail(dead_branch_fixture(), bbox).unwrap();
+    let mut ids: Vec<i64> = data.ways.iter().map(|w| w.tags.way_id).collect();
+    ids.sort();
+    assert_eq!(ids, vec![1, 2, 3, 20, 21, 22, 23, 24, 25], "live ways only");
+    let mut names: Vec<&str> = data.stations.iter().map(|s| s.name.as_str()).collect();
+    names.sort();
+    assert_eq!(names, vec!["Junction", "Live Halt", "Yard"]);
+
+    // A click on the dead branch is too far from any live track: no route.
+    let err = plan_route(
+        &data,
+        LatLon::new(56.0130, -2.9940),
+        LatLon::new(56.0070, -3.0002),
+        "Dead",
+        "Live Halt",
+    )
+    .unwrap_err();
+    match err {
+        RouteError::TooFarFromRail {
+            start,
+            nearest_m,
+            limit_m,
+        } => {
+            assert!(start);
+            assert!(nearest_m > 250.0, "nearest live track {nearest_m} m");
+            assert_eq!(limit_m, 250.0);
+        }
+        other => panic!("{other:?}"),
+    }
+    // The live main line still plans as before.
+    let plan = plan_route(
+        &data,
+        LatLon::new(56.0070, -3.0002),
+        LatLon::new(56.0220, -3.0002),
+        "Live Halt",
+        "North",
+    )
+    .unwrap();
+    assert!(plan.can_drive());
+    assert!(
+        plan.length_km() > 1.5 && plan.length_km() < 1.8,
+        "{} km",
+        plan.length_km()
+    );
+
+    // No junction on the dead branch; the live yard junction is still found.
+    let det = detect(&data.ways);
+    for j in &det.junctions {
+        for p in dead_branch_points() {
+            assert!(
+                haversine_m(j.node, p) > 25.0,
+                "junction on the dead branch at {:?}",
+                j.node
+            );
+        }
+    }
+    // The live junction where the light rail leaves the main line stays.
+    assert!(
+        det.junctions
+            .iter()
+            .any(|j| haversine_m(j.node, LatLon::new(56.0160, -3.0000)) < 5.0),
+        "junction of the main line and the light rail"
+    );
+}
+
+/// Map paint: the live lines are drawn, a dead way changes no pixel, and a
+/// live way on the same line is drawn.
+#[test]
+fn map_paint_draws_live_lines_and_never_a_dead_one() {
+    use super::fetch::parse_overpass_rail;
+    use super::map::{MAP_H, MAP_W, MapScene, lonlat_to_merc, paint};
+    let bbox = Bbox::new(56.0, -3.01, 56.03, -2.98);
+    let data = parse_overpass_rail(dead_branch_fixture(), bbox).unwrap();
+    let view = View {
+        center: lonlat_to_merc(-2.997, 56.012),
+        zoom: 15.0,
+    };
+    let scene = |rail: RailData| MapScene {
+        view: view.clone(),
+        base: None,
+        rail: std::sync::Arc::new(rail),
+        preview: None,
+        start: None,
+        end: None,
+        marker: None,
+    };
+    let paint_buf = |s: &MapScene| {
+        let mut out = vec![0u8; MAP_W * MAP_H * 4];
+        paint(s, &mut out);
+        out
+    };
+    let empty = paint_buf(&scene(RailData::default()));
+    let live = paint_buf(&scene(data.clone()));
+    let drawn = live.iter().zip(&empty).filter(|(a, b)| a != b).count();
+    assert!(
+        drawn > 200,
+        "the live rails must be drawn ({drawn} bytes differ)"
+    );
+
+    let branch: Vec<LatLon> = vec![
+        LatLon::new(56.0110, -2.9980),
+        LatLon::new(56.0120, -2.9960),
+        LatLon::new(56.0130, -2.9940),
+        LatLon::new(56.0140, -2.9920),
+        LatLon::new(56.0150, -2.9900),
+        LatLon::new(56.0160, -2.9880),
+    ];
+    // A dead way put straight into the scene (any source) draws nothing.
+    let mut with_dead = data.clone();
+    let mut dead_tags = tags(900, "contact_line");
+    dead_tags.railway = "abandoned".to_string();
+    with_dead.ways.push(RailWay {
+        tags: dead_tags,
+        points: branch.clone(),
+    });
+    assert_eq!(
+        paint_buf(&scene(with_dead)),
+        live,
+        "a dead way must not change one pixel of the map"
+    );
+    // The same line with a live tag is drawn.
+    let mut with_live = data.clone();
+    with_live.ways.push(RailWay {
+        tags: tags(902, "contact_line"),
+        points: branch,
+    });
+    assert_ne!(
+        paint_buf(&scene(with_live)),
+        live,
+        "a live way on the same line must be drawn"
+    );
+}
+
+/// Corridor (world) parse: dead lines, their platforms, signals, switches,
+/// masts, buffer stops and station labels are all dropped; live ones stay.
+#[test]
+fn corridor_filter_drops_dead_lines_platforms_signals_and_stations() {
+    use super::corridor::parse_overpass_corridor;
+    let bbox = Bbox::new(56.0, -3.01, 56.03, -2.98);
+    let c = parse_overpass_corridor(dead_branch_fixture(), bbox).unwrap();
+    let mut ids: Vec<i64> = c.rail.ways.iter().map(|w| w.tags.way_id).collect();
+    ids.sort();
+    assert_eq!(ids, vec![1, 2, 3, 20, 21, 22, 23, 24, 25]);
+    let mut names: Vec<&str> = c.rail.stations.iter().map(|s| s.name.as_str()).collect();
+    names.sort();
+    assert_eq!(names, vec!["Junction", "Live Halt", "Yard"]);
+    let mut platforms: Vec<&str> = c.platforms.iter().map(|p| p.name.as_str()).collect();
+    platforms.sort();
+    assert_eq!(
+        platforms,
+        vec!["Junction", "Junction", "Yard"],
+        "platforms on live track only"
+    );
+    for kind in ["switch", "signal", "buffer_stop", "catenary_mast"] {
+        assert_eq!(
+            c.rail_nodes.iter().filter(|n| n.kind == kind).count(),
+            1,
+            "one live {kind} node"
+        );
+    }
+    for n in &c.rail_nodes {
+        for p in dead_branch_points() {
+            assert!(
+                haversine_m(n.pos, p) > 5.0,
+                "rail node on the dead branch: {:?}",
+                n.pos
+            );
+        }
+    }
+}
+
+/// World builder: a dead line produces no world rail (no ballast, sleepers
+/// or rails) and no turnout; the live branches near the route do.
+#[test]
+fn world_features_have_no_rail_from_a_dead_line() {
+    use super::corridor::parse_overpass_corridor;
+    use super::dem::DemCache;
+    use super::route_build::{build_alignment, to_local};
+    use super::world::project_features;
+    let bbox = Bbox::new(56.0, -3.01, 56.03, -2.98);
+    let c = parse_overpass_corridor(dead_branch_fixture(), bbox).unwrap();
+    let plan = plan_route(
+        &c.rail,
+        LatLon::new(56.0040, -3.0001),
+        LatLon::new(56.0220, -3.0001),
+        "Start",
+        "End",
+    )
+    .unwrap();
+    let alignment = build_alignment(&plan, &c, |_| Ok(0.0)).expect("alignment");
+    let mut dem = DemCache::new();
+    let live = project_features(&alignment, &c, &mut dem);
+    // Yard, siding, preserved line and light rail are near the route.
+    assert!(live.rails.len() >= 4, "live rails: {}", live.rails.len());
+    assert!(!live.platforms.is_empty(), "live platforms");
+    assert_eq!(live.signals.len(), 1, "one live signal");
+    assert_eq!(live.masts.len(), 1, "one live catenary mast");
+    // No world rail point lies on the dead branch.
+    let dead_local: Vec<Vec2> = dead_branch_points()
+        .iter()
+        .map(|p| to_local(alignment.origin, *p))
+        .collect();
+    for r in &live.rails {
+        for p in &r.points {
+            for d in &dead_local {
+                assert!(
+                    p.distance(*d) > 5.0,
+                    "world rail point {p:?} lies on the dead branch"
+                );
+            }
+        }
+    }
+    // A dead line injected straight into the corridor data adds no world rail
+    // and changes no live rail feature.
+    let mut with_dead = c.clone();
+    let mut dead_tags = tags(910, "contact_line");
+    dead_tags.railway = "abandoned".to_string();
+    with_dead.rail.ways.push(RailWay {
+        tags: dead_tags,
+        points: vec![
+            LatLon::new(56.0110, -2.9980),
+            LatLon::new(56.0140, -2.9920),
+            LatLon::new(56.0160, -2.9880),
+        ],
+    });
+    let mut dem2 = DemCache::new();
+    let bad = project_features(&alignment, &with_dead, &mut dem2);
+    assert_eq!(bad.rails.len(), live.rails.len(), "dead line adds no rail");
+    let sum_s = |f: &super::world::OwFeatures| f.rails.iter().map(|r| r.s).sum::<f32>();
+    assert!((sum_s(&bad) - sum_s(&live)).abs() < 0.01);
+}

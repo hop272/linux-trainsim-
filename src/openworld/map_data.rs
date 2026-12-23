@@ -120,6 +120,107 @@ impl Bbox {
     }
 }
 
+/// How near a dead line a station label, a platform or a rail node may sit
+/// before it belongs to that dead line. A feature that also has a live
+/// track within this reach stays.
+pub const STATION_ON_DEAD_LINE_M: f64 = 250.0;
+pub const PLATFORM_ON_DEAD_LINE_M: f64 = 15.0;
+pub const RAIL_NODE_ON_DEAD_LINE_M: f64 = 12.0;
+
+/// OSM keys that turn a railway feature into a dead one: a line that is
+/// abandoned, disused, dismantled, razed, planned or under construction.
+pub const DEAD_RAIL_KEYS: [&str; 7] = [
+    "abandoned:railway",
+    "disused:railway",
+    "razed:railway",
+    "construction:railway",
+    "proposed:railway",
+    "dismantled:railway",
+    "removed:railway",
+];
+
+/// OSM `railway=*` values for lines that are not in use or not built yet.
+/// A line with one of these values must not load.
+pub fn is_dead_rail_kind(kind: &str) -> bool {
+    matches!(
+        kind.trim(),
+        "abandoned"
+            | "disused"
+            | "dismantled"
+            | "razed"
+            | "removed"
+            | "lifted"
+            | "proposed"
+            | "construction"
+    )
+}
+
+/// True when a `railway=*` value names a line (a way that is drawn as
+/// track on the map or built as track in the world), not a station,
+/// platform, signal or other rail node.
+pub fn is_rail_line_kind(kind: &str) -> bool {
+    matches!(
+        kind.trim(),
+        "rail"
+            | "light_rail"
+            | "narrow_gauge"
+            | "preserved"
+            | "tram"
+            | "subway"
+            | "funicular"
+            | "miniature"
+            | "monorail"
+    )
+}
+
+/// True when the tags carry a dead railway key (`abandoned:railway=*`,
+/// `disused:railway=*`, ...) with a real value.
+pub fn has_dead_rail_key<'a>(get: impl Fn(&str) -> Option<&'a str>) -> bool {
+    for key in DEAD_RAIL_KEYS {
+        if let Some(v) = get(key) {
+            let v = v.trim();
+            if !v.is_empty() && !v.eq_ignore_ascii_case("no") {
+                return true;
+            }
+        }
+    }
+    for key in [
+        "abandoned",
+        "disused",
+        "razed",
+        "dismantled",
+        "removed",
+        "proposed",
+        "construction",
+    ] {
+        if let Some(v) = get(key) {
+            if matches!(v.trim(), "yes" | "rail" | "true" | "1") {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// The one shared filter for every OSM railway feature (way, node, station,
+/// platform, signal): `get` returns a raw tag value. True only when the
+/// feature is in use:
+/// - no dead key (`abandoned:railway=*`, `disused:railway=*`, ...) and no
+///   `abandoned=yes` / `disused=yes` tag;
+/// - the `railway` tag is present and not a dead kind.
+/// Kept kinds: rail, light_rail, narrow_gauge, preserved, tram, subway,
+/// sidings, loops, yards and depots with a live `railway` tag, tunnels,
+/// bridges, stations, halts, platforms, signals and switches.
+pub fn rail_feature_is_live<'a>(get: impl Fn(&str) -> Option<&'a str>) -> bool {
+    if has_dead_rail_key(&get) {
+        return false;
+    }
+    match get("railway") {
+        Some(kind) => !is_dead_rail_kind(kind),
+        None => false,
+    }
+}
+
 /// All fetched rail data (for one box or several merged boxes).
 #[derive(Debug, Clone, Default)]
 pub struct RailData {
@@ -212,6 +313,13 @@ impl RailTags {
                 .map(|g| (g - 1435.0).abs() <= 15.0)
                 .unwrap_or(true);
         kind_ok && gauge_ok
+    }
+
+    /// True when this way is a railway line in use (the same rule as the
+    /// shared OSM filter: a dead kind never loads, a live kind does).
+    pub fn is_live(&self) -> bool {
+        !is_dead_rail_kind(&self.railway)
+            && !matches!(self.railway.as_str(), "platform" | "station" | "halt")
     }
 
     pub fn is_electrified(&self) -> bool {
@@ -362,6 +470,35 @@ pub fn nearest_point_on_polyline_m(p: LatLon, line: &[LatLon]) -> (LatLon, f64, 
         }
     }
     best
+}
+
+/// True when `p` is within `within_m` of any of the lines (ways).
+pub fn near_lines_m(p: LatLon, lines: &[Vec<LatLon>], within_m: f64) -> bool {
+    lines
+        .iter()
+        .any(|line| distance_to_polyline_m(p, line) <= within_m)
+}
+
+/// True when `p` is within `within_m` of any rail way's track.
+pub fn near_rail_ways_m(p: LatLon, ways: &[RailWay], within_m: f64) -> bool {
+    ways.iter()
+        .any(|w| distance_to_polyline_m(p, &w.points) <= within_m)
+}
+
+/// Shared rule for the features that hang off a track: a platform, signal,
+/// mast, buffer stop or station label is dropped when it sits on a dead
+/// line, and kept when it is not near a dead line or when a live track is
+/// within reach too. `near_m` is the reach for this feature kind.
+pub fn hangs_only_on_dead_line(
+    p: LatLon,
+    dead_lines: &[Vec<LatLon>],
+    live_ways: &[RailWay],
+    near_m: f64,
+) -> bool {
+    if dead_lines.is_empty() || !near_lines_m(p, dead_lines, near_m) {
+        return false;
+    }
+    !near_rail_ways_m(p, live_ways, near_m)
 }
 
 #[cfg(test)]

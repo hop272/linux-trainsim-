@@ -553,6 +553,11 @@ pub fn paint(scene: &MapScene, out: &mut [u8]) {
     let zoom = view.zoom;
     if zoom >= 4.0 {
         for way in &scene.rail.ways {
+            // Shared filter: a line that is not in use is never drawn, even
+            // if it reached the scene from another source.
+            if !way.tags.is_live() {
+                continue;
+            }
             let pts: Vec<(f32, f32)> = way
                 .points
                 .iter()
