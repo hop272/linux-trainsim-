@@ -72,19 +72,52 @@ pub type OwFoliageMaterial = ExtendedMaterial<StandardMaterial, OwWindExt>;
 pub struct OwWindExt {
     #[uniform(100)]
     pub wind: Vec4,
+    /// x = time in seconds, wrapped to one hour like Bevy's own time
+    /// uniform. The shadow map (a prepass stage) cannot read Bevy's time
+    /// uniform, so the same clock rides in the material for every stage.
+    #[uniform(101)]
+    pub clock: Vec4,
 }
 
 impl MaterialExtension for OwWindExt {
-    // The standard PBR vertex shader. The wind vertex shader (ow_wind.wesl)
-    // moved the cards and made Bevy draw part of every tree through a second,
-    // undisplaced path that painted it pale sky colour. Until that is found,
-    // every card goes through the one foliage fragment with no vertex sway.
+    // Wind sway vertex stage shared by the main pass, the shadow map and
+    // any depth prepass; the foliage fragment below keeps the leaf colour.
     fn vertex_shader() -> ShaderRef {
-        ShaderRef::Default
+        "shaders/ow_wind.wesl".into()
+    }
+
+    // The shadow map and any depth prepass use the same wind offset as the
+    // main pass, so a swaying crown also casts its shadow from the swayed
+    // position and both stages put every card at the same place.
+    fn prepass_vertex_shader() -> ShaderRef {
+        "shaders/ow_wind_prepass.wesl".into()
     }
 
     fn fragment_shader() -> ShaderRef {
         "shaders/ow_foliage.wesl".into()
+    }
+}
+
+/// Give the foliage materials the current clock. Run every frame so the
+/// shadow map and the main pass sway on the same time value.
+pub fn wind_clock(
+    time: Res<Time>,
+    materials: Option<Res<OwMaterials>>,
+    mut foliage: ResMut<Assets<OwFoliageMaterial>>,
+) {
+    let Some(materials) = materials else {
+        return;
+    };
+    let now = time.elapsed_secs() % 3600.0;
+    for handle in [
+        &materials.foliage_broad,
+        &materials.foliage_conifer,
+        &materials.bush,
+        &materials.grass,
+    ] {
+        if let Some(mut m) = foliage.get_mut(handle) {
+            m.extension.clock.x = now;
+        }
     }
 }
 
@@ -115,7 +148,10 @@ fn foliage_material(
             cull_mode: None,
             ..default()
         },
-        extension: OwWindExt { wind },
+        extension: OwWindExt {
+            wind,
+            clock: Vec4::ZERO,
+        },
     }
 }
 

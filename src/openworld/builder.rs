@@ -58,6 +58,8 @@ pub struct PhotoMesh {
     pub uvs: Vec<[f32; 2]>,
     pub colors: Vec<[f32; 4]>,
     pub indices: Vec<u32>,
+    /// World-axis boxes of the boxes made with `box_yaw` (camera blockers).
+    pub boxes: Vec<(Vec3, Vec3)>,
 }
 
 pub const WHITE: [f32; 4] = [1.0, 1.0, 1.0, 1.0];
@@ -150,6 +152,13 @@ impl PhotoMesh {
     /// Axis-aligned-in-yaw box with per-face UVs in metres divided by `tile`.
     pub fn box_yaw(&mut self, centre: Vec3, half: Vec3, yaw: f32, tile: f32, colour: [f32; 4]) {
         let (s, c) = yaw.sin_cos();
+        // World-axis box around the yawed box, for the camera blockers.
+        let ex = half.x * c.abs() + half.z * s.abs();
+        let ez = half.x * s.abs() + half.z * c.abs();
+        self.boxes.push((
+            centre - Vec3::new(ex, half.y, ez),
+            centre + Vec3::new(ex, half.y, ez),
+        ));
         let rot = |x: f32, y: f32, z: f32| -> Vec3 {
             Vec3::new(
                 centre.x - x * c + z * s,
@@ -234,6 +243,9 @@ pub struct PhotoChunk {
     pub grass: PhotoMesh,
     pub water: PhotoMesh,
     pub receivers: Vec<Receiver>,
+    /// Boxes (min, max, world axis) that a camera eye must stay out of:
+    /// buildings, walls, gantries, bridges, lamp posts and tree crowns.
+    pub obstacles: Vec<(Vec3, Vec3)>,
 }
 
 impl PhotoChunk {
@@ -2118,6 +2130,27 @@ fn add_building(
             }
         }
     }
+    // Camera blocker: the whole footprint from the pad to the roof top. An
+    // over-track shed is left out: the line and the chase camera run through
+    // it, so a box over the track would push the camera out of the shed.
+    if !b.shed {
+        let (mut x0, mut z0, mut x1, mut z1) = (
+            f32::INFINITY,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            f32::NEG_INFINITY,
+        );
+        for p in &poly {
+            x0 = x0.min(p.x);
+            z0 = z0.min(p.y);
+            x1 = x1.max(p.x);
+            z1 = z1.max(p.y);
+        }
+        chunk.obstacles.push((
+            Vec3::new(x0, pad_y - 0.5, z0),
+            Vec3::new(x1, (eaves + b.roof + 1.3).max(eaves + 1.5), z1),
+        ));
+    }
     let _ = (flat, rc, seed);
 }
 
@@ -3163,6 +3196,10 @@ fn add_broadleaf(
     seed: i32,
     tint: [f32; 4],
 ) {
+    let r = width * 0.5;
+    chunk
+        .obstacles
+        .push((base - Vec3::new(r, 0.0, r), base + Vec3::new(r, h, r)));
     let trunk_h = h * (0.40 + hash01(seed, 1, 7) * 0.08);
     let tr = width * 0.030;
     add_limb(
@@ -3254,6 +3291,10 @@ fn add_broadleaf(
 /// cone.
 #[allow(clippy::too_many_arguments)]
 fn add_conifer(chunk: &mut PhotoChunk, base: Vec3, h: f32, width: f32, seed: i32, sway: f32) {
+    let r = width * 0.5;
+    chunk
+        .obstacles
+        .push((base - Vec3::new(r, 0.0, r), base + Vec3::new(r, h, r)));
     let tr = width * 0.022;
     add_limb(
         &mut chunk.solid(Surface::Bark),
@@ -3318,6 +3359,10 @@ fn add_conifer(chunk: &mut PhotoChunk, base: Vec3, h: f32, width: f32, seed: i32
 
 /// A low bush: a handful of broadleaf cards in a dome.
 fn add_bush(chunk: &mut PhotoChunk, base: Vec3, size: f32, seed: i32) {
+    chunk.obstacles.push((
+        base - Vec3::new(size, 0.0, size),
+        base + Vec3::new(size, size * 1.3, size),
+    ));
     let cards = 9usize;
     for i in 0..cards {
         let a =
@@ -3832,6 +3877,28 @@ pub fn build_photo_chunk(
     build_vegetation(
         &mut chunk, alignment, features, dem, track, s0, s1, quality, &pads, &waters,
     );
+    // Camera blockers: boxes of the tall solid meshes. Flat or track-side
+    // surfaces (ballast, sleepers, rails, platforms, road surface, water)
+    // are left out: the chase camera sits low over the track.
+    for (surface, mesh) in &chunk.solid {
+        if !matches!(
+            surface,
+            Surface::Ballast
+                | Surface::Sleeper
+                | Surface::RailSteel
+                | Surface::Wire
+                | Surface::PlatformTop
+                | Surface::PlatformEdge
+                | Surface::PlatformLine
+                | Surface::Asphalt
+                | Surface::Gravel
+                | Surface::Dirt
+                | Surface::HillWater
+                | Surface::Glass
+        ) {
+            chunk.obstacles.extend(mesh.boxes.iter().copied());
+        }
+    }
     let t6 = std::time::Instant::now();
     bevy::log::info!(
         "Open World chunk {:.0}-{:.0}: terrain {} ms, track {} ms, buildings {} ms, roads {} ms, water {} ms, plants {} ms",

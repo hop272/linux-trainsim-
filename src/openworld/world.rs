@@ -256,6 +256,8 @@ pub struct OwData {
     pub receivers: BTreeMap<i32, Vec<RtReceiver>>,
     /// Ray-tracing triangles of the spawned chunks (BVH source).
     pub rt_tris: BTreeMap<i32, Vec<super::rt::RtTri>>,
+    /// Camera blocker boxes (world-axis min, max) of the spawned chunks.
+    pub cam_boxes: BTreeMap<i32, Vec<(Vec3, Vec3)>>,
 }
 
 impl Default for OwData {
@@ -272,6 +274,7 @@ impl Default for OwData {
             osm_timestamp: String::new(),
             receivers: BTreeMap::new(),
             rt_tris: BTreeMap::new(),
+            cam_boxes: BTreeMap::new(),
         }
     }
 }
@@ -1244,6 +1247,10 @@ fn spawn_chunk(
     if !rt_tris.is_empty() {
         data.rt_tris.insert(idx, rt_tris);
     }
+    if !chunk.obstacles.is_empty() {
+        data.cam_boxes
+            .insert(idx, std::mem::take(&mut chunk.obstacles));
+    }
     if !chunk.receivers.is_empty() {
         data.receivers
             .insert(idx, std::mem::take(&mut chunk.receivers));
@@ -1365,6 +1372,7 @@ pub fn stream_openworld(
     data.chunks.retain(keep);
     data.receivers.retain(|i, _| keep(i));
     data.rt_tris.retain(|i, _| keep(i));
+    data.cam_boxes.retain(|i, _| keep(i));
     build_chunks_around(
         &mut commands,
         &mut data,
@@ -1385,4 +1393,15 @@ pub fn cleanup_openworld(mut data: ResMut<OwData>) {
     data.chunks.clear();
     data.receivers.clear();
     data.rt_tris.clear();
+    data.cam_boxes.clear();
+}
+
+/// Hand the camera blocker boxes of the built chunks to the camera.
+pub fn sync_eye_blockers(data: Res<OwData>, mut blockers: ResMut<crate::camera::EyeBlockers>) {
+    let count: usize = data.cam_boxes.values().map(|v| v.len()).sum();
+    if blockers.signature() == (data.cam_boxes.len(), count) {
+        return;
+    }
+    let all: Vec<(Vec3, Vec3)> = data.cam_boxes.values().flatten().copied().collect();
+    blockers.set(all, (data.cam_boxes.len(), count));
 }

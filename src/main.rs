@@ -428,7 +428,14 @@ fn main() {
             )
                 .chain(),
         )
-        .add_systems(Update, openworld::textures::finish_ow_texture_mips)
+        .add_systems(
+            Update,
+            (
+                openworld::textures::finish_ow_texture_mips,
+                openworld::world::sync_eye_blockers,
+                openworld::materials::wind_clock,
+            ),
+        )
         .add_systems(
             Update,
             openworld::sky::update_ow_sky.run_if(in_state(AppState::Playing)),
@@ -448,6 +455,7 @@ fn main() {
         .init_resource::<hud::MessageLine>()
         .init_resource::<CabMissing>()
         .init_resource::<CameraRig>()
+        .init_resource::<camera::EyeBlockers>()
         .init_resource::<menu::MenuScreen>()
         .init_resource::<menu::MenuDirty>()
         .init_resource::<menu::OpenRailsScan>()

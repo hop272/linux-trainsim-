@@ -7,7 +7,6 @@
 import bevy_pbr::render::{
     forward_io::{Vertex, VertexOutput, decompress_vertex},
     mesh_functions,
-    mesh_view_bindings::globals,
     view_transformations::position_world_to_clip,
 };
 
@@ -23,6 +22,8 @@ struct WindParams {
 }
 
 @group(3) @binding(100) var<uniform> wind: WindParams;
+// x = time in seconds (same value in the main and prepass stages).
+@group(3) @binding(101) var<uniform> clock: vec4<f32>;
 
 @vertex
 fn vertex(input: Vertex) -> VertexOutput {
@@ -44,7 +45,7 @@ fn vertex(input: Vertex) -> VertexOutput {
     let weight = clamp((out.color.w - 0.5) * 2.0, 0.0, 1.0);
     if (weight > 0.001) {
         let p = out.world_position.xyz;
-        let t = globals.time * wind.speed;
+        let t = clock.x * wind.speed;
         // Travelling gust wave across the lineside, plus per-plant phase.
         let phase = p.x * 0.21 + p.z * 0.17;
         let gust = 0.65 + 0.35 * sin(t * 0.37 + phase * 0.4) * cos(t * 0.19 + 1.3);
