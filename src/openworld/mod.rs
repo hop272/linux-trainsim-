@@ -21,6 +21,7 @@ pub mod map;
 pub mod map_data;
 pub mod materials;
 pub mod mesh;
+pub mod nwr;
 pub mod os;
 pub mod route_build;
 pub mod rt;

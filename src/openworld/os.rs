@@ -422,7 +422,7 @@ impl OsDownload {
         } else {
             0
         };
-        match &s.phase {
+        let mut text = match &s.phase {
             OsPhase::Idle => idle_status_text_in(&dir),
             OsPhase::Probing => "Checking the OS maps download size...".to_string(),
             OsPhase::Confirm { total, existing } => {
@@ -457,7 +457,10 @@ impl OsDownload {
             OsPhase::Stopped => format!("{} {OS_CREDIT}", s.message),
             OsPhase::Done { .. } => format!("{} {OS_CREDIT}", s.message),
             OsPhase::Failed { message, .. } => message.clone(),
-        }
+        };
+        text.push('\n');
+        text.push_str(&super::nwr::nwr_status_text_in(&super::nwr::nwr_data_dir()));
+        text
     }
 }
 

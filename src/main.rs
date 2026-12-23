@@ -376,6 +376,7 @@ fn main() {
     content::info("Open World", openworld::DEM_CREDIT);
     content::info("Open World", openworld::TEXTURE_CREDIT);
     content::info("Open World", openworld::WEATHER_CREDIT);
+    content::info("Open World", openworld::nwr::NWR_CREDIT);
     content::info(
         "Session",
         format!(
