@@ -482,6 +482,7 @@ fn main() {
         .init_resource::<menu::MenuScreen>()
         .init_resource::<menu::MenuDirty>()
         .init_resource::<menu::OpenRailsScan>()
+        .init_resource::<menu::NwrImportNotice>()
         .init_resource::<menu::FolderEdit>()
         .init_resource::<menu::FolderBrowser>()
         .init_resource::<menu::ReportPage>()

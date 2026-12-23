@@ -512,6 +512,49 @@ pub(super) fn build_settings(
                                 ..default()
                             },
                         ));
+
+                        // Network Rail Track Model: state, rail data site link
+                        // and the zip importer (pick a zip from Downloads).
+                        section_title(right, "Network Rail Track Model");
+                        right
+                            .spawn(Node {
+                                width: percent(100),
+                                flex_direction: FlexDirection::Row,
+                                align_items: AlignItems::Center,
+                                column_gap: px(6),
+                                padding: UiRect::axes(px(6), px(2)),
+                                ..default()
+                            })
+                            .with_children(|line| {
+                                plain_button(line, "Rail data site", MenuAction::OpenNwrSite, true);
+                                plain_button(
+                                    line,
+                                    "Choose Track Model zip",
+                                    MenuAction::ChooseNwrZip,
+                                    true,
+                                );
+                            });
+                        right.spawn((
+                            Text::new(crate::openworld::nwr::NWR_DOWNLOAD_HELP),
+                            text_font(10.5),
+                            TextColor(TEXT_DIM),
+                            Node {
+                                width: percent(100),
+                                padding: UiRect::axes(px(6), px(2)),
+                                ..default()
+                            },
+                        ));
+                        right.spawn((
+                            Text::new(""),
+                            text_font(10.5),
+                            TextColor(TEXT_DIM),
+                            MenuLabel::NwrStatus,
+                            Node {
+                                width: percent(100),
+                                padding: UiRect::axes(px(6), px(2)),
+                                ..default()
+                            },
+                        ));
                     });
             });
 
@@ -544,7 +587,8 @@ pub(super) fn build_browser(root: &mut ChildSpawnerCommands, browser: &FolderBro
         ..default()
     })
     .with_children(|dialog| {
-        dialog_title(dialog, "Content");
+        let zip_mode = browser.mode == BrowserMode::NwrZip;
+        dialog_title(dialog, if zip_mode { "Choose Track Model zip" } else { "Content" });
 
         dialog.spawn((
             Text::new(""),
@@ -592,7 +636,11 @@ pub(super) fn build_browser(root: &mut ChildSpawnerCommands, browser: &FolderBro
             .with_children(|list| {
                 if browser.entries.is_empty() {
                     list.spawn((
-                        Text::new("No folders to show. Use 'Up one level' or Cancel."),
+                        Text::new(if zip_mode {
+                            "No folders or zip files to show. Use 'Up one level' or Cancel."
+                        } else {
+                            "No folders to show. Use 'Up one level' or Cancel."
+                        }),
                         text_font(12.0),
                         TextColor(TEXT_DIM),
                     ));
@@ -610,6 +658,12 @@ pub(super) fn build_browser(root: &mut ChildSpawnerCommands, browser: &FolderBro
                     };
                     let name = if entry.is_parent {
                         entry.name.clone()
+                    } else if zip_mode {
+                        if entry.is_zip {
+                            entry.name.clone()
+                        } else {
+                            format!("{}/", entry.name)
+                        }
                     } else {
                         format!("{}{}", entry.path.display(), marker)
                     };
@@ -623,7 +677,11 @@ pub(super) fn build_browser(root: &mut ChildSpawnerCommands, browser: &FolderBro
             });
 
         dialog.spawn((
-            Text::new("Click a folder to open it.  Up/Down: pick.  Enter: open.  Space: use this folder.  Backspace: up.  Esc: cancel."),
+            Text::new(if zip_mode {
+                "Click a folder to open it.  Click a .zip file to choose it.  Up/Down: pick.  Enter: open or choose.  Space: choose.  Backspace: up.  Esc: cancel."
+            } else {
+                "Click a folder to open it.  Up/Down: pick.  Enter: open.  Space: use this folder.  Backspace: up.  Esc: cancel."
+            }),
             text_font(11.0),
             TextColor(TEXT_DIM),
             Node {
@@ -643,7 +701,12 @@ pub(super) fn build_browser(root: &mut ChildSpawnerCommands, browser: &FolderBro
             })
             .with_children(|row| {
                 plain_button(row, "Up one level", MenuAction::BrowserUp, false);
-                plain_button(row, "Use this folder", MenuAction::BrowserSelect, true);
+                plain_button(
+                    row,
+                    if zip_mode { "Use this zip" } else { "Use this folder" },
+                    MenuAction::BrowserSelect,
+                    true,
+                );
                 plain_button(row, "Cancel", MenuAction::BrowserCancel, false);
             });
     });

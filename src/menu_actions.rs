@@ -40,6 +40,7 @@ pub fn update_menu_labels(
     combos: Res<combo::ComboState>,
     mut report: ResMut<ReportPage>,
     os_download: Res<crate::openworld::os::OsDownload>,
+    nwr_notice: Res<NwrImportNotice>,
     conditions: Option<Res<crate::openworld::conditions::OwConditions>>,
     ow_weather: Option<Res<crate::openworld::weather::OwWeather>>,
     kind: Option<Res<crate::openworld::SessionKind>>,
@@ -283,6 +284,22 @@ pub fn update_menu_labels(
             MenuLabel::OsStatus => {
                 text.0 = os_download.status_text();
             }
+            MenuLabel::NwrStatus => {
+                let status = crate::openworld::nwr::nwr_status_text_in(
+                    &crate::openworld::nwr::nwr_data_dir(),
+                );
+                if nwr_notice.message.is_empty() {
+                    text.0 = status;
+                    color.0 = TEXT_DIM;
+                } else {
+                    text.0 = format!(
+                        "{}
+{status}",
+                        nwr_notice.message
+                    );
+                    color.0 = if nwr_notice.error { TEXT_ERROR } else { ACCENT };
+                }
+            }
             MenuLabel::OpenRails => {
                 let folder = settings.openrails_folder.trim();
                 let mut line = if folder.is_empty() {
@@ -310,6 +327,22 @@ pub fn update_menu_labels(
                 text.0 = format!("Folder: {}", browser.dir.display());
             }
             MenuLabel::BrowserMessage => {
+                if browser.mode == BrowserMode::NwrZip {
+                    let (line, bad) = if !browser.error.is_empty() {
+                        (format!("ERROR: {}", browser.error), true)
+                    } else if !browser.message.is_empty() {
+                        (browser.message.clone(), true)
+                    } else {
+                        (
+                            "Pick the Track Model zip you downloaded (only .zip files are shown)."
+                                .to_string(),
+                            false,
+                        )
+                    };
+                    text.0 = line;
+                    color.0 = if bad { TEXT_ERROR } else { ACCENT };
+                    continue;
+                }
                 let counts = format!(
                     "OpenRails loaded: {openrails_routes} route(s), {openrails_trains} train(s)"
                 );
@@ -479,6 +512,7 @@ pub struct SessionRefs<'w> {
     rig: Res<'w, CameraRig>,
     clock: Res<'w, SessionClock>,
     os: Res<'w, crate::openworld::os::OsDownload>,
+    nwr_notice: ResMut<'w, NwrImportNotice>,
 }
 
 /// Everything a menu action may read or change.
@@ -502,6 +536,7 @@ pub(super) struct ActionCtx<'a> {
     rig: &'a CameraRig,
     clock: &'a SessionClock,
     os: &'a crate::openworld::os::OsDownload,
+    nwr_notice: &'a mut NwrImportNotice,
     quit: bool,
 }
 
@@ -532,6 +567,48 @@ pub(super) fn save_session(
             warn!("Save failed: {error}");
         }
     }
+}
+
+/// Copy the chosen Track Model zip into `localdata/nwr`, then go back to
+/// Options so the Network Rail Track Model row shows the result.
+fn import_nwr_zip_into_options(
+    source: &Path,
+    browser: &mut FolderBrowser,
+    nwr_notice: &mut NwrImportNotice,
+    screen: &mut MenuScreen,
+) {
+    let dir = crate::openworld::nwr::nwr_data_dir();
+    match crate::openworld::nwr::import_track_model_zip(source, &dir) {
+        Ok(done) => {
+            let name = done
+                .path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("Track Model zip");
+            let replaced = if done.removed.is_empty() {
+                String::new()
+            } else {
+                format!(" Replaced {} older zip(s).", done.removed.len())
+            };
+            nwr_notice.message = format!("Imported {name} into {}.{replaced}", dir.display());
+            nwr_notice.error = false;
+            info!(
+                "Network Rail Track Model: imported {} into {} ({} older zip(s) replaced)",
+                done.path.display(),
+                dir.display(),
+                done.removed.len()
+            );
+        }
+        Err(error) => {
+            warn!("Network Rail Track Model: import failed: {error}");
+            nwr_notice.message = error;
+            nwr_notice.error = true;
+        }
+    }
+    browser.mode = BrowserMode::Folders;
+    browser.message.clear();
+    browser.error.clear();
+    *screen = MenuScreen::Settings;
 }
 
 pub(super) fn rescan_folder(
@@ -633,6 +710,7 @@ pub(super) fn apply_action(action: MenuAction, ctx: &mut ActionCtx) {
     let dirty = &mut *ctx.dirty;
     let paused = &mut *ctx.paused;
     let next = &mut *ctx.next;
+    let nwr_notice = &mut *ctx.nwr_notice;
     match action {
         MenuAction::CycleRoute(step) => {
             cycle_route(settings, routes, step);
@@ -741,25 +819,59 @@ pub(super) fn apply_action(action: MenuAction, ctx: &mut ActionCtx) {
         MenuAction::CancelOsDownload => ctx.os.cancel(),
         MenuAction::StopOsDownload => ctx.os.stop(),
         MenuAction::ResumeOsDownload => ctx.os.resume(),
+        MenuAction::OpenNwrSite => {
+            let url = crate::openworld::nwr::NWR_SITE_URL;
+            match crate::openworld::nwr::open_in_browser(url) {
+                Ok(()) => {
+                    info!("Network Rail Track Model: opened {url} in the web browser");
+                }
+                Err(error) => {
+                    warn!("Network Rail Track Model: {error}");
+                    nwr_notice.message = error;
+                    nwr_notice.error = true;
+                }
+            }
+        }
+        MenuAction::ChooseNwrZip => {
+            browser.open_zip_picker();
+            nwr_notice.clear();
+            *screen = MenuScreen::Browser;
+            dirty.changed();
+        }
         MenuAction::BrowserUp => browser.go_up(),
         MenuAction::BrowserEnter(index) => {
-            if let Some(entry) = browser.entries.get(index) {
-                let path = if entry.is_parent {
-                    entry.path.clone()
+            let entry = browser.entries.get(index).cloned();
+            if let Some(entry) = entry {
+                if browser.mode == BrowserMode::NwrZip && entry.is_zip {
+                    import_nwr_zip_into_options(&entry.path, browser, nwr_notice, screen);
+                    dirty.changed();
                 } else {
-                    entry.path.clone()
-                };
-                browser.enter(path);
+                    browser.enter(entry.path);
+                }
             }
         }
         MenuAction::BrowserSelect => {
-            settings.openrails_folder = browser.dir.to_string_lossy().into_owned();
-            let message = rescan_folder(settings, routes, trains, scan);
-            browser.error.clear();
-            browser.message = message;
+            if browser.mode == BrowserMode::NwrZip {
+                let selected = browser.entries.get(browser.selected).cloned();
+                match selected {
+                    Some(entry) if entry.is_zip => {
+                        import_nwr_zip_into_options(&entry.path, browser, nwr_notice, screen);
+                        dirty.changed();
+                    }
+                    _ => {
+                        browser.message = "Choose a .zip file from the list.".to_string();
+                    }
+                }
+            } else {
+                settings.openrails_folder = browser.dir.to_string_lossy().into_owned();
+                let message = rescan_folder(settings, routes, trains, scan);
+                browser.error.clear();
+                browser.message = message;
+            }
         }
         MenuAction::BrowserPage(step) => browser.move_selection(step * BROWSER_ROWS as i32),
         MenuAction::BrowserCancel => {
+            browser.mode = BrowserMode::Folders;
             *screen = MenuScreen::Settings;
         }
         MenuAction::SaveFolder => {
@@ -952,6 +1064,7 @@ pub fn on_menu_activate(
         rig: &session.rig,
         clock: &session.clock,
         os: &*session.os,
+        nwr_notice: &mut session.nwr_notice,
         quit: false,
     };
     apply_action(button.action, &mut ctx);
@@ -1022,6 +1135,7 @@ pub fn menu_keyboard(
                 rig: &session.rig,
                 clock: &session.clock,
                 os: &*session.os,
+                nwr_notice: &mut session.nwr_notice,
                 quit: false,
             };
             apply_action($action, &mut ctx);
@@ -1275,7 +1389,11 @@ pub fn menu_keyboard(
                 ui_changed = true;
             }
             if keys.just_pressed(KeyCode::Enter) || keys.just_pressed(KeyCode::NumpadEnter) {
-                if let Some(entry) = browser.entries.get(browser.selected) {
+                let index = browser.selected;
+                let zip = browser.entries.get(index).is_some_and(|entry| entry.is_zip);
+                if browser.mode == BrowserMode::NwrZip && zip {
+                    act!(MenuAction::BrowserEnter(index));
+                } else if let Some(entry) = browser.entries.get(index) {
                     let path = entry.path.clone();
                     browser.enter(path);
                 }

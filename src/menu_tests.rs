@@ -60,6 +60,7 @@ fn folder_browser_moves_selection_and_keeps_it_visible() {
             is_parent: false,
             has_trk: false,
             has_routes: false,
+            is_zip: false,
         })
         .collect();
     browser.go_up(); // "/" has no parent: resets selection

@@ -458,8 +458,6 @@ impl OsDownload {
             OsPhase::Done { .. } => format!("{} {OS_CREDIT}", s.message),
             OsPhase::Failed { message, .. } => message.clone(),
         };
-        text.push('\n');
-        text.push_str(&super::nwr::nwr_status_text_in(&super::nwr::nwr_data_dir()));
         text
     }
 }

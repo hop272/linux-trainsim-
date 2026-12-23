@@ -31,6 +31,27 @@ use super::{LatLon, data_dir};
 pub const NWR_CREDIT: &str =
     "Contains Network Rail Track Model data © Network Rail (Open Government Licence v3.0)";
 
+/// Where the Track Model is downloaded (needs a free account).
+pub const NWR_SITE_URL: &str = "https://raildata.org.uk";
+
+/// One-line help shown under the "Rail data site" button.
+pub const NWR_DOWNLOAD_HELP: &str = "Sign in, find \"NWR Track Model\", take the free subscription, then download the Shapefile zip.";
+
+/// Open a web page in the user's default browser. Never downloads data.
+pub fn open_in_browser(url: &str) -> Result<(), String> {
+    #[cfg(target_os = "windows")]
+    let spawned = std::process::Command::new("cmd")
+        .args(["/C", "start", "", url])
+        .spawn();
+    #[cfg(target_os = "macos")]
+    let spawned = std::process::Command::new("open").arg(url).spawn();
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let spawned = std::process::Command::new("xdg-open").arg(url).spawn();
+    spawned
+        .map(|_| ())
+        .map_err(|e| format!("Could not open the web browser: {e}"))
+}
+
 // --- Paths ------------------------------------------------------------------
 
 /// Data folder: `localdata/nwr` under the repository when run from it,
@@ -81,6 +102,8 @@ fn collect_zip_files(dir: &Path, out: &mut Vec<PathBuf>) {
 enum Layer {
     Links,
     Nodes,
+    /// Railway Reference Lines: an alternative Track Model layer set.
+    Reference,
     Waymarks,
     Other,
 }
@@ -93,6 +116,8 @@ fn layer_of_stem(stem: &str) -> Layer {
         .collect();
     if n.contains("waymark") || n.contains("milepost") {
         Layer::Waymarks
+    } else if n.contains("reference") {
+        Layer::Reference
     } else if n.contains("node")
         && (n.contains("rail") || n.contains("nwr") || n.contains("track") || n == "node")
     {
@@ -172,16 +197,89 @@ fn companion(infos: &[EntryInfo], base_lower: &str, ext: &str) -> Option<usize> 
         .map(|e| e.index)
 }
 
-fn is_track_model_zip(path: &Path) -> bool {
-    let Ok(file) = File::open(path) else {
-        return false;
-    };
+/// Check that `path` is a zip that holds Track Model layers: Railway Links
+/// and Railway Nodes, or Railway Reference Lines. The zip is not unpacked.
+pub fn validate_track_model_zip(path: &Path) -> Result<(), String> {
+    let is_zip_name = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("zip"));
+    if !is_zip_name {
+        return Err("That file is not a zip file. Choose the Track Model .zip file.".to_string());
+    }
+    let file = File::open(path).map_err(|e| format!("Could not open the chosen file: {e}"))?;
     let Ok(mut archive) = ZipArchive::new(file) else {
-        return false;
+        return Err("That file is not a zip file. Choose the Track Model .zip file.".to_string());
     };
     let infos = entry_infos(&mut archive);
-    !layer_entries(&infos, Layer::Links).is_empty()
-        && !layer_entries(&infos, Layer::Nodes).is_empty()
+    let links = !layer_entries(&infos, Layer::Links).is_empty();
+    let nodes = !layer_entries(&infos, Layer::Nodes).is_empty();
+    let reference = !layer_entries(&infos, Layer::Reference).is_empty();
+    if (links && nodes) || reference {
+        Ok(())
+    } else {
+        Err(
+            "That zip has no Track Model layers. It needs Railway Links and Railway Nodes, or Railway Reference Lines."
+                .to_string(),
+        )
+    }
+}
+
+fn is_track_model_zip(path: &Path) -> bool {
+    validate_track_model_zip(path).is_ok()
+}
+
+/// Result of a good import: the zip now in the data folder and the older
+/// Track Model zips that were removed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NwrImport {
+    pub path: PathBuf,
+    pub removed: Vec<PathBuf>,
+}
+
+/// Copy a checked Track Model zip into `target_dir`, keeping its file name
+/// and replacing any older Track Model zip there. The zip is never unpacked.
+/// Nothing is changed when the zip is bad or the copy fails.
+pub fn import_track_model_zip(source: &Path, target_dir: &Path) -> Result<NwrImport, String> {
+    validate_track_model_zip(source)?;
+    let name = source
+        .file_name()
+        .ok_or_else(|| "Could not copy the zip: the file has no name.".to_string())?;
+    fs::create_dir_all(target_dir)
+        .map_err(|e| format!("Could not copy the zip into {}: {e}", target_dir.display()))?;
+    let dest = target_dir.join(name);
+    let same_file = |a: &Path, b: &Path| -> bool {
+        match (fs::canonicalize(a), fs::canonicalize(b)) {
+            (Ok(a), Ok(b)) => a == b,
+            _ => false,
+        }
+    };
+    if !same_file(source, &dest) {
+        let tmp = target_dir.join(format!(".nwr_import_{}.tmp", std::process::id()));
+        let copy = fs::copy(source, &tmp).and_then(|_| fs::rename(&tmp, &dest));
+        if let Err(e) = copy {
+            let _ = fs::remove_file(&tmp);
+            return Err(format!(
+                "Could not copy the zip into {}: {e}",
+                target_dir.display()
+            ));
+        }
+    }
+    // Only one Track Model zip is kept: remove every other zip in the folder
+    // (including subfolders) after the new copy is safely in place.
+    let mut removed = Vec::new();
+    for other in zip_files_in(target_dir) {
+        if other == dest || same_file(&other, &dest) {
+            continue;
+        }
+        if fs::remove_file(&other).is_ok() {
+            removed.push(other);
+        }
+    }
+    Ok(NwrImport {
+        path: dest,
+        removed,
+    })
 }
 
 /// Find the first Track Model zip in `dir` and its subfolders.
@@ -205,12 +303,19 @@ pub fn nwr_data_present() -> bool {
 /// ready state and the required credit line.
 pub fn nwr_status_text_in(dir: &Path) -> String {
     match find_nwr_zip_in(dir) {
-        Some(path) => format!(
-            "Network Rail Track Model is ready at {}. The sim will use it for track geometry and switches. {NWR_CREDIT}",
-            path.display()
-        ),
+        Some(path) => {
+            let name = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("Track Model zip");
+            let folder = path.parent().unwrap_or(dir);
+            format!(
+                "Network Rail Track Model found: {name} in {}. The sim will use it for track geometry and switches. {NWR_CREDIT}",
+                folder.display()
+            )
+        }
         None => format!(
-            "Network Rail Track Model: no zip was found in {}. Put NWR_TrackModel*.zip in this folder; the sim will use OS maps or OpenStreetMap rail. {NWR_CREDIT}",
+            "Network Rail Track Model: no zip was found; nothing was found in {}. To fix it, click \"Choose Track Model zip\" and pick the Shapefile zip from your Downloads folder (or put the zip in this folder). Until then the sim uses OS maps or OpenStreetMap rail. {NWR_CREDIT}",
             dir.display()
         ),
     }
@@ -1489,6 +1594,112 @@ mod tests {
         assert_eq!(corridor.nwr_diamonds.len(), 1);
         assert!(NWR_CREDIT.contains("Network Rail"));
         assert!(NWR_CREDIT.contains("Open Government Licence"));
+    }
+
+    fn plain_zip(path: &Path, entries: &[(&str, &[u8])]) {
+        let file = File::create(path).unwrap();
+        let mut zip = ZipWriter::new(file);
+        let opts = SimpleFileOptions::default();
+        for (name, bytes) in entries {
+            zip.start_file(*name, opts).unwrap();
+            zip.write_all(bytes).unwrap();
+        }
+        zip.finish().unwrap();
+    }
+
+    #[test]
+    fn import_checks_zip_layers_and_keeps_one_track_model_zip() {
+        let work = temp_dir("import");
+        let downloads = work.join("Downloads");
+        fs::create_dir_all(&downloads).unwrap();
+        let target = work.join("localdata").join("nwr");
+
+        // A file that is not a zip: clear message, nothing changed.
+        let not_zip = downloads.join("notes.zip");
+        fs::write(&not_zip, b"this is not a zip file at all").unwrap();
+        let err = validate_track_model_zip(&not_zip).unwrap_err();
+        assert!(err.contains("not a zip"), "{err}");
+        let err = import_track_model_zip(&not_zip, &target).unwrap_err();
+        assert!(err.contains("not a zip"), "{err}");
+        assert!(!target.exists(), "bad import must not create the folder");
+
+        // A plain zip with no Track Model layers: clear message, nothing changed.
+        let plain = downloads.join("plain.zip");
+        plain_zip(&plain, &[("readme.txt", b"hello")]);
+        let err = validate_track_model_zip(&plain).unwrap_err();
+        assert!(err.contains("no Track Model layers"), "{err}");
+        let err = import_track_model_zip(&plain, &target).unwrap_err();
+        assert!(err.contains("no Track Model layers"), "{err}");
+        assert!(!target.exists(), "bad import must not create the folder");
+
+        // Only Reference Lines also passes the check.
+        let reference = downloads.join("reference_only.zip");
+        let (shp, shx) = polyline_shp(&[]);
+        plain_zip(
+            &reference,
+            &[
+                ("TrackModel/Railway_Reference_Lines.shp", &shp),
+                ("TrackModel/Railway_Reference_Lines.shx", &shx),
+            ],
+        );
+        assert!(validate_track_model_zip(&reference).is_ok());
+
+        // A good tiny Track Model zip imports into localdata/nwr, unpacked.
+        let first = make_zip(&downloads, "NWR_TrackModel_v1.zip");
+        let done = import_track_model_zip(&first, &target).unwrap();
+        assert_eq!(done.path, target.join("NWR_TrackModel_v1.zip"));
+        assert!(done.removed.is_empty());
+        assert_eq!(find_nwr_zip_in(&target), Some(done.path.clone()));
+        let files: Vec<_> = fs::read_dir(&target).unwrap().flatten().collect();
+        assert_eq!(files.len(), 1, "the zip is copied, not unpacked");
+        assert!(files[0].path().is_file());
+
+        // A newer zip with another name replaces the older one: one file left.
+        let second = make_zip(&downloads, "NWR_TrackModel_v2.zip");
+        let done = import_track_model_zip(&second, &target).unwrap();
+        assert_eq!(done.removed, vec![target.join("NWR_TrackModel_v1.zip")]);
+        assert!(!target.join("NWR_TrackModel_v1.zip").exists());
+        let zips: Vec<_> = fs::read_dir(&target)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.path().extension().is_some_and(|x| x == "zip"))
+            .collect();
+        assert_eq!(zips.len(), 1);
+        assert_eq!(zips[0].file_name(), "NWR_TrackModel_v2.zip");
+        assert_eq!(
+            find_nwr_zip_in(&target),
+            Some(target.join("NWR_TrackModel_v2.zip"))
+        );
+
+        // Importing the same file again is safe and keeps one file.
+        let again = import_track_model_zip(&second, &target).unwrap();
+        assert!(again.removed.is_empty());
+        assert_eq!(
+            find_nwr_zip_in(&target),
+            Some(target.join("NWR_TrackModel_v2.zip"))
+        );
+
+        // A bad file after a good import changes nothing and keeps the good zip.
+        assert!(import_track_model_zip(&not_zip, &target).is_err());
+        assert_eq!(
+            find_nwr_zip_in(&target),
+            Some(target.join("NWR_TrackModel_v2.zip"))
+        );
+
+        // The Options row text names the file and folder and keeps the credit.
+        let text = nwr_status_text_in(&target);
+        assert!(text.contains("found: NWR_TrackModel_v2.zip"), "{text}");
+        assert!(text.contains(&target.display().to_string()), "{text}");
+        assert!(text.contains(NWR_CREDIT), "{text}");
+
+        // With no zip the row says nothing was found and gives the fix.
+        let empty = work.join("empty").join("nwr");
+        let text = nwr_status_text_in(&empty);
+        assert!(text.contains("nothing was found in"), "{text}");
+        assert!(text.contains("Choose Track Model zip"), "{text}");
+        assert!(text.contains(NWR_CREDIT), "{text}");
+
+        let _ = fs::remove_dir_all(&work);
     }
 
     #[test]
