@@ -514,6 +514,11 @@ pub fn environment_input(
     kind: Res<crate::openworld::SessionKind>,
 ) {
     let mut changed = false;
+    // Open World Mode owns F7/F8, Y and the menu weather/time choice in
+    // `openworld::conditions`; these keys only drive the older routes.
+    if *kind == crate::openworld::SessionKind::OpenWorld {
+        return;
+    }
     if keys.just_pressed(KeyCode::F7) {
         settings.time_of_day = (settings.time_of_day - TIME_STEP_HOURS).rem_euclid(24.0);
         changed = true;
@@ -522,9 +527,7 @@ pub fn environment_input(
         settings.time_of_day = (settings.time_of_day + TIME_STEP_HOURS).rem_euclid(24.0);
         changed = true;
     }
-    // Open World Mode owns the Y key: it cycles live and manual weather in
-    // `openworld::weather`.
-    if keys.just_pressed(KeyCode::KeyY) && *kind != crate::openworld::SessionKind::OpenWorld {
+    if keys.just_pressed(KeyCode::KeyY) {
         settings.weather = settings.weather.next(1);
         changed = true;
     }

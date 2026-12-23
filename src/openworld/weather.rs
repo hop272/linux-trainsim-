@@ -97,6 +97,41 @@ impl WeatherKind {
     }
 }
 
+/// Fixed weather presets offered in the menu, in menu order.
+pub const WEATHER_PRESETS: [&str; 8] = [
+    "clear",
+    "partly cloudy",
+    "overcast",
+    "rain",
+    "heavy rain",
+    "snow",
+    "fog",
+    "thunder",
+];
+
+/// Menu label for a preset name.
+pub fn preset_label(name: &str) -> String {
+    match name.trim().to_ascii_lowercase().as_str() {
+        "clear" => "Clear".to_string(),
+        "partly cloudy" | "partly-cloudy" | "partly_cloudy" => "Partly cloudy".to_string(),
+        "overcast" | "cloudy" | "cloud" => "Overcast".to_string(),
+        "drizzle" => "Drizzle".to_string(),
+        "rain" => "Rain".to_string(),
+        "heavy rain" | "heavy-rain" | "heavy_rain" | "heavyrain" => "Heavy rain".to_string(),
+        "showers" => "Rain showers".to_string(),
+        "snow" => "Snow".to_string(),
+        "fog" => "Fog".to_string(),
+        "thunder" => "Thunder".to_string(),
+        other => {
+            let mut chars = other.chars();
+            match chars.next() {
+                Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
+                None => String::new(),
+            }
+        }
+    }
+}
+
 /// Plain weather state. A test or a hook can set every field directly.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct WeatherState {
@@ -166,6 +201,16 @@ impl WeatherState {
                 wind_dir_deg: 240.0,
                 ..default()
             },
+            "partly cloudy" | "partly-cloudy" | "partly_cloudy" => Self {
+                kind: WeatherKind::Cloud,
+                code: 2,
+                cloud: 0.42,
+                visibility_m: 23_000.0,
+                temperature_c: 13.0,
+                wind_ms: 3.0,
+                wind_dir_deg: 230.0,
+                ..default()
+            },
             "cloudy" | "overcast" | "cloud" => Self {
                 kind: WeatherKind::Cloud,
                 code: 3,
@@ -200,6 +245,19 @@ impl WeatherState {
                 temperature_c: 8.0,
                 wind_ms: 6.0,
                 wind_dir_deg: 255.0,
+                ..default()
+            },
+            "heavy rain" | "heavy-rain" | "heavy_rain" | "heavyrain" => Self {
+                kind: WeatherKind::Rain,
+                code: 65,
+                cloud: 1.0,
+                precip_mm: 12.0,
+                rain_mm: 12.0,
+                visibility_m: 1_500.0,
+                humidity: 97.0,
+                temperature_c: 7.0,
+                wind_ms: 9.0,
+                wind_dir_deg: 250.0,
                 ..default()
             },
             "showers" => Self {
@@ -1026,6 +1084,22 @@ impl OwWeather {
     pub fn thunder_visual(&self) -> (f32, f32, f32, f32) {
         self.thunder.visual()
     }
+
+    /// The `OW_WEATHER` hook state when it is active. It wins over the menu
+    /// weather setting.
+    pub fn env_override(&self) -> Option<(WeatherState, String)> {
+        if !self.injected {
+            return None;
+        }
+        self.manual.map(|state| {
+            (
+                state,
+                self.manual_name
+                    .clone()
+                    .unwrap_or_else(|| "custom".to_string()),
+            )
+        })
+    }
 }
 
 impl OwWeather {
@@ -1355,21 +1429,6 @@ pub fn parse_ow_time_env() -> Option<(f32, f32)> {
     Some((doy, (h + mi / 60.0).clamp(0.0, 24.0)))
 }
 
-/// Start time for the Open World sky at a place: `(doy, hour_utc, local_hour)`.
-/// With `OW_TIME` set the local hour comes from that hook; the UTC hour uses
-/// a rough longitude offset until the real Open-Meteo timezone offset arrives.
-/// Without `OW_TIME` the real UTC date and time are used.
-pub fn initial_sky_time(lon_deg: f32) -> (f32, f32, Option<f32>) {
-    if let Some((doy, local_hour)) = parse_ow_time_env() {
-        let approx_offset = (lon_deg / 15.0).round();
-        let hour_utc = (local_hour - approx_offset).rem_euclid(24.0);
-        (doy, hour_utc, Some(local_hour))
-    } else {
-        let (doy, hour_utc) = utc_doy_hour(unix_now());
-        (doy, hour_utc, None)
-    }
-}
-
 // --- Systems -----------------------------------------------------------------
 
 /// Route start: read the hooks, load the last report from disk, then ask the
@@ -1378,11 +1437,17 @@ pub fn setup_ow_weather(
     mut commands: Commands,
     kind: Res<SessionKind>,
     data: Option<Res<super::world::OwData>>,
+    settings: Res<crate::settings::Settings>,
+    sky: Option<ResMut<OwSkyState>>,
+    mut cond: ResMut<super::conditions::OwConditions>,
+    mats: Option<Res<super::materials::OwMaterials>>,
     client: Option<Res<WeatherClient>>,
     mut weather: ResMut<OwWeather>,
     mut audio: ResMut<Assets<AudioSource>>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
+    mut ground_mats: ResMut<Assets<OwGroundMaterial>>,
+    mut foliage_mats: ResMut<Assets<OwFoliageMaterial>>,
 ) {
     if *kind != SessionKind::OpenWorld {
         return;
@@ -1435,13 +1500,54 @@ pub fn setup_ow_weather(
         });
     let origin = data
         .as_ref()
-        .and_then(|d| d.alignment.as_ref())
-        .map(|a| a.origin)
+        .and_then(|d| {
+            d.prepared
+                .as_ref()
+                .map(|p| p.alignment.origin)
+                .or_else(|| d.alignment.as_ref().map(|a| a.origin))
+        })
         .unwrap_or(LatLon::new(
             super::sky::STIRLING_LAT as f64,
             super::sky::STIRLING_LON as f64,
         ));
+    // Resolve the time and weather choice before any chunk is built, so the
+    // initial world uses the fixed time and weather.
+    let now = unix_now();
+    if let Some(mut sky) = sky {
+        super::conditions::apply_choice(
+            &settings,
+            &mut weather,
+            Some(&mut sky),
+            &mut cond,
+            0.0,
+            now,
+            origin.lon as f32,
+        );
+    } else {
+        super::conditions::apply_choice(
+            &settings,
+            &mut weather,
+            None,
+            &mut cond,
+            0.0,
+            now,
+            origin.lon as f32,
+        );
+    }
+    // A fixed preset or the OW_WEATHER hook starts fully applied.
+    if let Some(state) = weather.manual {
+        weather.snap_to(state);
+        weather.surface = SurfaceWeather::seed(&state);
+    }
     if weather.injected {
+        seed_weather_materials(
+            mats.as_deref(),
+            &mut ground_mats,
+            &mut foliage_mats,
+            &mut materials,
+            weather.shown,
+            weather.surface,
+        );
         return;
     }
     // Last report on disk keeps the weather when the fetch fails or the
@@ -1450,20 +1556,30 @@ pub fn setup_ow_weather(
         weather.live = Some(report.state);
         weather.tz_offset_s = report.utc_offset_s;
         weather.observation_time = report.observation_time.clone();
-        weather.snap_to(report.state);
-        weather.surface = SurfaceWeather::seed(&report.state);
-        weather.status = format!(
-            "Open-Meteo cache ({}) at {:.2}, {:.2}",
-            report.observation_time, report.lat, report.lon
-        );
+        if weather.manual.is_none() {
+            weather.snap_to(report.state);
+            weather.surface = SurfaceWeather::seed(&report.state);
+            weather.status = format!(
+                "Open-Meteo cache ({}) at {:.2}, {:.2}",
+                report.observation_time, report.lat, report.lon
+            );
+        }
         info!("Open World weather: {}", weather.status);
         crate::content::info("Weather", weather.status.clone());
     }
     if weather.offline {
-        if weather.live.is_none() {
+        if weather.live.is_none() && weather.manual.is_none() {
             weather.status = "Weather offline: no cached report, using clear".to_string();
         }
         crate::content::info("Weather", weather.status.clone());
+        seed_weather_materials(
+            mats.as_deref(),
+            &mut ground_mats,
+            &mut foliage_mats,
+            &mut materials,
+            weather.shown,
+            weather.surface,
+        );
         return;
     }
     if let Some(client) = client {
@@ -1476,17 +1592,15 @@ pub fn setup_ow_weather(
             origin.lat, origin.lon
         );
     }
+    seed_weather_materials(
+        mats.as_deref(),
+        &mut ground_mats,
+        &mut foliage_mats,
+        &mut materials,
+        weather.shown,
+        weather.surface,
+    );
 }
-
-/// Manual override cycle for the Y key: live, clear, cloudy, rain, fog, snow.
-const KEY_CYCLE: [(&str, Option<&str>); 6] = [
-    ("live", None),
-    ("clear", Some("clear")),
-    ("cloudy", Some("cloudy")),
-    ("rain", Some("rain")),
-    ("fog", Some("fog")),
-    ("snow", Some("snow")),
-];
 
 fn map_old_weather(kind: WeatherKind) -> crate::settings::Weather {
     use crate::settings::Weather;
@@ -1508,50 +1622,16 @@ pub fn ow_weather_update(
     mut commands: Commands,
     kind: Res<SessionKind>,
     time: Res<Time>,
-    keys: Res<ButtonInput<KeyCode>>,
     mut weather: ResMut<OwWeather>,
     client: Option<Res<WeatherClient>>,
     data: Option<Res<super::world::OwData>>,
     track: Option<Res<crate::route::TrackPath>>,
     state: Option<Res<crate::train::TrainState>>,
     mut settings: ResMut<crate::settings::Settings>,
-    mut sky: Option<ResMut<OwSkyState>>,
     thunder_audio: Option<Res<ThunderAudio>>,
 ) {
     if *kind != SessionKind::OpenWorld {
         return;
-    }
-    // Y key: cycle live, clear, cloudy, rain, fog, snow.
-    if keys.just_pressed(KeyCode::KeyY) {
-        let current = weather
-            .manual_name
-            .as_deref()
-            .and_then(|n| {
-                KEY_CYCLE
-                    .iter()
-                    .position(|(name, _)| *name == n || name.trim_start_matches(' ') == n)
-            })
-            .unwrap_or(0);
-        let (name, preset) = KEY_CYCLE[(current + 1) % KEY_CYCLE.len()];
-        if let Some(p) = preset {
-            let s = WeatherState::preset(p).unwrap_or_default();
-            weather.manual = Some(s);
-            weather.manual_name = Some(name.to_string());
-            weather.set_target(s);
-            weather.status = format!("Manual weather: {name}");
-        } else {
-            weather.manual = None;
-            weather.manual_name = Some("live".to_string());
-            let target = weather.live.unwrap_or_default();
-            weather.set_target(target);
-            weather.status = if weather.live.is_some() {
-                "Live weather".to_string()
-            } else {
-                "Live weather: waiting for first report".to_string()
-            };
-        }
-        info!("Open World weather: Y -> {}", weather.status);
-        crate::content::info("Weather", weather.status.clone());
     }
 
     // Finished worker results.
@@ -1568,12 +1648,6 @@ pub fn ow_weather_update(
                     weather.observation_time = report.observation_time.clone();
                     weather.last_error = None;
                     write_report_file(&weather_cache_path(), &report);
-                    if let Some(sky) = sky.as_deref_mut() {
-                        if let Some(local_hour) = sky.local_hour {
-                            sky.hour_utc = (local_hour - weather.tz_offset_s as f32 / 3_600.0)
-                                .rem_euclid(24.0);
-                        }
-                    }
                     if weather.manual.is_none() {
                         weather.set_target(state);
                         weather.status = format!(
@@ -1691,7 +1765,7 @@ pub fn update_ow_weather_materials(
     mut ground_mats: ResMut<Assets<OwGroundMaterial>>,
     mut foliage_mats: ResMut<Assets<OwFoliageMaterial>>,
     mut standard_mats: ResMut<Assets<StandardMaterial>>,
-    mut last: Local<(f32, f32, f32, f32, f32)>,
+    mut last: Local<Option<(f32, f32, f32, f32, f32, f32)>>,
 ) {
     if *kind != SessionKind::OpenWorld {
         return;
@@ -1706,6 +1780,30 @@ pub fn update_ow_weather_materials(
     // Quantise the values, so material assets change only a few times a
     // second. Each material change re-uploads a uniform and re-makes its
     // bind group, so steady frame-time matters more than tiny steps.
+    let values = weather_values(shown, surface);
+    if last.is_some_and(|l| {
+        (l.0 - values.0).abs() < 0.0001
+            && (l.1 - values.1).abs() < 0.0001
+            && (l.2 - values.2).abs() < 0.0001
+            && (l.3 - values.3).abs() < 0.0001
+            && (l.4 - values.4).abs() < 0.0001
+            && (l.5 - values.5).abs() < 0.0001
+    }) {
+        return;
+    }
+    push_weather_materials(
+        &mats,
+        &mut ground_mats,
+        &mut foliage_mats,
+        &mut standard_mats,
+        values,
+    );
+    *last = Some(values);
+}
+
+/// Quantised weather values shared by the frame update and the world build:
+/// settled snow, wetness, fog, wind level, sway strength and wind direction.
+fn weather_values(shown: WeatherState, surface: SurfaceWeather) -> (f32, f32, f32, f32, f32, f32) {
     let q_snow = (surface.snow * 48.0).round() / 48.0;
     let q_wet = (surface.wet * 48.0).round() / 48.0;
     let q_fog = (shown.fog * 64.0).round() / 64.0;
@@ -1713,47 +1811,66 @@ pub fn update_ow_weather_materials(
     let wind_strength = (0.30 + wind_level * 0.14).clamp(0.22, 2.4);
     let q_strength = (wind_strength * 32.0).round() / 32.0;
     let q_dir = (shown.wind_dir_deg * 0.5).round() * 2.0;
-    let (l_snow, l_wet, l_fog, l_strength, l_dir) = *last;
-    let surface_changed = (q_snow - l_snow).abs() > 0.0001 || (q_wet - l_wet).abs() > 0.0001;
-    let wind_changed = (q_strength - l_strength).abs() > 0.0001 || (q_dir - l_dir).abs() > 0.0001;
-    let fog_changed = (q_fog - l_fog).abs() > 0.0001;
-    if surface_changed || fog_changed {
-        // Ground: x = settled snow, y = wetness, z = fog, w = 1.
-        if let Some(mut m) = ground_mats.get_mut(&mats.ground) {
-            m.extension.weather = Vec4::new(q_snow, q_wet, q_fog, 1.0);
+    (q_snow, q_wet, q_fog, wind_level, q_strength, q_dir)
+}
+
+/// Push wetness, snow, fog and wind into the shared ground, foliage and solid
+/// surface materials. The handles are shared by every chunk of the world, so
+/// all chunks change together, including chunks built later.
+fn push_weather_materials(
+    mats: &super::materials::OwMaterials,
+    ground_mats: &mut Assets<OwGroundMaterial>,
+    foliage_mats: &mut Assets<OwFoliageMaterial>,
+    standard_mats: &mut Assets<StandardMaterial>,
+    values: (f32, f32, f32, f32, f32, f32),
+) {
+    let (q_snow, q_wet, q_fog, wind_level, q_strength, q_dir) = values;
+    // Ground: x = settled snow, y = wetness, z = fog, w = 1.
+    if let Some(mut m) = ground_mats.get_mut(&mats.ground) {
+        m.extension.weather = Vec4::new(q_snow, q_wet, q_fog, 1.0);
+    }
+    // Wind: speed scale, sway strength, flutter and the direction the wind
+    // blows toward, all from the weather state. Stronger wind moves trees,
+    // bushes and grass more; gust strength rides in weather.w and the gusts
+    // themselves move with the shared clock in the wind shader.
+    let blow_angle = -(q_dir.to_radians() + std::f32::consts::FRAC_PI_2);
+    let speed_scale = (0.75 + wind_level * 0.05).clamp(0.6, 1.8);
+    let params = Vec4::new(q_snow, q_wet, q_fog, q_strength);
+    for (handle, base) in [
+        (&mats.foliage_broad, super::materials::WIND_BROADLEAF),
+        (&mats.foliage_conifer, super::materials::WIND_CONIFER),
+        (&mats.bush, super::materials::WIND_BUSH),
+        (&mats.grass, super::materials::WIND_GRASS),
+    ] {
+        if let Some(mut m) = foliage_mats.get_mut(handle) {
+            m.extension.weather = params;
+            m.extension.wind = Vec4::new(
+                base.x * speed_scale,
+                base.y * q_strength,
+                base.z * (0.7 + 0.45 * q_strength),
+                blow_angle,
+            );
         }
     }
-    if surface_changed || wind_changed || fog_changed {
-        // Wind: speed scale, sway strength, flutter and the direction the
-        // wind blows toward, all from the report. Stronger wind moves trees,
-        // bushes and grass more; gust strength rides in weather.w and the
-        // gusts themselves move with the shared clock in the wind shader.
-        let blow_angle = -(q_dir.to_radians() + std::f32::consts::FRAC_PI_2);
-        let speed_scale = (0.75 + wind_level * 0.05).clamp(0.6, 1.8);
-        let params = Vec4::new(q_snow, q_wet, q_fog, q_strength);
-        for (handle, base) in [
-            (&mats.foliage_broad, super::materials::WIND_BROADLEAF),
-            (&mats.foliage_conifer, super::materials::WIND_CONIFER),
-            (&mats.bush, super::materials::WIND_BUSH),
-            (&mats.grass, super::materials::WIND_GRASS),
-        ] {
-            if let Some(mut m) = foliage_mats.get_mut(handle) {
-                m.extension.weather = params;
-                m.extension.wind = Vec4::new(
-                    base.x * speed_scale,
-                    base.y * q_strength,
-                    base.z * (0.7 + 0.45 * q_strength),
-                    blow_angle,
-                );
-            }
-        }
-    }
-    *last = (q_snow, q_wet, q_fog, q_strength, q_dir);
     // Wet sheen and snow on ballast, platforms, roofs, metal and rail heads.
-    // The handles are shared by every chunk, so all chunks change together.
-    if surface_changed {
-        super::materials::apply_surface_weather(&mut standard_mats, &mats, q_wet, q_snow);
-    }
+    super::materials::apply_surface_weather(standard_mats, mats, q_wet, q_snow);
+}
+
+/// Seed the shared materials from the resolved time and weather before the
+/// world build spawns its first chunk.
+fn seed_weather_materials(
+    mats: Option<&super::materials::OwMaterials>,
+    ground_mats: &mut Assets<OwGroundMaterial>,
+    foliage_mats: &mut Assets<OwFoliageMaterial>,
+    standard_mats: &mut Assets<StandardMaterial>,
+    shown: WeatherState,
+    surface: SurfaceWeather,
+) {
+    let Some(mats) = mats else {
+        return;
+    };
+    let values = weather_values(shown, surface);
+    push_weather_materials(mats, ground_mats, foliage_mats, standard_mats, values);
 }
 
 /// Drive the rain, snow and mist meshes from the blended weather: amount,
@@ -2541,10 +2658,18 @@ mod tests {
         let (doy, hour) = utc_doy_hour(unix);
         assert_eq!(doy, 172.0);
         assert!((hour - 12.0).abs() < 0.01);
-        let (doy, hour, local) = initial_sky_time(-3.94);
-        assert!(doy > 0.0 && doy < 367.0 && hour >= 0.0 && hour < 24.0);
+        let settings = crate::settings::Settings::default();
+        let (t, _env) = crate::openworld::conditions::resolve_time_with_hook(
+            parse_ow_time_env(),
+            &settings,
+            0.0,
+            unix_now(),
+            -3.94,
+            0,
+        );
+        assert!(t.doy > 0.0 && t.doy < 367.0 && t.hour_utc >= 0.0 && t.hour_utc < 24.0);
         if parse_ow_time_env().is_none() {
-            assert!(local.is_none());
+            assert!(t.local_hour.is_none());
         }
     }
 }

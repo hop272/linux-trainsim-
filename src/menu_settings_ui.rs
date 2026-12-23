@@ -83,6 +83,60 @@ pub(super) fn setting_row(
         });
 }
 
+/// Bold section heading inside the Options panel.
+fn section_title(parent: &mut ChildSpawnerCommands, title: &str) {
+    parent.spawn((
+        Text::new(title),
+        bold_font(12.5),
+        TextColor(TEXT_MAIN),
+        Node {
+            width: percent(100),
+            margin: UiRect::top(px(4)),
+            padding: UiRect::axes(px(6), px(4)),
+            border: UiRect::bottom(px(1)),
+            ..default()
+        },
+        BorderColor::all(Color::srgb(0.82, 0.82, 0.82)),
+    ));
+}
+
+/// Full-width readout row: caption on the left, live value on the right.
+fn info_row(parent: &mut ChildSpawnerCommands, caption: &str, label: MenuLabel) {
+    parent
+        .spawn(Node {
+            width: percent(100),
+            min_height: px(26),
+            flex_direction: FlexDirection::Row,
+            align_items: AlignItems::Center,
+            column_gap: px(6),
+            padding: UiRect::axes(px(6), px(2)),
+            ..default()
+        })
+        .with_children(|row| {
+            row.spawn((
+                Text::new(caption),
+                bold_font(11.5),
+                TextColor(TEXT_MAIN),
+                Node {
+                    width: px(120),
+                    flex_shrink: 0.0,
+                    ..default()
+                },
+            ));
+            row.spawn((
+                Text::new(""),
+                text_font(11.5),
+                TextColor(TEXT_DIM),
+                label,
+                Node {
+                    flex_grow: 1.0,
+                    overflow: Overflow::clip(),
+                    ..default()
+                },
+            ));
+        });
+}
+
 fn dialog_title(root: &mut ChildSpawnerCommands, title: &str) {
     root.spawn((
         Text::new(title),
@@ -391,33 +445,70 @@ pub(super) fn build_settings(
                         BorderColor::all(Color::srgb(0.88, 0.88, 0.88)),
                     ))
                     .with_children(|right| {
+                        section_title(right, "Open World - Time");
+                        setting_row(
+                            right,
+                            "Time (Live / Fixed / Running)",
+                            MenuLabel::OwTimeMode,
+                            MenuAction::OwTimeMode(-1),
+                            MenuAction::OwTimeMode(1),
+                        );
+                        setting_row(
+                            right,
+                            "Fixed hour (24 hour clock)",
+                            MenuLabel::OwTimeHour,
+                            MenuAction::OwFixedHour(-1),
+                            MenuAction::OwFixedHour(1),
+                        );
+                        setting_row(
+                            right,
+                            "Running start hour",
+                            MenuLabel::OwTimeStart,
+                            MenuAction::OwStartHour(-1),
+                            MenuAction::OwStartHour(1),
+                        );
+                        setting_row(
+                            right,
+                            "Running speed",
+                            MenuLabel::OwTimeSpeed,
+                            MenuAction::OwTimeSpeed(-1),
+                            MenuAction::OwTimeSpeed(1),
+                        );
+                        info_row(right, "Now", MenuLabel::OwTimeNow);
+                        plain_button(right, "Use live time", MenuAction::OwTimeLive, false);
+
+                        section_title(right, "Open World - Weather");
+                        setting_row(
+                            right,
+                            "Weather (Live or preset)",
+                            MenuLabel::OwWeatherMode,
+                            MenuAction::OwWeatherCycle(-1),
+                            MenuAction::OwWeatherCycle(1),
+                        );
+                        setting_row(
+                            right,
+                            "Wind",
+                            MenuLabel::OwWeatherWind,
+                            MenuAction::OwWind(-1),
+                            MenuAction::OwWind(1),
+                        );
+                        setting_row(
+                            right,
+                            "Visibility",
+                            MenuLabel::OwWeatherVisibility,
+                            MenuAction::OwVisibility(-1),
+                            MenuAction::OwVisibility(1),
+                        );
+                        info_row(right, "Weather now", MenuLabel::OwWeatherNow);
+                        plain_button(right, "Use live weather", MenuAction::OwWeatherLive, false);
+
                         right.spawn((
-                            Text::new("Keyboard"),
-                            bold_font(13.0),
-                            TextColor(TEXT_MAIN),
-                        ));
-                        right.spawn((
-                            Text::new(
-                                "The full key list is on the Help page: choose Key Commands on the start screen, or press F1 in the pause menu.\n\n\
-                                 Driving: W/S throttle, A/D brake, R reverser, Space horn, X cancel AWS, G switch.\n\
-                                 Views: 1-6, C cab/chase, B snap behind, T next trackside spot.\n\
-                                 Pause: Esc, Enter resume, F6 save, F1 Key Commands, F10 content report, Backspace restart.\n\
-                                 Display: F12 hides or shows the on-screen display for clean screenshots.",
-                            ),
-                            text_font(12.0),
-                            TextColor(TEXT_MAIN),
-                            Node {
-                                width: percent(100),
-                                ..default()
-                            },
-                        ));
-                        right.spawn((
-                            Text::new("Options keys: B browse, G quality, S sharpening, Z/X sharpen strength, -/= volume, ,/. sensitivity, L speed limit assist, K AWS, F7/F8 time, Y weather, F5 reload."),
+                            Text::new("Open World time and weather drive the sky, sun and moon, clouds, fog, light, rain, snow, wet ground, water, headlights and signal lights. Live returns to real time and the Open-Meteo report. OW_TIME and OW_WEATHER still override on top. While driving, F7/F8 step the fixed hour and Y steps the weather."),
                             text_font(11.0),
                             TextColor(TEXT_DIM),
                             Node {
                                 width: percent(100),
-                                margin: UiRect::top(px(6)),
+                                margin: UiRect::top(px(8)),
                                 ..default()
                             },
                         ));

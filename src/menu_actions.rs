@@ -18,7 +18,9 @@ use crate::{
     drive::{self, DriveMode},
     route::{RouteCatalog, RouteSource, TrackPath},
     save::{self, PendingLoad, SaveData, SaveNotice, SaveSlotState, SessionClock},
-    settings::{AppState, Paused, Settings, format_time_of_day},
+    settings::{
+        AppState, Paused, Settings, format_clock_speed, format_time_of_day, format_visibility,
+    },
     train::TrainState,
     trains::TrainCatalog,
 };
@@ -38,8 +40,12 @@ pub fn update_menu_labels(
     combos: Res<combo::ComboState>,
     mut report: ResMut<ReportPage>,
     os_download: Res<crate::openworld::os::OsDownload>,
+    conditions: Option<Res<crate::openworld::conditions::OwConditions>>,
+    ow_weather: Option<Res<crate::openworld::weather::OwWeather>>,
+    kind: Option<Res<crate::openworld::SessionKind>>,
     mut labels: Query<(&mut Text, &mut TextColor, &MenuLabel)>,
 ) {
+    let ow_playing = kind.as_deref() == Some(&crate::openworld::SessionKind::OpenWorld);
     let openrails_routes = routes
         .routes
         .iter()
@@ -251,6 +257,29 @@ pub fn update_menu_labels(
                 text.0 = format_time_of_day(settings.time_of_day);
             }
             MenuLabel::Weather => text.0 = settings.weather.label().to_string(),
+            MenuLabel::OwTimeMode => text.0 = settings.ow_time_choice_label(),
+            MenuLabel::OwTimeHour => text.0 = format_time_of_day(settings.ow_fixed_hour),
+            MenuLabel::OwTimeStart => text.0 = format_time_of_day(settings.ow_start_hour),
+            MenuLabel::OwTimeSpeed => text.0 = format_clock_speed(settings.ow_time_speed),
+            MenuLabel::OwTimeNow => {
+                text.0 = match (ow_playing, conditions.as_ref()) {
+                    (true, Some(cond)) => format!(
+                        "{} - now {}",
+                        cond.time_label,
+                        format_time_of_day(cond.time.local_time())
+                    ),
+                    _ => format!("Choice: {}", settings.ow_time_choice_label()),
+                };
+            }
+            MenuLabel::OwWeatherMode => text.0 = settings.ow_weather_choice_label(),
+            MenuLabel::OwWeatherWind => text.0 = format!("{:.0} m/s", settings.ow_wind_ms),
+            MenuLabel::OwWeatherVisibility => text.0 = format_visibility(settings.ow_visibility_m),
+            MenuLabel::OwWeatherNow => {
+                text.0 = match (ow_playing, ow_weather.as_ref()) {
+                    (true, Some(w)) => w.status.clone(),
+                    _ => format!("Choice: {}", settings.ow_weather_choice_label()),
+                };
+            }
             MenuLabel::OsStatus => {
                 text.0 = os_download.status_text();
             }
@@ -689,6 +718,15 @@ pub(super) fn apply_action(action: MenuAction, ctx: &mut ActionCtx) {
         MenuAction::CycleWeather(step) => {
             settings.weather = settings.weather.next(step);
         }
+        MenuAction::OwTimeMode(step) => settings.cycle_ow_time_mode(step),
+        MenuAction::OwFixedHour(step) => settings.step_ow_fixed_hour(step as f32 * 0.5),
+        MenuAction::OwStartHour(step) => settings.step_ow_start_hour(step as f32 * 0.5),
+        MenuAction::OwTimeSpeed(step) => settings.cycle_ow_time_speed(step),
+        MenuAction::OwTimeLive => settings.set_ow_time_live(),
+        MenuAction::OwWeatherCycle(step) => settings.cycle_ow_weather(step),
+        MenuAction::OwWind(step) => settings.step_ow_wind(step as f32),
+        MenuAction::OwVisibility(step) => settings.step_ow_visibility(step as f32 * 500.0),
+        MenuAction::OwWeatherLive => settings.set_ow_weather_live(),
         MenuAction::BrowseFolder => {
             browser.open(&settings.openrails_folder);
             browser.message = scan.0.clone();

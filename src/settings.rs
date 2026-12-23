@@ -134,6 +134,216 @@ pub struct Settings {
     pub time_of_day: f32,
     /// Weather: clear, overcast with rain, fog, or snow.
     pub weather: Weather,
+    /// Open World time choice: live real time, fixed hour or running clock.
+    pub ow_time_mode: OwTimeMode,
+    /// Local hour held by Open World Fixed time, 0.0 to 24.0.
+    pub ow_fixed_hour: f32,
+    /// Local start hour of the Open World running clock, 0.0 to 24.0.
+    pub ow_start_hour: f32,
+    /// Running clock speed as a multiple of real time (1 = real time).
+    pub ow_time_speed: f32,
+    /// Open World weather choice: live real weather or a fixed preset.
+    pub ow_weather_mode: OwWeatherMode,
+    /// Preset name for fixed Open World weather.
+    pub ow_weather_preset: String,
+    /// Wind speed for a fixed weather preset, metres per second.
+    pub ow_wind_ms: f32,
+    /// Visibility for a fixed weather preset, metres.
+    pub ow_visibility_m: f32,
+}
+
+/// Open World time choice.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum OwTimeMode {
+    /// Real time at the place.
+    #[default]
+    Live,
+    /// A fixed local hour of day.
+    Fixed,
+    /// A clock that runs from a start hour at a chosen speed.
+    Running,
+}
+
+/// Open World weather choice.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum OwWeatherMode {
+    /// Real weather report from Open-Meteo.
+    #[default]
+    Live,
+    /// A fixed weather preset with wind and visibility.
+    Preset,
+}
+
+/// Clock speeds offered by the running clock, as multiples of real time.
+pub const OW_CLOCK_SPEEDS: [f32; 11] = [
+    1.0, 2.0, 5.0, 10.0, 30.0, 60.0, 120.0, 300.0, 600.0, 1800.0, 3600.0,
+];
+/// Default running clock speed: 60x (one minute per second).
+pub const OW_CLOCK_SPEED_DEFAULT: f32 = 60.0;
+/// Minimum and maximum running clock speed.
+pub const OW_CLOCK_SPEED_MIN: f32 = 0.01;
+pub const OW_CLOCK_SPEED_MAX: f32 = 7200.0;
+
+/// Parse a 24 hour clock text like `14:30` or `02:00` into hours of day.
+/// `24:00` wraps to `0.0`. Returns `None` for anything else, or minutes
+/// outside 0..59.
+pub fn parse_hour_of_day(text: &str) -> Option<f32> {
+    let text = text.trim();
+    let (h, m) = match text.split_once(':') {
+        Some((h, m)) => (h, m),
+        None => (text, "0"),
+    };
+    if h.is_empty() || h.len() > 2 || m.len() > 2 || !h.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    if !m.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let hours: u32 = h.parse().ok()?;
+    let minutes: u32 = if m.is_empty() { 0 } else { m.parse().ok()? };
+    if minutes > 59 || hours > 24 || (hours == 24 && minutes > 0) {
+        return None;
+    }
+    Some(((hours % 24) as f32 + minutes as f32 / 60.0).rem_euclid(24.0))
+}
+
+/// Format a running clock speed as menu text: `60x (1 min/s)`.
+pub fn format_clock_speed(speed: f32) -> String {
+    let s = speed.max(0.0);
+    let rate = if (s / 3600.0).abs() >= 1.0 {
+        format!("{:.0} h/s", s / 3600.0)
+    } else if (s / 60.0).abs() >= 1.0 {
+        format!("{:.0} min/s", s / 60.0)
+    } else if (s - 1.0).abs() < 0.05 {
+        "real time".to_string()
+    } else {
+        format!("{:.2} s/s", s)
+    };
+    if (s - 1.0).abs() < 0.05 {
+        format!("{}x (real time)", s.round() as i64)
+    } else {
+        format!("{}x ({rate})", s.round() as i64)
+    }
+}
+
+/// Format visibility in metres as menu text: `4.5 km` or `350 m`.
+pub fn format_visibility(metres: f32) -> String {
+    if metres >= 1000.0 {
+        format!("{:.1} km", metres / 1000.0)
+    } else {
+        format!("{:.0} m", metres.max(0.0))
+    }
+}
+
+impl Settings {
+    /// Menu label of the Open World time choice.
+    pub fn ow_time_choice_label(&self) -> String {
+        match self.ow_time_mode {
+            OwTimeMode::Live => "Live".to_string(),
+            OwTimeMode::Fixed => format!("Fixed {}", format_time_of_day(self.ow_fixed_hour)),
+            OwTimeMode::Running => format!(
+                "Running {} @ {}",
+                format_time_of_day(self.ow_start_hour),
+                format_clock_speed(self.ow_time_speed)
+            ),
+        }
+    }
+
+    /// Menu label of the Open World weather choice.
+    pub fn ow_weather_choice_label(&self) -> String {
+        match self.ow_weather_mode {
+            OwWeatherMode::Live => "Live".to_string(),
+            OwWeatherMode::Preset => {
+                crate::openworld::weather::preset_label(&self.ow_weather_preset)
+            }
+        }
+    }
+
+    /// Step the time mode through Live, Fixed and Running.
+    pub fn cycle_ow_time_mode(&mut self, step: i32) {
+        let modes = [OwTimeMode::Live, OwTimeMode::Fixed, OwTimeMode::Running];
+        let cur = modes
+            .iter()
+            .position(|m| *m == self.ow_time_mode)
+            .unwrap_or(0) as i32;
+        self.ow_time_mode = modes[(cur + step).rem_euclid(modes.len() as i32) as usize];
+    }
+
+    /// Move the fixed hour by `delta` hours, wrapped to a day.
+    pub fn step_ow_fixed_hour(&mut self, delta: f32) {
+        self.ow_fixed_hour = (self.ow_fixed_hour + delta).rem_euclid(24.0);
+    }
+
+    /// Move the running clock start hour by `delta` hours, wrapped to a day.
+    pub fn step_ow_start_hour(&mut self, delta: f32) {
+        self.ow_start_hour = (self.ow_start_hour + delta).rem_euclid(24.0);
+    }
+
+    /// Step the running clock speed through the offered speeds.
+    pub fn cycle_ow_time_speed(&mut self, step: i32) {
+        let n = OW_CLOCK_SPEEDS.len() as i32;
+        let cur = OW_CLOCK_SPEEDS
+            .iter()
+            .position(|s| (*s - self.ow_time_speed).abs() < 0.01)
+            .unwrap_or_else(|| {
+                OW_CLOCK_SPEEDS
+                    .iter()
+                    .position(|s| *s > self.ow_time_speed)
+                    .unwrap_or(OW_CLOCK_SPEEDS.len() - 1)
+            }) as i32;
+        self.ow_time_speed = OW_CLOCK_SPEEDS[(cur + step).rem_euclid(n) as usize];
+    }
+
+    /// Step the weather choice through Live and every preset. Picking a
+    /// preset also loads its default wind and visibility.
+    pub fn cycle_ow_weather(&mut self, step: i32) {
+        let presets = crate::openworld::weather::WEATHER_PRESETS;
+        let cur = match self.ow_weather_mode {
+            OwWeatherMode::Live => 0,
+            OwWeatherMode::Preset => {
+                1 + presets
+                    .iter()
+                    .position(|p| p.eq_ignore_ascii_case(&self.ow_weather_preset))
+                    .unwrap_or(0)
+            }
+        } as i32;
+        let n = 1 + presets.len() as i32;
+        let next = (cur + step).rem_euclid(n) as usize;
+        if next == 0 {
+            self.ow_weather_mode = OwWeatherMode::Live;
+        } else {
+            let name = presets[next - 1];
+            self.ow_weather_mode = OwWeatherMode::Preset;
+            self.ow_weather_preset = name.to_string();
+            if let Some(state) = crate::openworld::weather::WeatherState::preset(name) {
+                self.ow_wind_ms = state.wind_ms;
+                self.ow_visibility_m = state.visibility_m;
+            }
+        }
+    }
+
+    /// Move the fixed weather wind speed. Wind and visibility belong to a
+    /// preset, so stepping them while Live selects the current preset.
+    pub fn step_ow_wind(&mut self, delta: f32) {
+        self.ow_weather_mode = OwWeatherMode::Preset;
+        self.ow_wind_ms = (self.ow_wind_ms + delta).clamp(0.0, 40.0);
+    }
+
+    /// Move the fixed weather visibility by `delta` metres.
+    pub fn step_ow_visibility(&mut self, delta: f32) {
+        self.ow_weather_mode = OwWeatherMode::Preset;
+        self.ow_visibility_m = (self.ow_visibility_m + delta).clamp(40.0, 40_000.0);
+    }
+
+    /// Return Open World time to real time.
+    pub fn set_ow_time_live(&mut self) {
+        self.ow_time_mode = OwTimeMode::Live;
+    }
+
+    /// Return Open World weather to the real report.
+    pub fn set_ow_weather_live(&mut self) {
+        self.ow_weather_mode = OwWeatherMode::Live;
+    }
 }
 
 /// Weather states for the driving environment.
@@ -204,6 +414,14 @@ impl Default for Settings {
             branch_switches: Vec::new(),
             time_of_day: 10.5,
             weather: Weather::Clear,
+            ow_time_mode: OwTimeMode::Live,
+            ow_fixed_hour: 14.0,
+            ow_start_hour: 8.0,
+            ow_time_speed: OW_CLOCK_SPEED_DEFAULT,
+            ow_weather_mode: OwWeatherMode::Live,
+            ow_weather_preset: "clear".to_string(),
+            ow_wind_ms: 2.0,
+            ow_visibility_m: 24_000.0,
         }
     }
 }
@@ -319,6 +537,35 @@ impl Settings {
         } else {
             10.5
         };
+        self.ow_fixed_hour = if self.ow_fixed_hour.is_finite() {
+            self.ow_fixed_hour.rem_euclid(24.0)
+        } else {
+            14.0
+        };
+        self.ow_start_hour = if self.ow_start_hour.is_finite() {
+            self.ow_start_hour.rem_euclid(24.0)
+        } else {
+            8.0
+        };
+        self.ow_time_speed = if self.ow_time_speed.is_finite() {
+            self.ow_time_speed
+                .clamp(OW_CLOCK_SPEED_MIN, OW_CLOCK_SPEED_MAX)
+        } else {
+            OW_CLOCK_SPEED_DEFAULT
+        };
+        if crate::openworld::weather::WeatherState::preset(&self.ow_weather_preset).is_none() {
+            self.ow_weather_preset = "clear".to_string();
+        }
+        self.ow_wind_ms = if self.ow_wind_ms.is_finite() {
+            self.ow_wind_ms.clamp(0.0, 40.0)
+        } else {
+            2.0
+        };
+        self.ow_visibility_m = if self.ow_visibility_m.is_finite() {
+            self.ow_visibility_m.clamp(40.0, 40_000.0)
+        } else {
+            24_000.0
+        };
     }
 }
 
@@ -412,5 +659,150 @@ mod tests {
         assert_eq!(back.quality, Quality::High);
         assert!((back.mouse_sensitivity - 1.7).abs() < 1e-5);
         assert_eq!(back.selected_route, 1);
+    }
+
+    #[test]
+    fn parse_hour_of_day_reads_24_hour_clock_text() {
+        assert_eq!(parse_hour_of_day("14:30"), Some(14.5));
+        assert_eq!(parse_hour_of_day("02:00"), Some(2.0));
+        assert_eq!(parse_hour_of_day("0:05"), Some(5.0 / 60.0));
+        assert_eq!(parse_hour_of_day("23:59"), Some(23.0 + 59.0 / 60.0));
+        // Midnight can be written as 00:00 or 24:00.
+        assert_eq!(parse_hour_of_day("24:00"), Some(0.0));
+        assert_eq!(parse_hour_of_day("00:00"), Some(0.0));
+        // Bare hours are accepted too.
+        assert_eq!(parse_hour_of_day("14"), Some(14.0));
+        assert_eq!(parse_hour_of_day("7"), Some(7.0));
+        // Nonsense is rejected.
+        for bad in [
+            "", "25:00", "24:10", "14:60", "14:5x", "-1:00", "14:30:00", "abc",
+        ] {
+            assert!(parse_hour_of_day(bad).is_none(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn ow_time_and_weather_choices_cycle_and_format() {
+        let mut s = Settings::default();
+        // Defaults are Live in both sections.
+        assert_eq!(s.ow_time_mode, OwTimeMode::Live);
+        assert_eq!(s.ow_weather_mode, OwWeatherMode::Live);
+        assert_eq!(s.ow_time_choice_label(), "Live");
+        assert_eq!(s.ow_weather_choice_label(), "Live");
+
+        s.cycle_ow_time_mode(1);
+        assert_eq!(s.ow_time_mode, OwTimeMode::Fixed);
+        s.ow_fixed_hour = 14.5;
+        assert_eq!(s.ow_time_choice_label(), "Fixed 14:30");
+        s.step_ow_fixed_hour(0.5);
+        assert_eq!(format_time_of_day(s.ow_fixed_hour), "15:00");
+        s.cycle_ow_time_mode(1);
+        assert_eq!(s.ow_time_mode, OwTimeMode::Running);
+        s.ow_start_hour = 8.0;
+        s.ow_time_speed = 60.0;
+        assert_eq!(s.ow_time_choice_label(), "Running 08:00 @ 60x (1 min/s)");
+        s.cycle_ow_time_speed(1);
+        assert_eq!(s.ow_time_speed, 120.0);
+        s.cycle_ow_time_mode(1);
+        assert_eq!(s.ow_time_mode, OwTimeMode::Live);
+        s.cycle_ow_time_mode(-1);
+        assert_eq!(s.ow_time_mode, OwTimeMode::Running);
+        s.set_ow_time_live();
+        assert_eq!(s.ow_time_mode, OwTimeMode::Live);
+
+        // Weather cycles Live and every requested preset.
+        let mut seen = Vec::new();
+        for _ in 0..8 {
+            s.cycle_ow_weather(1);
+            assert_eq!(s.ow_weather_mode, OwWeatherMode::Preset);
+            seen.push(s.ow_weather_preset.clone());
+        }
+        assert_eq!(
+            seen,
+            [
+                "clear",
+                "partly cloudy",
+                "overcast",
+                "rain",
+                "heavy rain",
+                "snow",
+                "fog",
+                "thunder"
+            ]
+        );
+        s.cycle_ow_weather(1);
+        assert_eq!(s.ow_weather_mode, OwWeatherMode::Live);
+        assert_eq!(s.ow_weather_choice_label(), "Live");
+        s.cycle_ow_weather(-1);
+        assert_eq!(s.ow_weather_mode, OwWeatherMode::Preset);
+        assert_eq!(s.ow_weather_preset, "thunder");
+
+        // Picking a preset loads its default wind and visibility; stepping
+        // wind and visibility changes them.
+        s.ow_weather_mode = OwWeatherMode::Preset;
+        s.ow_weather_preset = "rain".to_string();
+        s.ow_wind_ms = 6.0;
+        s.ow_visibility_m = 4500.0;
+        s.step_ow_wind(2.0);
+        assert_eq!(s.ow_wind_ms, 8.0);
+        s.step_ow_visibility(-500.0);
+        assert_eq!(s.ow_visibility_m, 4000.0);
+        assert_eq!(format_visibility(s.ow_visibility_m), "4.0 km");
+        s.set_ow_weather_live();
+        assert_eq!(s.ow_weather_mode, OwWeatherMode::Live);
+    }
+
+    #[test]
+    fn ow_fields_sanitize_and_round_trip_through_ron() {
+        let mut s = Settings::default();
+        s.ow_time_mode = OwTimeMode::Fixed;
+        s.ow_fixed_hour = 14.5;
+        s.ow_start_hour = 6.5;
+        s.ow_time_speed = 300.0;
+        s.ow_weather_mode = OwWeatherMode::Preset;
+        s.ow_weather_preset = "heavy rain".to_string();
+        s.ow_wind_ms = 9.0;
+        s.ow_visibility_m = 1500.0;
+        let text = ron::ser::to_string_pretty(&s, ron::ser::PrettyConfig::default()).unwrap();
+        let back: Settings = ron::from_str(&text).unwrap();
+        assert_eq!(back.ow_time_mode, OwTimeMode::Fixed);
+        assert!((back.ow_fixed_hour - 14.5).abs() < 1e-5);
+        assert_eq!(back.ow_weather_mode, OwWeatherMode::Preset);
+        assert_eq!(back.ow_weather_preset, "heavy rain");
+        assert!((back.ow_wind_ms - 9.0).abs() < 1e-5);
+        assert!((back.ow_visibility_m - 1500.0).abs() < 1e-5);
+
+        // Out of range values are pulled back into the allowed range.
+        let mut bad = Settings::default();
+        bad.ow_fixed_hour = -3.0;
+        bad.ow_start_hour = 27.0;
+        bad.ow_time_speed = 999_999.0;
+        bad.ow_weather_preset = "hailstorm".to_string();
+        bad.ow_wind_ms = -5.0;
+        bad.ow_visibility_m = 1.0;
+        bad.sanitize();
+        assert!((bad.ow_fixed_hour - 21.0).abs() < 1e-5);
+        assert!((bad.ow_start_hour - 3.0).abs() < 1e-5);
+        assert_eq!(bad.ow_time_speed, OW_CLOCK_SPEED_MAX);
+        assert_eq!(bad.ow_weather_preset, "clear");
+        assert_eq!(bad.ow_wind_ms, 0.0);
+        assert_eq!(bad.ow_visibility_m, 40.0);
+        bad.ow_wind_ms = f32::NAN;
+        bad.ow_visibility_m = f32::INFINITY;
+        bad.ow_time_speed = f32::NAN;
+        bad.sanitize();
+        assert_eq!(bad.ow_wind_ms, 2.0);
+        assert_eq!(bad.ow_visibility_m, 24_000.0);
+        assert_eq!(bad.ow_time_speed, OW_CLOCK_SPEED_DEFAULT);
+    }
+
+    #[test]
+    fn old_settings_files_default_ow_choices_to_live() {
+        let old = "(quality: High, fsr: false, time_of_day: 9.0, weather: Rain)";
+        let parsed: Settings = ron::from_str(old).unwrap();
+        assert_eq!(parsed.ow_time_mode, OwTimeMode::Live);
+        assert_eq!(parsed.ow_weather_mode, OwWeatherMode::Live);
+        assert_eq!(parsed.ow_weather_preset, "clear");
+        assert_eq!(parsed.ow_time_speed, OW_CLOCK_SPEED_DEFAULT);
     }
 }

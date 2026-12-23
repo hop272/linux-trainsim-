@@ -208,11 +208,13 @@ pub fn sync_pause_ui(
     paused: Res<Paused>,
     report: Res<ReportPage>,
     hidden: Res<UiHidden>,
+    kind: Res<crate::openworld::SessionKind>,
     roots: Query<Entity, With<PauseRoot>>,
-    mut last: Local<Option<(bool, usize, bool)>>,
+    mut last: Local<Option<(bool, usize, bool, bool)>>,
 ) {
+    let open_world = *kind == crate::openworld::SessionKind::OpenWorld;
     let want = if paused.0 && !hidden.0 {
-        Some((report.open, report.start_line, report.help_open))
+        Some((report.open, report.start_line, report.help_open, open_world))
     } else {
         None
     };
@@ -228,7 +230,7 @@ pub fn sync_pause_ui(
         commands.entity(entity).despawn();
     }
     *last = want;
-    let Some((report_open, _, help_open)) = want else {
+    let Some((report_open, _, help_open, open_world)) = want else {
         return;
     };
     commands
@@ -253,7 +255,7 @@ pub fn sync_pause_ui(
             } else if help_open {
                 build_pause_help_panel(overlay);
             } else {
-                build_pause_panel(overlay);
+                build_pause_panel(overlay, open_world);
             }
         });
 }
@@ -319,35 +321,278 @@ fn pause_title(panel: &mut ChildSpawnerCommands, title: &str) {
     ));
 }
 
-pub(super) fn build_pause_panel(overlay: &mut ChildSpawnerCommands) {
+/// Left column of the pause window: the usual game buttons and save notice.
+fn pause_action_rows(panel: &mut ChildSpawnerCommands) {
+    pause_row(panel, "Continue playing (Esc)", MenuAction::Resume);
+    pause_row(panel, "Save your game (F6)", MenuAction::SaveSession);
+    pause_row(panel, "Load saved session (F9)", MenuAction::ResumeSaved);
+    pause_row(panel, "Key Commands (F1)", MenuAction::ToggleHelp);
+    pause_row(panel, "Content report (F10)", MenuAction::ToggleReport);
+    pause_row(panel, "Restart (Backspace)", MenuAction::Restart);
+    pause_row(panel, "Main menu", MenuAction::BackToMenu);
+    pause_row(panel, "Quit linux-trainsim (Alt + F4)", MenuAction::Quit);
+    panel.spawn((
+        Text::new(""),
+        text_font(11.0),
+        TextColor(PAUSE_DIM),
+        TextLayout::justify(Justify::Center),
+        MenuLabel::SaveNoticeLabel,
+        Node {
+            width: percent(100),
+            padding: UiRect::axes(px(8), px(5)),
+            ..default()
+        },
+    ));
+}
+
+fn pause_small_button(parent: &mut ChildSpawnerCommands, label: &str, action: MenuAction) {
+    let width = if label.len() > 2 { 40.0 } else { 24.0 };
+    parent
+        .spawn((
+            Button,
+            ActivateOnPress,
+            PauseButton,
+            MenuButton {
+                action,
+                style: ButtonStyle::Button,
+                selected: false,
+            },
+            Node {
+                width: px(width),
+                height: px(22),
+                justify_content: JustifyContent::Center,
+                align_items: AlignItems::Center,
+                border: UiRect::all(px(1)),
+                flex_shrink: 0.0,
+                ..default()
+            },
+            BackgroundColor(Color::srgb(0.0, 0.0, 0.0)),
+            BorderColor::all(PAUSE_LINE),
+        ))
+        .with_children(|b| {
+            b.spawn((Text::new(label), text_font(11.0), TextColor(PAUSE_WHITE)));
+        });
+}
+
+/// Caption + value + minus/plus row in the pause window, with an optional
+/// direct `Live` button.
+fn pause_setting_row(
+    parent: &mut ChildSpawnerCommands,
+    caption: &str,
+    label: MenuLabel,
+    minus: MenuAction,
+    plus: MenuAction,
+    live: Option<MenuAction>,
+) {
+    parent
+        .spawn(Node {
+            width: percent(100),
+            height: px(29),
+            flex_direction: FlexDirection::Row,
+            align_items: AlignItems::Center,
+            column_gap: px(4),
+            padding: UiRect::axes(px(8), px(0)),
+            border: UiRect::bottom(px(1)),
+            flex_shrink: 0.0,
+            ..default()
+        })
+        .with_children(|row| {
+            row.spawn((
+                Text::new(caption),
+                text_font(11.5),
+                TextColor(PAUSE_WHITE),
+                Node {
+                    flex_grow: 1.0,
+                    ..default()
+                },
+            ));
+            if let Some(action) = live {
+                pause_small_button(row, "Live", action);
+            }
+            pause_small_button(row, "-", minus);
+            row.spawn((
+                Text::new(""),
+                text_font(11.5),
+                TextColor(PAUSE_WHITE),
+                label,
+                TextLayout::justify(Justify::Center),
+                Node {
+                    width: px(128),
+                    flex_shrink: 0.0,
+                    justify_content: JustifyContent::Center,
+                    ..default()
+                },
+            ));
+            pause_small_button(row, "+", plus);
+        });
+}
+
+fn pause_info_row(parent: &mut ChildSpawnerCommands, caption: &str, label: MenuLabel) {
+    parent
+        .spawn(Node {
+            width: percent(100),
+            flex_direction: FlexDirection::Row,
+            align_items: AlignItems::Center,
+            column_gap: px(6),
+            padding: UiRect::axes(px(8), px(3)),
+            ..default()
+        })
+        .with_children(|row| {
+            row.spawn((
+                Text::new(caption),
+                text_font(10.5),
+                TextColor(PAUSE_DIM),
+                Node {
+                    flex_shrink: 0.0,
+                    ..default()
+                },
+            ));
+            row.spawn((
+                Text::new(""),
+                text_font(10.5),
+                TextColor(PAUSE_WHITE),
+                label,
+                Node {
+                    flex_grow: 1.0,
+                    overflow: Overflow::clip(),
+                    ..default()
+                },
+            ));
+        });
+}
+
+fn pause_section_title(panel: &mut ChildSpawnerCommands, title: &str) {
+    panel.spawn((
+        Text::new(title),
+        text_font(12.0),
+        TextColor(PAUSE_WHITE),
+        TextLayout::justify(Justify::Left),
+        Node {
+            width: percent(100),
+            padding: UiRect::axes(px(8), px(4)),
+            border: UiRect::bottom(px(1)),
+            flex_shrink: 0.0,
+            ..default()
+        },
+        BorderColor::all(PAUSE_LINE),
+    ));
+}
+
+/// Right column shown in Open World: the Weather and Time sections.
+fn pause_openworld_sections(panel: &mut ChildSpawnerCommands) {
+    pause_section_title(panel, "Open World - Time");
+    pause_setting_row(
+        panel,
+        "Time mode",
+        MenuLabel::OwTimeMode,
+        MenuAction::OwTimeMode(-1),
+        MenuAction::OwTimeMode(1),
+        Some(MenuAction::OwTimeLive),
+    );
+    pause_setting_row(
+        panel,
+        "Fixed hour",
+        MenuLabel::OwTimeHour,
+        MenuAction::OwFixedHour(-1),
+        MenuAction::OwFixedHour(1),
+        None,
+    );
+    pause_setting_row(
+        panel,
+        "Start hour",
+        MenuLabel::OwTimeStart,
+        MenuAction::OwStartHour(-1),
+        MenuAction::OwStartHour(1),
+        None,
+    );
+    pause_setting_row(
+        panel,
+        "Clock speed",
+        MenuLabel::OwTimeSpeed,
+        MenuAction::OwTimeSpeed(-1),
+        MenuAction::OwTimeSpeed(1),
+        None,
+    );
+    pause_info_row(panel, "Now", MenuLabel::OwTimeNow);
+    pause_section_title(panel, "Open World - Weather");
+    pause_setting_row(
+        panel,
+        "Weather",
+        MenuLabel::OwWeatherMode,
+        MenuAction::OwWeatherCycle(-1),
+        MenuAction::OwWeatherCycle(1),
+        Some(MenuAction::OwWeatherLive),
+    );
+    pause_setting_row(
+        panel,
+        "Wind",
+        MenuLabel::OwWeatherWind,
+        MenuAction::OwWind(-1),
+        MenuAction::OwWind(1),
+        None,
+    );
+    pause_setting_row(
+        panel,
+        "Visibility",
+        MenuLabel::OwWeatherVisibility,
+        MenuAction::OwVisibility(-1),
+        MenuAction::OwVisibility(1),
+        None,
+    );
+    pause_info_row(panel, "Weather now", MenuLabel::OwWeatherNow);
+    panel.spawn((
+        Text::new("Live returns to real time and the real weather report. Changes save at once."),
+        text_font(10.5),
+        TextColor(PAUSE_DIM),
+        TextLayout::justify(Justify::Left),
+        Node {
+            width: percent(100),
+            padding: UiRect::axes(px(8), px(5)),
+            ..default()
+        },
+    ));
+}
+
+pub(super) fn build_pause_panel(overlay: &mut ChildSpawnerCommands, open_world: bool) {
     overlay
         .spawn((
-            pause_panel_style(360.0),
+            pause_panel_style(if open_world { 720.0 } else { 360.0 }),
             BackgroundColor(PAUSE_BG),
             BorderColor::all(PAUSE_WHITE),
         ))
         .with_children(|panel| {
             pause_title(panel, "Pause Menu");
-            pause_row(panel, "Continue playing (Esc)", MenuAction::Resume);
-            pause_row(panel, "Save your game (F6)", MenuAction::SaveSession);
-            pause_row(panel, "Load saved session (F9)", MenuAction::ResumeSaved);
-            pause_row(panel, "Key Commands (F1)", MenuAction::ToggleHelp);
-            pause_row(panel, "Content report (F10)", MenuAction::ToggleReport);
-            pause_row(panel, "Restart (Backspace)", MenuAction::Restart);
-            pause_row(panel, "Main menu", MenuAction::BackToMenu);
-            pause_row(panel, "Quit linux-trainsim (Alt + F4)", MenuAction::Quit);
-            panel.spawn((
-                Text::new(""),
-                text_font(11.0),
-                TextColor(PAUSE_DIM),
-                TextLayout::justify(Justify::Center),
-                MenuLabel::SaveNoticeLabel,
-                Node {
-                    width: percent(100),
-                    padding: UiRect::axes(px(8), px(5)),
-                    ..default()
-                },
-            ));
+            if open_world {
+                panel
+                    .spawn(Node {
+                        width: percent(100),
+                        flex_direction: FlexDirection::Row,
+                        align_items: AlignItems::FlexStart,
+                        ..default()
+                    })
+                    .with_children(|cols| {
+                        cols.spawn(Node {
+                            width: px(300),
+                            flex_shrink: 0.0,
+                            flex_direction: FlexDirection::Column,
+                            ..default()
+                        })
+                        .with_children(|left| pause_action_rows(left));
+                        cols.spawn((
+                            Node {
+                                flex_grow: 1.0,
+                                flex_basis: px(0),
+                                flex_direction: FlexDirection::Column,
+                                border: UiRect::left(px(1)),
+                                ..default()
+                            },
+                            BorderColor::all(PAUSE_LINE),
+                        ))
+                        .with_children(|right| pause_openworld_sections(right));
+                    });
+            } else {
+                pause_action_rows(panel);
+            }
         });
 }
 
