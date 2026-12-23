@@ -118,8 +118,13 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
     // Ripples tilt the surface everywhere: each slope catches a little more
     // or less of the reflected sky, so the sheen follows the ripple pattern
     // even at steep view angles where Fresnel alone is small.
-    let sheen = clamp(0.10 + 0.40 * length(rip.xy), 0.0, 0.65);
+    let sheen = clamp(0.22 + 0.42 * length(rip.xy), 0.0, 0.75);
     surface = mix(surface, reflection, sheen);
+    // Seen from above, water still gets the diffuse sky light that the PBR
+    // pass gives the ground around it; add a soft sky sheen so a steep view
+    // reads as blue-green water and not as dark slate.
+    let sky_fill = mix(w.sky_zenith.rgb, w.sky_horizon.rgb, 0.62);
+    surface = mix(surface, sky_fill, 0.16);
     // Sun glitter: a tight highlight where the rippled normal mirrors the
     // sun toward the eye. This stays visible with or without the RT atlas.
     let sun_d = normalize(w.sun_dir.xyz);

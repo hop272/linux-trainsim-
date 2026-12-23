@@ -252,21 +252,15 @@ fn ring_ground(dem: &mut DemCache, lat: f64, lon: f64) -> Option<f32> {
     let c = dem.height(lat, lon).ok()?;
     let (mx, mz) = super::route_build::metres_per_deg(lat);
     let r = 100.0f64;
-    let mut v = [0.0f32; 9];
+    // Sixteen samples on the ring: a denser ring finds a street or a clearing
+    // between the trees and roofs more often than eight samples do.
+    let mut v = [0.0f32; 17];
     v[0] = c;
     let mut k = 1usize;
-    for (dx, dy) in [
-        (1.0, 0.0),
-        (0.7071, 0.7071),
-        (0.0, 1.0),
-        (-0.7071, 0.7071),
-        (-1.0, 0.0),
-        (-0.7071, -0.7071),
-        (0.0, -1.0),
-        (0.7071, -0.7071),
-    ] {
-        let la = lat + dy * r / mz.max(1.0);
-        let lo = lon + dx * r / mx.max(1.0);
+    for j in 0..16 {
+        let a = j as f64 * std::f64::consts::TAU / 16.0;
+        let la = lat + a.cos() * r / mz.max(1.0);
+        let lo = lon + a.sin() * r / mx.max(1.0);
         if let Ok(h) = dem.height(la, lo) {
             v[k] = h;
             k += 1;

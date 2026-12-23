@@ -463,7 +463,7 @@ fn build_terrain(
                 if w.flowing {
                     continue;
                 }
-                const APRON: f32 = 30.0;
+                const APRON: f32 = 70.0;
                 if p2.x < w.bbox.0 - APRON
                     || p2.x > w.bbox.2 + APRON
                     || p2.y < w.bbox.1 - APRON
@@ -479,8 +479,11 @@ fn build_terrain(
                 }
                 if d < APRON {
                     // Bank a little above the water at the shore, rising
-                    // gently toward the DEM height some metres back.
-                    let cap = w.level + 0.18 + d * 0.30;
+                    // gently toward the DEM height some metres back. The
+                    // bank is wide and gentle because the surface model can
+                    // stand at canopy height far above the water in woods
+                    // and cities; a steep bank there would look like a pit.
+                    let cap = w.level + 0.10 + d * 0.06;
                     let t = (d / APRON).clamp(0.0, 1.0);
                     let t = t * t * (3.0 - 2.0 * t);
                     if y > cap {
@@ -945,15 +948,16 @@ fn build_other_rails(
                         let v1 = top(pp, r0, py, hw, 0.24);
                         let v2 = top(p, r1, y, hw, 0.24);
                         let v3 = top(p, r1, y, -hw, 0.24);
+                        // Ballast texture in world metres, so the shoulder
+                        // reads as gravel and not as one flat brown colour.
+                        let buv = |v: Vec3| Vec2::new(v.x / 2.6, v.z / 2.6);
                         let uv = [Vec2::ZERO, Vec2::ZERO, Vec2::ZERO, Vec2::ZERO];
-                        let (v0, v1, v2, v3) = if v0.cross(v1 - v0).cross(v2 - v0).y >= 0.0 {
-                            (v0, v1, v2, v3)
+                        let (q, quv) = if v0.cross(v1 - v0).cross(v2 - v0).y >= 0.0 {
+                            ([v0, v1, v2, v3], [buv(v0), buv(v1), buv(v2), buv(v3)])
                         } else {
-                            (v1, v0, v3, v2)
+                            ([v1, v0, v3, v2], [buv(v1), buv(v0), buv(v3), buv(v2)])
                         };
-                        chunk
-                            .solid(ballast_s)
-                            .quad_n([v0, v1, v2, v3], uv, Vec3::Y, ballast_c);
+                        chunk.solid(ballast_s).quad_n(q, quv, Vec3::Y, ballast_c);
                         // Ballast shoulders down to the ground.
                         for side in [-1.0f32, 1.0f32] {
                             let s0a = top(pp, r0, py, side * hw, 0.24);
@@ -972,7 +976,7 @@ fn build_other_rails(
                             }
                             chunk.solid(ballast_s).quad_n(
                                 [qb, qa, qd, qc],
-                                uv,
+                                [buv(qb), buv(qa), buv(qd), buv(qc)],
                                 n2.normalize_or_zero(),
                                 ballast_c,
                             );

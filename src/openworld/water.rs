@@ -79,7 +79,7 @@ pub fn default_water_params() -> WaterParams {
         // Deep water colour (linear-ish) and absorption strength in w.
         // Deep water colour (linear): a clear teal that still reads as water
         // when the surface is seen from above and the sky reflection is weak.
-        tint: Vec4::new(0.035, 0.120, 0.155, 1.0),
+        tint: Vec4::new(0.060, 0.170, 0.210, 1.0),
         sky_horizon: Vec4::new(0.62, 0.72, 0.82, 0.5),
         sky_zenith: Vec4::new(0.16, 0.34, 0.66, 1.0),
         sun_dir: Vec4::new(0.0, 1.0, 0.0, 0.0),

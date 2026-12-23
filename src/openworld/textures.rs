@@ -179,10 +179,112 @@ pub fn build_mip_chain(top: &[u8], w: u32, h: u32) -> (Vec<u8>, u32) {
     (data, levels)
 }
 
+/// Spread the colour of opaque pixels into the transparent pixels beside
+/// them. A leaf or grass card has arbitrary colour under its transparent
+/// area; bilinear filtering mixes that colour into the leaf edge and with
+/// alpha masking the edge reads as a white or grey fringe. Bleeding the
+/// nearest leaf colour outward removes the fringe with or without mipmaps.
+pub fn bleed_transparent_rgb(data: &mut [u8], w: u32, h: u32, passes: usize) {
+    let n = (w * h) as usize;
+    if data.len() != n * 4 {
+        return;
+    }
+    let mut filled: Vec<bool> = (0..n).map(|i| data[i * 4 + 3] >= 32).collect();
+    let mut sum = [0u64; 3];
+    let mut count = 0u64;
+    for i in 0..n {
+        if filled[i] {
+            for c in 0..3 {
+                sum[c] += data[i * 4 + c] as u64;
+            }
+            count += 1;
+        }
+    }
+    let mean = [
+        (sum[0] / count.max(1)) as u8,
+        (sum[1] / count.max(1)) as u8,
+        (sum[2] / count.max(1)) as u8,
+    ];
+    for _ in 0..passes {
+        let prev = data.to_vec();
+        let prev_filled = filled.clone();
+        let mut next = prev_filled.clone();
+        for y in 0..h {
+            for x in 0..w {
+                let i = (y * w + x) as usize;
+                if prev_filled[i] {
+                    continue;
+                }
+                let (mut r, mut g, mut b, mut c) = (0u32, 0u32, 0u32, 0u32);
+                for (dx, dy) in [(-1i32, 0i32), (1, 0), (0, -1), (0, 1)] {
+                    let nx = x as i32 + dx;
+                    let ny = y as i32 + dy;
+                    if nx < 0 || ny < 0 || nx >= w as i32 || ny >= h as i32 {
+                        continue;
+                    }
+                    let j = (ny as u32 * w + nx as u32) as usize;
+                    if prev_filled[j] {
+                        r += prev[j * 4] as u32;
+                        g += prev[j * 4 + 1] as u32;
+                        b += prev[j * 4 + 2] as u32;
+                        c += 1;
+                    }
+                }
+                if c > 0 {
+                    data[i * 4] = (r / c) as u8;
+                    data[i * 4 + 1] = (g / c) as u8;
+                    data[i * 4 + 2] = (b / c) as u8;
+                    next[i] = true;
+                }
+            }
+        }
+        filled = next;
+    }
+    for i in 0..n {
+        if data[i * 4 + 3] < 32 && !filled[i] {
+            data[i * 4] = mean[0];
+            data[i * 4 + 1] = mean[1];
+            data[i * 4 + 2] = mean[2];
+        }
+    }
+}
+
 /// Build the mip chain in place for every Open World texture once its JPEG or
 /// PNG has loaded. Bevy re-uploads the asset when it changes.
-pub fn finish_ow_texture_mips(textures: Res<OwTextures>, mut images: ResMut<Assets<Image>>) {
+pub fn finish_ow_texture_mips(
+    textures: Res<OwTextures>,
+    mut images: ResMut<Assets<Image>>,
+    mut bled: Local<bool>,
+) {
+    // Leaf and grass cards always get their colour bled once, with or
+    // without mips. The flag stops a second pass in later frames: touching
+    // the image again would mark it changed and re-upload it every frame.
+    if !*bled {
+        let cards = [
+            &textures.foliage_broad,
+            &textures.foliage_conifer,
+            &textures.grass_card,
+        ];
+        let mut ready = 0;
+        for handle in cards {
+            if let Some(mut image) = images.get_mut(handle) {
+                let (w, h) = (image.width(), image.height());
+                if let Some(data) = image.data.as_deref_mut() {
+                    if data.len() == (w * h * 4) as usize {
+                        bleed_transparent_rgb(data, w, h, 4);
+                        ready += 1;
+                    }
+                }
+            }
+        }
+        if ready == 3 {
+            *bled = true;
+        }
+    }
     if std::env::var_os("OW_NO_MIPS").is_some() {
+        return;
+    }
+    if !*bled {
         return;
     }
     for handle in &textures.all {
@@ -249,6 +351,19 @@ mod tests {
             assert!(dir.join(card).is_file(), "missing {card}");
         }
         assert_eq!(OW_TEXTURE_SETS.len(), 19);
+    }
+
+    #[test]
+    fn bleed_fills_transparent_pixels_and_keeps_alpha() {
+        // 4x1 strip: two opaque green pixels, two transparent white ones.
+        let mut data = vec![
+            40, 160, 40, 255, 40, 160, 40, 255, 255, 255, 255, 0, 255, 255, 255, 0,
+        ];
+        bleed_transparent_rgb(&mut data, 4, 1, 4);
+        for i in 0..4 {
+            assert!(data[i * 4 + 1] > data[i * 4], "pixel {i} is green");
+            assert_eq!(data[i * 4 + 3], if i < 2 { 255 } else { 0 });
+        }
     }
 
     #[test]

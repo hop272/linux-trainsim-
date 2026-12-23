@@ -29,7 +29,14 @@ fn vertex(input: Vertex) -> VertexOutput {
     var out: VertexOutput;
     let v = decompress_vertex(input, input.instance_index);
     let world_from_local = mesh_functions::get_world_from_local(input.instance_index);
-    out.world_normal = mesh_functions::mesh_normal_local_to_world(v.normal, input.instance_index);
+    // Bend the leaf normal toward the sky. Thin cards seen edge-on would
+    // otherwise sit at a grazing angle to the eye and catch a grey-white
+    // sky reflection, so conifers read as white in the distance. Real
+    // foliage scatters light through the leaves and has almost no mirror
+    // sheen, so a soft upward normal gives the right diffuse look and
+    // keeps the cards painted with their leaf colour.
+    let card_n = mesh_functions::mesh_normal_local_to_world(v.normal, input.instance_index);
+    out.world_normal = normalize(card_n + vec3<f32>(0.0, 1.0, 0.0));
     out.world_position = mesh_functions::mesh_position_local_to_world(world_from_local, vec4<f32>(v.position, 1.0));
     out.uv = v.uv;
     out.color = v.color;

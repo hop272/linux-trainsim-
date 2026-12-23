@@ -35,7 +35,7 @@ pub const AHEAD_M: f32 = 2600.0;
 /// How far behind the train a chunk stays.
 pub const BEHIND_M: f32 = 300.0;
 /// Half width of the terrain built around the track.
-pub const TERRAIN_HALF_WIDTH_M: f32 = 230.0;
+pub const TERRAIN_HALF_WIDTH_M: f32 = 360.0;
 /// Lateral distance from the track within which OSM features are built.
 pub const FEATURE_RANGE_M: f32 = 225.0;
 /// Standard gauge in metres (1435 mm).

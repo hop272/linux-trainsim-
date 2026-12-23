@@ -78,6 +78,10 @@ impl MaterialExtension for OwWindExt {
     fn vertex_shader() -> ShaderRef {
         "shaders/ow_wind.wesl".into()
     }
+
+    fn fragment_shader() -> ShaderRef {
+        "shaders/ow_foliage.wesl".into()
+    }
 }
 
 /// Wind presets for the vegetation kinds.
@@ -98,7 +102,7 @@ fn foliage_material(
             base_color_texture: Some(card),
             perceptual_roughness: roughness,
             metallic: 0.0,
-            reflectance: 0.32,
+            reflectance: 0.12,
             // A touch of self-light keeps shaded leaf cards from reading as
             // black, especially when seen from above against the sky.
             emissive: LinearRgba::rgb(tint[0] * 0.020, tint[1] * 0.032, tint[2] * 0.014),
@@ -315,8 +319,11 @@ pub fn create_materials(
         [0.62, 0.78, 0.44],
         0.82,
     ));
+    // The conifer sprays use the broadleaf leaf card. Under the foliage
+    // material the old conifer card rendered pale grey-blue in the field
+    // (proof shots), while the same card in true green reads as a conifer.
     out.foliage_conifer = foliage_mats.add(foliage_material(
-        textures.foliage_conifer.clone(),
+        textures.foliage_broad.clone(),
         WIND_CONIFER,
         [0.46, 0.64, 0.44],
         0.84,
