@@ -220,10 +220,167 @@ load both the sample route and the sample train.
 
 ## Open World mode
 
-Open World mode builds the world live along any railway line you pick on a
-map, from OpenStreetMap and Copernicus DEM data. See
-[OPEN_WORLD.md](OPEN_WORLD.md) for how to start a drive, the controls,
-settings, graphics features, texture credits and build steps.
+Open World mode is a driving mode with no fixed route files. Pick any start
+and end on the railway network, pick any train, and the game builds the
+world along the line from OpenStreetMap and Copernicus DEM data while you
+drive. The line can be any connected standard gauge line that the map data
+covers. [OPEN_WORLD.md](OPEN_WORLD.md) has the longer notes and the current
+limits.
+
+### Start a drive
+
+1. In the main menu choose **Open World Mode**. The map opens on the area of
+   the last drive (or on central Scotland on the very first run).
+2. Find a place: type in the search box and press Enter, or drag the map and
+   use the wheel to zoom. Towns and stations carry labels; a label that
+   would overlap a nearer one is skipped, so the map stays readable.
+3. Choose **Set start**, then click the map or a station. Choose **Set end**
+   and do the same. Both points snap to the nearest standard gauge line.
+4. The route preview shows the length, track count, OSM ways, how far each
+   point snapped, and how much of the line is tagged electrified. **Swap**
+   swaps the two points; **Clear** removes them.
+5. Pick a train from the list under the map. Every train in the catalog
+   works on any line.
+6. Choose **Start Driving**. The game fetches the map and elevation data it
+   needs (and saves it in a local cache), builds the first chunks and
+   starts the session. Later drives over the same area start at once from
+   the cache.
+
+Data sources: OpenStreetMap (Overpass API) for the line, buildings, roads
+and land cover; OpenStreetMap Nominatim for the search; Natural Earth for
+the map background; Copernicus DEM GLO-30 for ground heights. Nothing is
+written into the repository; the cache is at
+`$XDG_DATA_HOME/linux-trainsim/openworld` (usually
+`~/.local/share/linux-trainsim/openworld`).
+
+### Controls
+
+The normal driving and camera keys work in Open World mode:
+
+- `W` / `S` throttle up / down, `D` brake apply, `A` brake release,
+  `R` reverser, `Space` horn, `O` mute.
+- `1` cab, `2` chase, `3` side, `4` overhead, `5` trackside, `6` free
+  camera. `C` switches cab / chase. `B` snaps the chase camera behind the
+  train. Right mouse looks and orbits; the wheel zooms the free camera.
+- `Esc` pauses. The pause menu has the content report (`F10`) and the key
+  list (`F1`). `F12` hides or shows the on-screen display.
+
+Map screen: drag with the mouse to pan, wheel to zoom, click to set the
+point being picked, and `Enter` in the search box to run the search.
+
+### Settings
+
+- **Time and date**: `F7` / `F8` move the time by 30 minutes. To set a
+  moment at startup, use `OW_TIME=YYYY-MM-DDTHH:MM` (local time). The sun,
+  sky, shadows and ambient light follow it.
+- **FPS counter**: `F3` turns the frame counter on or off.
+- **Ray tracing**: ray-traced water and glass reflections run when the
+  graphics card can do the compute pass. The Options menu (`G`) quality
+  level is the switch: in Open World the reflection pass is off at Low and
+  on at Medium and High. It reads the level when a drive starts, so start
+  the drive again after a change. `OW_RT=0` turns the pass off for a run
+  and `OW_RT=1` forces it on; with the pass off the water uses a plain sky
+  reflection. `OW_RT_TILES` and `OW_RT_PX` set the reflection tile grid.
+- **Weather**: `Y` shows the next weather state (clear, overcast with rain,
+  fog).
+- **Graphics quality**: Options menu, `G`; sharpening `S`, strength `Z` /
+  `X`.
+
+### Graphics features
+
+- **Terrain**: Copernicus DEM ground shaped around the line so the track
+  sits on a cutting or an embankment with a gentle slope. The DEM is
+  filtered over a 100 m ring so ground under trees and buildings stays
+  close to the true ground, and still-water shores get a wide, gentle
+  apron. The ground material blends five photo layers (grass, meadow,
+  soil, rock, gravel) by OpenStreetMap land cover and slope.
+- **Track**: real rail profile, sleepers, ballast shoulder, catenary masts,
+  wires and droppers, signals, platforms, and switch rails where other
+  lines join the driven line. Other railway lines near the route are drawn
+  too: loops, sidings and yards in a duller tone, disused lines rusty and
+  overgrown, each with textured ballast, sleepers and rails.
+- **Buildings**: each building stands flat on a levelled pad under its own
+  OpenStreetMap footprint, with windows, doors, roofs and chimneys. Wall
+  and roof colours come from `building:colour` and `roof:colour`;
+  `roof:shape` picks flat, gabled, hipped or half-hipped roofs. A building
+  whose footprint contains the line becomes an over-track shed with its
+  ends open toward the platforms, so the line stays in sight.
+- **Streets and lineside**: roads with width from `width` or `lanes`,
+  surface from `surface`, `oneway` and `maxspeed` painted markings (centre
+  line, lane and edge lines), sidewalks, footpaths and cycleways, bridges,
+  walls, retaining walls, fences, guard rails, hedges, street lamps,
+  benches, shelters, bins, cycle stands, post boxes, fountains, traffic
+  signal poles, gantries, a crossing deck where a road crosses the line,
+  and shop buildings.
+- **Vegetation**: trees, conifers, bushes, hedges and grass tufts as alpha
+  cards with wind sway. The foliage material has no mirror sheen, so leaf
+  cards keep their leaf colour in shade and at a grazing angle.
+- **Water**: lake, pond and river surfaces with ripples, sheen, sun
+  glitter and a teal depth colour; rivers flow down the valley.
+- **Sky**: physical sky colour, sun direction, fog and shadows for the set
+  time and date.
+
+### Texture credits
+
+- PBR photo textures in `assets/openworld/textures/`: asphalt, ballast,
+  bark, brick, concrete, dirt, forest floor, grass, gravel, meadow, metal,
+  render, rock, roof tiles, rust, slate, soil, stone, wood —
+  **VasTexture (CC0 1.0)**, samples from Zenodo record 12629301.
+- Leaf and grass cards (`foliage_broad.png`, `foliage_conifer.png`,
+  `grass_card.png`): cut from the same VasTexture CC0 photos.
+- Map background: Natural Earth (public domain).
+- Map and line data: © OpenStreetMap contributors, ODbL 1.0.
+- Search: OpenStreetMap Nominatim.
+- Elevation: Copernicus DEM GLO-30 © DLR e.V. 2010-2014, Airbus DS GmbH,
+  ESA.
+
+See `CREDITS.md` for the libraries, shaders and fonts.
+
+### Build and run
+
+Needs Rust (edition 2024 toolchain), a Vulkan driver, X11 or Wayland and
+the usual system libraries listed in `CREDITS.md`.
+
+```sh
+cargo build --release
+./target/release/linux-trainsim
+```
+
+Choose **Open World Mode** in the main menu. The first drive over an area
+needs a network connection to fetch the OSM and DEM data; after that the
+cache lets the same area start without one.
+
+### Open World limits
+
+- The world is built within about 240 m of the line and the terrain within
+  about 360 m; farther away only fog and sky remain.
+- A drive needs network access on the first run over an area, or a warm
+  local cache.
+- Other railway lines are fixed tracks; only the junctions and crossovers
+  where they meet the driven line have switch rails, and those are not
+  movable points.
+- The ray tracing pass was never run on a graphics card in the test VM;
+  the proof shots use software Vulkan (llvmpipe) with the plain sky
+  reflection. Real GPU frame time and the ray tracing pass still need a
+  check on a desktop GPU.
+- In dense woods and dense cities the DEM can sit at canopy or roof height;
+  the filter lowers it toward the true ground, but small ponds in deep
+  cover can still sit in a hollow.
+
+### Proof harness (development)
+
+Set `OW_AUTO_DIR` to a folder and start the game to take automatic proof
+shots. It plans the route given by `OW_AUTO_FROM_LAT` / `OW_AUTO_FROM_LON`
+and `OW_AUTO_TO_LAT` / `OW_AUTO_TO_LON` (default: Stirling to Dunblane),
+saves four views (`01_chase`, `02_driver_eye`, `03_tree_line`, `04_water`)
+and exits. Extra views: `OW_AUTO_CHASE_S=40,1600` (chase at those metre
+marks), `OW_AUTO_LINESIDE_S=339,7500` with `OW_AUTO_LINESIDE_SIDE=1`,
+`OW_AUTO_LINESIDE_DIST=25`, `OW_AUTO_LINESIDE_HEIGHT=8` (lineside views),
+`OW_AUTO_ONLY=01,05` (keep only these views), `OW_AUTO_SETTLE=3` (frames
+to wait per view), `OW_AUTO_AHEAD=1500` (metres of chunks ahead).
+`OW_MAP_SHOT=<dir>` (and optional `OW_MAP_ZOOM=13`) opens the map, saves
+`map.png` and exits. `OW_NO_MIPS=1` and `OW_ANISO=1` shorten software
+render proof runs.
 
 ## Licence
 

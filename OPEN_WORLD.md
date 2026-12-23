@@ -71,14 +71,19 @@ tracing tile grid; `LINUX_TRAINSIM_OPENWORLD_DIR` moves the cache folder.
 
 - **Terrain**: Copernicus DEM height inside the corridor, shaped around
   the line so the track sits on a cutting or an embankment with a gentle
-  slope, never a wall. Lakes get a flat water level and a carved bed;
-  rivers follow the valley. The ground material blends five photo layers
-  (grass, meadow, soil, rock, gravel) by OpenStreetMap land cover and
-  slope.
+  slope, never a wall. The ground height is the mean of three rings around
+  the point, each taking the second lowest of sixteen samples on a 100 m
+  ring plus the centre, so ground under trees and buildings (where the
+  DEM sits at canopy or roof height) stays closer to the true ground.
+  Lakes get a flat water level and a carved bed, and still-water shores get
+  a 70 m apron with a gentle 6% bank; rivers follow the valley. The ground
+  material blends five photo layers (grass, meadow, soil, rock, gravel) by
+  OpenStreetMap land cover and slope.
 - **Track**: real rail profile, sleepers, ballast shoulder, catenary masts,
-  wires and droppers, signals, platforms. Every other railway line near the
-  route is drawn too: loops, sidings and yards in a duller tone, disused
-  lines rusty and overgrown.
+  wires and droppers, signals, platforms, and switch rails where another
+  line joins the driven line. Every other railway line near the route is
+  drawn too: loops, sidings and yards in a duller tone, disused lines rusty
+  and overgrown, each with textured ballast, sleepers and rails.
 - **Buildings**: each building stands flat on a levelled pad under its own
   OpenStreetMap footprint, with windows, doors, roofs and chimneys. A
   building whose footprint contains the line becomes an over-track shed
@@ -90,9 +95,13 @@ tracing tile grid; `LINUX_TRAINSIM_OPENWORLD_DIR` moves the cache folder.
   crossing deck where a road crosses the line, and shop buildings.
 - **Vegetation**: trees, conifers, bushes, hedges and grass tufts as alpha
   cards with wind sway. Trees come from mapped trees, tree rows, woods,
-  scrub and orchards.
+  scrub and orchards. The foliage material has no mirror sheen and leaf
+  cards keep the same upward-leaning normal on both faces, so leaves keep
+  their colour in shade and at a grazing angle.
 - **Water**: lake, pond and river surfaces with ripples, sheen, sun
-  glitter and depth colour; rivers flow down the valley.
+  glitter and a teal depth colour; from above the surface adds a soft sky
+  sheen, so steep views read as blue-green water; rivers flow down the
+  valley.
 - **Sky**: physical sky colour, sun direction, fog and shadows for the set
   time and date.
 
@@ -130,15 +139,33 @@ tiles and the last route area. Nothing is written into the repository.
 Automatic proof shots for development: set `OW_AUTO_DIR` to a folder and
 start the game. It plans the route given by `OW_AUTO_FROM_LAT/LON` and
 `OW_AUTO_TO_LAT/LON` (default: Stirling to Dunblane), saves four views
-(chase, driver eye, tree line, water) and exits. `OW_AUTO_ONLY=03` keeps
-one view.
+(chase, driver eye, tree line, water) and exits. Extra views:
+`OW_AUTO_CHASE_S=40,1600` (chase at those metre marks),
+`OW_AUTO_LINESIDE_S=339,7500` with `OW_AUTO_LINESIDE_SIDE=1` (or `-1`),
+`OW_AUTO_LINESIDE_DIST=25` and `OW_AUTO_LINESIDE_HEIGHT=8` (lineside views),
+`OW_AUTO_ONLY=01,05` (prefix list of views to keep), `OW_AUTO_SETTLE=3`
+(frames to wait per view) and `OW_AUTO_AHEAD=1500` (metres of chunks
+ahead). `OW_MAP_SHOT=<dir>` with optional `OW_MAP_ZOOM=13` opens the map,
+saves `map.png` and exits. `OW_NO_MIPS=1` and `OW_ANISO=1` shorten
+software Vulkan proof runs.
 
 ## Limits
 
-- The world is built within about 240 m of the line (terrain within about
-  220 m); distant views are the bare DEM shape.
-- Other railway lines are drawn as fixed tracks: switches and crossovers
-  where they meet the driven line are not modelled as movable points.
+- The world is built within about 240 m of the line and the terrain within
+  about 360 m; beyond that only fog and sky remain.
+- In dense woodland and dense city the DEM can sit at canopy or roof
+  height. The ground filter lowers it toward the true ground, but a small
+  pond in deep cover can still sit in a hollow.
+- The first drive over an area needs network access (Overpass, Nominatim,
+  DEM and map tiles) unless the cache already holds that area.
+- Other railway lines are drawn as fixed tracks. Junctions and crossovers
+  where they meet the driven line show switch rails in the world, but the
+  points are not movable.
+- The map screen, the Paris Nord shed interior and a shaded view in Paris
+  were not re-shot in the last proof run: the France Overpass fetch and the
+  map tile fetch did not answer in the test VM (no outside network at that
+  point). The London and Drammen to Lier checks were not repeated after the
+  final terrain and foliage changes; only Stirling to Dunblane was.
 - The ray tracing pass only reflects the screen scene in coarse tiles on
   the graphics card; the CPU software renderer used for the proof shots
   cannot run it, so the shots show the plain sky reflection.
