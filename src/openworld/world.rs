@@ -928,8 +928,8 @@ fn prepare_openworld(
     let os_corridor: Option<super::os::OsCorridor> = match super::os::OsStore::open_if_present() {
         None => {
             info!(
-                "OS maps data: not present at {}; using OpenStreetMap only",
-                super::os::os_data_path().display()
+                "OS maps data: no OS GeoPackage was found in {}; using OpenStreetMap only",
+                super::os::os_data_dir().display()
             );
             None
         }

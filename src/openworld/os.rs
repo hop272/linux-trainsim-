@@ -9,7 +9,7 @@
 use bevy::prelude::Resource;
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufWriter, Read, Write};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
@@ -38,6 +38,10 @@ pub const OS_LAYERS: [&str; 7] = [
     "Surface Water",
 ];
 
+/// Layers that every real OS Open Zoomstack GeoPackage has. They tell a
+/// real Zoomstack file from another GeoPackage that only shares the suffix.
+pub const OS_REQUIRED_LAYERS: [&str; 3] = ["Rail", "Railway Stations", "Roads"];
+
 // --- Paths ------------------------------------------------------------------
 
 /// The repository root when the program is run from the repository.
@@ -63,21 +67,101 @@ pub fn os_data_dir() -> PathBuf {
     os_data_dir_from(&cwd, &data_dir())
 }
 
-pub fn os_data_path() -> PathBuf {
-    os_data_dir().join("zoomstack.gpkg")
+pub fn os_zip_path_in(dir: &Path) -> PathBuf {
+    dir.join("zoomstack.zip")
+}
+
+pub fn os_part_path_in(dir: &Path) -> PathBuf {
+    dir.join("zoomstack.zip.part")
 }
 
 pub fn os_zip_path() -> PathBuf {
-    os_data_dir().join("zoomstack.zip")
+    os_zip_path_in(&os_data_dir())
 }
 
 pub fn os_part_path() -> PathBuf {
-    os_data_dir().join("zoomstack.zip.part")
+    os_part_path_in(&os_data_dir())
 }
 
-/// True when the unpacked GeoPackage is present.
+/// True when a real OS Open Zoomstack GeoPackage is found in the data folder.
 pub fn os_data_present() -> bool {
-    os_data_path().is_file()
+    find_os_gpkg().is_some()
+}
+
+/// Every `.gpkg` file under `dir`, including subfolders, in stable sorted
+/// order. The file name and the folder depth do not matter.
+fn gpkg_files_in(dir: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    collect_gpkg_files(dir, &mut out);
+    out.sort();
+    out
+}
+
+fn collect_gpkg_files(dir: &Path, out: &mut Vec<PathBuf>) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if file_type.is_dir() {
+            collect_gpkg_files(&path, out);
+        } else if file_type.is_file() {
+            let is_gpkg = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|e| e.eq_ignore_ascii_case("gpkg"))
+                .unwrap_or(false);
+            if is_gpkg {
+                out.push(path);
+            }
+        }
+    }
+}
+
+/// True when `path` opens read-only as a SQLite GeoPackage with the
+/// Zoomstack layers.
+fn is_zoomstack_gpkg(path: &Path) -> bool {
+    match OsStore::open(path) {
+        Ok(store) => OS_REQUIRED_LAYERS
+            .iter()
+            .all(|layer| store.layer_exists(layer)),
+        Err(_) => false,
+    }
+}
+
+/// Find the first real OS Open Zoomstack GeoPackage in `dir` and its
+/// subfolders. Files are tried in stable sorted order.
+pub fn find_os_gpkg_in(dir: &Path) -> Option<PathBuf> {
+    gpkg_files_in(dir)
+        .into_iter()
+        .find(|path| is_zoomstack_gpkg(path))
+}
+
+/// Find the installed OS Open Zoomstack GeoPackage in the data folder.
+pub fn find_os_gpkg() -> Option<PathBuf> {
+    find_os_gpkg_in(&os_data_dir())
+}
+
+/// Put a zip entry name under `dir`, keeping its subfolders. Returns None
+/// for names that would leave `dir` or point at an empty path.
+fn safe_unpack_path(dir: &Path, entry_name: &str) -> Option<PathBuf> {
+    let normalized = entry_name.replace('\\', "/");
+    let mut rel = PathBuf::new();
+    for part in Path::new(&normalized).components() {
+        match part {
+            Component::Normal(p) => rel.push(p),
+            Component::CurDir => {}
+            _ => return None,
+        }
+    }
+    if rel.as_os_str().is_empty() {
+        None
+    } else {
+        Some(dir.join(rel))
+    }
 }
 
 pub fn format_bytes(bytes: u64) -> String {
@@ -307,32 +391,14 @@ impl OsDownload {
 impl OsDownload {
     pub fn status_text(&self) -> String {
         let s = self.status();
-        let path = os_data_path();
+        let dir = os_data_dir();
         let pct = if s.total > 0 {
             (s.done.min(s.total) as f64 / s.total as f64 * 100.0) as u32
         } else {
             0
         };
         match &s.phase {
-            OsPhase::Idle => {
-                if path.is_file() {
-                    format!(
-                        "OS maps data is ready at {}. The sim will use it. {OS_CREDIT}",
-                        path.display()
-                    )
-                } else if os_part_path().is_file() {
-                    format!(
-                        "OS maps data: a partial download ({}) is kept at {}. Click Download OS maps data to check its size and continue.",
-                        format_bytes(fs::metadata(os_part_path()).map(|m| m.len()).unwrap_or(0)),
-                        os_part_path().display()
-                    )
-                } else {
-                    format!(
-                        "OS maps data is not installed. The size is shown before the download starts. Folder: {}",
-                        os_data_dir().display()
-                    )
-                }
-            }
+            OsPhase::Idle => idle_status_text_in(&dir),
             OsPhase::Probing => "Checking the OS maps download size...".to_string(),
             OsPhase::Confirm { total, existing } => {
                 let more = if *existing > 0 {
@@ -346,7 +412,7 @@ impl OsDownload {
                 format!(
                     "Download OS Open Zoomstack data? Size: {}. It unpacks to about 12 GB, to {}.{more} Click Yes, download to agree, or Cancel.",
                     format_bytes(*total),
-                    path.display()
+                    dir.display()
                 )
             }
             OsPhase::Downloading => format!(
@@ -366,6 +432,31 @@ impl OsDownload {
             OsPhase::Stopped => format!("{} {OS_CREDIT}", s.message),
             OsPhase::Done { .. } => format!("{} {OS_CREDIT}", s.message),
             OsPhase::Failed { message, .. } => message.clone(),
+        }
+    }
+}
+
+/// Text for the OS maps data row while no download is in progress.
+fn idle_status_text_in(dir: &Path) -> String {
+    if let Some(path) = find_os_gpkg_in(dir) {
+        format!(
+            "OS maps data is ready at {}. The sim will use it. {OS_CREDIT}",
+            path.display()
+        )
+    } else {
+        let part = os_part_path_in(dir);
+        if part.is_file() {
+            format!(
+                "OS maps data: no OS GeoPackage was found in the folder {}. A partial download ({}) is kept at {}. Click Download OS maps data to check its size and continue.",
+                dir.display(),
+                format_bytes(fs::metadata(&part).map(|m| m.len()).unwrap_or(0)),
+                part.display()
+            )
+        } else {
+            format!(
+                "OS maps data: no OS GeoPackage was found in the folder {}. The sim will use OpenStreetMap only. Click Download OS maps data to check its size.",
+                dir.display()
+            )
         }
     }
 }
@@ -484,7 +575,7 @@ fn download_worker(shared: &OsShared, skip_probe: bool) -> Result<(), String> {
             message: format!(
                 "Download OS Open Zoomstack data? Size: {}. It unpacks to about 12 GB. The file goes to {}.",
                 format_bytes(total),
-                os_data_path().display()
+                dir.display()
             ),
             ..Default::default()
         });
@@ -684,7 +775,13 @@ fn download_worker(shared: &OsShared, skip_probe: bool) -> Result<(), String> {
         .by_index(gpkg_index)
         .map_err(|e| format!("cannot read the zip archive: {e}"))?;
     let total = entry.size();
-    let target = os_data_path();
+    let entry_name = entry.name().unwrap_or_default().to_string();
+    // Keep the name and subfolders from the zip. The scan finds it later.
+    let target = safe_unpack_path(&dir, &entry_name).unwrap_or_else(|| dir.join("zoomstack.gpkg"));
+    if let Some(parent) = target.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
+    }
     let tmp = target.with_extension("gpkg.part");
     let out = File::create(&tmp).map_err(|e| format!("cannot create {}: {e}", tmp.display()))?;
     let mut out = BufWriter::new(out);
@@ -714,32 +811,29 @@ fn download_worker(shared: &OsShared, skip_probe: bool) -> Result<(), String> {
             zip_path.display()
         ));
     }
-    // The unpacked file must be a SQLite database.
-    let ok_sqlite = File::open(&tmp)
-        .and_then(|mut f| {
-            let mut head = [0u8; 16];
-            f.read_exact(&mut head)?;
-            Ok(head == *b"SQLite format 3\0")
-        })
-        .unwrap_or(false);
-    if !ok_sqlite {
+    // The unpacked file must open as an OS Open Zoomstack GeoPackage.
+    if !is_zoomstack_gpkg(&tmp) {
         let _ = fs::remove_file(&tmp);
         return Err(
-            "The file inside the zip is not a GeoPackage. It was not installed.".to_string(),
+            "The file inside the zip is not an OS Open Zoomstack GeoPackage. It was not installed."
+                .to_string(),
         );
     }
     fs::rename(&tmp, &target).map_err(|e| format!("cannot move the GeoPackage into place: {e}"))?;
     let _ = fs::remove_file(&zip_path);
+    // Find the installed file the same way as the Options screen: scan the
+    // folder and subfolders for a real Zoomstack GeoPackage.
+    let installed = find_os_gpkg_in(&dir).unwrap_or(target);
     shared.update(OsStatus {
         phase: OsPhase::Done {
-            path: target.display().to_string(),
+            path: installed.display().to_string(),
         },
         total,
         done: total,
         speed: reader.speed,
         message: format!(
             "OS maps data is ready at {}. The sim will use it. {OS_CREDIT}",
-            target.display()
+            installed.display()
         ),
     });
     Ok(())
@@ -1133,12 +1227,10 @@ pub struct OsStore {
 }
 
 impl OsStore {
-    /// Open the GeoPackage at the standard path. Returns None when absent.
+    /// Open the OS Open Zoomstack GeoPackage in the data folder. Returns
+    /// None when no real Zoomstack GeoPackage is found.
     pub fn open_if_present() -> Option<Result<Self, String>> {
-        let path = os_data_path();
-        if !path.is_file() {
-            return None;
-        }
+        let path = find_os_gpkg()?;
         Some(Self::open(&path))
     }
 
@@ -1169,7 +1261,7 @@ impl OsStore {
         &self.path
     }
 
-    fn layer_exists(&self, layer: &str) -> bool {
+    pub(crate) fn layer_exists(&self, layer: &str) -> bool {
         self.conn
             .query_row(
                 "SELECT 1 FROM sqlite_master WHERE type IN ('table','view') AND name = ?1",

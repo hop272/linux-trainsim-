@@ -353,3 +353,91 @@ fn status_text_shows_size_and_credit() {
     assert!(text.contains("The sim will use it"), "{text}");
     assert!(text.contains(OS_CREDIT), "{text}");
 }
+
+#[test]
+fn finds_zoomstack_gpkg_with_another_name_and_extension_case() {
+    let dir = temp_dir("other-name");
+    let path = dir.join("OS-Open-Zoomstack-2026.GPKG");
+    make_test_gpkg(&path);
+    assert_eq!(find_os_gpkg_in(&dir), Some(path.clone()));
+    let text = idle_status_text_in(&dir);
+    assert!(text.contains(&path.display().to_string()), "{text}");
+    assert!(text.contains("OS-Open-Zoomstack-2026.GPKG"), "{text}");
+    assert!(text.contains(OS_CREDIT), "{text}");
+    assert!(text.contains("The sim will use it"), "{text}");
+    fs::remove_dir_all(dir).ok();
+}
+
+#[test]
+fn finds_zoomstack_gpkg_in_a_subfolder() {
+    let dir = temp_dir("subfolder");
+    let sub = dir.join("zoomstack-data").join("nested");
+    fs::create_dir_all(&sub).unwrap();
+    let path = sub.join("os_zoomstack_renamed.gpkg");
+    make_test_gpkg(&path);
+    assert_eq!(find_os_gpkg_in(&dir), Some(path.clone()));
+    let text = idle_status_text_in(&dir);
+    assert!(text.contains(&path.display().to_string()), "{text}");
+    assert!(text.contains(OS_CREDIT), "{text}");
+    fs::remove_dir_all(dir).ok();
+}
+
+#[test]
+fn picks_good_gpkg_next_to_a_non_geopackage_gpkg() {
+    let dir = temp_dir("fake-next");
+    // Sorted first: not a GeoPackage at all.
+    let fake_bytes = dir.join("a-not-a-geopackage.gpkg");
+    fs::write(&fake_bytes, b"this is not a GeoPackage").unwrap();
+    // Sorted next: a SQLite file that has no Zoomstack layers.
+    let fake_sqlite = dir.join("b-empty-sqlite.gpkg");
+    let conn = Connection::open(&fake_sqlite).unwrap();
+    conn.execute_batch("CREATE TABLE Other (id INTEGER PRIMARY KEY);")
+        .unwrap();
+    conn.close().unwrap();
+    // Sorted last: the real Zoomstack GeoPackage.
+    let good = dir.join("c-real-zoomstack.gpkg");
+    make_test_gpkg(&good);
+
+    assert!(find_os_gpkg_in(&dir).is_some());
+    assert_eq!(find_os_gpkg_in(&dir), Some(good.clone()));
+    let text = idle_status_text_in(&dir);
+    assert!(text.contains("c-real-zoomstack.gpkg"), "{text}");
+    assert!(text.contains(OS_CREDIT), "{text}");
+    fs::remove_dir_all(dir).ok();
+}
+
+#[test]
+fn no_gpkg_falls_back_to_osm_alone_with_clear_text() {
+    let dir = temp_dir("none");
+    assert_eq!(find_os_gpkg_in(&dir), None);
+    let text = idle_status_text_in(&dir);
+    assert!(
+        text.contains("no OS GeoPackage was found in the folder"),
+        "{text}"
+    );
+    assert!(text.contains("OpenStreetMap only"), "{text}");
+    assert!(!text.contains("The sim will use it"), "{text}");
+
+    // A folder with only a fake .gpkg gives the same clear fallback text.
+    fs::write(dir.join("fake.gpkg"), b"not a GeoPackage").unwrap();
+    assert_eq!(find_os_gpkg_in(&dir), None);
+    let text = idle_status_text_in(&dir);
+    assert!(
+        text.contains("no OS GeoPackage was found in the folder"),
+        "{text}"
+    );
+    assert!(text.contains("OpenStreetMap only"), "{text}");
+    fs::remove_dir_all(dir).ok();
+}
+
+#[test]
+fn unpack_path_keeps_subfolders_and_rejects_escape() {
+    let dir = temp_dir("unpack");
+    let p = safe_unpack_path(&dir, "sub/dir/OS Zoomstack.gpkg").unwrap();
+    assert_eq!(p, dir.join("sub").join("dir").join("OS Zoomstack.gpkg"));
+    let p = safe_unpack_path(&dir, "zoomstack.gpkg").unwrap();
+    assert_eq!(p, dir.join("zoomstack.gpkg"));
+    assert!(safe_unpack_path(&dir, "../escape.gpkg").is_none());
+    assert!(safe_unpack_path(&dir, "/abs/escape.gpkg").is_none());
+    fs::remove_dir_all(dir).ok();
+}
