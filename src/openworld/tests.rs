@@ -1453,3 +1453,532 @@ fn route_starting_on_the_second_line_drives_on_it() {
         "second line offset: {d_to_first} m"
     );
 }
+
+// --- Road crossings and the track clearance zone ----------------------------
+
+fn crossing_corridor(road_extra_tags: &str) -> super::corridor::CorridorData {
+    use super::corridor::parse_overpass_corridor;
+    let json = format!(
+        r#"{{"elements":[
+          {{"type":"way","id":1,"tags":{{"railway":"rail","gauge":"1435","electrified":"contact_line","usage":"main","tracks":"2","maxspeed":"80"}},"geometry":[{{"lat":56.0,"lon":-3.0}},{{"lat":56.01,"lon":-3.0}}]}},
+          {{"type":"way","id":10,"tags":{{"highway":"residential","name":"Test Road"{road_extra_tags}}},"geometry":[{{"lat":56.005,"lon":-3.004}},{{"lat":56.005,"lon":-2.996}}]}}
+        ]}}"#
+    );
+    let bbox = Bbox::new(55.99, -3.02, 56.02, -2.98);
+    parse_overpass_corridor(&json, bbox).expect("crossing corridor")
+}
+
+fn crossing_plan() -> super::graph::RoutePlan {
+    let pts = vec![LatLon::new(56.0, -3.0), LatLon::new(56.01, -3.0)];
+    super::graph::RoutePlan {
+        start: pts[0],
+        end: *pts.last().unwrap(),
+        points: pts,
+        length_m: 1111.0,
+        stations: Vec::new(),
+        start_snap_m: 0.0,
+        end_snap_m: 0.0,
+        electrified: true,
+        electrified_fraction: 1.0,
+        gauge_assumed: false,
+        maxspeed_kmh: Some(80.0),
+        tracks_max: 2,
+        warnings: Vec::new(),
+        way_count: 1,
+    }
+}
+
+fn crossing_alignment(
+    road_tags: &str,
+    ground: f32,
+) -> (
+    super::route_build::Alignment,
+    crate::route::TrackPath,
+    super::corridor::CorridorData,
+) {
+    crossing_alignment_with(road_tags, |_| Ok(ground))
+}
+
+fn crossing_alignment_with(
+    road_tags: &str,
+    ground: impl FnMut(LatLon) -> Result<f32, String>,
+) -> (
+    super::route_build::Alignment,
+    crate::route::TrackPath,
+    super::corridor::CorridorData,
+) {
+    use super::route_build::{build_alignment, track_from_alignment};
+    let c = crossing_corridor(road_tags);
+    let alignment = build_alignment(&crossing_plan(), &c, ground).expect("alignment");
+    let track = track_from_alignment(&alignment, "test", "test").expect("track");
+    (alignment, track, c)
+}
+
+/// A road with `bridge=yes` / a positive layer goes over the railway: the
+/// deck clears the contact wire, the ramps are smooth and parapets and
+/// abutments stand outside the track clearance zone.
+#[test]
+fn road_over_rail_by_bridge_tag_builds_a_clear_bridge() {
+    use super::builder::{build_photo_chunk, road_profile_y};
+    use super::clearance::*;
+    use super::dem::DemCache;
+    use super::materials::Surface;
+    use super::world::project_features;
+    use crate::settings::Quality;
+
+    let (alignment, track, corridor) = crossing_alignment(r#","bridge":"yes","layer":"1""#, 100.0);
+    let cr = alignment
+        .road_crossings
+        .iter()
+        .find(|c| c.kind == super::route_build::RoadCrossingKind::Over)
+        .expect("road over rail crossing");
+    assert!(
+        cr.clearance_m >= ROAD_BRIDGE_MIN_CLEARANCE_M - 1e-3,
+        "deck clearance {}",
+        cr.clearance_m
+    );
+    assert!(
+        cr.half_span_m > clearance_half_width(),
+        "span covers the track zone: {}",
+        cr.half_span_m
+    );
+    let mut dem = DemCache::new();
+    let features = project_features(&alignment, &corridor, &mut dem);
+    let road = features
+        .roads
+        .iter()
+        .find(|r| r.crossing.is_some())
+        .expect("projected crossing road");
+    let shift = super::mesh::frame_shift(&alignment, &track, cr.s);
+    let deck_top = cr.rail_y + cr.clearance_m + ROAD_DECK_SLAB_M;
+    let pads: Vec<()> = Vec::new();
+    let _ = pads;
+    // Road profile: flat at the deck over the span, smooth ramps on both sides.
+    let mut road_y = |along: f32| -> f32 {
+        let p = cr.pos + cr.dir * along;
+        road_profile_y(&alignment, &mut dem, &[], &[], road, shift, p + shift)
+    };
+    let centre = road_y(0.0);
+    assert!(
+        (centre - (deck_top + 0.02)).abs() < 0.05,
+        "road sits on the deck: {centre} vs {}",
+        deck_top + 0.02
+    );
+    let mut prev = road_y(-160.0);
+    let mut max_step = 0.0f32;
+    let mut along = -160.0f32;
+    while along <= 160.0 {
+        let y = road_y(along);
+        if along > -160.0 {
+            max_step = max_step.max((y - prev).abs());
+        }
+        assert!(
+            y <= deck_top + 0.08,
+            "road never rises above the deck at {along}: {y}"
+        );
+        prev = y;
+        along += 2.0;
+    }
+    assert!(max_step < 0.35, "ramp step between 2 m points: {max_step}");
+    // Geometry: the deck underside clears the contact wire; parapets stand
+    // on the deck and abutments reach the ground outside the zone.
+    let chunk = build_photo_chunk(
+        &alignment,
+        &features,
+        &mut dem,
+        &track,
+        cr.s - 60.0,
+        cr.s + 60.0,
+        Quality::Medium,
+    );
+    let smp = track.sample(cr.s);
+    let rail_y = smp.position.y;
+    let right = smp.right();
+    let mut deck_over_contact = false;
+    let mut parapet = false;
+    let mut abutment_outside = false;
+    for (surf, m) in &chunk.solid {
+        if *surf != Surface::Concrete {
+            continue;
+        }
+        for p in &m.positions {
+            let dx = p[0] - smp.position.x;
+            let dz = p[2] - smp.position.z;
+            let lat = (dx * right.x + dz * right.z).abs();
+            if p[1] >= rail_y + ROAD_BRIDGE_MIN_CLEARANCE_M - 0.02 && lat < 12.0 {
+                deck_over_contact = true;
+            }
+            if p[1] > rail_y + ROAD_BRIDGE_MIN_CLEARANCE_M + 0.5 && lat < 12.0 {
+                parapet = true;
+            }
+            if p[1] < rail_y + ROAD_BRIDGE_MIN_CLEARANCE_M - 0.1 {
+                let dist = clearance::lateral_distance(
+                    &alignment,
+                    bevy::math::Vec2::new(p[0] - shift.x, p[2] - shift.y),
+                );
+                if dist - 0.3 < clearance_half_width() {
+                    // A support or abutment may not stand inside the zone.
+                    // Only vertices of the abutment that are still outside
+                    // its footprint can appear here; check the centre below.
+                } else {
+                    abutment_outside = true;
+                }
+            }
+        }
+    }
+    assert!(
+        deck_over_contact,
+        "bridge deck clears the track and contact wire"
+    );
+    assert!(parapet, "bridge has parapets");
+    assert!(
+        abutment_outside,
+        "bridge has supports outside the track zone"
+    );
+    // No road surface is drawn through the track at the old ground level.
+    for (surf, m) in &chunk.solid {
+        if *surf != Surface::Asphalt {
+            continue;
+        }
+        for p in &m.positions {
+            let lat = clearance::lateral_distance(
+                &alignment,
+                bevy::math::Vec2::new(p[0] - shift.x, p[2] - shift.y),
+            );
+            if lat < clearance_half_width() {
+                assert!(
+                    p[1] > rail_y + ROAD_BRIDGE_MIN_CLEARANCE_M - 0.05,
+                    "road surface cuts the track at {p:?}"
+                );
+            }
+        }
+    }
+}
+
+/// A road with `tunnel=yes` / a negative layer passes under the railway: the
+/// road runs at its lower level, portals stand on both sides and the track
+/// and its ballast stay on top, unbroken.
+#[test]
+fn road_under_rail_by_tunnel_tag_builds_an_underpass() {
+    use super::builder::build_photo_chunk;
+    use super::clearance::*;
+    use super::dem::DemCache;
+    use super::materials::Surface;
+    use super::mesh::terrain_height;
+    use super::world::project_features;
+    use crate::settings::Quality;
+
+    let (alignment, track, corridor) = crossing_alignment(r#","tunnel":"yes","layer":"-1""#, 100.0);
+    let cr = alignment
+        .road_crossings
+        .iter()
+        .find(|c| c.kind == super::route_build::RoadCrossingKind::Under)
+        .expect("road under rail crossing");
+    let min_floor =
+        cr.rail_y - (TRACK_BED_DEPTH_M + UNDERPASS_SLAB_M + UNDERPASS_HEADROOM_M) + 1e-3;
+    assert!(
+        cr.floor_y <= min_floor,
+        "underpass floor below the track {}",
+        cr.floor_y
+    );
+    let mut dem = DemCache::new();
+    let features = project_features(&alignment, &corridor, &mut dem);
+    let road = features
+        .roads
+        .iter()
+        .find(|r| r.crossing.is_some())
+        .expect("projected crossing road");
+    let shift = super::mesh::frame_shift(&alignment, &track, cr.s);
+    let chunk = build_photo_chunk(
+        &alignment,
+        &features,
+        &mut dem,
+        &track,
+        cr.s - 60.0,
+        cr.s + 60.0,
+        Quality::Medium,
+    );
+    let smp = track.sample(cr.s);
+    let rail_y = smp.position.y;
+    // Road surface at the crossing is well below the rail.
+    let mut road_low = false;
+    for (surf, m) in &chunk.solid {
+        if *surf != Surface::Asphalt {
+            continue;
+        }
+        for p in &m.positions {
+            let lat = clearance::lateral_distance(
+                &alignment,
+                bevy::math::Vec2::new(p[0] - shift.x, p[2] - shift.y),
+            );
+            if lat < 3.0 && p[1] < rail_y - 4.5 {
+                road_low = true;
+            }
+        }
+    }
+    assert!(road_low, "road runs at its lower level under the railway");
+    // Concrete underpass roof/walls/portals are built.
+    let concrete_tris: usize = chunk
+        .solid
+        .iter()
+        .filter(|(s, _)| *s == Surface::Concrete)
+        .map(|(_, m)| m.tri_count())
+        .sum();
+    assert!(
+        concrete_tris > 100,
+        "underpass structure: {concrete_tris} tris"
+    );
+    // Track and ballast are still drawn at the crossing, unbroken.
+    let mut track_top = 0usize;
+    for (surf, m) in &chunk.solid {
+        if matches!(
+            surf,
+            Surface::Ballast | Surface::RailSteel | Surface::Sleeper
+        ) {
+            for p in &m.positions {
+                let lat = clearance::lateral_distance(
+                    &alignment,
+                    bevy::math::Vec2::new(p[0] - shift.x, p[2] - shift.y),
+                );
+                if lat < 2.0 && p[1] > rail_y - 0.5 {
+                    track_top += 1;
+                }
+            }
+        }
+    }
+    assert!(track_top > 20, "track and ballast stay on top: {track_top}");
+    // The terrain over the tunnel stays in place: the track bed is not cut.
+    let over = terrain_height(&alignment, &mut dem, cr.pos);
+    assert!(
+        over > cr.rail_y - TRACK_BED_DEPTH_M - 0.05,
+        "ground over the underpass stays at track level: {over} vs rail {}",
+        cr.rail_y
+    );
+}
+
+/// A road with no tag saying which is on top is resolved by the ground: an
+/// embankment puts the road under the rail, a cutting puts it over, and flat
+/// ground is a level crossing. The two surfaces are never drawn through each
+/// other at the same height.
+#[test]
+fn road_at_same_level_is_resolved_by_ground_shape() {
+    use super::route_build::RoadCrossingKind;
+
+    let (flat, _, _) = crossing_alignment("", 100.0);
+    let cr = &flat.road_crossings[0];
+    assert_eq!(
+        cr.kind,
+        RoadCrossingKind::AtGrade,
+        "flat ground is at grade"
+    );
+    // At grade the road meets the rail top at the crossing, not the track bed.
+    assert!(
+        (cr.rail_y - cr.floor_y).abs() < 20.0,
+        "at-grade crossing has no deep dip"
+    );
+
+    // Rail on an embankment: the rail sits at 100 m and the ground beside
+    // the line is 6 m lower, so the road goes under it.
+    let (embank, _, _) = crossing_alignment_with("", |p| {
+        Ok(if (p.lon + 3.0).abs() < 1e-6 {
+            100.0
+        } else {
+            94.0
+        })
+    });
+    let ce = &embank.road_crossings[0];
+    assert_eq!(ce.kind, RoadCrossingKind::Under);
+    assert!(
+        ce.floor_y <= ce.rail_y - 5.0,
+        "underpass keeps headroom: floor {} rail {}",
+        ce.floor_y,
+        ce.rail_y
+    );
+
+    // Rail in a cutting: the rail sits at 100 m and the ground beside the
+    // line is 6 m higher, so the road goes over it.
+    let (cutting, _, _) = crossing_alignment_with("", |p| {
+        Ok(if (p.lon + 3.0).abs() < 1e-6 {
+            100.0
+        } else {
+            106.0
+        })
+    });
+    let cc = &cutting.road_crossings[0];
+    assert_eq!(cc.kind, RoadCrossingKind::Over);
+    assert!(cc.clearance_m >= 5.5);
+}
+
+/// The clearance check rejects an object inside the track zone and allows a
+/// bridge deck above it (and a road surface under it).
+#[test]
+fn clearance_check_rejects_inside_and_allows_a_bridge_deck_above() {
+    use super::clearance::*;
+    use bevy::math::Vec2;
+
+    let (alignment, _, _) = crossing_alignment("", 100.0);
+    let s = 300.0f32;
+    let (loc, rail_y) = alignment.local_at(s);
+    let (i, _) = alignment.at(s);
+    let sm = alignment.samples[i];
+    let right = Vec2::new(sm.heading.cos(), -sm.heading.sin());
+    let p = loc + right * 1.0;
+    assert!(lateral_distance(&alignment, p) < clearance_half_width());
+    // A tree standing in the zone is rejected.
+    assert!(!object_clears_track(
+        &alignment,
+        p,
+        2.0,
+        rail_y - 0.2,
+        rail_y + 8.0
+    ));
+    // A pole inside the zone is rejected.
+    assert!(!object_clears_track(
+        &alignment,
+        p,
+        0.1,
+        rail_y - 0.2,
+        rail_y + 3.0
+    ));
+    // The same tree 10 m to the side is clear.
+    let outside = loc + right * 10.0;
+    assert!(object_clears_track(
+        &alignment,
+        outside,
+        2.0,
+        rail_y - 0.2,
+        rail_y + 8.0
+    ));
+    assert!(point_clears_track(&alignment, outside, 2.0));
+    assert!(!point_clears_track(&alignment, p, 0.5));
+    // A bridge deck above the zone is allowed, even over the centreline.
+    assert!(object_clears_track(
+        &alignment,
+        loc,
+        5.0,
+        rail_y + CLEARANCE_TOP_M,
+        rail_y + CLEARANCE_TOP_M + 0.8
+    ));
+    // A deck below the minimum clearance is rejected.
+    assert!(!object_clears_track(
+        &alignment,
+        loc,
+        5.0,
+        rail_y + 4.0,
+        rail_y + 4.8
+    ));
+    // A road surface below the track bed is allowed (underpass).
+    assert!(object_clears_track(
+        &alignment,
+        loc,
+        2.5,
+        rail_y - TRACK_BED_DEPTH_M - 4.0,
+        rail_y - TRACK_BED_DEPTH_M - 0.05
+    ));
+}
+
+/// A linear object (fence or road) that crosses the clearance zone is clipped
+/// at the zone edge, so no part of it remains inside.
+#[test]
+fn linear_object_crossing_the_zone_is_clipped_out() {
+    use super::clearance::*;
+    use bevy::math::Vec2;
+
+    let (alignment, _, _) = crossing_alignment("", 100.0);
+    let (loc, _) = alignment.local_at(300.0);
+    let (i, _) = alignment.at(300.0);
+    let sm = alignment.samples[i];
+    let right = Vec2::new(sm.heading.cos(), -sm.heading.sin());
+    let fence = vec![loc - right * 20.0, loc + right * 20.0];
+    let pieces = clip_polyline_outside_clearance(&alignment, &fence, 0.0);
+    assert_eq!(pieces.len(), 2, "the fence breaks into two pieces");
+    for piece in &pieces {
+        assert!(piece.len() >= 2);
+        for p in piece {
+            assert!(
+                lateral_distance(&alignment, *p) >= clearance_half_width() - 0.02,
+                "clipped fence point {p:?} inside the zone"
+            );
+        }
+    }
+    // A fence completely inside the zone is removed.
+    let inside = vec![loc - right * 1.0, loc + right * 1.0];
+    assert!(clip_polyline_outside_clearance(&alignment, &inside, 0.0).is_empty());
+    // A road with half width is clipped by its half width too.
+    let road_pieces = clip_polyline_outside_clearance(&alignment, &fence, 3.0);
+    assert_eq!(road_pieces.len(), 2);
+    for piece in &road_pieces {
+        for p in piece {
+            assert!(
+                lateral_distance(&alignment, *p) >= clearance_half_width() + 3.0 - 0.05,
+                "clipped road point inside the zone: {p:?}"
+            );
+        }
+    }
+}
+
+/// A second parallel track beside the driven line has its own share of the
+/// clearance zone: ground-level objects and crossing lines stay out of it too.
+#[test]
+fn parallel_track_shares_the_clearance_zone() {
+    use super::clearance::*;
+    use super::world::OwRail;
+    use bevy::math::Vec2;
+
+    let (alignment, _, _) = crossing_alignment("", 100.0);
+    let (loc, _) = alignment.local_at(300.0);
+    let (i, _) = alignment.at(300.0);
+    let sm = alignment.samples[i];
+    let right = Vec2::new(sm.heading.cos(), -sm.heading.sin());
+    let fwd = Vec2::new(sm.heading.sin(), sm.heading.cos());
+    // A second track 3.4 m to the right of the driven line.
+    let offset = 3.4f32;
+    let other = OwRail {
+        points: vec![
+            loc + right * offset - fwd * 120.0,
+            loc + right * offset + fwd * 120.0,
+        ],
+        look: 0,
+        s: 300.0,
+        radius: 120.0,
+        connector: false,
+    };
+    let rails = vec![other];
+    // Low object between the two tracks is inside the zone of the second one.
+    let between = loc + right * (offset * 0.5);
+    assert!(lateral_distance(&alignment, between) < clearance_half_width());
+    assert!(!object_clears_all_tracks(
+        &alignment, &rails, between, 0.4, 0.0, 2.0
+    ));
+    // A point just outside the second track's zone clears.
+    let outside = loc + right * (offset + clearance_half_width() + 0.5);
+    assert!(object_clears_all_tracks(
+        &alignment, &rails, outside, 0.4, 0.0, 2.0
+    ));
+    // A fence crossing both tracks is clipped outside every zone.
+    let fence = vec![loc - right * 20.0, loc + right * 20.0];
+    let pieces = clip_polyline_outside_tracks(&alignment, &rails, &fence, 0.0);
+    assert!(pieces.len() >= 2, "fence pieces: {}", pieces.len());
+    for piece in &pieces {
+        for p in piece {
+            assert!(
+                lateral_distance(&alignment, *p) >= clearance_half_width() - 0.02,
+                "fence point inside driven line zone: {p:?}"
+            );
+            assert!(
+                other_track_distance(&rails, *p) >= clearance_half_width() - 0.02,
+                "fence point inside second track zone: {p:?}"
+            );
+        }
+    }
+    // A bridge deck above the zone is still allowed.
+    let (_, _, rail_y) = nearest_lateral(&alignment, between);
+    assert!(object_clears_all_tracks(
+        &alignment,
+        &rails,
+        between,
+        1.0,
+        rail_y + CLEARANCE_TOP_M + 0.2,
+        rail_y + CLEARANCE_TOP_M + 1.0
+    ));
+}

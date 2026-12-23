@@ -20,6 +20,7 @@ use bevy::mesh::{Indices, PrimitiveTopology};
 use bevy::prelude::*;
 
 use super::LatLon;
+use super::clearance;
 use super::corridor::{
     AreaKind, BarrierKind, FurnitureKind, RoadKind, Sidewalk, TreeKind, WaterKind,
 };
@@ -29,9 +30,10 @@ use super::mesh::{
     centroid, frame_shift, hash01, nearest_s, point_in_poly, terrain_height, triangulate,
 };
 use super::route_build::{
-    AlignStructure, AlignStructureKind, Alignment, TUNNEL_ARCH_C, TUNNEL_ARCH_R,
-    TUNNEL_BORE_FLOOR_DROP, TUNNEL_BORE_HALF_W,
+    AlignStructure, AlignStructureKind, Alignment, RoadCrossing, RoadCrossingKind, TUNNEL_ARCH_C,
+    TUNNEL_ARCH_R, TUNNEL_BORE_FLOOR_DROP, TUNNEL_BORE_HALF_W,
 };
+use super::world::OwRoad;
 use super::world::{
     BALLAST_DEPTH_M, BALLAST_HALF_W, CONTACT_WIRE_HEIGHT_M, MESSENGER_WIRE_HEIGHT_M, OwFeatures,
     RAIL_HALF_SPACING_M, SLEEPER_LEN_M, SLEEPER_SPACING_M, TERRAIN_HALF_WIDTH_M,
@@ -324,7 +326,7 @@ fn mix_weights(a: [f32; 4], b: [f32; 4], t: f32) -> [f32; 4] {
 /// inside the footprint and in a 2 m apron around it, so the building
 /// sits flat and no ground pokes into its floor.
 #[derive(Clone)]
-struct BuildingPad {
+pub(crate) struct BuildingPad {
     outline: Vec<Vec2>,
     bbox: (f32, f32, f32, f32),
     y: f32,
@@ -352,7 +354,7 @@ impl BuildingPad {
 /// One water body of a chunk: outline shifted to the track frame, water
 /// level and whether it is flowing water (surface follows the valley).
 #[derive(Clone)]
-struct WaterBed {
+pub(crate) struct WaterBed {
     outline: Vec<Vec2>,
     bbox: (f32, f32, f32, f32),
     level: f32,
@@ -2720,6 +2722,61 @@ fn road_paint_strip(
     );
 }
 
+/// Height of a road vertex, including the bridge, underpass or level crossing
+/// profile when the road crosses the railway.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn road_profile_y(
+    alignment: &Alignment,
+    dem: &mut DemCache,
+    pads: &[BuildingPad],
+    waters: &[WaterBed],
+    road: &OwRoad,
+    shift: Vec2,
+    p: Vec2,
+) -> f32 {
+    let ground = ground_surface(alignment, dem, pads, waters, p, shift);
+    let Some(cr) = &road.crossing else {
+        let lift = if road.bridge {
+            0.35
+        } else if road.kind.is_path() {
+            0.05
+        } else {
+            0.07
+        };
+        return ground + lift;
+    };
+    let rel = p - (cr.pos + shift);
+    let a = rel.dot(cr.dir).abs();
+    let lift = 0.02f32;
+    let grade = clearance::ROAD_RAMP_GRADE;
+    let y = match cr.kind {
+        RoadCrossingKind::Over => {
+            let deck_top = cr.rail_y + cr.clearance_m + clearance::ROAD_DECK_SLAB_M;
+            if a <= cr.half_span_m {
+                deck_top
+            } else {
+                ground.max(deck_top - (a - cr.half_span_m) * grade)
+            }
+        }
+        RoadCrossingKind::Under => {
+            if a <= cr.half_span_m {
+                cr.floor_y
+            } else {
+                ground.min(cr.floor_y + (a - cr.half_span_m) * grade)
+            }
+        }
+        RoadCrossingKind::AtGrade => {
+            let deck_y = cr.rail_y - 0.02;
+            if a <= cr.half_span_m {
+                deck_y
+            } else {
+                ground.max(deck_y - (a - cr.half_span_m) * grade)
+            }
+        }
+    };
+    y + lift
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_roads(
     chunk: &mut PhotoChunk,
@@ -2740,13 +2797,16 @@ fn build_roads(
         let shift = frame_shift(alignment, track, road.s);
         let (mat, _paved) = road_surface(road);
         let hw = road.width * 0.5;
-        let lift = if road.bridge {
+        let lift = if road.crossing.is_some() {
+            0.02
+        } else if road.bridge {
             0.35
         } else if road.kind.is_path() {
             0.05
         } else {
             0.07
         };
+        let crossing_y = road.crossing.is_some();
         let tile = match mat {
             Surface::Asphalt => 3.2,
             Surface::Gravel => 1.5,
@@ -2767,8 +2827,17 @@ fn build_roads(
             let a1 = a - nrm * hw;
             let c0 = c + nrm * hw;
             let c1 = c - nrm * hw;
-            let ya = ground_surface(alignment, dem, pads, waters, a, shift) + lift;
-            let yc = ground_surface(alignment, dem, pads, waters, c, shift) + lift;
+            let (ya, yc) = if crossing_y {
+                (
+                    road_profile_y(alignment, dem, pads, waters, road, shift, a),
+                    road_profile_y(alignment, dem, pads, waters, road, shift, c),
+                )
+            } else {
+                (
+                    ground_surface(alignment, dem, pads, waters, a, shift) + lift,
+                    ground_surface(alignment, dem, pads, waters, c, shift) + lift,
+                )
+            };
             let v0 = run / tile;
             let v1 = (run + len) / tile;
             let u0 = 0.0;
@@ -2838,7 +2907,7 @@ fn build_roads(
                 }
             }
             // Raised sidewalks from `sidewalk=both|left|right`.
-            if paved_road && !road.bridge && hw >= 2.0 {
+            if paved_road && !road.bridge && !crossing_y && hw >= 2.0 {
                 let mut walk = |chunk: &mut PhotoChunk, side: f32| {
                     let w = 1.8f32;
                     let hi = 0.14f32;
@@ -2906,7 +2975,7 @@ fn build_roads(
                 let _ = (left, right);
             }
             // Bridge deck sides.
-            if road.bridge {
+            if road.bridge && !crossing_y {
                 let depth = 0.5;
                 for (e0, e1) in [(a0, c0), (c1, a1)] {
                     chunk.solid(Surface::Concrete).quad_two_sided(
@@ -2926,7 +2995,7 @@ fn build_roads(
         // Bridge abutments: a solid block at each end of a bridge road from
         // the deck down to the ground, so the deck never hangs in the air
         // where the ground below has been carved (a shore or a cutting).
-        if road.bridge && pts.len() >= 2 {
+        if road.bridge && !crossing_y && pts.len() >= 2 {
             let ends = [(pts[0], pts[1]), (pts[pts.len() - 1], pts[pts.len() - 2])];
             for (e, inner) in ends {
                 let dir = (e - inner).normalize_or_zero();
@@ -2951,6 +3020,203 @@ fn build_roads(
                     let _ = nrm;
                 }
             }
+        }
+        // Bridge or underpass through the railway at a crossing. The chunk
+        // that owns the crossing draws the whole structure, so no two chunks
+        // draw it twice.
+        if let Some(cr) = &road.crossing {
+            if owns_s(cr.s, s0, s1, alignment.length_m) {
+                match cr.kind {
+                    RoadCrossingKind::Over => build_road_bridge(
+                        chunk, alignment, dem, track, road, cr, &pts, shift, &pads, &waters,
+                    ),
+                    RoadCrossingKind::Under => build_road_underpass(
+                        chunk, alignment, dem, track, road, cr, &pts, shift, &pads, &waters,
+                    ),
+                    RoadCrossingKind::AtGrade => {}
+                }
+            }
+        }
+    }
+}
+
+/// Clip a road polyline to the part inside the crossing span and call `f`
+/// with each piece: start, end, unit direction and the crossing centre.
+fn for_crossing_span(
+    pts: &[Vec2],
+    centre: Vec2,
+    dir: Vec2,
+    half_span: f32,
+    mut f: impl FnMut(Vec2, Vec2, Vec2, Vec2),
+) {
+    for w in pts.windows(2) {
+        let (a, b) = (w[0], w[1]);
+        let seg = b - a;
+        let len = seg.length();
+        if len < 1e-3 {
+            continue;
+        }
+        let u = seg / len;
+        let da = (a - centre).dot(dir);
+        let db = (b - centre).dot(dir);
+        let (lo, hi) = (da.min(db), da.max(db));
+        let s0 = lo.max(-half_span);
+        let s1 = hi.min(half_span);
+        if s1 - s0 < 0.05 {
+            continue;
+        }
+        let qa = a + u * (s0 - da);
+        let qb = a + u * (s1 - da);
+        f(qa, qb, u, centre);
+    }
+}
+
+/// Road bridge over the railway: concrete deck slab, parapets on both sides
+/// and abutments at the span ends outside the track clearance zone.
+#[allow(clippy::too_many_arguments)]
+fn build_road_bridge(
+    chunk: &mut PhotoChunk,
+    alignment: &Alignment,
+    dem: &mut DemCache,
+    _track: &TrackPath,
+    road: &OwRoad,
+    cr: &RoadCrossing,
+    pts: &[Vec2],
+    shift: Vec2,
+    pads: &[BuildingPad],
+    waters: &[WaterBed],
+) {
+    let center = cr.pos + shift;
+    let dir = cr.dir;
+    let hw = road.width * 0.5;
+    let deck_top = cr.rail_y + cr.clearance_m + clearance::ROAD_DECK_SLAB_M;
+    let slab = clearance::ROAD_DECK_SLAB_M;
+    let par_h = clearance::ROAD_PARAPET_HEIGHT_M;
+    let par_t = clearance::ROAD_PARAPET_THICK_M;
+    let deck_hw = hw + par_t + 0.12;
+    let deck_col = [0.93, 0.91, 0.87, 1.0];
+    let par_col = [0.99, 0.97, 0.93, 1.0];
+    for_crossing_span(pts, center, dir, cr.half_span_m, |qa, qb, u, _| {
+        let len = qa.distance(qb);
+        let mid = (qa + qb) * 0.5;
+        let nrm = Vec2::new(-u.y, u.x);
+        let yaw = u.x.atan2(u.y);
+        let mesh = chunk.solid(Surface::Concrete);
+        mesh.box_yaw(
+            Vec3::new(mid.x, deck_top - slab * 0.5, mid.y),
+            Vec3::new(deck_hw, slab * 0.5, len * 0.5 + 0.02),
+            yaw,
+            1.6,
+            deck_col,
+        );
+        for side in [-1.0f32, 1.0] {
+            let pc = mid + nrm * (side * (hw + par_t * 0.5 + 0.04));
+            chunk.solid(Surface::Concrete).box_yaw(
+                Vec3::new(pc.x, deck_top + par_h * 0.5, pc.y),
+                Vec3::new(par_t * 0.5, par_h * 0.5, len * 0.5),
+                yaw,
+                1.6,
+                par_col,
+            );
+        }
+    });
+    // Abutments at both ends of the span, outside the track zone.
+    let yaw = dir.x.atan2(dir.y);
+    for sign in [-1.0f32, 1.0] {
+        let ap = center + dir * (sign * cr.half_span_m);
+        let g = ground_surface(alignment, dem, pads, waters, ap, shift);
+        let top = deck_top - slab * 0.5;
+        let bottom = g - 0.8;
+        if top - bottom < 0.3 {
+            continue;
+        }
+        chunk.solid(Surface::Concrete).box_yaw(
+            Vec3::new(ap.x, (top + bottom) * 0.5, ap.y),
+            Vec3::new(deck_hw + 0.10, (top - bottom) * 0.5, 0.55),
+            yaw,
+            1.6,
+            [0.90, 0.88, 0.84, 1.0],
+        );
+    }
+}
+
+/// Road underpass through the railway: a concrete box tunnel under the
+/// unbroken track and ballast, with a portal headwall on each side.
+#[allow(clippy::too_many_arguments)]
+fn build_road_underpass(
+    chunk: &mut PhotoChunk,
+    alignment: &Alignment,
+    dem: &mut DemCache,
+    _track: &TrackPath,
+    road: &OwRoad,
+    cr: &RoadCrossing,
+    pts: &[Vec2],
+    shift: Vec2,
+    pads: &[BuildingPad],
+    waters: &[WaterBed],
+) {
+    let center = cr.pos + shift;
+    let dir = cr.dir;
+    let hw = road.width * 0.5;
+    let wall = clearance::UNDERPASS_WALL_M;
+    let floor = cr.floor_y;
+    let ceiling = floor + clearance::UNDERPASS_HEADROOM_M;
+    let roof_top = (cr.rail_y - clearance::TRACK_BED_DEPTH_M).max(ceiling + 0.3);
+    let outer_hw = hw + wall + 0.3;
+    let wall_col = [0.72, 0.71, 0.68, 1.0];
+    for_crossing_span(pts, center, dir, cr.half_span_m, |qa, qb, u, _| {
+        let len = qa.distance(qb);
+        let mid = (qa + qb) * 0.5;
+        let nrm = Vec2::new(-u.y, u.x);
+        let yaw = u.x.atan2(u.y);
+        // Roof slab under the track bed.
+        chunk.solid(Surface::Concrete).box_yaw(
+            Vec3::new(mid.x, (ceiling + roof_top) * 0.5, mid.y),
+            Vec3::new(outer_hw, (roof_top - ceiling) * 0.5, len * 0.5 + 0.02),
+            yaw,
+            1.6,
+            [0.86, 0.85, 0.82, 1.0],
+        );
+        // Side walls of the underpass.
+        for side in [-1.0f32, 1.0] {
+            let wc = mid + nrm * (side * (hw + wall * 0.5 + 0.04));
+            chunk.solid(Surface::Concrete).box_yaw(
+                Vec3::new(wc.x, (floor + ceiling) * 0.5, wc.y),
+                Vec3::new(wall * 0.5, (ceiling - floor) * 0.5, len * 0.5),
+                yaw,
+                1.6,
+                wall_col,
+            );
+        }
+    });
+    // Portal headwalls on both sides of the embankment.
+    let yaw = dir.x.atan2(dir.y);
+    for sign in [-1.0f32, 1.0] {
+        let ap = center + dir * (sign * cr.half_span_m);
+        let g = ground_surface(alignment, dem, pads, waters, ap, shift);
+        let top = (cr.rail_y - clearance::TRACK_BED_DEPTH_M)
+            .max(g + 0.3)
+            .max(ceiling + 0.3);
+        let nrm = Vec2::new(-dir.y, dir.x);
+        let face = [0.93, 0.92, 0.88, 1.0];
+        // Lintel over the opening.
+        chunk.solid(Surface::Concrete).box_yaw(
+            Vec3::new(ap.x, (ceiling + top) * 0.5, ap.y),
+            Vec3::new(outer_hw + 0.15, (top - ceiling) * 0.5, 0.42),
+            yaw,
+            1.6,
+            face,
+        );
+        // Jambs on both sides of the road opening.
+        for side in [-1.0f32, 1.0] {
+            let jc = ap + nrm * (side * (hw + wall * 0.5 + 0.12));
+            chunk.solid(Surface::Concrete).box_yaw(
+                Vec3::new(jc.x, (floor + top) * 0.5, jc.y),
+                Vec3::new(wall * 0.5 + 0.1, (top - floor) * 0.5, 0.42),
+                yaw,
+                1.6,
+                face,
+            );
         }
     }
 }
@@ -2991,6 +3257,11 @@ fn build_street_furniture(
         if !in_chunk(l.s) {
             continue;
         }
+        if clearance::track_lateral_distance(alignment, &features.rails, l.pos)
+            < clearance::clearance_half_width() + 0.5
+        {
+            continue;
+        }
         let shift = frame_shift(alignment, track, l.s);
         let p = l.pos + shift;
         let g = ground_surface(alignment, dem, pads, waters, p, shift);
@@ -3020,6 +3291,11 @@ fn build_street_furniture(
     // Road traffic signal poles: a dark pole and head with three lenses.
     for t in &features.traffic_signals {
         if !in_chunk(t.s) {
+            continue;
+        }
+        if clearance::track_lateral_distance(alignment, &features.rails, t.pos)
+            < clearance::clearance_half_width() + 0.5
+        {
             continue;
         }
         let shift = frame_shift(alignment, track, t.s);
@@ -3061,6 +3337,11 @@ fn build_street_furniture(
     // fountains.
     for f in &features.furniture {
         if !in_chunk(f.s) {
+            continue;
+        }
+        if clearance::track_lateral_distance(alignment, &features.rails, f.pos)
+            < clearance::clearance_half_width() + 0.6
+        {
             continue;
         }
         let shift = frame_shift(alignment, track, f.s);
@@ -3195,7 +3476,12 @@ fn build_street_furniture(
             }
             let mid = (a + c) * 0.5;
             let (cs, cd) = nearest_sd(alignment, mid);
-            if cs < s0 - 1.0 || cs > s1 + 1.0 || cd < 3.4 {
+            if cs < s0 - 1.0
+                || cs > s1 + 1.0
+                || cd < clearance::clearance_half_width() + 0.2
+                || clearance::other_track_distance(&features.rails, mid - shift)
+                    < clearance::clearance_half_width() + 0.2
+            {
                 continue;
             }
             let dir = seg / len;
@@ -3395,6 +3681,12 @@ fn build_street_furniture(
     // other, lay a deck across the rails flush with the rail heads.
     for r in &features.roads {
         if r.bridge || r.s + r.radius + 4.0 < s0 || r.s - r.radius - 4.0 > s1 {
+            continue;
+        }
+        if r.crossing
+            .as_ref()
+            .is_some_and(|c| c.kind != RoadCrossingKind::AtGrade)
+        {
             continue;
         }
         let shift = frame_shift(alignment, track, r.s);
@@ -3934,14 +4226,23 @@ fn build_vegetation(
         }
         let shift = frame_shift(alignment, track, t.s);
         let p = t.pos + shift;
-        let (_, td) = nearest_sd(alignment, p - shift);
-        if td < 6.5 || in_still_water(waters, p) {
+        if in_still_water(waters, p) {
             continue;
         }
         let ground = ground_surface(alignment, dem, pads, waters, p, shift);
         let seed = (p.x * 17.0) as i32 + (p.y * 31.0) as i32;
         let base = Vec3::new(p.x, ground, p.y);
         let width = t.height * (0.52 + hash01(seed, 5, 43) * 0.16);
+        if !clearance::object_clears_all_tracks(
+            alignment,
+            &features.rails,
+            p - shift,
+            width * 0.5,
+            ground,
+            ground + t.height,
+        ) {
+            continue;
+        }
         match t.kind {
             TreeKind::Conifer => add_conifer(chunk, base, t.height, width, seed, 0.0),
             _ => {
@@ -3987,6 +4288,16 @@ fn build_vegetation(
                 }
                 let ground = ground_surface(alignment, dem, pads, waters, p, hshift);
                 let size = 1.25 + hash01(seed, 2, 61) * 0.85;
+                if !clearance::object_clears_all_tracks(
+                    alignment,
+                    &features.rails,
+                    p - hshift,
+                    size,
+                    ground,
+                    ground + size * 1.3,
+                ) {
+                    continue;
+                }
                 add_bush(chunk, Vec3::new(p.x, ground, p.y), size, seed);
                 hedge_budget -= 1;
             }
@@ -4076,9 +4387,12 @@ fn build_vegetation(
                     if cs < s0 || cs >= s1 {
                         continue;
                     }
-                    // Keep trees and bushes clear of the track so the line
-                    // and its sightline stay open.
-                    if cd < if is_wood { 8.0 } else { 3.4 } {
+                    // Keep plants out of the track clearance zone of every
+                    // live track centre line.
+                    if cd < clearance::clearance_half_width()
+                        || clearance::other_track_distance(&features.rails, p - shift)
+                            < clearance::clearance_half_width() + 0.5
+                    {
                         continue;
                     }
                     let ground = ground_surface(alignment, dem, pads, waters, p, shift);
@@ -4103,28 +4417,55 @@ fn build_vegetation(
                                 _ => false,
                             };
                             let tint = 0.88 + hash01(ix, iz, 33) * 0.24;
-                            cand_trees.push((base, jx, height, width, conifer, tint));
+                            if clearance::object_clears_all_tracks(
+                                alignment,
+                                &features.rails,
+                                p - shift,
+                                width * 0.5,
+                                ground,
+                                ground + height,
+                            ) {
+                                cand_trees.push((base, jx, height, width, conifer, tint));
+                            }
                         } else if bush_budget > 0 && hash01(ix, iz, 41) > 0.55 {
-                            cand_bushes.push((
-                                Vec3::new(p.x, ground, p.y),
-                                1.0 + hash01(ix, iz, 42) * 1.1,
-                                jx,
-                            ));
+                            let size = 1.0 + hash01(ix, iz, 42) * 1.1;
+                            if clearance::object_clears_all_tracks(
+                                alignment,
+                                &features.rails,
+                                p - shift,
+                                size,
+                                ground,
+                                ground + size * 1.3,
+                            ) {
+                                cand_bushes.push((Vec3::new(p.x, ground, p.y), size, jx));
+                            }
                         }
                     } else if is_scrub {
                         if bush_budget > 0 && hash01(ix, iz, 27) > 0.45 {
-                            cand_bushes.push((
-                                Vec3::new(p.x, ground, p.y),
-                                0.7 + hash01(ix, iz, 25) * 0.9,
-                                jx,
-                            ));
+                            let size = 0.7 + hash01(ix, iz, 25) * 0.9;
+                            if clearance::object_clears_all_tracks(
+                                alignment,
+                                &features.rails,
+                                p - shift,
+                                size,
+                                ground,
+                                ground + size * 1.3,
+                            ) {
+                                cand_bushes.push((Vec3::new(p.x, ground, p.y), size, jx));
+                            }
                         }
                     } else if grass_budget > 0 && hash01(ix, iz, 27) > 0.25 {
-                        cand_grass.push((
-                            Vec3::new(p.x, ground, p.y),
-                            0.32 + hash01(ix, iz, 25) * 0.5,
-                            jx,
-                        ));
+                        let size = 0.32 + hash01(ix, iz, 25) * 0.5;
+                        if clearance::object_clears_all_tracks(
+                            alignment,
+                            &features.rails,
+                            p - shift,
+                            size * 0.6,
+                            ground,
+                            ground + size,
+                        ) {
+                            cand_grass.push((Vec3::new(p.x, ground, p.y), size, jx));
+                        }
                     }
                 }
             }
@@ -4195,8 +4536,15 @@ fn build_vegetation(
                 );
                 let gshift = frame_shift(alignment, track, gs.clamp(0.0, alignment.length_m));
                 let ground = ground_surface(alignment, dem, pads, waters, p, gshift);
-                // Keep the four-foot and ballast shoulder clear.
-                if off.abs() < 2.6 || in_still_water(waters, p) {
+                // Keep the track clearance zone of every live track centre
+                // line clear.
+                if off.abs() < clearance::clearance_half_width() + 0.2
+                    || in_still_water(waters, p)
+                    || clearance::other_track_distance(
+                        &features.rails,
+                        Vec2::new(p.x - gshift.x, p.y - gshift.y),
+                    ) < clearance::clearance_half_width() + 0.2
+                {
                     continue;
                 }
                 add_tuft(

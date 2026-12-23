@@ -638,7 +638,7 @@ pub fn is_bridge_tag(value: Option<&str>) -> bool {
 /// True when an OSM `tunnel` tag value marks a tunnel structure on a way:
 /// `yes`, `building_passage`, `covered`, `true` or `1`.
 pub fn is_tunnel_tag(value: Option<&str>) -> bool {
-    matches!(value, Some(v) if matches!(v.trim().to_ascii_lowercase().as_str(), "yes" | "building_passage" | "covered" | "true" | "1"))
+    matches!(value, Some(v) if matches!(v.trim().to_ascii_lowercase().as_str(), "yes" | "building_passage" | "covered" | "culvert" | "true" | "1"))
 }
 
 /// Parse an OSM length in metres (`height`, `bridge:height`): a plain number,

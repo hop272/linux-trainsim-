@@ -249,6 +249,8 @@ pub struct Road {
     pub bridge: bool,
     pub tunnel: bool,
     pub layer: i32,
+    /// `bridge:height` or `height` on the road way, metres.
+    pub height_m: Option<f32>,
     pub width_m: Option<f32>,
     /// Number of lanes when tagged (`lanes`).
     pub lanes: Option<u32>,
@@ -1180,9 +1182,12 @@ impl CorridorParser {
                     points,
                     kind,
                     name: tag(tags, "name").unwrap_or("").to_string(),
-                    bridge: is_yes(tag(tags, "bridge")),
-                    tunnel: is_yes(tag(tags, "tunnel")),
+                    bridge: is_bridge_tag(tag(tags, "bridge")),
+                    tunnel: is_tunnel_tag(tag(tags, "tunnel"))
+                        || tag(tags, "tunnel") == Some("culvert"),
                     layer: parse_layer(tag(tags, "layer")),
+                    height_m: parse_height_m(tag(tags, "bridge:height"))
+                        .or_else(|| parse_height_m(tag(tags, "height"))),
                     width_m: parse_width_m(tag(tags, "width")),
                     lanes: tag(tags, "lanes").and_then(|t| {
                         t.trim()
