@@ -62,14 +62,30 @@ def fetch_osm_rail(bbox, timeout=60):
         f'way["railway"~"rail|light_rail|narrow_gauge"]({s},{w},{n},{e});'
         "out geom;"
     )
-    url = "https://overpass-api.de/api/interpreter"
-    req = urllib.request.Request(
-        url,
-        data=urllib.parse.urlencode({"data": query}).encode(),
-        headers={"User-Agent": "linux-trainsim-openworld-proof/1.0"},
-    )
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        data = json.load(resp)
+    urls = [
+        "https://overpass-api.de/api/interpreter",
+        "https://overpass.kumi.systems/api/interpreter",
+        "https://overpass.private.coffee/api/interpreter",
+    ]
+    data = None
+    last_err = None
+    for url in urls:
+        for _attempt in range(2):
+            try:
+                req = urllib.request.Request(
+                    url,
+                    data=urllib.parse.urlencode({"data": query}).encode(),
+                    headers={"User-Agent": "linux-trainsim-openworld-proof/1.0"},
+                )
+                with urllib.request.urlopen(req, timeout=timeout) as resp:
+                    data = json.load(resp)
+                break
+            except Exception as exc:  # try the next mirror
+                last_err = exc
+        if data is not None:
+            break
+    if data is None:
+        raise RuntimeError(f"OSM Overpass fetch failed: {last_err}")
     lines = []
     for el in data.get("elements", []):
         if el.get("type") != "way":

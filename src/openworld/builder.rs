@@ -846,13 +846,35 @@ fn build_rail_ground_ribbons(
                 wts.push(w);
             }
         }
+        // Proper slope normals from the strip grid, so the refined ground
+        // shades like the ground around it and leaves no bright or dark band.
+        let mut normals: Vec<Vec3> = vec![Vec3::Y; pos.len()];
+        for c in 0..nc {
+            for rr in 0..nr {
+                let c0 = c.saturating_sub(1);
+                let c1 = (c + 1).min(nc - 1);
+                let r0 = rr.saturating_sub(1);
+                let r1 = (rr + 1).min(nr - 1);
+                let along = pos[c1 * nr + rr] - pos[c0 * nr + rr];
+                let across = pos[c * nr + r1] - pos[c * nr + r0];
+                let mut n = along.cross(across).normalize_or_zero();
+                if n.y < 0.0 {
+                    n = -n;
+                }
+                if n == Vec3::ZERO {
+                    n = Vec3::Y;
+                }
+                normals[c * nr + rr] = n;
+            }
+        }
         let base_idx = chunk.ground.positions.len() as u32;
         for c in 0..nc {
             for rr in 0..nr {
                 let idx = c * nr + rr;
                 let p = pos[idx];
-                let n = Vec3::Y;
-                chunk.ground.vertex(p, n, Vec2::new(p.x, p.z), wts[idx]);
+                chunk
+                    .ground
+                    .vertex(p, normals[idx], Vec2::new(p.x, p.z), wts[idx]);
             }
         }
         for c in 0..nc - 1 {
@@ -872,9 +894,12 @@ fn build_rail_ground_ribbons(
             for c in 0..nc {
                 let idx = c * nr + edge_r;
                 let p = pos[idx];
-                chunk
-                    .ground
-                    .vertex(p - Vec3::Y * 0.6, Vec3::Y, Vec2::new(p.x, p.z), wts[idx]);
+                chunk.ground.vertex(
+                    p - Vec3::Y * 0.6,
+                    normals[idx],
+                    Vec2::new(p.x, p.z),
+                    wts[idx],
+                );
             }
             for c in 0..nc - 1 {
                 let top_a = base_idx + (c * nr + edge_r) as u32;
