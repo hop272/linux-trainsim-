@@ -75,9 +75,18 @@ tracing tile grid; `LINUX_TRAINSIM_OPENWORLD_DIR` moves the cache folder.
   the point, each taking the second lowest of sixteen samples on a 100 m
   ring plus the centre, so ground under trees and buildings (where the
   DEM sits at canopy or roof height) stays closer to the true ground.
-  Lakes get a flat water level and a carved bed, and still-water shores get
-  a 70 m apron with a gentle 6% bank; rivers follow the valley. The ground
-  material blends five photo layers (grass, meadow, soil, rock, gravel) by
+  Lakes get a flat water level and a carved bed; rivers follow the valley.
+  Land under a still-water outline is carved from the water's bounding
+  circle: inside 0.9 of the radius the bed sits 0.8 m below the water
+  level, then a 6.5 m lip sits 0.12 m below it, then a 40 m apron blends
+  back to the normal ground, so a pond is never buried by grass. Roads and
+  street furniture use the same carved surface, and a bridge deck gets
+  abutment blocks down to the ground at both ends. A terrain chunk builds
+  its height field from DEM sub-tiles held as a flat slot list with no
+  header copy, so the 360 m width and the dense height ring stay cheap:
+  52 to 73 ms per chunk in a debug build on the test machine (147 to
+  158 ms per chunk at 420 m before this change). The ground material
+  blends five photo layers (grass, meadow, soil, rock, gravel) by
   OpenStreetMap land cover and slope.
 - **Track**: real rail profile, sleepers, ballast shoulder, catenary masts,
   wires and droppers, signals, platforms, and switch rails where another
@@ -96,8 +105,9 @@ tracing tile grid; `LINUX_TRAINSIM_OPENWORLD_DIR` moves the cache folder.
 - **Vegetation**: trees, conifers, bushes, hedges and grass tufts as alpha
   cards with wind sway. Trees come from mapped trees, tree rows, woods,
   scrub and orchards. The foliage material has no mirror sheen and leaf
-  cards keep the same upward-leaning normal on both faces, so leaves keep
-  their colour in shade and at a grazing angle.
+  cards keep the same upward-leaning normal on both faces, and the
+  fragment stage mixes a strong share of the leaf colour with the lit
+  result, so leaves keep their colour in shade and at a grazing angle.
 - **Water**: lake, pond and river surfaces with ripples, sheen, sun
   glitter and a teal depth colour; from above the surface adds a soft sky
   sheen, so steep views read as blue-green water; rivers flow down the
@@ -163,16 +173,25 @@ software Vulkan proof runs.
   points are not movable.
 - The automatic water shot places the eye over the largest still water in
   the corridor. At Stirling to Dunblane that is a 22 x 34 m pond at s 7570.
-  The pond water mesh exists (10 triangles, logged at level 36.09), but in
-  the shot the grass terrain still covers the water surface (the dark slab
-  in the shot is the glass pane of a shelter, which also floats above the
-  ground). The cause is not found yet, so the lighter water colour and the
-  sky sheen were not judged from a shot.
-- The map screen, the Paris Nord shed interior and a shaded view in Paris
-  were not re-shot in the last proof run: the France Overpass fetch and the
-  map tile fetch did not answer in the test VM (no outside network at that
-  point). The London and Drammen to Lier checks were not repeated after the
-  final terrain and foliage changes; only Stirling to Dunblane was.
+  With the carved shore the overhead lineside view at s 7570 shows the
+  pond as a flat light blue-grey sheet beside the bridge. The automatic
+  04_water view (eye about 6 m above the water, level look) still shows
+  grass where the pond is, so the water colour and sky sheen were only
+  judged from the overhead shot. The dark thin wall slab that floats over
+  the grass in that view is not a shelter glass pane; it is built with the
+  roads and bridges near the pond and is not fixed yet.
+- Conifer cards still read pale blue-white in shade (the sunlit side is
+  green). With a test fragment that outputs one constant colour, part of
+  each leaf card takes the foliage shader and part still shows another
+  draw, so a second draw of the leaf cards is the likely cause; not found
+  yet. Broadleaf trees are green on both sides.
+- The choose-route map was not verified: the map-shot run (`OW_MAP_SHOT`)
+  did not save a shot or write a log line after window creation within
+  280 s on the test machine. Map load time, pan smoothness and label
+  legibility were not measured.
+- The Paris Nord shed interior and a shaded London view were not re-shot
+  this round: the test machine ran out of time before the fetch and shot.
+  Only Stirling to Dunblane was run.
 - The ray tracing pass only reflects the screen scene in coarse tiles on
   the graphics card; the CPU software renderer used for the proof shots
   cannot run it, so the shots show the plain sky reflection.
