@@ -679,11 +679,16 @@ pub fn build_map_screen(
                         flex_grow: 1.0,
                         ..default()
                     });
+                    let os_credit = if super::os::os_data_present() {
+                        format!("\n{}", super::os::OS_CREDIT)
+                    } else {
+                        String::new()
+                    };
                     label(
                         panel,
                         MapLabel::Credits,
                         &format!(
-                            "{OSM_CREDIT}\n{NOMINATIM_CREDIT}  ·  {NATURAL_EARTH_CREDIT}\n{DEM_CREDIT}\n{WEATHER_CREDIT}"
+                            "{OSM_CREDIT}\n{NOMINATIM_CREDIT}  ·  {NATURAL_EARTH_CREDIT}{os_credit}\n{DEM_CREDIT}\n{WEATHER_CREDIT}"
                         ),
                         9.5,
                         TEXT_DIM,
@@ -1773,7 +1778,14 @@ pub fn update_map_labels(
                 (s, TEXT_DIM)
             }
             MapLabel::StatusText => (ui.status.clone(), TEXT_ERROR),
-            MapLabel::Credits => (SHORT_CREDITS.to_string(), TEXT_DIM),
+            MapLabel::Credits => {
+                let mut credits = SHORT_CREDITS.to_string();
+                if super::os::os_data_present() {
+                    credits.push_str("  |  ");
+                    credits.push_str(super::os::OS_CREDIT);
+                }
+                (credits, TEXT_DIM)
+            }
         };
         if text.0 != new_text {
             text.0 = new_text;

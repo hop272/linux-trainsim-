@@ -37,6 +37,7 @@ pub fn update_menu_labels(
     browser: Res<FolderBrowser>,
     combos: Res<combo::ComboState>,
     mut report: ResMut<ReportPage>,
+    os_download: Res<crate::openworld::os::OsDownload>,
     mut labels: Query<(&mut Text, &mut TextColor, &MenuLabel)>,
 ) {
     let openrails_routes = routes
@@ -250,6 +251,9 @@ pub fn update_menu_labels(
                 text.0 = format_time_of_day(settings.time_of_day);
             }
             MenuLabel::Weather => text.0 = settings.weather.label().to_string(),
+            MenuLabel::OsStatus => {
+                text.0 = os_download.status_text();
+            }
             MenuLabel::OpenRails => {
                 let folder = settings.openrails_folder.trim();
                 let mut line = if folder.is_empty() {
@@ -445,6 +449,7 @@ pub struct SessionRefs<'w> {
     state: Res<'w, TrainState>,
     rig: Res<'w, CameraRig>,
     clock: Res<'w, SessionClock>,
+    os: Res<'w, crate::openworld::os::OsDownload>,
 }
 
 /// Everything a menu action may read or change.
@@ -467,6 +472,7 @@ pub(super) struct ActionCtx<'a> {
     state: &'a TrainState,
     rig: &'a CameraRig,
     clock: &'a SessionClock,
+    os: &'a crate::openworld::os::OsDownload,
     quit: bool,
 }
 
@@ -690,7 +696,13 @@ pub(super) fn apply_action(action: MenuAction, ctx: &mut ActionCtx) {
         }
         MenuAction::ReloadFolder => {
             rescan_folder(settings, routes, trains, scan);
+            *dirty = MenuDirty(true);
         }
+        MenuAction::StartOsDownload => ctx.os.start(),
+        MenuAction::ConfirmOsDownload => ctx.os.confirm(),
+        MenuAction::CancelOsDownload => ctx.os.cancel(),
+        MenuAction::StopOsDownload => ctx.os.stop(),
+        MenuAction::ResumeOsDownload => ctx.os.resume(),
         MenuAction::BrowserUp => browser.go_up(),
         MenuAction::BrowserEnter(index) => {
             if let Some(entry) = browser.entries.get(index) {
@@ -901,6 +913,7 @@ pub fn on_menu_activate(
         state: &session.state,
         rig: &session.rig,
         clock: &session.clock,
+        os: &*session.os,
         quit: false,
     };
     apply_action(button.action, &mut ctx);
@@ -970,6 +983,7 @@ pub fn menu_keyboard(
                 state: &session.state,
                 rig: &session.rig,
                 clock: &session.clock,
+                os: &*session.os,
                 quit: false,
             };
             apply_action($action, &mut ctx);

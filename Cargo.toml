@@ -38,6 +38,8 @@ ureq = { version = "=2.12.1", default-features = false, features = ["tls"] }
 flate2 = "=1.1.11"
 # JPEG decode for the Open World texture set (Bevy's image loader has no JPEG).
 image = { version = "=0.25.10", default-features = false, features = ["jpeg"] }
+rusqlite = { version = "0.44.0", features = ["bundled"] }
+zip = { version = "9.10.1", default-features = false, features = ["deflate"] }
 
 # Keep debug builds fast enough to run smoothly, with small binaries and short link times.
 [profile.dev]

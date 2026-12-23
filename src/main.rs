@@ -357,6 +357,13 @@ fn poll_loading(
     }
 }
 
+/// Refresh the Options screen when the OS maps download state changes.
+fn poll_os_download(mut os: ResMut<openworld::os::OsDownload>, mut dirty: ResMut<menu::MenuDirty>) {
+    if os.poll_changed() {
+        dirty.0 = true;
+    }
+}
+
 fn main() {
     let track = TrackPath::load_default().unwrap_or_else(|error| {
         panic!("Could not load the route data (assets/route.ron): {error}");
@@ -507,6 +514,7 @@ fn main() {
         .init_resource::<openworld::world::OwLoadingTask>()
         .init_resource::<openworld::world::OwPreparedSlot>()
         .init_resource::<openworld::world::OwData>()
+        .init_resource::<openworld::os::OsDownload>()
         .insert_resource(openworld::fetch::NetClient::start())
         .insert_resource(openworld::weather::WeatherClient::start())
         .init_resource::<openworld::weather::OwWeather>()
@@ -521,6 +529,7 @@ fn main() {
         // Menu and pause menus.
         .add_systems(OnEnter(AppState::Menu), menu::enter_menu)
         .add_systems(Update, openworld::auto::auto_start)
+        .add_systems(Update, poll_os_download)
         .add_systems(
             Update,
             openworld::auto::map_shot_tick.run_if(in_state(AppState::Menu)),
