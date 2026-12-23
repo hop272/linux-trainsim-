@@ -242,6 +242,32 @@ software Vulkan proof runs.
   second, different bbox for the route preview, in one queue, with a 70 s
   limit and up to eight tries, and a bbox that changed with the view
   missed the cache: minutes of grey START DRIVING.
+- Route snap: a click snaps to the nearest point ON the track, not to a
+  vertex. Each segment of the nearby edges is projected on a local flat
+  grid, the projection is clamped to the segment, and that point is
+  inserted as a real vertex by splitting the edge. Up to eight nearby
+  edges are tried for each click (nearest first) and the pair with the
+  smallest snap distance wins; path cost only breaks ties (one kilometre
+  of track counts as one metre of snap). The route starts and ends
+  exactly at the two snapped points. The station node gives the map
+  search its name but never moves the click; snap distance is the true
+  distance from the click to the snapped point. Start Driving needs both
+  ends within 250 m of a standard gauge track; a farther click gives the
+  real distance and the limit in the message. Measured on the real map
+  data (release binary, `OW_MAP_PICK`): a click at (56.3920, -3.4345) at
+  Perth gave snap 240 m with the old vertex snap and 66 m with the new
+  one, which is the true distance to the track; a click on the Perth
+  station platform to the Stirling platform gives snap 22 m / 3 m,
+  53.07 km, 5 stations (Perth, Gleneagles, Dunblane, Bridge of Allan,
+  Stirling) and START DRIVING on. A route that runs through tiles beside
+  the straight line between the clicks (as Perth to Stirling does at the
+  tile corner near 56.25, -3.75) is found by a fallback: after the tiles
+  along the line are in, the other tiles of the box around the route are
+  fetched until a path exists. Load times with the new snap code: warm
+  cache Stirling to Dunblane 0.65 s (rail cache hit 0.44 s), warm Perth
+  to Stirling (five tiles) 0.74 s; cold one-tile load 1.02 s when the
+  first mirror answered, and 10.6 s on a later run when the first mirror
+  said "at capacity" (HTTP 502) and the second mirror took 9.8 s.
 - Luzern to Küssnacht am Rigi (Switzerland, 16.91 km planned with 8
   stations) was built from network data with no manual setup: track,
   ground, buildings on levelled pads, green trees on both sides, a lake

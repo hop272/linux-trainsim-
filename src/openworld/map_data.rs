@@ -324,20 +324,29 @@ pub fn haversine_m(a: LatLon, b: LatLon) -> f64 {
 
 /// Shortest distance in metres from a point to a polyline.
 pub fn distance_to_polyline_m(p: LatLon, line: &[LatLon]) -> f64 {
+    nearest_point_on_polyline_m(p, line).1
+}
+
+/// Nearest point on a polyline to `p`: returns the point itself, the
+/// distance in metres, the segment index and the position along that
+/// segment (0 at its first point, 1 at its second point). Each segment is
+/// projected on a local flat grid in metres around `p`, the projection is
+/// clamped to the segment, and the result is converted back to lat/lon.
+pub fn nearest_point_on_polyline_m(p: LatLon, line: &[LatLon]) -> (LatLon, f64, usize, f64) {
     if line.is_empty() {
-        return f64::INFINITY;
+        return (p, f64::INFINITY, 0, 0.0);
     }
     if line.len() == 1 {
-        return haversine_m(p, line[0]);
+        return (line[0], haversine_m(p, line[0]), 0, 0.0);
     }
     let lat0 = p.lat.to_radians();
     let mx = 111_320.0 * lat0.cos();
     let my = 110_574.0;
-    let to_xy = |q: LatLon| ((q.lon - p.lon) * mx, (q.lat - p.lat) * my);
-    let mut best = f64::INFINITY;
-    for pair in line.windows(2) {
-        let (ax, ay) = to_xy(pair[0]);
-        let (bx, by) = to_xy(pair[1]);
+    let mut best = (p, f64::INFINITY, 0usize, 0.0f64);
+    for (i, pair) in line.windows(2).enumerate() {
+        let (a, b) = (pair[0], pair[1]);
+        let (ax, ay) = ((a.lon - p.lon) * mx, (a.lat - p.lat) * my);
+        let (bx, by) = ((b.lon - p.lon) * mx, (b.lat - p.lat) * my);
         let dx = bx - ax;
         let dy = by - ay;
         let den = dx * dx + dy * dy;
@@ -346,11 +355,10 @@ pub fn distance_to_polyline_m(p: LatLon, line: &[LatLon]) -> f64 {
         } else {
             (-(ax * dx + ay * dy) / den).clamp(0.0, 1.0)
         };
-        let cx = ax + t * dx;
-        let cy = ay + t * dy;
-        let d = (cx * cx + cy * cy).sqrt();
-        if d < best {
-            best = d;
+        let q = LatLon::new(a.lat + t * (b.lat - a.lat), a.lon + t * (b.lon - a.lon));
+        let d = haversine_m(p, q);
+        if d < best.1 {
+            best = (q, d, i, t);
         }
     }
     best

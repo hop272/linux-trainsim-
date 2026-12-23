@@ -17,7 +17,7 @@ use bevy::window::PrimaryWindow;
 use crate::menu::{MenuDirty, MenuScreen};
 use crate::openworld::basemap::Basemap;
 use crate::openworld::fetch::{FetchPurpose, FetchResult, NetClient, NetJob};
-use crate::openworld::graph::plan_route;
+use crate::openworld::graph::{DRIVE_SNAP_STATION_M, plan_route};
 use crate::openworld::map::{
     MAP_H, MAP_W, OpenWorldUi, PickTarget, PreviewState, View, lonlat_to_merc,
 };
@@ -884,9 +884,13 @@ pub fn on_map_activate(
             {
                 ui.status =
                     "Set a start and an end on a connected standard gauge line first.".to_string();
-            } else if matches!(&ui.preview, PreviewState::Ready(plan) if !plan.can_drive()) {
-                ui.status =
-                    "The snapped points are too far from the railway to start driving.".to_string();
+            } else if let PreviewState::Ready(plan) = &ui.preview {
+                if !plan.can_drive() {
+                    ui.status = format!(
+                        "The start point is {:.0} m and the end point is {:.0} m from the nearest track. The limit to start driving is {:.0} m.",
+                        plan.start_snap_m, plan.end_snap_m, DRIVE_SNAP_STATION_M
+                    );
+                }
             }
         }
     }
@@ -1080,14 +1084,23 @@ pub fn map_frame(
                                 data.stations.len()
                             ));
                             ui.rail.merge(data);
-                            let next: Option<Bbox> = match (ui.start.as_ref(), ui.end.as_ref()) {
-                                (Some(s), Some(e)) => route_want(s.picked, e.picked)
-                                    .tiles(TILE_DEG)
-                                    .into_iter()
-                                    .find(|t| !ui.rail.covers(t)),
-                                _ => None,
+                            let (line, rest) = match (ui.start.as_ref(), ui.end.as_ref()) {
+                                (Some(s), Some(e)) => route_tiles(s.picked, e.picked),
+                                _ => (Vec::new(), Vec::new()),
                             };
-                            if let Some(t) = next {
+                            // First the tiles along the straight line between
+                            // the two clicks. When those are in, plan at once.
+                            // Only if no path is found yet (the track curves
+                            // into a tile beside the line) ask for the other
+                            // tiles of the box around the route.
+                            let next = line
+                                .iter()
+                                .chain(rest.iter())
+                                .find(|t| !ui.rail.covers(t))
+                                .copied();
+                            let line_done = line.iter().all(|t| ui.rail.covers(t));
+                            if !line_done {
+                                let t = next.unwrap_or(line[0]);
                                 super::timing(&format!(
                                     "rail job sent (preview next tile) {:.2},{:.2},{:.2},{:.2}",
                                     t.south, t.west, t.north, t.east
@@ -1097,12 +1110,34 @@ pub fn map_frame(
                                     purpose: FetchPurpose::Preview,
                                 });
                             } else {
-                                ui.preview_pending = false;
                                 ui.preview_rail = ui.rail.clone();
                                 super::timing("preview start");
                                 recompute_preview(&mut ui);
-                                if cached {
-                                    ui.status.clear();
+                                let fallback = if matches!(&ui.preview, PreviewState::Failed(_)) {
+                                    rest.iter().find(|t| !ui.rail.covers(t)).copied()
+                                } else {
+                                    None
+                                };
+                                if let Some(t) = fallback {
+                                    super::timing(&format!(
+                                        "rail job sent (preview fallback tile) {:.2},{:.2},{:.2},{:.2}",
+                                        t.south, t.west, t.north, t.east
+                                    ));
+                                    // Keep showing "loading" while the next
+                                    // tile is on its way; the map does not
+                                    // flash an error for a route that may
+                                    // still be found.
+                                    ui.preview = PreviewState::Loading;
+                                    ui.preview_pending = true;
+                                    net.send(NetJob::Rail {
+                                        bbox: t,
+                                        purpose: FetchPurpose::Preview,
+                                    });
+                                } else {
+                                    ui.preview_pending = false;
+                                    if cached {
+                                        ui.status.clear();
+                                    }
                                 }
                             }
                         }
@@ -1206,8 +1241,8 @@ pub fn map_frame(
             ui.preview_key = Some(key);
             // Plan on the rail tiles that hold the route: usually the tile
             // the map already asked for, so the route is ready at once.
-            let tiles = route_want(sp, ep).tiles(TILE_DEG);
-            let missing: Vec<Bbox> = tiles.into_iter().filter(|t| !ui.rail.covers(t)).collect();
+            let (line, _rest) = route_tiles(sp, ep);
+            let missing: Vec<Bbox> = line.into_iter().filter(|t| !ui.rail.covers(t)).collect();
             if missing.is_empty() {
                 ui.preview = PreviewState::Idle;
                 super::timing("preview start");
@@ -1312,25 +1347,76 @@ fn recompute_preview(ui: &mut OpenWorldUi) {
             ui.status.clear();
             ui.preview = PreviewState::Ready(plan);
             super::timing(&format!(
-                "preview ready: {:.2} km, {} station(s); START DRIVING enabled",
+                "preview ready: {:.2} km, {} station(s), snap {:.0} m / {:.0} m; START DRIVING {}",
                 ui.preview.plan().map(|p| p.length_km()).unwrap_or(0.0),
-                ui.preview.plan().map(|p| p.stations.len()).unwrap_or(0)
+                ui.preview.plan().map(|p| p.stations.len()).unwrap_or(0),
+                ui.preview.plan().map(|p| p.start_snap_m).unwrap_or(0.0),
+                ui.preview.plan().map(|p| p.end_snap_m).unwrap_or(0.0),
+                if ui.preview.plan().map(|p| p.can_drive()).unwrap_or(false) {
+                    "on"
+                } else {
+                    "off"
+                }
             ));
         }
         Err(error) => {
-            ui.preview = PreviewState::Failed(error.message(&start_name, &end_name));
-            super::timing("preview failed; START DRIVING stays off");
+            let message = error.message(&start_name, &end_name);
+            super::timing(&format!(
+                "preview failed; START DRIVING stays off: {message}"
+            ));
+            ui.preview = PreviewState::Failed(message);
         }
     }
     ui.image_dirty = true;
     ui.dirty_text = true;
 }
 
-/// The small box around a route that its rail tiles must cover.
-fn route_want(a: crate::openworld::LatLon, b: crate::openworld::LatLon) -> Bbox {
+/// The rail tiles that a route needs. The first list holds the tiles that
+/// the straight line between the two points crosses, in travel order: a
+/// long route asks for these first and not for every tile in the box
+/// around it, so the number of requests stays small. Tiles next to the
+/// line are added when the line runs within 0.01 degrees of a tile edge,
+/// because the track can curve either way. The second list holds the other
+/// tiles of the box around the route, used only when no path is found yet.
+fn route_tiles(a: crate::openworld::LatLon, b: crate::openworld::LatLon) -> (Vec<Bbox>, Vec<Bbox>) {
+    let steps = ((haversine_m(a, b) / 3000.0).ceil() as usize).clamp(1, 400);
+    let mut line: Vec<Bbox> = Vec::new();
+    let mut add = |lat: f64, lon: f64| {
+        let tile = Bbox::tile_at(lat, lon, TILE_DEG);
+        let mut lats = vec![tile];
+        if lat - tile.south < 0.01 {
+            lats.push(Bbox::tile_at(tile.south - 0.001, lon, TILE_DEG));
+        }
+        if tile.north - lat < 0.01 {
+            lats.push(Bbox::tile_at(tile.north + 0.001, lon, TILE_DEG));
+        }
+        for t in lats {
+            let mut boxes = vec![t];
+            if lon - t.west < 0.01 {
+                boxes.push(Bbox::tile_at(lat, t.west - 0.001, TILE_DEG));
+            }
+            if t.east - lon < 0.01 {
+                boxes.push(Bbox::tile_at(lat, t.east + 0.001, TILE_DEG));
+            }
+            for x in boxes {
+                if !line.contains(&x) {
+                    line.push(x);
+                }
+            }
+        }
+    };
+    for i in 0..=steps {
+        let t = i as f64 / steps as f64;
+        add(a.lat + (b.lat - a.lat) * t, a.lon + (b.lon - a.lon) * t);
+    }
     let dist = haversine_m(a, b) / 1000.0;
     let margin = (dist / 111.0 * 0.05).clamp(0.02, 0.1);
-    Bbox::around(a, b, margin)
+    let rest: Vec<Bbox> = Bbox::around(a, b, margin)
+        .tiles(TILE_DEG)
+        .into_iter()
+        .filter(|t| !line.contains(t))
+        .collect();
+    (line, rest)
 }
 
 pub fn display_name(point: &PlacePoint, fallback: &str) -> String {
@@ -1458,10 +1544,10 @@ pub fn update_map_labels(
                         ),
                     ];
                     if !plan.can_drive() {
-                        lines.push(
-                            "One end is too far from the railway to start driving. Pick a closer point or a station."
-                                .to_string(),
-                        );
+                        lines.push(format!(
+                            "The start point is {:.0} m and the end point is {:.0} m from the nearest track. The limit to start driving is {:.0} m. Pick a closer point or a station.",
+                            plan.start_snap_m, plan.end_snap_m, DRIVE_SNAP_STATION_M
+                        ));
                     }
                     (lines.join("\n"), TEXT)
                 }

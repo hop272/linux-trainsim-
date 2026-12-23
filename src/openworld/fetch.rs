@@ -23,13 +23,15 @@ use crate::openworld::map_data::{
 pub const USER_AGENT: &str =
     "linux-trainsim/0.2.0 (Open World Mode; https://github.com/hop272/linux-trainsim-)";
 /// Overpass mirrors in the order they are tried. Measured from this
-/// machine: the German mirror answers a small tile in about a second, the
-/// French mirror often times out, and the last one is slow but steady.
+/// machine: the German mirror answers a small tile in about a second but
+/// often says "at capacity" (HTTP 502) on a second request in a row; the
+/// Russian mirror answers in about four seconds and is steady; the kumi
+/// mirror answers with an HTML page; the French mirror often times out.
 pub const OVERPASS_ENDPOINTS: [&str; 4] = [
     "https://overpass-api.de/api/interpreter",
+    "https://maps.mail.ru/osm/tools/overpass/api/interpreter",
     "https://overpass.kumi.systems/api/interpreter",
     "https://overpass.openstreetmap.fr/api/interpreter",
-    "https://maps.mail.ru/osm/tools/overpass/api/interpreter",
 ];
 pub const NOMINATIM_URL: &str = "https://nominatim.openstreetmap.org/search";
 
@@ -275,17 +277,26 @@ pub(crate) fn http_post_overpass(query: &str) -> Result<String, String> {
             let result = http_post(endpoint, &body);
             let secs = started.elapsed().as_secs_f32();
             match &result {
-                Ok(text) => super::timing(&format!(
-                    "overpass ok: mirror {} in {:.2} s, {} bytes",
-                    attempt + 1,
-                    secs,
-                    text.len()
-                )),
                 Err((code, message)) => super::timing(&format!(
                     "overpass fail: mirror {} in {:.2} s: {message} (code {code})",
                     attempt + 1,
                     secs
                 )),
+                Ok(text) => {
+                    let valid = serde_json::from_str::<serde_json::Value>(text)
+                        .ok()
+                        .and_then(|v| v.get("elements").and_then(|e| e.as_array()).cloned())
+                        .map(|a| !a.is_empty())
+                        .unwrap_or(false);
+                    if !valid {
+                        super::timing(&format!(
+                            "overpass rejected: mirror {} in {:.2} s: not a usable JSON reply ({} bytes)",
+                            attempt + 1,
+                            secs,
+                            text.len()
+                        ));
+                    }
+                }
             }
             if std::env::var_os("OPENWORLD_HTTP_DEBUG").is_some() {
                 match &result {
@@ -313,6 +324,12 @@ pub(crate) fn http_post_overpass(query: &str) -> Result<String, String> {
                             .map(|a| a.is_empty())
                             .unwrap_or(true);
                         if !empty {
+                            super::timing(&format!(
+                                "overpass ok: mirror {} in {:.2} s, {} bytes",
+                                attempt + 1,
+                                secs,
+                                text.len()
+                            ));
                             return Ok(text);
                         }
                         last_error = "empty Overpass reply".to_string();

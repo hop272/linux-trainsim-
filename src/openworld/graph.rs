@@ -6,15 +6,23 @@
 //! non-standard gauge lines are never drivable.
 
 use crate::openworld::LatLon;
-use crate::openworld::map_data::{RailData, RailWay, Station, distance_to_polyline_m, haversine_m};
+use crate::openworld::map_data::{
+    RailData, RailWay, distance_to_polyline_m, haversine_m, nearest_point_on_polyline_m,
+};
 use std::collections::{BinaryHeap, HashMap};
 
-/// Hard snap limits when Start Driving is pressed.
+/// Hard snap limit when Start Driving is pressed: the true distance from
+/// the click to the nearest standard gauge track.
 pub const DRIVE_SNAP_STATION_M: f64 = 250.0;
 pub const DRIVE_SNAP_RAIL_M: f64 = 80.0;
 /// Snap limits used by the map preview and search picks.
 pub const PREVIEW_SNAP_STATION_M: f64 = 2000.0;
 pub const PREVIEW_SNAP_RAIL_M: f64 = 500.0;
+/// How many nearby edges are tried for one click, nearest first.
+const SNAP_CANDIDATES: usize = 8;
+/// Path length is only a tie-break between snap points: one kilometre of
+/// extra track counts the same as one metre of extra snap distance.
+const PATH_TIE_BREAK: f64 = 0.001;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct RoutePlan {
@@ -66,6 +74,13 @@ pub enum RouteError {
     NoPath {
         components: usize,
     },
+    /// The click is farther from any standard gauge track than the drive
+    /// limit. `nearest_m` is the true distance from the click to the track.
+    TooFarFromRail {
+        start: bool,
+        nearest_m: f64,
+        limit_m: f64,
+    },
 }
 
 impl RouteError {
@@ -98,6 +113,16 @@ impl RouteError {
             RouteError::NoPath { components } => format!(
                 "No continuous standard gauge rail path between {start_name} and {end_name}. The railway graph has {components} separate parts here."
             ),
+            RouteError::TooFarFromRail {
+                start,
+                nearest_m,
+                limit_m,
+            } => format!(
+                "The {} point is {:.0} m from the nearest standard gauge track. To start driving, each end must be within {:.0} m of a track: click on the line or a station.",
+                if *start { "start" } else { "end" },
+                nearest_m,
+                limit_m
+            ),
         }
     }
 }
@@ -114,9 +139,26 @@ struct Edge {
     b: VertexKey,
     /// Geometry from a to b, including intermediate vertices.
     points: Vec<LatLon>,
+    /// Index of `points[0]` in the way's own point list.
+    first: usize,
     length_m: f64,
     tags: usize,
     way_index: usize,
+}
+
+/// One snap candidate for a clicked point: the nearest point on one edge.
+struct Snap {
+    key: VertexKey,
+    point: LatLon,
+    dist_m: f64,
+    /// Index into the drivable ways.
+    way_index: usize,
+    /// Index in the way's point list of the segment that holds `point`.
+    after: usize,
+    /// Position along that segment (0 to 1).
+    t: f64,
+    /// True when the snap fell on an existing vertex.
+    at_vertex: bool,
 }
 
 struct Graph {
@@ -164,6 +206,7 @@ impl Graph {
                         a: vertex_key(pts[0]),
                         b: key,
                         points: pts,
+                        first: start,
                         length_m: len,
                         tags: wi,
                         way_index: wi,
@@ -194,52 +237,59 @@ impl Graph {
             .unwrap_or(1.0)
     }
 
-    fn nearest_vertex(&self, p: LatLon) -> Option<(VertexKey, LatLon, f64)> {
-        let mut best: Option<(VertexKey, LatLon, f64)> = None;
-        for e in &self.edges {
-            for q in &e.points {
-                let d = haversine_m(p, *q);
-                if best.as_ref().map(|b| d < b.2).unwrap_or(true) {
-                    best = Some((vertex_key(*q), *q, d));
-                }
-            }
-        }
-        best
-    }
-
     fn path_cost(&self, path: &[usize]) -> f64 {
         path.iter()
             .map(|&ei| self.edges[ei].length_m * self.edge_penalty(ei))
             .sum()
     }
 
-    /// Nearest distinct graph vertices to `target`, best first.
-    fn nearest_vertices(
-        &self,
-        target: LatLon,
-        limit_m: f64,
-        max_count: usize,
-    ) -> Vec<(VertexKey, LatLon, f64)> {
-        let mut all: Vec<(VertexKey, LatLon, f64)> = Vec::new();
+    /// Nearest point on the track to a click, as a real vertex: one
+    /// candidate for each of the nearest `max_count` edges within `limit_m`.
+    /// The projection falls on a segment, is clamped to it, and becomes a
+    /// vertex of that way (an interior vertex is enough; the caller splits
+    /// the edge there). The snap distance is the true distance from the
+    /// click to the track.
+    fn snap_candidates(&self, p: LatLon, max_count: usize, limit_m: f64) -> Vec<Snap> {
+        let mut all: Vec<Snap> = Vec::new();
         for e in &self.edges {
-            for q in &e.points {
-                let d = haversine_m(target, *q);
-                if d <= limit_m {
-                    let key = vertex_key(*q);
-                    if let Some(existing) = all.iter_mut().find(|v| v.0 == key) {
-                        if d < existing.2 {
-                            existing.1 = *q;
-                            existing.2 = d;
-                        }
-                    } else {
-                        all.push((key, *q, d));
-                    }
-                }
+            let (point, dist_m, seg, t) = nearest_point_on_polyline_m(p, &e.points);
+            if dist_m > limit_m {
+                continue;
             }
+            let at_vertex = t <= 1e-6 || t >= 1.0 - 1e-6;
+            let key = if at_vertex {
+                vertex_key(if t <= 0.5 {
+                    e.points[seg]
+                } else {
+                    e.points[seg + 1]
+                })
+            } else {
+                vertex_key(point)
+            };
+            if all.iter().any(|c| c.key == key) {
+                continue;
+            }
+            all.push(Snap {
+                key,
+                point,
+                dist_m,
+                way_index: e.way_index,
+                after: e.first + seg,
+                t,
+                at_vertex,
+            });
         }
-        all.sort_by(|a, b| a.2.total_cmp(&b.2));
+        all.sort_by(|a, b| a.dist_m.total_cmp(&b.dist_m));
         all.truncate(max_count);
         all
+    }
+
+    /// True distance in metres from a point to the nearest track.
+    fn nearest_distance(&self, p: LatLon) -> f64 {
+        self.edges
+            .iter()
+            .map(|e| nearest_point_on_polyline_m(p, &e.points).1)
+            .fold(f64::INFINITY, f64::min)
     }
 
     /// Shortest path (distance times way penalty) between two vertices.
@@ -335,17 +385,6 @@ impl Graph {
     }
 }
 
-fn nearest_station(stations: &[Station], p: LatLon, limit_m: f64) -> Option<(LatLon, f64, String)> {
-    let mut best: Option<(LatLon, f64, String)> = None;
-    for s in stations {
-        let d = haversine_m(p, s.pos);
-        if d <= limit_m && best.as_ref().map(|b| d < b.1).unwrap_or(true) {
-            best = Some((s.pos, d, s.name.clone()));
-        }
-    }
-    best
-}
-
 fn nearest_nonstandard_distance(ways: &[RailWay], p: LatLon) -> f64 {
     let mut best = f64::INFINITY;
     for w in ways {
@@ -405,52 +444,72 @@ pub fn plan_route(
             }
         });
     }
-    // Snap: nearest station first, then a small set of nearest rail vertices
-    // around that station (or around the picked point when no station is
-    // near). We try the candidate pairs and keep the shortest path, so a
-    // platform stub does not force a long detour when the running line is
-    // only a few metres further away.
-    let snap_candidates =
-        |p: LatLon, is_start: bool| -> Result<Vec<(VertexKey, LatLon, f64)>, RouteError> {
-            if let Some((station_pos, _sd, _name)) = nearest_station(&data.stations, p, 1000.0) {
-                let list = dry.nearest_vertices(station_pos, 400.0, 6);
-                if !list.is_empty() {
-                    return Ok(list);
-                }
-            }
-            let list = dry.nearest_vertices(p, 5000.0, 6);
-            if list.is_empty() {
-                return Err(if is_start {
-                    RouteError::NoRailNearStart {
-                        nearest_m: f64::INFINITY,
-                        nonstandard_only: false,
-                    }
-                } else {
-                    RouteError::NoRailNearEnd {
-                        nearest_m: f64::INFINITY,
-                        nonstandard_only: false,
-                    }
-                });
-            }
-            // Report the distance to the nearest vertex when it is too far to
-            // start driving from.
-            if list[0].2 > 80.0 && nearest_station(&data.stations, p, 1000.0).is_none() {
-                // Preview snaps up to 5 km; the drive gate later uses
-                // `start_snap_m` / `end_snap_m`.
-            }
-            Ok(list)
-        };
-    let start_candidates = snap_candidates(start, true)?;
-    let end_candidates = snap_candidates(end, false)?;
+    // Snap each click to the nearest point ON the track, not to a vertex.
+    // Up to eight nearby edges are tried per click, nearest first, and the
+    // projection on each is inserted as a real vertex by splitting the edge.
+    // The station name does not move the click.
+    let start_candidates = dry.snap_candidates(start, SNAP_CANDIDATES, DRIVE_SNAP_STATION_M);
+    if start_candidates.is_empty() {
+        return Err(RouteError::TooFarFromRail {
+            start: true,
+            nearest_m: dry.nearest_distance(start),
+            limit_m: DRIVE_SNAP_STATION_M,
+        });
+    }
+    let end_candidates = dry.snap_candidates(end, SNAP_CANDIDATES, DRIVE_SNAP_STATION_M);
+    if end_candidates.is_empty() {
+        return Err(RouteError::TooFarFromRail {
+            start: false,
+            nearest_m: dry.nearest_distance(end),
+            limit_m: DRIVE_SNAP_STATION_M,
+        });
+    }
+    // Insert every candidate point into its way and mark it as a junction,
+    // so each becomes a vertex of the rebuilt graph.
+    let mut ways: Vec<RailWay> = drivable;
     let mut extra: Vec<VertexKey> = Vec::new();
-    for c in start_candidates.iter().chain(end_candidates.iter()) {
-        if !extra.contains(&c.0) {
-            extra.push(c.0);
+    for snap in start_candidates.iter().chain(end_candidates.iter()) {
+        if !extra.contains(&snap.key) {
+            extra.push(snap.key);
         }
     }
-    // Rebuild the graph with every candidate vertex marked as a junction,
-    // so a click in the middle of a long way can be an end point.
-    let graph = Graph::build(&drivable, &extra);
+    for (wi, way) in ways.iter_mut().enumerate() {
+        let mut inserts: Vec<(usize, f64, LatLon)> = start_candidates
+            .iter()
+            .chain(end_candidates.iter())
+            .filter(|c| c.way_index == wi && !c.at_vertex)
+            .map(|c| (c.after, c.t, c.point))
+            .collect();
+        if inserts.is_empty() {
+            continue;
+        }
+        inserts.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)));
+        let old = &way.points;
+        let mut points = Vec::with_capacity(old.len() + inserts.len());
+        let mut next = 0usize;
+        for (i, p) in old.iter().enumerate() {
+            points.push(*p);
+            while next < inserts.len() && inserts[next].0 == i {
+                if vertex_key(inserts[next].2) != vertex_key(*p) {
+                    points.push(inserts[next].2);
+                }
+                next += 1;
+            }
+        }
+        way.points = points;
+    }
+    let graph = Graph::build(&ways, &extra);
+    // Choose the pair of snap points with the smallest snap distance. Path
+    // cost only breaks ties (one kilometre of track counts as one metre of
+    // snap distance), so a far vertex never wins because its path is
+    // shorter. Pairs are tried nearest first, so most calls route once.
+    let mut order: Vec<(f64, usize, usize)> = Vec::new();
+    for (i, sc) in start_candidates.iter().enumerate() {
+        for (j, ec) in end_candidates.iter().enumerate() {
+            order.push((sc.dist_m + ec.dist_m, i, j));
+        }
+    }
+    order.sort_by(|a, b| a.0.total_cmp(&b.0));
     let mut chosen: Option<(
         f64,
         VertexKey,
@@ -461,32 +520,38 @@ pub fn plan_route(
         f64,
         Vec<usize>,
     )> = None;
-    for (sk, sp, sd) in &start_candidates {
-        for (ek, ep, ed) in &end_candidates {
-            if sk == ek {
-                continue;
-            }
-            let Some(path) = graph.shortest_path(*sk, *ek) else {
-                continue;
-            };
-            let cost = graph.path_cost(&path);
-            if chosen.as_ref().map(|c| cost < c.0).unwrap_or(true) {
-                chosen = Some((cost, *sk, *sp, *sd, *ek, *ep, *ed, path));
-            }
+    let mut same_point = false;
+    for (snap_sum, i, j) in order {
+        if chosen.as_ref().map(|c| snap_sum >= c.0).unwrap_or(false) {
+            break;
+        }
+        let (sc, ec) = (&start_candidates[i], &end_candidates[j]);
+        if sc.key == ec.key {
+            same_point = true;
+            continue;
+        }
+        let Some(path) = graph.shortest_path(sc.key, ec.key) else {
+            continue;
+        };
+        let score = snap_sum + PATH_TIE_BREAK * graph.path_cost(&path);
+        if chosen.as_ref().map(|c| score < c.0).unwrap_or(true) {
+            chosen = Some((
+                score, sc.key, sc.point, sc.dist_m, ec.key, ec.point, ec.dist_m, path,
+            ));
         }
     }
-    let Some((_cost, key_a, snap_a, _dist_a_station, key_b, snap_b, _dist_b_station, path)) =
+    let Some((_score, key_a, snap_a, _dist_a_station, key_b, snap_b, _dist_b_station, path)) =
         chosen
     else {
+        if same_point {
+            return Err(RouteError::TooClose);
+        }
         return Err(RouteError::NoPath {
             components: graph.components(),
         });
     };
     let dist_a = haversine_m(start, snap_a);
     let dist_b = haversine_m(end, snap_b);
-    if key_a == key_b {
-        return Err(RouteError::TooClose);
-    }
     let mut points: Vec<LatLon> = Vec::new();
     for (i, &ei) in path.iter().enumerate() {
         let e = &graph.edges[ei];
@@ -604,7 +669,7 @@ pub fn plan_route(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::openworld::map_data::{RailTags, parse_gauge_mm, parse_maxspeed_kmh};
+    use crate::openworld::map_data::{RailTags, Station, parse_gauge_mm, parse_maxspeed_kmh};
 
     fn tags(kind: &str, gauge: Option<f64>) -> RailTags {
         RailTags {
@@ -765,6 +830,289 @@ mod tests {
             plan.warnings
                 .iter()
                 .any(|w| w.contains("1435 mm was assumed"))
+        );
+    }
+
+    fn empty_data(ways: Vec<RailWay>) -> RailData {
+        RailData {
+            ways,
+            stations: vec![],
+            boxes: vec![],
+            places: Vec::new(),
+        }
+    }
+
+    /// Longitude offset in degrees for `metres` east of `lat0`.
+    fn east(lat0: f64, metres: f64) -> f64 {
+        metres / (111_320.0 * lat0.to_radians().cos())
+    }
+
+    #[test]
+    fn click_three_metres_off_a_long_straight_way_snaps_within_one_metre() {
+        // A straight north-south way with vertices 500 m apart.
+        let mut t = tags("rail", Some(1435.0));
+        t.way_id = 1;
+        let data = empty_data(vec![way(
+            1,
+            &[(56.0000, -3.0), (56.0045, -3.0), (56.0090, -3.0)],
+            t,
+        )]);
+        // Clicks 3 m east of the track, in the middle of two segments.
+        let dlon = east(56.00225, 3.0);
+        let start = LatLon::new(56.00225, -3.0 + dlon);
+        let end = LatLon::new(56.00675, -3.0 + dlon);
+        let plan = plan_route(&data, start, end, "A", "B").unwrap();
+        assert!(plan.can_drive());
+        assert!(
+            (plan.start_snap_m - 3.0).abs() < 0.5,
+            "start snap {} m",
+            plan.start_snap_m
+        );
+        assert!(
+            (plan.end_snap_m - 3.0).abs() < 0.5,
+            "end snap {} m",
+            plan.end_snap_m
+        );
+        // The snapped points are the feet of the perpendiculars on the
+        // track, not the vertices hundreds of metres away.
+        assert!(haversine_m(plan.start, LatLon::new(56.00225, -3.0)) < 1.0);
+        assert!(haversine_m(plan.end, LatLon::new(56.00675, -3.0)) < 1.0);
+        // The route starts and ends exactly at the snapped points.
+        assert_eq!(*plan.points.first().unwrap(), plan.start);
+        assert_eq!(*plan.points.last().unwrap(), plan.end);
+        assert!(
+            (plan.length_km() - 0.4976).abs() < 0.02,
+            "{}",
+            plan.length_km()
+        );
+    }
+
+    #[test]
+    fn snap_goes_to_a_track_that_reaches_the_other_end() {
+        // The click is 2 m from a dead-end stub and 30 m from a through
+        // line. The stub cannot reach the end, so the route starts on the
+        // through line with its true 30 m snap distance.
+        let mut a = tags("rail", Some(1435.0));
+        a.way_id = 1;
+        let mut b = tags("rail", Some(1435.0));
+        b.way_id = 2;
+        let lon_b = -3.0 + east(56.0, 28.0);
+        let data = empty_data(vec![
+            way(1, &[(56.0000, -3.0), (56.0060, -3.0)], a),
+            way(2, &[(56.0000, lon_b), (56.0200, lon_b)], b),
+        ]);
+        let start = LatLon::new(56.0020, -3.0 + east(56.002, 2.0));
+        let end = LatLon::new(56.0150, lon_b + east(56.015, 2.0));
+        let plan = plan_route(&data, start, end, "A", "B").unwrap();
+        assert!(plan.can_drive());
+        // 28 m gap minus the 2 m offset of the click = 26 m.
+        assert!(
+            plan.start_snap_m > 20.0 && plan.start_snap_m < 32.0,
+            "start snap {} m",
+            plan.start_snap_m
+        );
+        assert!((plan.start.lon - lon_b).abs() < 1e-5);
+        assert!((plan.end_snap_m - 2.0).abs() < 1.0, "{}", plan.end_snap_m);
+    }
+
+    #[test]
+    fn nearest_projection_wins_even_when_its_path_is_longer() {
+        // Two parallel lines join only at the north end. The click is 2 m
+        // from the west line and 30 m from the east line. The east line
+        // gives the shorter path to the end, but the snap distance decides.
+        let mut a = tags("rail", Some(1435.0));
+        a.way_id = 1;
+        let mut b = tags("rail", Some(1435.0));
+        b.way_id = 2;
+        let mut c = tags("rail", Some(1435.0));
+        c.way_id = 3;
+        let lon_e = -3.0 + east(56.0, 30.0);
+        let data = empty_data(vec![
+            way(1, &[(56.0000, -3.0), (56.0200, -3.0)], a),
+            way(2, &[(56.0000, lon_e), (56.0200, lon_e)], b),
+            way(3, &[(56.0200, -3.0), (56.0200, lon_e)], c),
+        ]);
+        // Start 2 m east of the west line; end 2 m west of the east line.
+        let start = LatLon::new(56.0020, -3.0 + east(56.002, 2.0));
+        let end = LatLon::new(56.0050, lon_e - east(56.005, 2.0));
+        let plan = plan_route(&data, start, end, "A", "B").unwrap();
+        assert!(plan.can_drive());
+        assert!(
+            (plan.start_snap_m - 2.0).abs() < 1.0,
+            "start snap {} m",
+            plan.start_snap_m
+        );
+        assert!((plan.start.lon - (-3.0)).abs() < 1e-5);
+        assert!((plan.end_snap_m - 2.0).abs() < 1.0, "{}", plan.end_snap_m);
+        // The path goes north on the west line, across, then south: about
+        // 2 km, not the 30 m hop between the lines.
+        assert!(plan.length_km() > 1.8, "{} km", plan.length_km());
+    }
+
+    #[test]
+    fn click_400_m_from_any_rail_fails_with_the_real_distance() {
+        let mut t = tags("rail", Some(1435.0));
+        t.way_id = 1;
+        let data = empty_data(vec![way(1, &[(56.0000, -3.0), (56.0500, -3.0)], t)]);
+        let far = LatLon::new(56.0200, -3.0 + east(56.02, 400.0));
+        let err = plan_route(&data, far, LatLon::new(56.0400, -3.0), "Far", "Near").unwrap_err();
+        match &err {
+            RouteError::TooFarFromRail {
+                start,
+                nearest_m,
+                limit_m,
+            } => {
+                assert!(start);
+                assert!((nearest_m - 400.0).abs() < 3.0, "{nearest_m} m");
+                assert_eq!(*limit_m, DRIVE_SNAP_STATION_M);
+            }
+            other => panic!("{other:?}"),
+        }
+        let message = err.message("Far", "Near");
+        assert!(message.contains("400 m"), "{message}");
+        assert!(message.contains("250 m"), "{message}");
+    }
+
+    #[test]
+    fn a_station_does_not_move_the_click() {
+        // The station node sits 180 m north of the click on the platform.
+        // The snap stays at the click, 6 m from the track.
+        let mut t = tags("rail", Some(1435.0));
+        t.way_id = 1;
+        let mut data = empty_data(vec![way(
+            1,
+            &[(56.0000, -3.0), (56.0100, -3.0), (56.0200, -3.0)],
+            t,
+        )]);
+        data.stations.push(Station {
+            name: "Mid".into(),
+            pos: LatLon::new(56.0116, -3.0),
+            kind: "station".into(),
+        });
+        let start = LatLon::new(56.0100, -3.0 + east(56.01, 6.0));
+        let end = LatLon::new(56.0200, -3.0 + east(56.02, 4.0));
+        let plan = plan_route(&data, start, end, "Mid", "North").unwrap();
+        assert!(
+            (plan.start_snap_m - 6.0).abs() < 0.6,
+            "{}",
+            plan.start_snap_m
+        );
+        assert!(plan.start.lat < 56.0101, "start lat {}", plan.start.lat);
+        assert_eq!(plan.stations.first().map(|s| s.as_str()), Some("Mid"));
+    }
+
+    fn fixture(name: &str) -> RailData {
+        // Real OpenStreetMap rail data, cut down to the lines around the
+        // stations (ODbL, © OpenStreetMap contributors).
+        let json = match name {
+            "luzern" => include_str!("testdata/ow_rail_luzern.json"),
+            _ => include_str!("testdata/ow_rail_perth_stirling.json"),
+        };
+        crate::openworld::fetch::parse_overpass_rail(json, Default::default()).unwrap()
+    }
+
+    /// The OSM station node sits on a platform. A click there must snap to
+    /// the track beside the platform (within 30 m) and give a plan that can
+    /// start driving. The route starts and ends at the snapped points.
+    #[test]
+    fn platform_clicks_at_stirling_dunblane_perth_and_luzern_snap_within_30_m() {
+        let scot = fixture("scotland");
+        let luzern = fixture("luzern");
+        let stirling = LatLon::new(56.1196512, -3.9342962);
+        let dunblane = LatLon::new(56.1858372, -3.9657077);
+        let perth = LatLon::new(56.3914751, -3.4383963);
+        let luz = LatLon::new(47.0502364, 8.3102966);
+        let emmen = LatLon::new(47.0706062, 8.2824568);
+        let cases: [(&str, &RailData, LatLon, LatLon, &str, &str, f64, f64); 3] = [
+            (
+                "Stirling to Dunblane",
+                &scot,
+                stirling,
+                dunblane,
+                "Stirling",
+                "Dunblane",
+                7.0,
+                12.0,
+            ),
+            (
+                "Perth to Stirling",
+                &scot,
+                perth,
+                stirling,
+                "Perth",
+                "Stirling",
+                50.0,
+                60.0,
+            ),
+            (
+                "Luzern to Emmenbrücke",
+                &luzern,
+                luz,
+                emmen,
+                "Luzern",
+                "Emmenbrücke",
+                2.0,
+                6.0,
+            ),
+        ];
+        for (label, data, from, to, from_name, to_name, km_min, km_max) in cases {
+            let plan = plan_route(data, from, to, from_name, to_name)
+                .unwrap_or_else(|e| panic!("{label}: {}", e.message(from_name, to_name)));
+            assert!(
+                plan.start_snap_m <= 30.0,
+                "{label}: start snap {:.0} m",
+                plan.start_snap_m
+            );
+            assert!(
+                plan.end_snap_m <= 30.0,
+                "{label}: end snap {:.0} m",
+                plan.end_snap_m
+            );
+            assert!(plan.can_drive(), "{label}: not drivable");
+            // Snap distance is the true distance from the click to the
+            // snapped point, and the route starts and ends there.
+            assert!((plan.start_snap_m - haversine_m(from, plan.start)).abs() < 0.01);
+            assert!((plan.end_snap_m - haversine_m(to, plan.end)).abs() < 0.01);
+            assert_eq!(*plan.points.first().unwrap(), plan.start, "{label}");
+            assert_eq!(*plan.points.last().unwrap(), plan.end, "{label}");
+            let km = plan.length_km();
+            assert!(
+                km > km_min && km < km_max,
+                "{label}: {km:.2} km is outside {km_min}..{km_max}"
+            );
+        }
+    }
+
+    #[test]
+    fn perth_to_stirling_from_platform_clicks_is_drivable_through_the_real_stations() {
+        let scot = fixture("scotland");
+        let plan = plan_route(
+            &scot,
+            LatLon::new(56.3914751, -3.4383963),
+            LatLon::new(56.1196512, -3.9342962),
+            "Perth",
+            "Stirling",
+        )
+        .unwrap();
+        assert!(plan.can_drive());
+        assert!(plan.start_snap_m < 30.0, "{}", plan.start_snap_m);
+        assert!(plan.end_snap_m < 30.0, "{}", plan.end_snap_m);
+        assert_eq!(
+            plan.stations,
+            vec![
+                "Perth".to_string(),
+                "Gleneagles".to_string(),
+                "Dunblane".to_string(),
+                "Bridge of Allan".to_string(),
+                "Stirling".to_string()
+            ]
+        );
+        // The path leaves the Perth platform and ends on the Stirling
+        // platform, where the clicks were.
+        assert!(
+            haversine_m(plan.end, LatLon::new(56.1196512, -3.9342962)) < 30.0,
+            "end {:.0} m from the Stirling platform click",
+            haversine_m(plan.end, LatLon::new(56.1196512, -3.9342962))
         );
     }
 

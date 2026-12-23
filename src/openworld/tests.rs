@@ -132,26 +132,42 @@ fn start_driving_is_disabled_for_no_path_far_points_and_loading() {
     assert!(!ui.can_start(true));
     ui.preview = PreviewState::Failed("No continuous standard gauge rail path".to_string());
     assert!(!ui.can_start(true));
-    // A route that snaps more than the drive limit away is not startable.
+    // A click 400 m from any track gives no plan, and the message gives
+    // the real distance and the limit.
     let mut data = synthetic_corridor();
     data.stations.clear();
-    let plan = plan_route(
+    let err = plan_route(
         &data,
-        LatLon::new(56.13, -3.94),
+        LatLon::new(56.13, -3.9340),
         LatLon::new(56.18, -3.96),
         "A",
         "B",
     )
+    .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            super::graph::RouteError::TooFarFromRail { start: true, .. }
+        ),
+        "{err:?}"
+    );
+    let message = err.message("A", "B");
+    assert!(message.contains(" m"), "{message}");
+    ui.preview = PreviewState::Failed(message);
+    assert!(!ui.can_start(true));
+    // A plan whose snap is over the limit is not startable either.
+    let mut plan = plan_route(
+        &data,
+        LatLon::new(56.11965, -3.93430),
+        LatLon::new(56.18584, -3.96571),
+        "A",
+        "B",
+    )
     .unwrap();
-    let far = plan.start_snap_m > super::graph::DRIVE_SNAP_STATION_M;
+    assert!(plan.can_drive());
+    plan.end_snap_m = 900.0;
     ui.preview = PreviewState::Ready(plan);
-    if far {
-        // Push the snap distance over the limit to check the gate itself.
-        if let PreviewState::Ready(plan) = &mut ui.preview {
-            plan.start_snap_m = 900.0;
-        }
-        assert!(!ui.can_start(true));
-    }
+    assert!(!ui.can_start(true));
 }
 
 #[test]

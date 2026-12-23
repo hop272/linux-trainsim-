@@ -311,18 +311,10 @@ impl OpenWorldUi {
             if !w.tags.is_drivable() {
                 continue;
             }
-            let d = crate::openworld::map_data::distance_to_polyline_m(p, &w.points);
+            let (q, d, _, _) =
+                crate::openworld::map_data::nearest_point_on_polyline_m(p, &w.points);
             if d <= 500.0 && best.map(|b| d < b.1).unwrap_or(true) {
-                let mut nearest = w.points[0];
-                let mut nd = f64::INFINITY;
-                for q in &w.points {
-                    let qd = haversine_m(p, *q);
-                    if qd < nd {
-                        nd = qd;
-                        nearest = *q;
-                    }
-                }
-                best = Some((nearest, d));
+                best = Some((q, d));
             }
         }
         best.map(|(pos, d)| (pos, String::new(), d))
