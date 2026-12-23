@@ -161,6 +161,11 @@ software Vulkan proof runs.
 - Other railway lines are drawn as fixed tracks. Junctions and crossovers
   where they meet the driven line show switch rails in the world, but the
   points are not movable.
+- The automatic water shot places the eye over the largest still water in
+  the corridor. At Stirling to Dunblane that is a small pond beside a
+  shelter, and the shot did not bring the pond into frame (the dark shape
+  in the earlier shot was the glass of the shelter, not water). The lighter
+  water colour and the sky sheen were therefore not judged from a shot.
 - The map screen, the Paris Nord shed interior and a shaded view in Paris
   were not re-shot in the last proof run: the France Overpass fetch and the
   map tile fetch did not answer in the test VM (no outside network at that
