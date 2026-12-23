@@ -932,11 +932,45 @@ fn prepare_openworld(
             let overall = 0.12 + 0.33 * fraction.clamp(0.0, 1.0);
             set_progress(progress, overall, message);
         });
-    let corridor = corridor_result?;
+    let mut corridor = corridor_result?;
+
+    // OS Open Zoomstack, when the player has installed it. The file is read
+    // read-only in this loading thread; when it is absent the corridor stays
+    // exactly as fetched from OpenStreetMap.
+    let os_corridor: Option<super::os::OsCorridor> = match super::os::OsStore::open_if_present() {
+        None => {
+            info!(
+                "OS maps data: no OS GeoPackage was found in {}; using OpenStreetMap only",
+                super::os::os_data_dir().display()
+            );
+            None
+        }
+        Some(Err(error)) => {
+            crate::content::problem("OS maps", format!("{error}; using OpenStreetMap only"));
+            None
+        }
+        Some(Ok(store)) => {
+            set_progress(progress, 0.45, "Reading OS maps data...");
+            match store.read_corridor(bbox) {
+                Ok(os) => {
+                    let summary = super::os::apply_os_to_corridor(&mut corridor, &os);
+                    info!("Open World OS maps: {summary}");
+                    Some(os)
+                }
+                Err(error) => {
+                    crate::content::problem(
+                        "OS maps",
+                        format!("{error}; using OpenStreetMap only"),
+                    );
+                    None
+                }
+            }
+        }
+    };
 
     set_progress(
         progress,
-        0.45,
+        0.48,
         "Fetching ground height from Copernicus DEM...",
     );
     let mut dem = DemCache::new();
@@ -944,25 +978,42 @@ fn prepare_openworld(
         .map_err(|e| format!("ground height: {e}"))?;
 
     set_progress(progress, 0.65, "Building the rail profile on the ground...");
-    let alignment = route_build::build_alignment(plan, &corridor, |p| {
-        super::mesh::dem_ground(&mut dem, p.lat, p.lon)
-            .ok_or_else(|| format!("DEM height at {:.5}, {:.5}", p.lat, p.lon))
-    })?;
+    let os_ref = os_corridor.as_ref();
+    let alignment = route_build::build_alignment_with_os(
+        plan,
+        &corridor,
+        os_ref.map(|os| os.rail.as_slice()),
+        |p| {
+            let h = super::mesh::dem_ground(&mut dem, p.lat, p.lon)
+                .ok_or_else(|| format!("DEM height at {:.5}, {:.5}", p.lat, p.lon))?;
+            Ok(os_ref.and_then(|os| os.steady_height(p, h)).unwrap_or(h))
+        },
+    )?;
     for st in &alignment.structures {
         info!(
             "Open World structure {:?} s {:.0}-{:.0} m, height {:.1} m, name {:?}",
             st.kind, st.s0, st.s1, st.height_m, st.name
         );
     }
+    let source = if os_corridor.is_some() {
+        "OpenStreetMap, OS Open Zoomstack and Copernicus DEM"
+    } else {
+        "OpenStreetMap and Copernicus DEM"
+    };
     let description = format!(
-        "Open World corridor, {:.2} km, built from OpenStreetMap and Copernicus DEM",
+        "Open World corridor, {:.2} km, built from {source}",
         alignment.length_m / 1000.0
     );
+    let mut summary = corridor.summary();
+    if let Some(os) = &os_corridor {
+        summary.push_str("; ");
+        summary.push_str(&os.summary());
+    }
     let track = route_build::track_from_alignment(&alignment, route_name, &description)?;
     set_progress(progress, 0.95, "World data ready.");
     Ok(OwPrepared {
         route_name: route_name.to_string(),
-        summary: corridor.summary(),
+        summary,
         osm_timestamp: corridor.osm_timestamp.clone(),
         corridor_cached,
         alignment,

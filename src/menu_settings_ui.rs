@@ -95,7 +95,10 @@ fn dialog_title(root: &mut ChildSpawnerCommands, title: &str) {
     ));
 }
 
-pub(super) fn build_settings(root: &mut ChildSpawnerCommands) {
+pub(super) fn build_settings(
+    root: &mut ChildSpawnerCommands,
+    os_download: &crate::openworld::os::OsDownload,
+) {
     root.spawn(Node {
         width: percent(100),
         height: percent(100),
@@ -248,6 +251,113 @@ pub(super) fn build_settings(root: &mut ChildSpawnerCommands) {
                                 text_font(11.0),
                                 TextColor(TEXT_DIM),
                                 MenuLabel::OpenRails,
+                                Node {
+                                    width: percent(100),
+                                    ..default()
+                                },
+                            ));
+                        });
+
+                        // OS Open Zoomstack maps data: download, progress and credit.
+                        let os_status = os_download.status();
+                        left.spawn(Node {
+                            width: percent(100),
+                            flex_direction: FlexDirection::Column,
+                            row_gap: px(4),
+                            padding: UiRect::axes(px(6), px(8)),
+                            border: UiRect::bottom(px(1)),
+                            ..default()
+                        })
+                        .with_children(|boxrow| {
+                            boxrow
+                                .spawn(Node {
+                                    width: percent(100),
+                                    flex_direction: FlexDirection::Row,
+                                    align_items: AlignItems::Center,
+                                    column_gap: px(6),
+                                    ..default()
+                                })
+                                .with_children(|line| {
+                                    line.spawn((
+                                        Text::new("OS maps data"),
+                                        text_font(12.0),
+                                        TextColor(TEXT_MAIN),
+                                        Node {
+                                            flex_grow: 1.0,
+                                            ..default()
+                                        },
+                                    ));
+                                    use crate::openworld::os::OsPhase;
+                                    match os_status.phase {
+                                        OsPhase::Confirm { .. } => {
+                                            plain_button(
+                                                line,
+                                                "Yes, download",
+                                                MenuAction::ConfirmOsDownload,
+                                                true,
+                                            );
+                                            plain_button(
+                                                line,
+                                                "Cancel",
+                                                MenuAction::CancelOsDownload,
+                                                false,
+                                            );
+                                        }
+                                        OsPhase::Downloading => {
+                                            plain_button(
+                                                line,
+                                                "Stop",
+                                                MenuAction::StopOsDownload,
+                                                true,
+                                            );
+                                        }
+                                        OsPhase::Probing | OsPhase::Unpacking => {
+                                            line.spawn((
+                                                Text::new("Working..."),
+                                                text_font(11.0),
+                                                TextColor(TEXT_DIM),
+                                            ));
+                                        }
+                                        OsPhase::Stopped => {
+                                            plain_button(
+                                                line,
+                                                "Resume",
+                                                MenuAction::ResumeOsDownload,
+                                                true,
+                                            );
+                                        }
+                                        OsPhase::Failed { can_resume, .. } => {
+                                            if can_resume {
+                                                plain_button(
+                                                    line,
+                                                    "Resume",
+                                                    MenuAction::ResumeOsDownload,
+                                                    true,
+                                                );
+                                            } else {
+                                                plain_button(
+                                                    line,
+                                                    "Download OS maps data",
+                                                    MenuAction::StartOsDownload,
+                                                    true,
+                                                );
+                                            }
+                                        }
+                                        _ => {
+                                            plain_button(
+                                                line,
+                                                "Download OS maps data",
+                                                MenuAction::StartOsDownload,
+                                                true,
+                                            );
+                                        }
+                                    }
+                                });
+                            boxrow.spawn((
+                                Text::new(""),
+                                text_font(11.0),
+                                TextColor(TEXT_DIM),
+                                MenuLabel::OsStatus,
                                 Node {
                                     width: percent(100),
                                     ..default()

@@ -130,6 +130,11 @@ enum MenuAction {
     BrowserSelect,
     BrowserPage(i32),
     BrowserCancel,
+    StartOsDownload,
+    ConfirmOsDownload,
+    CancelOsDownload,
+    StopOsDownload,
+    ResumeOsDownload,
     SaveFolder,
     CancelFolder,
     Start,
@@ -198,6 +203,7 @@ pub enum MenuLabel {
     TimeOfDay,
     Weather,
     OpenRails,
+    OsStatus,
     FolderInput,
     ResumeInfo,
     SaveNoticeLabel,
@@ -608,6 +614,7 @@ pub fn refresh_menu(
     mut combos: ResMut<combo::ComboState>,
     roots: Query<Entity, With<MenuRoot>>,
     open_world: Res<crate::openworld::map::OpenWorldUi>,
+    os_download: Res<crate::openworld::os::OsDownload>,
 ) {
     if !dirty.0 {
         return;
@@ -637,7 +644,7 @@ pub fn refresh_menu(
         ))
         .with_children(|root| match *screen {
             MenuScreen::Main => build_main(root, &settings, &routes, &trains, &combos),
-            MenuScreen::Settings => build_settings(root),
+            MenuScreen::Settings => build_settings(root, &os_download),
             MenuScreen::Browser => build_browser(root, &browser),
             MenuScreen::Help => build_help(root),
             MenuScreen::OpenWorldMap => {
