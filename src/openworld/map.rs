@@ -5,6 +5,7 @@
 //! railways, stations, the chosen route and pins) into a small RGBA image.
 
 use bevy::prelude::*;
+use std::sync::Arc;
 
 use crate::openworld::basemap::Basemap;
 use crate::openworld::graph::RoutePlan;
@@ -484,8 +485,23 @@ fn offscreen_box(points: &[(f32, f32)], margin: f32) -> bool {
     xmax < -margin || xmin > MAP_W as f32 + margin || ymax < -margin || ymin > MAP_H as f32 + margin
 }
 
+/// Detached copy of everything the map painter reads. Building it is cheap
+/// (shared handles), so the pixel work can run on a worker thread while the
+/// UI thread keeps handling pan and zoom.
+#[derive(Clone)]
+pub struct MapScene {
+    pub view: View,
+    pub base: Option<Arc<Basemap>>,
+    pub rail: Arc<RailData>,
+    /// Route preview: the driven path and the names of its stations.
+    pub preview: Option<Arc<RoutePlan>>,
+    pub start: Option<LatLon>,
+    pub end: Option<LatLon>,
+    pub marker: Option<LatLon>,
+}
+
 /// Paint the map into an RGBA8 buffer of `MAP_W * MAP_H` pixels.
-pub fn paint(ui: &OpenWorldUi, base: Option<&Basemap>, out: &mut [u8]) {
+pub fn paint(scene: &MapScene, out: &mut [u8]) {
     let w = MAP_W;
     let h = MAP_H;
     debug_assert_eq!(out.len(), w * h * 4);
@@ -496,8 +512,8 @@ pub fn paint(ui: &OpenWorldUi, base: Option<&Basemap>, out: &mut [u8]) {
         c.px[i * 4 + 2] = SEA[2];
         c.px[i * 4 + 3] = 255;
     }
-    let view = &ui.view;
-    if let Some(base) = base {
+    let view = &scene.view;
+    if let Some(base) = &scene.base {
         for poly in &base.land {
             let projected: Vec<Vec<(f32, f32)>> = poly
                 .iter()
@@ -544,7 +560,7 @@ pub fn paint(ui: &OpenWorldUi, base: Option<&Basemap>, out: &mut [u8]) {
     // OSM railway lines.
     let zoom = view.zoom;
     if zoom >= 4.0 {
-        for way in &ui.rail.ways {
+        for way in &scene.rail.ways {
             let pts: Vec<(f32, f32)> = way
                 .points
                 .iter()
@@ -573,7 +589,7 @@ pub fn paint(ui: &OpenWorldUi, base: Option<&Basemap>, out: &mut [u8]) {
         }
     }
     // Preview route highlight with a dark halo.
-    if let PreviewState::Ready(plan) = &ui.preview {
+    if let Some(plan) = &scene.preview {
         let pts: Vec<(f32, f32)> = plan
             .points
             .iter()
@@ -593,10 +609,11 @@ pub fn paint(ui: &OpenWorldUi, base: Option<&Basemap>, out: &mut [u8]) {
     let overlaps = |placed: &Vec<(f32, f32, f32, f32)>, x: f32, y: f32, tw: f32, th: f32| {
         placed
             .iter()
-            .any(|b| x < b.2 + 4.0 && x + tw + 4.0 > b.0 && y < b.3 + 3.0 && y + th + 3.0 > b.1)
+            .any(|b| x < b.2 + 7.0 && x + tw + 7.0 > b.0 && y < b.3 + 5.0 && y + th + 5.0 > b.1)
     };
     if zoom >= 6.5 {
-        let mut places: Vec<&crate::openworld::map_data::Place> = ui.rail.places.iter().collect();
+        let mut places: Vec<&crate::openworld::map_data::Place> =
+            scene.rail.places.iter().collect();
         places.sort_by_key(|p| p.rank);
         for p in places {
             let min_zoom = match p.rank {
@@ -620,8 +637,10 @@ pub fn paint(ui: &OpenWorldUi, base: Option<&Basemap>, out: &mut [u8]) {
             if x < -tw || y < -th || x > w as f32 + tw || y > h as f32 + th {
                 continue;
             }
-            let lx = x - tw * 0.5;
-            let ly = y - th * 0.5;
+            // Keep the whole label on the canvas: a name at the right or
+            // left edge slides inward instead of being cut by the panel.
+            let lx = (x - tw * 0.5).clamp(3.0, (w as f32 - tw - 3.0).max(3.0));
+            let ly = (y - th * 0.5).clamp(3.0, (h as f32 - th - 3.0).max(3.0));
             if overlaps(&placed, lx, ly, tw, th) {
                 continue;
             }
@@ -634,7 +653,7 @@ pub fn paint(ui: &OpenWorldUi, base: Option<&Basemap>, out: &mut [u8]) {
     }
     if zoom >= 9.0 {
         let st_scale = if zoom >= 13.0 { 3 } else { 2 };
-        for s in &ui.rail.stations {
+        for s in &scene.rail.stations {
             let (x, y) = project(view, (s.pos.lon as f32, s.pos.lat as f32));
             if x < -10.0 || y < -10.0 || x > w as f32 + 10.0 || y > h as f32 + 10.0 {
                 continue;
@@ -645,7 +664,7 @@ pub fn paint(ui: &OpenWorldUi, base: Option<&Basemap>, out: &mut [u8]) {
                 continue;
             }
             let (tw, th) = text_size(&s.name, st_scale);
-            let ly = y - th * 0.5;
+            let mut ly = y - th * 0.5;
             let mut lx = x + 6.0;
             if overlaps(&placed, lx, ly, tw, th) {
                 lx = x - 6.0 - tw;
@@ -653,9 +672,17 @@ pub fn paint(ui: &OpenWorldUi, base: Option<&Basemap>, out: &mut [u8]) {
                     continue;
                 }
             }
+            lx = lx.clamp(3.0, (w as f32 - tw - 3.0).max(3.0));
+            ly = ly.clamp(3.0, (h as f32 - th - 3.0).max(3.0));
+            if overlaps(&placed, lx, ly, tw, th) {
+                continue;
+            }
             placed.push((lx, ly, lx + tw, ly + th));
-            let on_route = matches!(&ui.preview, PreviewState::Ready(plan)
-                if plan.stations.iter().any(|n| n == &s.name));
+            let on_route = scene
+                .preview
+                .as_ref()
+                .map(|plan| plan.stations.iter().any(|n| n == &s.name))
+                .unwrap_or(false);
             let colour = if on_route {
                 [255, 222, 128]
             } else {
@@ -665,19 +692,19 @@ pub fn paint(ui: &OpenWorldUi, base: Option<&Basemap>, out: &mut [u8]) {
         }
     }
     // Pins.
-    if let Some(s) = &ui.start {
-        let (x, y) = project(view, (s.snapped.lon as f32, s.snapped.lat as f32));
+    if let Some(ll) = &scene.start {
+        let (x, y) = project(view, (ll.lon as f32, ll.lat as f32));
         c.disc(x, y, 7.5, [10, 16, 22], 240);
         c.disc(x, y, 5.5, PIN_START, 255);
         draw_text(&mut c, x - 2.6, y - 3.5, "A", [8, 24, 12], 1, true);
     }
-    if let Some(s) = &ui.end {
-        let (x, y) = project(view, (s.snapped.lon as f32, s.snapped.lat as f32));
+    if let Some(ll) = &scene.end {
+        let (x, y) = project(view, (ll.lon as f32, ll.lat as f32));
         c.disc(x, y, 7.5, [10, 16, 22], 240);
         c.disc(x, y, 5.5, PIN_END, 255);
         draw_text(&mut c, x - 2.6, y - 3.5, "B", [30, 8, 8], 1, true);
     }
-    if let Some(m) = ui.search_marker {
+    if let Some(m) = scene.marker {
         let (x, y) = project(view, (m.lon as f32, m.lat as f32));
         c.disc(x, y, 5.0, MARKER, 230);
         c.disc(x, y, 2.0, [30, 30, 30], 255);
@@ -888,7 +915,16 @@ mod tests {
     fn painter_draws_sea_and_land() {
         let ui = OpenWorldUi::default();
         let mut out = vec![0u8; MAP_W * MAP_H * 4];
-        paint(&ui, None, &mut out);
+        let scene = MapScene {
+            view: ui.view,
+            base: None,
+            rail: Arc::new(ui.rail.clone()),
+            preview: None,
+            start: ui.start.as_ref().map(|s| s.snapped),
+            end: ui.end.as_ref().map(|s| s.snapped),
+            marker: ui.search_marker,
+        };
+        paint(&scene, &mut out);
         assert!(out.chunks(4).all(|p| p[3] == 255));
         assert_eq!(&out[0..3], &SEA);
         // text helper does not panic on unknown characters

@@ -75,8 +75,12 @@ pub struct OwWindExt {
 }
 
 impl MaterialExtension for OwWindExt {
+    // The standard PBR vertex shader. The wind vertex shader (ow_wind.wesl)
+    // moved the cards and made Bevy draw part of every tree through a second,
+    // undisplaced path that painted it pale sky colour. Until that is found,
+    // every card goes through the one foliage fragment with no vertex sway.
     fn vertex_shader() -> ShaderRef {
-        "shaders/ow_wind.wesl".into()
+        ShaderRef::Default
     }
 
     fn fragment_shader() -> ShaderRef {

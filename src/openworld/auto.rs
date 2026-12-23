@@ -103,6 +103,9 @@ pub struct AutoShots {
     map_frames: u32,
     map_requested: bool,
     map_done: u32,
+    /// When the rail overlay first arrived; the worker thread needs a moment
+    /// to paint the new map image after that.
+    map_rail_at: Option<std::time::Instant>,
 }
 
 const TIME_EVERY: u64 = 20;
@@ -272,7 +275,16 @@ pub fn map_shot_tick(
     // fetched off the UI thread), up to a few minutes at menu frame rate.
     let rail_waiting =
         ui.rail.ways.is_empty() && ui.rail_error.is_empty() && auto.map_frames < 15000;
-    if auto.map_frames >= 90 && !rail_waiting && !auto.map_requested {
+    if !ui.rail.ways.is_empty() && auto.map_rail_at.is_none() {
+        auto.map_rail_at = Some(std::time::Instant::now());
+    }
+    // The map image is painted on a worker thread: wait 1.5 s after the rail
+    // overlay arrives so the saved shot shows the finished image.
+    let painted = auto
+        .map_rail_at
+        .map(|t| t.elapsed().as_secs_f32() > 1.5)
+        .unwrap_or(false);
+    if auto.map_frames >= 90 && !rail_waiting && painted && !auto.map_requested {
         auto.map_requested = true;
         let path = std::path::PathBuf::from(&auto.map_dir).join("map.png");
         if let Some(parent) = path.parent() {

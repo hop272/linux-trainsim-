@@ -50,7 +50,104 @@ const TEXT_WARN: Color = Color::srgb(1.0, 0.760, 0.360);
 const TEXT_ERROR: Color = Color::srgb(1.0, 0.440, 0.400);
 
 #[derive(Resource, Default)]
-pub struct MapBasemap(pub Option<Basemap>);
+pub struct MapBasemap(pub Option<std::sync::Arc<Basemap>>);
+
+/// Map image painter worker. The UI thread puts the newest scene in `latest`
+/// and wakes the thread; the thread paints the pixels and sends the finished
+/// buffer back, so pan and zoom never wait for a repaint. Only the newest
+/// scene is kept: stale drag positions are skipped instead of queued.
+#[derive(Resource)]
+pub struct MapPainter {
+    pub latest: std::sync::Arc<(std::sync::Mutex<MapPaintSlot>, std::sync::Condvar)>,
+    pub rx: std::sync::Mutex<std::sync::mpsc::Receiver<Vec<u8>>>,
+    /// A scene is being painted; do not submit another one until it returns.
+    pub busy: bool,
+    /// Shared rail snapshot, rebuilt only when the rail data changes.
+    rail: Option<std::sync::Arc<crate::openworld::map_data::RailData>>,
+    rail_key: (usize, usize, usize),
+}
+
+pub struct MapPaintSlot {
+    pub latest: Option<crate::openworld::map::MapScene>,
+}
+
+impl Default for MapPainter {
+    fn default() -> Self {
+        use std::sync::{Arc, Condvar, Mutex};
+        let latest = Arc::new((Mutex::new(MapPaintSlot { latest: None }), Condvar::new()));
+        let (tx, rx) = std::sync::mpsc::channel::<Vec<u8>>();
+        let worker = latest.clone();
+        let _ = std::thread::Builder::new()
+            .name("ow-mappaint".into())
+            .spawn(move || {
+                loop {
+                    let scene = {
+                        let (lock, cv) = &*worker;
+                        let mut slot = lock.lock().unwrap_or_else(|e| e.into_inner());
+                        while slot.latest.is_none() {
+                            slot = cv.wait(slot).unwrap_or_else(|e| e.into_inner());
+                        }
+                        slot.latest.take().unwrap()
+                    };
+                    let mut out =
+                        vec![0u8; crate::openworld::map::MAP_W * crate::openworld::map::MAP_H * 4];
+                    crate::openworld::map::paint(&scene, &mut out);
+                    if tx.send(out).is_err() {
+                        break;
+                    }
+                }
+            });
+        Self {
+            latest,
+            rx: Mutex::new(rx),
+            busy: false,
+            rail: None,
+            rail_key: (usize::MAX, usize::MAX, usize::MAX),
+        }
+    }
+}
+
+impl MapPainter {
+    /// Hand a scene to the worker thread. Returns false when a paint is
+    /// already in flight (the caller keeps `image_dirty` set).
+    pub fn submit(&mut self, mut scene: crate::openworld::map::MapScene) -> bool {
+        if self.busy {
+            return false;
+        }
+        // Share the rail snapshot between repaints until the data changes.
+        let key = (
+            scene.rail.ways.len(),
+            scene.rail.stations.len(),
+            scene.rail.places.len(),
+        );
+        if self.rail_key != key || self.rail.is_none() {
+            self.rail = Some(scene.rail.clone());
+            self.rail_key = key;
+        }
+        if let Some(rail) = &self.rail {
+            scene.rail = rail.clone();
+        }
+        let (lock, cv) = &*self.latest;
+        let mut slot = lock.lock().unwrap_or_else(|e| e.into_inner());
+        slot.latest = Some(scene);
+        cv.notify_one();
+        self.busy = true;
+        true
+    }
+
+    /// Take the newest finished buffer, if any.
+    pub fn take(&mut self) -> Option<Vec<u8>> {
+        let rx = self.rx.lock().unwrap_or_else(|e| e.into_inner());
+        let mut newest = None;
+        while let Ok(buf) = rx.try_recv() {
+            newest = Some(buf);
+        }
+        if newest.is_some() {
+            self.busy = false;
+        }
+        newest
+    }
+}
 
 /// Basemap load in progress. The file read and parse run on a worker thread
 /// so the map screen never blocks the UI thread when it first opens.
@@ -570,7 +667,7 @@ pub fn ensure_map_resources(
         if let Some(rx) = slot.as_ref() {
             match rx.try_recv() {
                 Ok(loaded) => {
-                    base.0 = loaded;
+                    base.0 = loaded.map(std::sync::Arc::new);
                     *slot = None;
                     ui.image_dirty = true;
                 }
@@ -798,6 +895,7 @@ pub fn map_frame(
     time: Res<Time>,
     mut ui: ResMut<OpenWorldUi>,
     base: Res<MapBasemap>,
+    mut painter: ResMut<MapPainter>,
     mut images: ResMut<Assets<Image>>,
     net: Res<NetClient>,
     mut screen: ResMut<MenuScreen>,
@@ -1083,16 +1181,37 @@ pub fn map_frame(
         ui.image_dirty = true;
     }
 
-    // Redraw the map image when something changed. While dragging, repaint
-    // at most about twenty times a second so the pan stays smooth; the last
-    // drag position is always drawn once the pointer stops.
-    if ui.image_dirty && (ui.dragging.is_none() || now - ui.last_paint >= 0.05) {
+    // Redraw the map image when something changed. The pixels are painted
+    // on the worker thread (ow-mappaint): the UI thread only hands over a
+    // snapshot of the view and takes the newest finished buffer, so a drag
+    // or a zoom never waits for a repaint. The 20 fps limit is only a
+    // fallback while dragging: one paint is in flight at a time.
+    if let Some(buf) = painter.take() {
         if let Some(handle) = ui.image.clone() {
-            let mut out = vec![0u8; MAP_W * MAP_H * 4];
-            crate::openworld::map::paint(&ui, base.0.as_ref(), &mut out);
             if let Some(mut img) = images.get_mut(&handle) {
-                img.data = Some(out);
+                img.data = Some(buf);
             }
+        }
+    }
+    if ui.image_dirty
+        && !painter.busy
+        && ui.image.is_some()
+        && (ui.dragging.is_none() || now - ui.last_paint >= 0.05)
+    {
+        let preview = match &ui.preview {
+            PreviewState::Ready(plan) => Some(std::sync::Arc::new(plan.clone())),
+            _ => None,
+        };
+        let scene = crate::openworld::map::MapScene {
+            view: ui.view,
+            base: base.0.clone(),
+            rail: std::sync::Arc::new(ui.rail.clone()),
+            preview,
+            start: ui.start.as_ref().map(|s| s.snapped),
+            end: ui.end.as_ref().map(|s| s.snapped),
+            marker: ui.search_marker,
+        };
+        if painter.submit(scene) {
             ui.image_dirty = false;
             ui.last_paint = now;
         }

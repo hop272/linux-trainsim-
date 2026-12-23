@@ -446,11 +446,13 @@ fn ground_surface(
         if w.flowing {
             continue;
         }
-        // Still water is carved by its bounding circle, not only by the
-        // outline: a polygon can slip between the terrain grid vertices.
-        // Every point inside the circle sits below the water sheet, then a
-        // flat lip wider than one grid step (6.25 m) follows, and the bank
-        // rises gently to the DEM height at the apron edge.
+        // Still water shore: a flat lip wider than one terrain grid step
+        // (6.25 m) sits just below the water surface, then the bank rises
+        // gently to the DEM height at the apron edge, 40 m out.
+        // A small pond is carved by its bounding circle, so a coarse grid
+        // cannot slip between its outline points. A long lake is carved by
+        // its own outline: the bed follows the real shore, and no circular
+        // bowl (with its straight rim) spreads over the land beside it.
         let c = Vec2::new((w.bbox.0 + w.bbox.2) * 0.5, (w.bbox.1 + w.bbox.3) * 0.5);
         let r = w
             .outline
@@ -460,20 +462,29 @@ fn ground_surface(
             .max(4.0);
         const APRON: f32 = 40.0;
         const LIP: f32 = 6.5;
-        let d = p2.distance(c);
-        if d > r + LIP + APRON {
+        let dc = p2.distance(c);
+        if dc > r + LIP + APRON {
             continue;
         }
-        let v = if d <= r * 0.9 {
-            w.level - 0.8
-        } else if d <= r * 0.9 + LIP {
-            w.level - 0.12
+        let d = if r <= 30.0 {
+            if dc <= r * 0.9 {
+                shore_cap = shore_cap.min(w.level - 0.8);
+                continue;
+            }
+            dc - r * 0.9
         } else {
-            let e = d - (r * 0.9 + LIP);
+            dist_to_outline(p2, &w.outline)
+        };
+        let v = if d <= LIP {
+            w.level - 0.12
+        } else if d <= LIP + APRON {
+            let e = d - LIP;
             let cap = w.level - 0.12 + e * 0.08;
             let t = (e / APRON).clamp(0.0, 1.0);
             let t = t * t;
             if y > cap { cap + (y - cap) * t } else { y }
+        } else {
+            y
         };
         shore_cap = shore_cap.min(v.min(y));
     }
@@ -481,6 +492,25 @@ fn ground_surface(
         y = shore_cap;
     }
     y
+}
+
+/// Distance in metres from a point outside a polygon to its nearest edge.
+fn dist_to_outline(p: Vec2, outline: &[Vec2]) -> f32 {
+    let mut best = f32::INFINITY;
+    let mut j = outline.len() - 1;
+    for i in 0..outline.len() {
+        best = best.min(dist_to_segment(p, outline[j], outline[i]));
+        j = i;
+    }
+    best
+}
+
+/// True when a point lies in a still water body (lake, pond, reservoir):
+/// inside the outline or within 2 m of its shore. Walls, fences, guard rails,
+/// gantries and plants are dropped there, so nothing stands on the carved
+/// lip or in the water.
+fn in_still_water(waters: &[WaterBed], p2: Vec2) -> bool {
+    waters.iter().any(|w| !w.flowing && w.contains(p2))
 }
 
 fn build_terrain(
@@ -2649,10 +2679,18 @@ fn build_street_furniture(
             segs_left -= 1;
             match b.kind {
                 BarrierKind::Fence => {
+                    // Posts stand only on dry ground; the rails break at the
+                    // water and carry on on the far bank.
                     let posts = (len / 2.5).ceil().max(1.0) as usize;
+                    let mut prev: Option<(Vec2, f32)> = None;
                     for k in 0..=posts {
-                        let q = a + seg * (k as f32 / posts as f32);
-                        let g = ga + (gc - ga) * (k as f32 / posts as f32);
+                        let f = k as f32 / posts as f32;
+                        let q = a + seg * f;
+                        let g = ga + (gc - ga) * f;
+                        if in_still_water(waters, q) {
+                            prev = None;
+                            continue;
+                        }
                         chunk.solid(Surface::Bark).box_yaw(
                             Vec3::new(q.x, g + 0.6, q.y),
                             Vec3::new(0.05, 0.6, 0.05),
@@ -2660,29 +2698,40 @@ fn build_street_furniture(
                             1.0,
                             [0.62, 0.52, 0.40, 1.0],
                         );
-                    }
-                    for h in [0.45f32, 0.95] {
-                        chunk.solid(Surface::Bark).box_yaw(
-                            Vec3::new(mid.x, gm + h, mid.y),
-                            Vec3::new(0.025, 0.05, len * 0.5),
-                            yaw,
-                            1.0,
-                            [0.66, 0.56, 0.44, 1.0],
-                        );
+                        if let Some((pq, pg)) = prev {
+                            let d = q - pq;
+                            let l = d.length();
+                            if l > 0.05 {
+                                let m = (pq + q) * 0.5;
+                                let mg = (pg + g) * 0.5;
+                                let y2 = d.x.atan2(d.y);
+                                for h in [0.45f32, 0.95] {
+                                    chunk.solid(Surface::Bark).box_yaw(
+                                        Vec3::new(m.x, mg + h, m.y),
+                                        Vec3::new(0.025, 0.05, l * 0.5),
+                                        y2,
+                                        1.0,
+                                        [0.66, 0.56, 0.44, 1.0],
+                                    );
+                                }
+                            }
+                        }
+                        prev = Some((q, g));
                     }
                 }
                 BarrierKind::GuardRail => {
-                    chunk.solid(Surface::MetalClad).box_yaw(
-                        Vec3::new(mid.x, gm + 0.62, mid.y),
-                        Vec3::new(0.04, 0.14, len * 0.5),
-                        yaw,
-                        1.0,
-                        [0.66, 0.70, 0.74, 1.0],
-                    );
+                    // Posts stand only on dry ground; the rail breaks at the
+                    // water and carries on on the far bank.
                     let posts = (len / 2.5).ceil().max(1.0) as usize;
+                    let mut prev: Option<(Vec2, f32)> = None;
                     for k in 0..=posts {
-                        let q = a + seg * (k as f32 / posts as f32);
-                        let g = ga + (gc - ga) * (k as f32 / posts as f32);
+                        let f = k as f32 / posts as f32;
+                        let q = a + seg * f;
+                        let g = ga + (gc - ga) * f;
+                        if in_still_water(waters, q) {
+                            prev = None;
+                            continue;
+                        }
                         chunk.solid(Surface::MetalClad).box_yaw(
                             Vec3::new(q.x, g + 0.35, q.y),
                             Vec3::new(0.05, 0.35, 0.05),
@@ -2690,6 +2739,22 @@ fn build_street_furniture(
                             1.0,
                             steel,
                         );
+                        if let Some((pq, pg)) = prev {
+                            let d = q - pq;
+                            let l = d.length();
+                            if l > 0.05 {
+                                let m = (pq + q) * 0.5;
+                                let mg = (pg + g) * 0.5;
+                                chunk.solid(Surface::MetalClad).box_yaw(
+                                    Vec3::new(m.x, mg + 0.62, m.y),
+                                    Vec3::new(0.04, 0.14, l * 0.5),
+                                    d.x.atan2(d.y),
+                                    1.0,
+                                    [0.66, 0.70, 0.74, 1.0],
+                                );
+                            }
+                        }
+                        prev = Some((q, g));
                     }
                 }
                 BarrierKind::Wall | BarrierKind::RetainingWall | BarrierKind::CityWall => {
@@ -2707,6 +2772,12 @@ fn build_street_furniture(
                         let g0 = ground_surface(alignment, dem, pads, waters, p0);
                         let g1 = ground_surface(alignment, dem, pads, waters, p1);
                         let pm = (p0 + p1) * 0.5;
+                        if in_still_water(waters, p0)
+                            || in_still_water(waters, p1)
+                            || in_still_water(waters, pm)
+                        {
+                            continue;
+                        }
                         let g = (g0 + g1) * 0.5;
                         let l2 = p0.distance(p1).max(0.05);
                         let d2 = (p1 - p0) / l2;
@@ -2755,6 +2826,9 @@ fn build_street_furniture(
         }
         let dir = (c - a) / best.1;
         let yaw = dir.x.atan2(dir.y);
+        if in_still_water(waters, a) || in_still_water(waters, c) {
+            continue;
+        }
         let ga = ground_surface(alignment, dem, pads, waters, a);
         let gc = ground_surface(alignment, dem, pads, waters, c);
         let top = ga.max(gc) + 6.4;
@@ -3321,6 +3395,9 @@ fn build_vegetation(
         }
         let shift = frame_shift(alignment, track, t.s);
         let p = t.pos + shift;
+        if in_still_water(waters, p) {
+            continue;
+        }
         let ground = ground_surface(alignment, dem, pads, waters, p);
         let seed = (p.x * 17.0) as i32 + (p.y * 31.0) as i32;
         let base = Vec3::new(p.x, ground, p.y);
@@ -3364,6 +3441,9 @@ fn build_vegetation(
                 let seed = (a.x * 53.0) as i32 + (a.y * 29.0) as i32 + k as i32 * 17;
                 let off = (hash01(seed, 1, 61) - 0.5) * 0.9;
                 let p = a.lerp(b, f) + perp * off;
+                if in_still_water(waters, p) {
+                    continue;
+                }
                 let ground = ground_surface(alignment, dem, pads, waters, p);
                 let size = 1.25 + hash01(seed, 2, 61) * 0.85;
                 add_bush(chunk, Vec3::new(p.x, ground, p.y), size, seed);
@@ -3517,7 +3597,7 @@ fn build_vegetation(
     let stride = thin(cand_trees.len(), tree_budget);
     let phase = (s0 as usize / 400) * 3 % stride.max(1);
     for (i, (base, jx, height, width, conifer, tint)) in cand_trees.drain(..).enumerate() {
-        if i % stride != phase || tree_budget == 0 {
+        if i % stride != phase || tree_budget == 0 || in_still_water(waters, base.xz()) {
             continue;
         }
         if conifer {
@@ -3530,7 +3610,7 @@ fn build_vegetation(
     let stride = thin(cand_bushes.len(), bush_budget);
     let phase = (s0 as usize / 400) * 5 % stride.max(1);
     for (i, (base, size, seed)) in cand_bushes.drain(..).enumerate() {
-        if i % stride != phase || bush_budget == 0 {
+        if i % stride != phase || bush_budget == 0 || in_still_water(waters, base.xz()) {
             continue;
         }
         add_bush(chunk, base, size, seed);
@@ -3539,7 +3619,7 @@ fn build_vegetation(
     let stride = thin(cand_grass.len(), grass_budget);
     let phase = (s0 as usize / 400) * 7 % stride.max(1);
     for (i, (base, size, seed)) in cand_grass.drain(..).enumerate() {
-        if i % stride != phase || grass_budget == 0 {
+        if i % stride != phase || grass_budget == 0 || in_still_water(waters, base.xz()) {
             continue;
         }
         add_tuft(chunk, base, size, seed);
@@ -3569,7 +3649,7 @@ fn build_vegetation(
                 );
                 let ground = ground_surface(alignment, dem, pads, waters, p);
                 // Keep the four-foot and ballast shoulder clear.
-                if off.abs() < 2.6 {
+                if off.abs() < 2.6 || in_still_water(waters, p) {
                     continue;
                 }
                 add_tuft(

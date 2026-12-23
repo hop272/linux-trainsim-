@@ -107,11 +107,11 @@ tracing tile grid; `LINUX_TRAINSIM_OPENWORLD_DIR` moves the cache folder.
   shelters, bins, cycle stands, post boxes, fountains, gantries, a
   crossing deck where a road crosses the line, and shop buildings.
 - **Vegetation**: trees, conifers, bushes, hedges and grass tufts as alpha
-  cards with wind sway. Trees come from mapped trees, tree rows, woods,
-  scrub and orchards. The foliage material has no mirror sheen and leaf
-  cards keep the same upward-leaning normal on both faces, and the
-  fragment stage mixes a strong share of the leaf colour with the lit
-  result, so leaves keep their colour in shade and at a grazing angle.
+  cards. Trees come from mapped trees, tree rows, woods, scrub and
+  orchards. All cards go through one foliage material with no mirror
+  sheen; the fragment stage mixes a strong share of the leaf colour with
+  the lit result, so leaves keep their colour in shade and at a grazing
+  angle. Wind sway is off for now (see the limits below).
 - **Water**: lake, pond and river surfaces with ripples, sheen, sun
   glitter and a teal depth colour; from above the surface adds a soft sky
   sheen, so steep views read as blue-green water; rivers flow down the
@@ -178,48 +178,51 @@ software Vulkan proof runs.
   points are not movable.
 - The automatic water shot places the eye over the largest still water in
   the corridor. At Stirling to Dunblane that is a 22 x 34 m pond at s 7570.
-  The pond water material was single-sided and its sheet never drew; made
-  two-sided it now shows in the level 04_water view as a flat blue sheet
-  with white ripple sheen and a sun glint, and from overhead as a sheet
-  inside the carved bowl. The thin dark wall slab that held still in the
-  air by the pond is a mapped wall (`BarrierKind::Wall`) built on the raw
-  DEM height instead of the carved ground; walls, fences, guard rails,
-  gantries and vegetation now use the carved surface. That wall still
-  stands inside the pond footprint (a mapped wall line crosses the water
-  outline); it no longer floats, but it should be dropped where it would
-  stand in water.
-- A second corridor (Rannoch to Corrour, West Highland line, 11.57 km) was
-  built; terrain build time there was 46 to 72 ms per chunk. Its largest
-  still water has a 398 m radius; still-water receivers now go up to
-  700 m. The 04_water view there shows the lake sheet from an eye 12 m
-  above the water across to a low far shore, with faint ripple glints;
-  the far left shore shows a straight edge where the 40 m carve apron
-  ends. The steep dark pit seen at the shore in the earlier overhead
-  lineside view was the uncarved neighbour terrain over the carved bowl;
-  it was not re-shot after the terrain pad/bed overlap fix, so only the
-  level lake shot is confirmed.
-- Conifer cards still read pale blue-white on their shaded half (the
-  sunlit half is green; broadleaf trees are green on both sides). The
-  pale pixels measure the same colour (about 162, 177, 193) over grass
-  and against the sky, so it is a constant sky-light colour, not the leaf
-  colour. With a test fragment that outputs one constant colour, part of
-  each card still showed another colour, so a second path on the leaf
-  cards is the likely cause; not found yet. The foliage fragment's
-  back-face normal flip was tried and made no difference.
-- The choose-route map: `OW_MAP_SHOT` now opens the map screen itself
-  (the old code returned early unless `OW_AUTO_DIR` was set and never
-  opened the map) and the basemap loads on a worker thread. The shot at
-  zoom 12, about 140 s after start while the Overpass rail overlay is
-  still loading, shows the orange main line through Dunblane, Bridge of
-  Allan and Stirling, grey other lines and the town labels. Main-town
-  labels are 21 px and other towns 14 px tall on the 1024 px canvas
-  (station labels 21 px from zoom 13, else 14 px); at zoom 12 a few labels near
-  Stirling touch, and three names at the right edge are cut by the panel. The map image
-  is still painted on the UI thread (up to 20 repaints a second while
-  dragging), so pan smoothness on a real machine was not measured.
-- The Paris Nord shed interior and a shaded London view were not re-shot
-  this round: the test machine ran out of time before the fetch and shot.
-  Only Stirling to Dunblane and Rannoch to Corrour were run.
+  The pond sheet shows in the level 04_water view as a flat blue sheet with
+  ripple sheen and a sun glint, and from overhead inside the carved bowl.
+  Mapped walls, fences, guard rails, gantries and plants that fall inside a
+  still water outline (or within 2 m of its shore) are dropped: the fence
+  and guard rail break on the dry parts and carry on across the water, wall
+  blocks in water are left out. The wall line that used to stand in the
+  pond is gone; the remaining walls stand on the grass outside it.
+- Still water shore: a small pond (radius up to 30 m) is carved by its
+  bounding circle, so a coarse grid cannot slip between its outline points.
+  A long lake is carved by its own outline: bed inside the outline, a flat
+  lip 6.5 m wide just below the water, then the bank rises to the DEM over
+  a 40 m apron. The Rannoch to Corrour lake (398 m radius) overhead view
+  at s 3358 now shows the lake sheet following the real shore with grass
+  banks; the steep dark pit and the circular bowl with its straight rim
+  are gone.
+- Vegetation: all leaf cards (broadleaf, conifer, bush, grass tufts) go
+  through one foliage material with one fragment shader. The pale
+  blue-white half of each tree came from the wind vertex shader: with its
+  displacement running, part of every tree was drawn a second time at the
+  undisplaced position in pale sky colour (magenta test fragment, hidden
+  kinds, a plain StandardMaterial and a default vertex shader were tried
+  one by one; the pale part disappeared with the default vertex shader and
+  with the displacement switched off). The foliage material now uses the
+  standard PBR vertex shader, so every card on both sides reads leaf
+  colour; wind sway of the cards is off until the second draw is found.
+- The choose-route map: `OW_MAP_SHOT` opens the map screen itself, the
+  basemap loads on a worker thread, and the map image is painted on a
+  worker thread (`ow-mappaint`): the UI thread hands over a scene shot
+  (view, basemap, rail data, preview, pins) and takes the newest finished
+  buffer; one paint is in flight at a time and the 20 fps drag limit is
+  only a fallback. Town labels keep 7 px and 5 px gaps, and a label slides
+  inward or moves to the other side so it stays inside the canvas. The
+  zoom 13 shot (the zoom the map opens on for Stirling to Dunblane) shows
+  the rail overlay and town labels, none touching and none cut. Pan
+  smoothness was not measured (software renderer, no pan input in a shot).
+- Luzern to Küssnacht am Rigi (Switzerland, 16.91 km planned with 8
+  stations) was built from network data with no manual setup: track,
+  ground, buildings on levelled pads, green trees on both sides, a lake
+  sheet by the line and flat-roofed town buildings were seen. The first
+  chase shot (s 40) sat inside a building beside the track at Luzern; the
+  chase view at s 3000 and the lineside view at s 5000 were taken.
+- The Paris Nord shed interior and a shaded London view were not shot:
+  the Paris Nord to La Plaine corridor planned (4.71 km, 6 stations) but
+  the Overpass feature fetch failed with HTTP 504 (gateway timeout), and
+  no retry or London run fit in the remaining time.
 - The ray tracing pass only reflects the screen scene in coarse tiles on
   the graphics card; the CPU software renderer used for the proof shots
   cannot run it, so the shots show the plain sky reflection.
