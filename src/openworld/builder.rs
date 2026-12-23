@@ -439,7 +439,13 @@ fn build_terrain(
                 }
             }
             // Carve the bed of a lake or river below its water surface, so
-            // the water sheet is visible and the banks stand above it.
+            // the water sheet is visible and the banks stand above it. For
+            // still water the ground near the shore is pulled down to the
+            // water level over a 30 m apron: the surface model can stand
+            // 10 m or more above a lake under trees or buildings, and a
+            // hard edge there would make a pit wall instead of a bank.
+            let mut shore = 1.0f32;
+            let mut shore_cap = f32::INFINITY;
             for w in waters {
                 if w.contains(p2) {
                     y = if w.flowing {
@@ -447,8 +453,41 @@ fn build_terrain(
                     } else {
                         w.level - 0.5
                     };
+                    shore = 0.0;
                     break;
                 }
+                if w.flowing {
+                    continue;
+                }
+                const APRON: f32 = 30.0;
+                if p2.x < w.bbox.0 - APRON
+                    || p2.x > w.bbox.2 + APRON
+                    || p2.y < w.bbox.1 - APRON
+                    || p2.y > w.bbox.3 + APRON
+                {
+                    continue;
+                }
+                let mut d = f32::INFINITY;
+                for k in 0..w.outline.len() {
+                    let a = w.outline[k];
+                    let b = w.outline[(k + 1) % w.outline.len()];
+                    d = d.min(dist_to_segment(p2, a, b));
+                }
+                if d < APRON {
+                    // Bank a little above the water at the shore, rising
+                    // gently toward the DEM height some metres back.
+                    let cap = w.level + 0.18 + d * 0.30;
+                    let t = (d / APRON).clamp(0.0, 1.0);
+                    let t = t * t * (3.0 - 2.0 * t);
+                    if y > cap {
+                        shore_cap = shore_cap.min(cap + (y - cap) * t);
+                    } else {
+                        shore_cap = shore_cap.min(y);
+                    }
+                }
+            }
+            if shore > 0.0 && shore_cap.is_finite() {
+                y = shore_cap;
             }
             grid.push(Vec3::new(x, y, z));
             let mut w = land_weights(features, Vec2::new(x, z));

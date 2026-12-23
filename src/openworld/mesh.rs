@@ -248,7 +248,7 @@ pub(crate) fn nearest_s(alignment: &Alignment, p: Vec2) -> f32 {
 /// the streets in a city. Nine samples on a 100 m ring plus the centre are
 /// taken and the second lowest is used, so roofs and canopy are dropped
 /// while hills, valleys and cuttings stay.
-pub(crate) fn dem_ground(dem: &mut DemCache, lat: f64, lon: f64) -> Option<f32> {
+fn ring_ground(dem: &mut DemCache, lat: f64, lon: f64) -> Option<f32> {
     let c = dem.height(lat, lon).ok()?;
     let (mx, mz) = super::route_build::metres_per_deg(lat);
     let r = 100.0f64;
@@ -276,6 +276,26 @@ pub(crate) fn dem_ground(dem: &mut DemCache, lat: f64, lon: f64) -> Option<f32> 
     // The second lowest sample: a street between tall buildings stands a
     // third to half of a ring below the roofs around it.
     Some(v[1.min(k - 1)])
+}
+
+/// Ground height from the DEM, smoothed. The ring filter above is noisy:
+/// whether a ring hits a gap in the canopy or a street changes its value
+/// by several metres from one place to the next, and that noise looks like
+/// pits and cliffs at the shore of a lake. The mean of three ring estimates
+/// 70 m apart is used, so the ground changes smoothly.
+pub(crate) fn dem_ground(dem: &mut DemCache, lat: f64, lon: f64) -> Option<f32> {
+    let (mx, mz) = super::route_build::metres_per_deg(lat);
+    let mut sum = 0.0f32;
+    let mut n = 0u32;
+    for (dx, dy) in [(0.0f64, 0.0f64), (70.0, 0.0), (35.0, 60.0)] {
+        let la = lat + dy / mz.max(1.0);
+        let lo = lon + dx / mx.max(1.0);
+        if let Some(h) = ring_ground(dem, la, lo) {
+            sum += h;
+            n += 1;
+        }
+    }
+    (n > 0).then_some(sum / n as f32)
 }
 
 pub(crate) fn terrain_height(alignment: &Alignment, dem: &mut DemCache, p: Vec2) -> f32 {

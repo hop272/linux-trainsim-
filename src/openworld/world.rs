@@ -802,13 +802,29 @@ pub fn project_features(
         let radius = pts.iter().map(|p| p.distance(c)).fold(0.0f32, f32::max);
         let s = nearest_s(alignment, c);
         if w.area && pts.len() >= 3 {
+            // Standing water lies at the water surface in the DEM. The DEM
+            // pixels over a lake or pond are flat at the water level, while
+            // the filtered ground around them can stand several metres
+            // higher (tree canopy, buildings); the terrain is pulled down
+            // to the shore in build_terrain. The lowest of five samples
+            // inside the outline is the surface.
             let mut level = f32::INFINITY;
-            for p in pts.iter().step_by((pts.len() / 8).max(1)) {
-                level = level.min(spot(*p, dem));
+            for (fx, fy) in [
+                (0.0, 0.0),
+                (0.45, 0.0),
+                (-0.45, 0.0),
+                (0.0, 0.45),
+                (0.0, -0.45),
+            ] {
+                let ll = from_local(alignment.origin, c + Vec2::new(fx, fy) * radius);
+                if let Ok(h) = dem.height(ll.lat, ll.lon) {
+                    level = level.min(h - alignment.base_elev_m);
+                }
             }
             if !level.is_finite() {
                 level = 0.0;
             }
+            let level = level - 0.05;
             out.water_areas.push(OwWaterArea {
                 outline: pts,
                 kind: w.kind,

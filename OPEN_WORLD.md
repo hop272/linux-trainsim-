@@ -54,10 +54,13 @@ being picked; `Enter` in the search box runs the search.
   moment at startup, use `OW_TIME=YYYY-MM-DDTHH:MM` (local time). The sun,
   sky, shadows and ambient light follow it.
 - **FPS counter**: `F3` turns the frame counter on or off.
-- **Ray tracing**: ray-traced water and glass reflections run by default
-  when the graphics card can do the compute pass. Start with `OW_RT=0` to
-  turn the pass off (the water then uses a plain sky reflection). There is
-  no menu switch for this yet.
+- **Ray tracing**: ray-traced water and glass reflections run when the
+  graphics card can do the compute pass. The Options menu (`G`) quality
+  level is the switch: in Open World the reflection pass is off at Low and
+  on at Medium and High; it reads the level when a drive starts, so start
+  the drive again after a change. `OW_RT=0` turns the pass off for a run
+  and `OW_RT=1` forces it on; with the pass off the water uses a plain sky
+  reflection.
 - **Weather**: `Y` shows the next weather state.
 - **Graphics quality**: Options menu, `G`; sharpening `S`, strength `Z`/`X`.
 

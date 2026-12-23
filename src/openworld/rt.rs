@@ -83,7 +83,13 @@ impl Default for RtConfig {
 
 impl RtConfig {
     pub fn from_env() -> Self {
-        let enabled = std::env::var("OW_RT").as_deref() != Ok("0");
+        // OW_RT=0 / OW_RT=1 override the options; without it the pass follows
+        // the Options menu quality level, where Low turns ray tracing off.
+        let enabled = match std::env::var("OW_RT").as_deref() {
+            Ok("0") => false,
+            Ok(_) => true,
+            Err(_) => crate::settings::Settings::load().quality != crate::settings::Quality::Low,
+        };
         let tiles = std::env::var("OW_RT_TILES")
             .ok()
             .and_then(|v| v.parse::<u32>().ok())
