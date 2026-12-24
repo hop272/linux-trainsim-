@@ -535,7 +535,10 @@ fn rail_bench_fit(y: f32, bed: f32, d: f32) -> f32 {
         return bed;
     }
     let delta = y - bed;
-    let width = (delta.abs() * 0.9).max(3.6).min(80.0);
+    // A real cutting or embankment has a gentle side slope, not a steep wall.
+    // Spread the change over enough width that ballast never ends in a tall
+    // sloped lip where it meets the ground.
+    let width = (delta.abs() * 1.8 + 2.4).max(3.6).min(80.0);
     let t = ((d - FLAT) / width).clamp(0.0, 1.0);
     let smooth = t * t * (3.0 - 2.0 * t);
     bed + (y - bed) * smooth
@@ -5916,6 +5919,13 @@ mod tests {
             // natural ground, and far out it meets natural ground.
             let mid = rail_bench_fit(natural, bed, 7.0);
             assert!(mid > bed.min(natural) && mid < bed.max(natural));
+            // The side slope stays gentle just past the flat shoulder.
+            let near = rail_bench_fit(natural, bed, 8.0);
+            let span = (near - bed).abs();
+            assert!(
+                span < (natural - bed).abs() * 0.3,
+                "side slope too steep: {span}"
+            );
             assert!((rail_bench_fit(natural, bed, 200.0) - natural).abs() < 1e-3);
         }
     }

@@ -299,7 +299,7 @@ def pick_site(report, selector):
     return None
 
 
-def make_site_views(site):
+def make_site_views(site, mode="auto"):
     """Three candidate cameras for one reported site, from its own data."""
     x, y, z = site["x"], site["y"], site["z"]
     rx, rz = site.get("rx", 1.0), site.get("rz", 0.0)
@@ -311,7 +311,15 @@ def make_site_views(site):
         return [x + rx * a + fx * b, y + dy, z + rz * a + fz * b]
     def look_at(a, b, dy_abs):
         return [x + rx * a + fx * b, dy_abs, z + rz * a + fz * b]
-    if kind == "bridge":
+    if kind == "bridge" and mode == "bridge_end":
+        # Views of the bridge end from the side, from the track, and low.
+        end = -ext * 0.5
+        views = [
+            ("end_side", pt(12.0, end, max(3.0, g + 2.4 - y)), look_at(0.0, end, y - 0.2)),
+            ("end_track", pt(0.0, end - 18.0, max(2.8, g + 3.0 - y)), look_at(0.0, end + 10.0, y - 0.4)),
+            ("end_low", pt(-10.0, end, max(1.0, g + 1.0 - y)), look_at(0.0, end, y - 0.6)),
+        ]
+    elif kind == "bridge":
         views = [
             ("side_deck", pt(30.0, 0.0, max(4.0, g - y + 6.0)), look_at(0.0, 0.0, y + 0.5)),
             ("pier_low", pt(-22.0, 0.0, max(1.0, g + 1.0 - y)), look_at(0.0, 0.0, y - 0.8)),
@@ -326,10 +334,12 @@ def make_site_views(site):
             ("side_8m_other", pt(-8.0, 0.0, 2.0), look_at(0.0, 0.0, y + 0.25)),
         ]
     else:
+        # Outside the cutting wall and above it, looking down the cutting;
+        # then inside the cutting looking along the track.
         views = [
-            ("edge_along", pt(18.0, 6.0, 4.0), look_at(0.0, 26.0, y + 0.4)),
-            ("along_bed", pt(0.0, -20.0, 3.0), look_at(0.0, 22.0, y + 0.6)),
-            ("other_side", pt(-18.0, -4.0, 4.0), look_at(0.0, -20.0, y + 0.4)),
+            ("outside_above", pt(34.0, -10.0, 15.0), look_at(0.0, 26.0, y + 0.4)),
+            ("along_bed", pt(0.0, -20.0, 3.0), look_at(0.0, 26.0, y + 0.6)),
+            ("outside_other", pt(-34.0, -10.0, 15.0), look_at(0.0, 22.0, y + 0.4)),
         ]
     out = []
     base_s = float(site.get("s", 0.0))
@@ -430,6 +440,7 @@ def main(argv=None):
     ap.add_argument("--sites-from-report", nargs="?", const="__auto__", default=None)
     ap.add_argument("--report-only", action="store_true")
     ap.add_argument("--cache-dir", default="/tmp/linux-trainsim-proof-cache")
+    ap.add_argument("--view-mode", default="auto")
     ap.add_argument("--made-up-valley", action="store_true",
                     help="write a proof-only ground dip under the chosen bridge site")
     args = ap.parse_args(argv)
@@ -556,7 +567,7 @@ def main(argv=None):
                 if site is None:
                     print(f"site not found in report: {args.site}", file=sys.stderr)
                     return 2
-                views = make_site_views(site)
+                views = make_site_views(site, args.view_mode)
                 vpath = shots / "site_views.json"
                 vpath.write_text(json.dumps(views))
                 env["OW_AUTO_SITE_VIEWS"] = str(vpath)
