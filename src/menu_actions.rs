@@ -240,6 +240,7 @@ pub fn update_menu_labels(
                 text.0 = format!("{:.0}%", settings.master_volume * 100.0);
             }
             MenuLabel::Sensitivity => text.0 = format!("{:.2}x", settings.mouse_sensitivity),
+            MenuLabel::SpeedUnit => text.0 = settings.speed_unit.label().to_string(),
             MenuLabel::Enforce => {
                 text.0 = if settings.enforce_speed_limit {
                     "On".to_string()
@@ -782,6 +783,9 @@ pub(super) fn apply_action(action: MenuAction, ctx: &mut ActionCtx) {
         MenuAction::Sensitivity(delta) => {
             settings.mouse_sensitivity = (settings.mouse_sensitivity + delta).clamp(0.2, 4.0);
         }
+        MenuAction::CycleSpeedUnit(step) => {
+            settings.speed_unit = settings.speed_unit.next(step);
+        }
         MenuAction::ToggleEnforce => {
             settings.enforce_speed_limit = !settings.enforce_speed_limit;
         }
@@ -1318,6 +1322,10 @@ pub fn menu_keyboard(
             }
             if keys.just_pressed(KeyCode::Period) {
                 settings.mouse_sensitivity = (settings.mouse_sensitivity + 0.1).clamp(0.2, 4.0);
+                changed = true;
+            }
+            if keys.just_pressed(KeyCode::KeyU) {
+                settings.speed_unit = settings.speed_unit.next(1);
                 changed = true;
             }
             if keys.just_pressed(KeyCode::KeyL) {

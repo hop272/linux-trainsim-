@@ -674,19 +674,14 @@ pub fn value_for_control(
     accel_mps2: f32,
     time_s: f32,
     traction_fraction: f32,
+    speed_unit: crate::settings::SpeedUnit,
 ) -> f32 {
     let speed_abs = speed_mps.abs();
     let kmh = speed_abs * 3.6;
-    let mph = speed_abs * 2.236_936;
     match control.type_name.as_str() {
         "SPEEDOMETER" | "SPEED_PROJECTED" | "SPEEDLIMIT" => {
-            if control.units.contains("KM_PER_HOUR") || control.units.contains("KM/H") {
-                kmh
-            } else if control.units.contains("METRES_PER_SEC") {
-                speed_abs
-            } else {
-                mph
-            }
+            // The player's speed unit setting drives the cab speed readout.
+            speed_unit.from_kmh(kmh)
         }
         "ACCELEROMETER" => match control.units.as_str() {
             "METRES_SEC_SEC" => accel_mps2,
@@ -906,6 +901,8 @@ Tr_CabViewFile (
     fn values_follow_units_and_state() {
         let def = sample("values");
         let speed = &def.controls[0];
+        // The speed unit setting drives the speed readout, not the CVF file
+        // units: default km/h and mph when selected.
         let v = value_for_control(
             speed,
             10.0,
@@ -915,6 +912,19 @@ Tr_CabViewFile (
             0.0,
             0.0,
             0.5,
+            crate::settings::SpeedUnit::Kmh,
+        );
+        assert!((v - 36.0).abs() < 0.01);
+        let v = value_for_control(
+            speed,
+            10.0,
+            0.5,
+            0.2,
+            crate::train::Reverser::Forward,
+            0.0,
+            0.0,
+            0.5,
+            crate::settings::SpeedUnit::Mph,
         );
         assert!((v - 22.369_36).abs() < 0.01);
         let leak = &def.controls[5];
@@ -927,6 +937,7 @@ Tr_CabViewFile (
             0.0,
             0.0,
             0.5,
+            crate::settings::SpeedUnit::Kmh,
         );
         assert!((v - (135.0 - 4.0 * 0.2)).abs() < 0.01);
     }

@@ -1,66 +1,332 @@
 # linux-trainsim
 
-A small, open-ended train simulator for Linux, written in Rust with Bevy
-0.20.1 and Vulkan. Pick a route, a train and a drive mode, and drive freely.
-There is no timetable to obey, no account, no network and no server.
+A free train simulator for Linux, written in Rust with Bevy 0.20.1 and
+Vulkan. It has two ways to play:
 
-This is **stage 6**. It does not add new trains, routes or scenery. It makes
-OpenRails / MSTS content load, fixes the menus, and adds sound checks and a
-content report:
+- **Routes and trains with OpenRails / MSTS content compatibility.** Drive
+  the built-in routes and British trains, or load the OpenRails / MSTS
+  `ROUTES` and `TRAINS` folders you already have on your computer.
+- **Open World Mode.** Pick any start and end on the railway network, pick
+  any train, and the game builds the world along the line from real open map
+  and elevation data while you drive.
 
-- **Real OpenRails routes and trains.** Real `ROUTES` / `TRAINS` folder
-  layouts load: `.trk` files at any depth, `.tdb`, `tsection.dat`,
-  `.w` world files, binary SIMISA `.s` shapes (with matrices, materials and
-  textures), `.sd` files, `.ace` textures (compressed `SIMISA@F`, DXT1/3/5,
-  16-bit colour and structured channels), `.dds` and `.png` textures, and
-  `.eng` / `.wag` trains that draw their own shape meshes and textures. A box
-  with no texture is the last resort, and the log and content report say why.
-- **Folder browser.** Settings has a **Browse...** button (key `B`). Browse
-  the file system, open folders, and click **Use this folder**. The folder
-  is remembered. The browser shows what was found and shows an error line
-  when nothing was found.
-- **Route and train lists.** The main menu shows all routes (built-in and
-  OpenRails) by their real names in a clickable list, and all trains in a
-  second list. Routes found in the picked folder appear there at once.
-- **Menus that fit.** Main menu, Settings, folder browser, pause menu and
-  the content report page are laid out for 1280x720 and larger screens
-  (1920x1080, 2560x1440), with wrapped text and scrolling lists.
-- **Sound.** Diesel engine idle and load, electric hum, wind ambience, brake
-  squeal, horn on `Space`, AWS warning tone, signal cue and rail-joint clacks
-  all play through Bevy audio (ALSA / PipeWire). `alsa-lib` is needed (see
-  below). The content report has an `Audio` line.
-- **Content report.** The pause menu has **Content report (F10)**. It shows
-  what loaded, what failed and why: folder, routes, trains, shapes, textures,
-  scenery, terrain and audio. The same lines are printed to the log.
+There is no timetable to obey, no account and no server. The game is
+proprietary software; see [Licence](#licence) and [CREDITS.md](CREDITS.md).
 
-## Features from earlier stages (still here)
+## What is in the sim now
 
-- **Time of day and weather.** Settings, pause menu, or `F7` / `F8` for
-  time; `Y` or the pause menu for Clear, Overcast with rain, or Fog.
-- **Signals, AWS and switches.** Block signals with aspects, AWS signal
-  warning (Settings or `K`; `X` cancels), and `G` to set the next switch.
-- **Speed limits.** The HUD shows the current limit, the next limit and its
-  distance. Overspeed only warns; the light brake assist can be turned off
-  (`L`). It never stops you.
-- **Save and resume.** Pause menu **Save session** (`F6`), main menu
-  **RESUME** (`F9`). Format version 1; bad saves are refused with a reason.
-- **Cameras.** `1`..`6`: cab, chase, side, overhead, trackside, free.
-  Right mouse looks or orbits, wheel zooms. `C` toggles cab/chase, `B`
-  snaps behind the train, `T` changes the trackside spot. In free view,
-  `I` / `K` fly along the line, `J` / `L` strafe, `Q` / `E` move down/up,
-  `Shift` is 4x, `N` jumps to the next station, `M` to the next limit sign.
-- **Built-in routes and trains.** Three self-made built-in routes (Cedar
-  Valley Line, Pennine Moors Line, North Pennine Main Line) and five
-  self-made trains (GBRf Class 66 with HOA hoppers, InterCity 125 HST,
-  Northern Class 158, Avanti Class 390 Pendolino, BR green Class 08).
-- **Self-made OpenRails sample.** `assets/openrails/SampleLine` (2.2 km) and
-  `assets/openrails/Trains/Sample` are added when the game runs from the
-  repository. No copyrighted MSTS or OpenRails content is included.
+### Driving and physics
+
+- **Explore Route** free drive on any route, with a start point and
+  direction. **Timetable** is a stub: no timetable is loaded and nothing
+  forces a schedule.
+- **Per-car OpenRails-compatible physics**: mass, power, tractive effort,
+  adhesion (Curtius-Kniffler with weather), Davis and curve resistance,
+  gravity, air brakes, couplers, tilt and wheel slip. Traction curves and
+  per-vehicle values from `.eng` and `.wag` files are used when present.
+- **Built-in routes**: Cedar Valley Line, Pennine Moors Line and North
+  Pennine Main Line. **Built-in trains**: GBRf Class 66 with HOA hoppers,
+  InterCity 125 HST, Northern Class 158, Avanti Class 390 Pendolino (140 mph
+  / 226 km/h) and BR green Class 08.
+- **Signals, AWS and switches**: block signals with aspects, optional AWS
+  signal warning (`K` in Options; `X` cancels), and `G` sets the next switch
+  to normal or branch.
+- **Speed limits and assist**: the HUD shows the current limit, the next
+  limit and its distance. Overspeed only warns when the assist is off (`L`).
+  The light brake assist slows the train; it never stops it.
+- **Speed units**: km/h (default) or mph, set in Options (`F2`), for the HUD
+  speed, speed limits, overspeed text and cab speed readouts. The choice is
+  saved in `settings.ron`.
+- **Save and resume**: `F6` saves the session, `F9` resumes it from the main
+  menu or pause menu. Bad saves are refused with a reason.
+- **Cameras**: `1` cab, `2` chase, `3` side, `4` overhead, `5` trackside,
+  `6` free. `C` switches cab / chase, `B` snaps behind the train, `T`
+  changes the trackside spot. In free view `I` / `K` move along the line,
+  `J` / `L` strafe, `Q` / `E` move down / up, `Shift` is faster, `N` jumps
+  to the next station and `M` to the next speed limit sign.
+- **Sound**: generated built-in sounds (diesel idle and load, electric hum,
+  wind, brake squeal, horn, AWS, signal cue, rail clacks) through Bevy audio
+  (ALSA / PipeWire), plus OpenRails `.sms` sounds from the train and route
+  content. `O` mutes; `-` / `=` change the volume; `F4` shows the sound list.
+- **Content report**: pause menu **Content report** (`F10`) lists what
+  loaded, what failed and why: folder, routes, trains, shapes, textures,
+  scenery, terrain, audio and Open World data. The same lines go to the log.
+
+### OpenRails / MSTS content compatibility
+
+OpenRails and MSTS content is not shipped with the game. The loader reads
+files the user already has on their own computer, with no conversion step.
+Files may be UTF-16LE / BE, UTF-8 or `SIMISA@F` compressed text.
+
+- **Routes**: `ROUTES` / `TRAINS` folder layouts, `.trk` files at any depth
+  (up to eight folder levels, hidden folders skipped), `.tdb` track database
+  and `tsection.dat` (route folder, `OpenRails/`, `GLOBAL/`, local
+  `*tsection*.dat`). Route names come from the `.trk` `Name` block.
+  `ACTIVITIES/*.act` files give the activity list.
+- **World files**: text `.w` files with `Static` scenery, `TrackObj` track
+  pieces and `RoadObj` road pieces, placed at their real positions, facings
+  and scales when their shapes can be read. Streaming keeps scenery near the
+  line.
+- **Terrain**: real OpenRails terrain tiles (`.t` + `_y.raw` heights,
+  shaders, patches and water level) are read, and the route's baked track is
+  placed on that terrain. A route without `.t` files can supply a
+  `terrain.ron` height grid; without either the ground is a flat plane.
+- **Shapes and textures**: text `.s` shapes and binary SIMISA `.s` shapes
+  (points, UVs, normals, matrices, hierarchy, images and `indexed_trilist`
+  primitives), `.sd` descriptors, `.ace` textures (`SIMISA@F` / `SIMISA@@`,
+  DXT1/3/5, 16-bit colour and structured channels), `.dds` and `.png`.
+  Missing or unreadable textures draw a quiet natural fallback, and the
+  content report says why. `.ppm` is only used with a `CC0.txt` marker.
+- **Trains**: `.eng` / `.wag` files for mass, power, tractive effort, speed,
+  brake force, shape, `Size` and per-vehicle physics values. `.con` consists
+  are read and built from their engines and wagons. Each vehicle draws its
+  shape's own meshes and textures; a box is the fallback when no shape can
+  be read.
+- **Cab views**: the content's `.cvf` cab view drives a 2D cab (background
+  image, digital readouts, dials, gauges, levers, switches and buttons) with
+  a `CABVIEW3D` shape and `ORTS3DCabHeadPos` when the train provides one.
+  If no cab is found, the built-in fallback cab is used and a notice says
+  so.
+- **Route sky and sound**: `ENVFILES/<season><weather>.env` sky layers and
+  colours, and `.sms` sounds from the train, `ingame.sms`, `crossing.sms`
+  and `.ws` world sound sources. The procedural sky and built-in sounds are
+  the fallback.
+
+### Open World Mode from real map data
+
+Open World Mode has no fixed route files. The line can be any connected
+standard gauge line covered by the map data. The world streams in 400 m
+chunks around the train: terrain and track, nearby railway lines, buildings,
+roads and paths, walls, fences, street furniture, platforms, signals,
+catenary, water, trees and grass. [OPEN_WORLD.md](OPEN_WORLD.md) has the
+longer notes and current limits.
+
+The game uses OpenStreetMap for the line, buildings, roads, land cover,
+stations and search; Copernicus DEM GLO-30 for ground heights; Natural Earth
+for the map background; and Open-Meteo for live weather. On top of that, two
+optional Great Britain datasets sharpen the map and the track:
+
+- **OS Open Zoomstack** (GeoPackage, Great Britain): rail, stations, roads,
+  buildings, woodland, contours and surface water. In `F2` Options use
+  **Download OS maps data**, or put the `.gpkg` in `localdata/os/`. The file
+  stays read-only and is never shipped.
+- **Network Rail Track Model** (Shapefile zip, Great Britain): Railway
+  Links and Railway Nodes for real track centrelines and switches. In `F2`
+  Options use **Rail data site** and **Choose Track Model zip**, or put the
+  `.zip` in `localdata/nwr/`. The zip is read straight from disk and never
+  unpacked.
+
+Both folders are under the repository root when the game runs from it, else
+under the user data folder. When a dataset is missing, Open World works
+from OpenStreetMap and the remaining data. The cache is at
+`$XDG_DATA_HOME/linux-trainsim/openworld` (usually
+`~/.local/share/linux-trainsim/openworld`); nothing is written into the
+repository.
+
+#### Start an Open World drive
+
+1. In the main menu choose **Open World Mode**. The map opens on the area of
+   the last drive (or central Scotland on the first run).
+2. Search for a place in the search box and press Enter, or drag the map
+   and use the wheel to zoom. Towns and stations carry labels.
+3. Choose **Set start**, then click the map or a station. Choose **Set end**
+   and do the same. Both points snap to the nearest standard gauge line.
+4. The route preview shows the length, track count, OSM ways, how far each
+   point snapped, and how much of the line is tagged electrified. **Swap**
+   swaps the two points; **Clear** removes them.
+5. Pick a train from the list under the map. Every train in the catalog
+   works on any line.
+6. Choose **Start Driving**. The game fetches the data it needs (and saves
+   it in the local cache), builds the first chunks and starts the session.
+   A later drive over the same area starts from the cache.
+
+#### Open World graphics
+
+- **Terrain**: Copernicus DEM ground shaped around the line so the track
+  sits on a cutting or embankment. The ground blends five photo layers
+  (grass, meadow, soil, rock, gravel) by OpenStreetMap land cover and slope.
+- **Track and structures**: rail profile, sleepers, ballast shoulders,
+  catenary masts, wires and droppers, signals, platforms and switch rails
+  where lines join. Other railway lines nearby are drawn too (loops,
+  sidings, yards, disused lines). Bridges, viaducts, tunnels, cuttings and
+  embankments come from the OpenStreetMap tags on the rail ways.
+- **Buildings and streets**: buildings on levelled pads from their
+  footprints, with windows, doors, roofs and chimneys where the data gives
+  wall and roof colours and roof shape. Roads, paths, walls, fences, street
+  lamps, benches, shelters, bins, cycle stands, post boxes, fountains,
+  gantries and shop buildings come from the map. A building whose footprint
+  contains the line becomes an open-ended over-track shed.
+- **Vegetation and water**: alpha-card trees, conifers, bushes, hedges and
+  grass tufts; lake, pond and river surfaces with ripples, sheen, sun
+  glitter and depth colour. Dry ground, rain wetness and snow follow the
+  weather.
+- **Sky**: physical sky, sun, moon with its phase, stars, clouds, fog,
+  shadows and sunrise / sunset colours for the set time and date. Thunder
+  storms add lightning and thunder.
+- **Ray-traced water and glass**: runs when the graphics card can do the
+  compute pass. The `F2` quality level (`G` in Options) switches it in Open
+  World: off at Low, on at Medium and High. `OW_RT=0` forces it off for a
+  run and `OW_RT=1` forces it on; `OW_RT_TILES` and `OW_RT_PX` set the
+  reflection tile grid. With the pass off, water uses a plain sky
+  reflection.
+
+### Weather and time settings
+
+All choices are in the `F2` Options screen and saved with the settings.
+
+- **Fixed routes**: **Time of day** (`F7` / `F8` in Options or driving, 30
+  minute steps) and **Weather** (`Y`): Clear, Overcast with rain, Fog or
+  Snow. Weather changes traction adhesion, wetness and snow cover.
+- **Open World - Time**: **Live** (real time at the place), **Fixed** (a
+  chosen hour) or **Running** (a clock from a chosen start hour at a chosen
+  speed, from real time up to 3600x). **Use live time** returns to Live.
+  While driving, `F7` / `F8` step the fixed hour.
+- **Open World - Weather**: **Live** from the Open-Meteo report for the
+  place and time, or a fixed preset: Clear, Partly cloudy, Overcast, Rain,
+  Heavy rain, Snow, Fog or Thunder. Wind speed and visibility can be set
+  for a preset. **Use live weather** returns to Live. While driving, `Y`
+  steps the weather. Live weather aims to refresh every 12 minutes and
+  after the train moves more than 15 km; the last good report is cached.
+- `OW_TIME=YYYY-MM-DDTHH:MM` fixes the local date and time at startup.
+  `OW_WEATHER=clear|cloudy|drizzle|rain|showers|snow|thunder|fog` fixes a
+  weather state and skips the network. `OW_WEATHER_OFFLINE=1` keeps the
+  last cached report.
+
+## F2 Options and F5 rescan
+
+Press `F2` (or `Tab`) in the main menu. The Options screen has:
+
+- Graphics quality, FSR upscaling, RCAS sharpening, sharpen strength, sound
+  volume, mouse sensitivity.
+- **Speed units**: km/h or mph.
+- Speed limit assist, AWS signal warning.
+- Time of day, Weather.
+- **OpenRails content folder** with **Browse...** (`B`) and **Reload**.
+- **OS maps data**: download, resume, stop, or cancel the OS Open Zoomstack
+  GeoPackage.
+- **Open World - Time** and **Open World - Weather** choices.
+- **Network Rail Track Model**: **Rail data site** opens the download page;
+  **Choose Track Model zip** picks a zip from your computer.
+
+**F5** rescans the OpenRails content folder and updates the route and train
+lists, the same as **Reload**. It does not need a restart.
+
+### How to load OpenRails content
+
+1. Start the game, press `F2`, then click **Browse...** in the OpenRails
+   content folder row (or press `B`).
+2. Browse to the folder that holds `ROUTES` and `TRAINS` (or to a route
+   folder that holds a `.trk` file). A folder with a `.trk` inside is marked
+   `[route found here]`; one with a `ROUTES` sub-folder is marked
+   `[Routes folder]`.
+3. Click **Use this folder** (or press `Space`). The line at the top shows
+   what was found, or an error line.
+4. Click **Cancel** or press `Esc` to return to Options. The folder is saved
+   in `settings.ron` and loaded again at the next start. Use `F5` or
+   **Reload** after adding content.
+5. Go back to the main menu. Routes found in the folder appear in the route
+   list by their real names, marked `[OpenRails]`. Trains from the folder
+   are marked `(OpenRails)`.
+6. Press **Start driving** (or `Enter`).
+7. While driving, press `Esc`, then `F10` (or click **Content report**) to
+   see what loaded and what failed.
+
+The self-made sample is at `assets/openrails/SampleLine` and
+`assets/openrails/Trains/Sample`. Pick `assets/openrails` in the browser to
+load both.
+
+## Keys
+
+The in-game **Key Commands** page (`F1`) shows the same list.
+
+### Driving
+
+| Key | Action |
+| --- | --- |
+| `W` / `Up`, `S` / `Down` | Throttle up / down |
+| `D` / `Right`, `A` / `Left` | Brake apply / release |
+| `R` | Reverser |
+| `Space` | Horn |
+| `H` | Bell (hold) |
+| `O` | Mute sound |
+| `-` / `=` | Sound volume down / up |
+| `F4` | Sound list |
+| `X` | Cancel AWS warning |
+| `G` | Next switch: normal / branch |
+| `F6` | Save session |
+| `F9` | Load saved session |
+| `F3` | FPS counter on / off |
+| `Z` | Electric supply warning override |
+| `F7` / `F8` | Time back / forward (30 minutes) |
+| `Y` | Next weather |
+
+### Views
+
+| Key | Action |
+| --- | --- |
+| `1`..`6` | Cab, chase, side, overhead, trackside, free |
+| `C` | Switch cab / chase |
+| `B` | Snap chase camera behind the train |
+| `T` | Next trackside spot |
+| Right mouse | Look / orbit |
+| Mouse wheel | Zoom / move free camera |
+| `I` / `K` | Free camera: move along the line |
+| `J` / `L` | Free camera: strafe left / right |
+| `Q` / `E` | Free camera: lower / raise |
+| `Shift` | Free camera: move faster |
+| `N` | Free camera: next station |
+| `M` | Free camera: next speed limit sign |
+
+### Pause menu and main menu
+
+| Key | Action |
+| --- | --- |
+| `Esc` | Pause / continue (main menu: quit) |
+| `Enter` | Continue (main menu: start) |
+| `F6` | Save your game |
+| `F9` | Load saved session |
+| `F1` | Key Commands |
+| `F10` | Content report |
+| `Backspace` | Restart |
+| `F12` | Hide / show the on-screen display |
+| `Left` / `Right` | Main menu: route |
+| `Up` / `Down` | Main menu: locomotive / consist |
+| `M` | Main menu: activity |
+| `[` / `]` | Main menu: start point |
+| `V` | Main menu: direction |
+| `F2` or `Tab` | Main menu: Options |
+
+### Options and content browser
+
+| Key | Action |
+| --- | --- |
+| `B` | Browse content folder |
+| `G` | Graphics quality |
+| `S` | Sharpening on / off |
+| `Z` / `X` | Sharpening strength down / up |
+| `-` / `=` | Sound volume |
+| `,` / `.` | Mouse sensitivity |
+| `U` | Speed units km/h / mph |
+| `L` | Speed limit assist |
+| `K` | AWS signal warning |
+| `F7` / `F8` | Time of day |
+| `Y` | Weather |
+| `F5` | Reload content folder |
+| `Esc` or `Backspace` | Back |
+| Browser: `Up` / `Down`, `PageUp` / `PageDown` | Pick folder |
+| Browser: `Enter` | Open folder (or choose zip) |
+| Browser: `Space` | Use this folder (or choose zip) |
+| Browser: `Backspace` | Up one folder |
+| Browser: `Esc` | Cancel |
+
+Map screen: drag with the mouse to pan, wheel to zoom, click to set the
+point being picked, and `Enter` in the search box to run the search.
 
 ## Build and run on Linux
 
-Tested on CachyOS (Arch-based) with a Radeon RX 7600. The game is Linux-only
-and needs a working Vulkan driver.
+The game is Linux-only and needs a working Vulkan driver, Rust (edition 2024
+toolchain), X11 or Wayland, and the system libraries below. Install Rust
+with `rustup` if needed.
 
 ### CachyOS / Arch
 
@@ -69,17 +335,16 @@ sudo pacman -S --needed base-devel clang pkgconf rustup \
     libxkbcommon wayland libx11 libxcursor libxi libxrandr libxinerama \
     alsa-lib vulkan-radeon
 rustup default stable
-git clone -b stage-6 https://github.com/hop272/linux-trainsim-.git
+git clone https://github.com/hop272/linux-trainsim-.git
 cd linux-trainsim-
 cargo run --release
 ```
 
-**Sound needs `alsa-lib`.** Install it with `sudo pacman -S alsa-lib` (the
-command above already includes it). Without it, Bevy audio cannot open a
-sound device and the game runs silently. PipeWire or PulseAudio with ALSA
-support also works, because Bevy audio uses the ALSA interface.
+**Sound needs `alsa-lib`.** Without it, Bevy audio cannot open a sound
+device and the game runs silently. PipeWire or PulseAudio with ALSA support
+also works, because Bevy audio uses the ALSA interface.
 
-### Ubuntu / Debian (including the laptop)
+### Ubuntu / Debian
 
 ```sh
 sudo apt install build-essential pkg-config libasound2-dev \
@@ -87,300 +352,153 @@ sudo apt install build-essential pkg-config libasound2-dev \
     libxrandr-dev libxinerama-dev libvulkan1 mesa-vulkan-drivers
 ```
 
-Install Rust with `rustup` if needed, then clone `-b stage-6` and run
-`cargo run --release`. On the laptop start with Low or Medium quality
-(Settings, or `G` in Settings).
+Then `cargo run --release`. On a laptop, start with Low or Medium quality
+in Options.
 
-### Checks
+### Headless or missing display libraries
+
+If a plain cargo command fails on `wayland-sys` or other display libraries,
+or you need to run without a display, use the recipe in
+`tools/proof_display.sh`. It downloads the needed Ubuntu packages into a
+private temp folder, starts Xvfb with software Vulkan (Mesa lavapipe), sets
+the library paths, runs your command and removes the temp folder:
+
+```sh
+tools/proof_display.sh cargo build --release --offline
+```
+
+## Checks and test recipe
+
+The tests are self-contained and use synthetic, self-made fixtures only.
+They pass with no real OS or Network Rail data, no network and no OpenRails
+content.
 
 ```sh
 cargo fmt --all --check
-cargo check --all-targets
-cargo build
-cargo test
+cargo test --release --offline
+cargo build --release --offline
 ```
 
-The tests are self-contained and use only synthetic, self-made fixtures.
+The test suite covers the physics (traction, adhesion, brakes, couplers,
+resistance, placement), built-in trains including the Pendolino 140 mph top
+speed, the settings file and speed unit conversion / toggle default, the
+OpenRails loaders (tracks, terrain, shapes, textures, cab views, sound,
+activities and trains), the Open World map, route planning, terrain, OS and
+Network Rail readers with made-up data, and the menu logic.
 
-## How to use OpenRails content
+`tools/test_openworld_proof.py` runs the Python proof harness self-tests:
 
-1. Start the game. Go to **Settings** (`F2`), then click **Browse...** in the
-   OpenRails folder row (or press `B`).
-2. The folder browser opens at the saved folder, or at your home folder if
-   none is saved. Click a folder to open it, `.. (up one folder)` or
-   **Up one level** to go up, or press `Enter` on a folder.
-3. Point the browser at the folder that holds `ROUTES` and `TRAINS` (for
-   example the OpenRails content root), or at one route folder that holds a
-   `.trk` file. A folder with a `.trk` inside is marked
-   `[route found here]`; one with a `ROUTES` sub-folder is marked
-   `[Routes folder]`.
-4. Click **Use this folder** (or press `Space`). The line at the top shows
-   what was found, for example `Found 2 route(s) and 1 train(s) in ...`, or
-   an error line such as `No .trk route file found ...`.
-5. Click **Cancel** or press `Esc` to go back to Settings. The folder is
-   saved in `settings.ron` and is loaded again at the next start.
-6. Go back to the main menu. The route list shows every built-in route and
-   every route found in the folder, by its real route name, marked
-   `[OpenRails]`. Click a route to select it. Click a train in the train
-   list to select it; trains from the folder are marked `(OpenRails)`.
-7. Press **Start driving** (or `Enter`).
-8. While driving, press `Esc`, then `F10` (or click **Content report**) to
-   see what loaded and what failed. The same lines are in the log window
-   where you started the game.
+```sh
+python3 -m unittest tools/test_openworld_proof.py
+```
 
-The self-made sample is at `assets/openrails/SampleLine` and
-`assets/openrails/Trains/Sample`. Pick `assets/openrails` in the browser to
-load both the sample route and the sample train.
+It checks the made-up OS GeoPackage and Network Rail zip builders, the
+made-up corridor route plan and terrain grid, and cleanup. It never
+downloads or unpacks the real OS Open Zoomstack or Network Rail Track Model
+zips.
 
-### Sound check on a desktop
+## Proof tools
 
-1. Install `alsa-lib` (`sudo pacman -S alsa-lib` on CachyOS).
-2. In Settings, set **Sound volume** above 0 (default is 80%).
-3. Start a session. You should hear the engine idle and wind ambience at
-   once, the engine note rise with `W` and speed, and rail clacks as you
-   move.
-4. Press `Space` to hear the horn.
-5. Turn **AWS signal warning** on in Settings (`K`) and drive past a
-   Caution or Danger signal. You should hear the two-tone AWS warning and
-   see the sunflower lamp on the HUD. `X` cancels it.
-6. If you hear nothing, check the log for `Audio ready: 8 generated sounds`
-   and `No audio device found` from Bevy audio.
+`tools/proof_display.sh` is the headless display wrapper described above.
 
-## Using OpenRails / MSTS content: what is read
+`tools/openworld_proof.py` is the Open World proof harness. It builds a
+route from OpenStreetMap railway geometry (or from a made-up corridor), can
+make a small made-up OS GeoPackage and Network Rail Track Model zip from
+that geometry in a private temp folder, runs the game headless through
+`proof_display.sh`, saves screenshots and removes the temp folder. It never
+downloads or unpacks the real OS or Network Rail zips.
 
-- `ROUTES` / `TRAINS` layouts. `.trk` files are found at any depth under the
-  picked folder (up to eight folder levels, hidden folders skipped), so
-  `ROUTES/<Route>/<Route>.trk` and `ROUTES/<Route>/Sub/<Route>.trk` both
-  work. Route names come from the `.trk` `Name` block.
-- `.trk`, `.tdb`, `tsection.dat` and `.w`: UTF-16LE/BE, UTF-8, and
-  `SIMISA@F` compressed text. `tsection.dat` is read from
-  `OpenRails/tsection.dat`, the route folder, `GLOBAL/tsection.dat` next to
-  the routes folder, and local `*tsection*.dat` files.
-- `.w` world files: `Static` scenery objects are drawn from their `.s`
-  shapes with their position, facing and scale when the shape can be read
-  (first 50 / 110 / 200 objects near the line for Low / Medium / High,
-  within 150 m to the side and 420 m along). `TrackObj` and `RoadObj` stay
-  counted in the log.
-- `.s` shapes: text shapes and binary SIMISA shapes (`SIMISA@@` with a
-  binary sub-header, or `SIMISA@F` compressed). Binary shapes read points,
-  UV points, normals, matrices and the matrix hierarchy, images, textures,
-  primitive states, vertex states, the first distance level, sub-objects,
-  vertices and `indexed_trilist` primitives. Each texture uses its own mesh
-  and material.
-- `.sd` descriptor files are scanned for shape names; the shape itself is
-  looked up by file name recursively under the route folder, `Shapes`
-  folders, `GLOBAL/Shapes`, and (for trains) the train folder and the route
-  folder.
-- `.ace` textures: `SIMISA@F` compressed, `SIMISA@@` uncompressed, or raw
-  body; channel table; `RawData` DXT1, DXT3, DXT5, BGR565, BGRA5551 and
-  BGRA4444 (full-size mip); and structured channel data (1-bit or 8-bit
-  Red / Green / Blue / Alpha / Mask channels). Missing or unreadable
-  textures draw as a visible magenta and grey checker pattern and add a
-  `Textures:` line to the report. `.dds` (DXT1/3/5 or 32-bit) and `.png`
-  (8/16-bit, non-interlaced) are read too. `.ppm` is only used in a folder
-  with a `CC0.txt` marker.
-- `.eng` / `.wag`: mass, power, tractive effort, maximum speed, brake force,
-  `WagonShape` (or `Shape`) and `Size ( width height length )`. Each vehicle
-  with a shape draws the shape's own meshes and textures, fitted to the
-  vehicle length. When a shape cannot be read or has no triangles, the
-  vehicle falls back to the code-built box and the report gives the reason.
-  Trains are still driven by the game's own physics.
+```sh
+python3 tools/openworld_proof.py --route stirling --shots /tmp/ow-proof
+python3 tools/openworld_proof.py --made-up-rail 56.17633,-3.96038 \
+    --shots /tmp/ow-proof --report-only
+```
+
+Routes include `stirling`, `bristol` and `rannoch`, or give
+`--from-lat/--from-lon` and `--to-lat/--to-lon`. Other options include
+`--lineside-s`, `--site`, `--report-only`, `--made-up-valley`,
+`--cache-dir` and `--auto-only`.
+
+Automatic shots inside the game are driven by environment variables: set
+`OW_AUTO_DIR` to a folder and the game plans the route from
+`OW_AUTO_FROM_LAT/LON` and `OW_AUTO_TO_LAT/LON` (default Stirling to
+Dunblane), saves views such as `01_chase`, `02_driver_eye`,
+`03_tree_line` and `04_water`, and exits. Extra variables:
+`OW_AUTO_CHASE_S=40,1600`, `OW_AUTO_LINESIDE_S=339,7500`,
+`OW_AUTO_LINESIDE_SIDE=1`, `OW_AUTO_LINESIDE_DIST=25`,
+`OW_AUTO_LINESIDE_HEIGHT=8`, `OW_AUTO_ONLY=01,05`, `OW_AUTO_SETTLE=3`,
+`OW_AUTO_AHEAD=1500`, `OW_AUTO_SITE_REPORT`, `OW_AUTO_SITE_VIEWS` and
+`OW_AUTO_REPORT_ONLY`. `OW_MAP_SHOT=<dir>` (and optional `OW_MAP_ZOOM=13`,
+`OW_MAP_PICK`) opens the map, saves `map.png` and exits. `OW_PERF_FRAMES` and
+`OW_PERF_SECONDS` measure frame cost and log the result. `OW_NO_MIPS=1` and
+`OW_ANISO=1` shorten software render proof runs. `OW_PROOF_GROUND_GRID` and
+`OW_PROOF_CORRIDOR_FILE` are proof-only test inputs. `OW_PROOF_DISPLAY=1`
+stops `openworld_proof.py` from re-entering `proof_display.sh`.
+
+`tools/openworld/build_basemap.py` builds `assets/openworld/basemap.bin`
+from Natural Earth vector data.
+
+## Data sources and credits
+
+The full notices are in [CREDITS.md](CREDITS.md) and
+[THIRD_PARTY.md](THIRD_PARTY.md). The credit lines shown by the game are:
+
+- **OpenStreetMap**: Map data © OpenStreetMap contributors, ODbL 1.0.
+  Railway lines, stations, platforms, buildings, roads, water, land use,
+  woodland and trees come from the Overpass API and are cached under the
+  user's data folder. Search uses OpenStreetMap Nominatim.
+- **OS Open Zoomstack**: Contains OS data © Crown copyright and database
+  right. Licensed under the Open Government Licence v3.0. The player
+  downloads the GeoPackage through Options; the game reads it read-only and
+  does not ship it.
+- **Network Rail Track Model**: Contains Network Rail Track Model data ©
+  Network Rail (Open Government Licence v3.0). The player downloads the zip
+  from raildata.org.uk and picks it in Options; the game reads it read-only
+  and does not ship or unpack it.
+- **Copernicus DEM GLO-30**: Elevation: Copernicus DEM GLO-30 © DLR e.V.
+  2010-2014, Airbus DS GmbH, ESA.
+- **Natural Earth**: map background (public domain).
+- **Open-Meteo**: Weather data by Open-Meteo.com (CC BY 4.0). Free access is
+  for non-commercial use; the credit line is shown on the map screen and in
+  the content report.
+- **VasTexture**: the PBR photo textures in `assets/openworld/textures/`
+  are optimised CC0 1.0 samples from the VasTexture dataset (Zenodo record
+  12629301 and Hugging Face `FlyingFrog/VastTextures`).
+- **Liberation Sans** fonts: SIL Open Font License 1.1.
+- **AMD FidelityFX FSR1** shader (`src/shaders/fsr.wesl`): MIT, Copyright
+  (C) 2021 Advanced Micro Devices, Inc.
+
+OpenRails and MSTS content is not shipped with the game. Our code follows
+OpenRails behaviour and formulas; no OpenRails GPL code is copied or linked.
 
 ## Known limits
 
-- `.s` shapes: lod level 0 only, `indexed_trilist` primitives only, no
-  animations, no skinning, no interlaced PNG, no ACE formats outside the
-  list above. Text `.s` files with `matrix` blocks are not transformed.
-- `.w` files must be text (UTF-16 or `SIMISA@F` compressed text); binary
-  world files are not read. Scenery is kept only near the loaded track line
-  (about 150 m to the side, 420 m along) and is capped at 50 / 110 / 200
-  objects. Roads and track shapes from `.w` files stay counted only.
-- Terrain: Open Rails binary `.t` terrain files are not read. Heightfield
-  terrain comes from `terrain.ron`; without it the ground is a flat plane.
-  Real routes therefore draw their own shapes over a flat ground.
-- Textures that are missing or unreadable show the checker pattern, not a
-  plain colour. A shape whose texture is a different file type (for example
-  `.bmp` or `.tga`) needs conversion to `.png` or `.dds`.
-- `.eng` consists: wagons are taken from the `.wag` files beside the engine
-  in the same trainset folder; `.con` consist files are not read. All
-  OpenRails trains use diesel sound and the built-in physics.
-- Routes found in the picked folder join the built-in routes. The sample
-  route in the repository is always added when the game runs from the repo
-  folder.
-- The OpenRails folder field is now the folder browser; there is no typed
-  path box.
+- `.s` shapes: distance level 0 only, `indexed_trilist` primitives only, no
+  animations or skinning, no interlaced PNG, and ACE formats outside the
+  supported list. Text `.s` files with `matrix` blocks are not transformed.
+- `.w` files must be text (UTF-16 or `SIMISA@F` compressed text). Binary
+  world files are not read. Scenery is kept near the loaded track line.
+- Terrain: real OpenRails `.t` / `_y.raw` tiles are read, or `terrain.ron`;
+  without them the ground is a flat plane.
+- Textures that are missing or unreadable use the fallback texture, not a
+  plain colour. Shapes that refer to another file type (for example `.bmp`
+  or `.tga`) need a supported format (`.ace`, `.dds` or `.png`).
 - Signal logic is simple block logic; there is no interlocking. Signals
   never stop the train. Timetable mode is a stub.
 - Audio needs a working ALSA / PipeWire device. Without one the game runs
-  silently (`No audio device found` in the log).
-- Everything was checked headless with Xvfb and software Vulkan (llvmpipe),
-  with synthetic fixtures only. Real GPU frame rate, a real desktop, real
-  sound output and real BNSF Starter Route content need checking on your
-  own machine.
-
-## Open World mode
-
-Open World mode is a driving mode with no fixed route files. Pick any start
-and end on the railway network, pick any train, and the game builds the
-world along the line from OpenStreetMap and Copernicus DEM data while you
-drive. The line can be any connected standard gauge line that the map data
-covers. [OPEN_WORLD.md](OPEN_WORLD.md) has the longer notes and the current
-limits.
-
-### Start a drive
-
-1. In the main menu choose **Open World Mode**. The map opens on the area of
-   the last drive (or on central Scotland on the very first run).
-2. Find a place: type in the search box and press Enter, or drag the map and
-   use the wheel to zoom. Towns and stations carry labels; a label that
-   would overlap a nearer one is skipped, so the map stays readable.
-3. Choose **Set start**, then click the map or a station. Choose **Set end**
-   and do the same. Both points snap to the nearest standard gauge line.
-4. The route preview shows the length, track count, OSM ways, how far each
-   point snapped, and how much of the line is tagged electrified. **Swap**
-   swaps the two points; **Clear** removes them.
-5. Pick a train from the list under the map. Every train in the catalog
-   works on any line.
-6. Choose **Start Driving**. The game fetches the map and elevation data it
-   needs (and saves it in a local cache), builds the first chunks and
-   starts the session. Later drives over the same area start at once from
-   the cache.
-
-Data sources: OpenStreetMap (Overpass API) for the line, buildings, roads
-and land cover; OpenStreetMap Nominatim for the search; Natural Earth for
-the map background; Copernicus DEM GLO-30 for ground heights. Nothing is
-written into the repository; the cache is at
-`$XDG_DATA_HOME/linux-trainsim/openworld` (usually
-`~/.local/share/linux-trainsim/openworld`).
-
-### Controls
-
-The normal driving and camera keys work in Open World mode:
-
-- `W` / `S` throttle up / down, `D` brake apply, `A` brake release,
-  `R` reverser, `Space` horn, `O` mute.
-- `1` cab, `2` chase, `3` side, `4` overhead, `5` trackside, `6` free
-  camera. `C` switches cab / chase. `B` snaps the chase camera behind the
-  train. Right mouse looks and orbits; the wheel zooms the free camera.
-- `Esc` pauses. The pause menu has the content report (`F10`) and the key
-  list (`F1`). `F12` hides or shows the on-screen display.
-
-Map screen: drag with the mouse to pan, wheel to zoom, click to set the
-point being picked, and `Enter` in the search box to run the search.
-
-### Settings
-
-- **Time and date**: `F7` / `F8` move the time by 30 minutes. To set a
-  moment at startup, use `OW_TIME=YYYY-MM-DDTHH:MM` (local time). The sun,
-  sky, shadows and ambient light follow it.
-- **FPS counter**: `F3` turns the frame counter on or off.
-- **Ray tracing**: ray-traced water and glass reflections run when the
-  graphics card can do the compute pass. The Options menu (`G`) quality
-  level is the switch: in Open World the reflection pass is off at Low and
-  on at Medium and High. It reads the level when a drive starts, so start
-  the drive again after a change. `OW_RT=0` turns the pass off for a run
-  and `OW_RT=1` forces it on; with the pass off the water uses a plain sky
-  reflection. `OW_RT_TILES` and `OW_RT_PX` set the reflection tile grid.
-- **Weather**: `Y` shows the next weather state (clear, overcast with rain,
-  fog).
-- **Graphics quality**: Options menu, `G`; sharpening `S`, strength `Z` /
-  `X`.
-
-### Graphics features
-
-- **Terrain**: Copernicus DEM ground shaped around the line so the track
-  sits on a cutting or an embankment with a gentle slope. The DEM is
-  filtered over a 100 m ring so ground under trees and buildings stays
-  close to the true ground, and still-water shores get a wide, gentle
-  apron. The ground material blends five photo layers (grass, meadow,
-  soil, rock, gravel) by OpenStreetMap land cover and slope.
-- **Track**: real rail profile, sleepers, ballast shoulder, catenary masts,
-  wires and droppers, signals, platforms, and switch rails where other
-  lines join the driven line. Other railway lines near the route are drawn
-  too: loops, sidings and yards in a duller tone, disused lines rusty and
-  overgrown, each with textured ballast, sleepers and rails.
-- **Buildings**: each building stands flat on a levelled pad under its own
-  OpenStreetMap footprint, with windows, doors, roofs and chimneys. Wall
-  and roof colours come from `building:colour` and `roof:colour`;
-  `roof:shape` picks flat, gabled, hipped or half-hipped roofs. A building
-  whose footprint contains the line becomes an over-track shed with its
-  ends open toward the platforms, so the line stays in sight.
-- **Streets and lineside**: roads with width from `width` or `lanes`,
-  surface from `surface`, `oneway` and `maxspeed` painted markings (centre
-  line, lane and edge lines), sidewalks, footpaths and cycleways, bridges,
-  walls, retaining walls, fences, guard rails, hedges, street lamps,
-  benches, shelters, bins, cycle stands, post boxes, fountains, traffic
-  signal poles, gantries, a crossing deck where a road crosses the line,
-  and shop buildings.
-- **Vegetation**: trees, conifers, bushes, hedges and grass tufts as alpha
-  cards with wind sway. The foliage material has no mirror sheen, so leaf
-  cards keep their leaf colour in shade and at a grazing angle.
-- **Water**: lake, pond and river surfaces with ripples, sheen, sun
-  glitter and a teal depth colour; rivers flow down the valley.
-- **Sky**: physical sky colour, sun direction, fog and shadows for the set
-  time and date.
-
-### Texture credits
-
-- PBR photo textures in `assets/openworld/textures/`: asphalt, ballast,
-  bark, brick, concrete, dirt, forest floor, grass, gravel, meadow, metal,
-  render, rock, roof tiles, rust, slate, soil, stone, wood —
-  **VasTexture (CC0 1.0)**, samples from Zenodo record 12629301.
-- Leaf and grass cards (`foliage_broad.png`, `foliage_conifer.png`,
-  `grass_card.png`): cut from the same VasTexture CC0 photos.
-- Map background: Natural Earth (public domain).
-- Map and line data: © OpenStreetMap contributors, ODbL 1.0.
-- Search: OpenStreetMap Nominatim.
-- Elevation: Copernicus DEM GLO-30 © DLR e.V. 2010-2014, Airbus DS GmbH,
-  ESA.
-
-See `CREDITS.md` for the libraries, shaders and fonts.
-
-### Build and run
-
-Needs Rust (edition 2024 toolchain), a Vulkan driver, X11 or Wayland and
-the usual system libraries listed in `CREDITS.md`.
-
-```sh
-cargo build --release
-./target/release/linux-trainsim
-```
-
-Choose **Open World Mode** in the main menu. The first drive over an area
-needs a network connection to fetch the OSM and DEM data; after that the
-cache lets the same area start without one.
-
-### Open World limits
-
-- The world is built within about 240 m of the line and the terrain within
-  about 360 m; farther away only fog and sky remain.
-- A drive needs network access on the first run over an area, or a warm
-  local cache.
-- Other railway lines are fixed tracks; only the junctions and crossovers
-  where they meet the driven line have switch rails, and those are not
-  movable points.
-- The ray tracing pass was never run on a graphics card in the test VM;
-  the proof shots use software Vulkan (llvmpipe) with the plain sky
-  reflection. Real GPU frame time and the ray tracing pass still need a
-  check on a desktop GPU.
-- In dense woods and dense cities the DEM can sit at canopy or roof height;
-  the filter lowers it toward the true ground, but small ponds in deep
-  cover can still sit in a hollow.
-
-### Proof harness (development)
-
-Set `OW_AUTO_DIR` to a folder and start the game to take automatic proof
-shots. It plans the route given by `OW_AUTO_FROM_LAT` / `OW_AUTO_FROM_LON`
-and `OW_AUTO_TO_LAT` / `OW_AUTO_TO_LON` (default: Stirling to Dunblane),
-saves four views (`01_chase`, `02_driver_eye`, `03_tree_line`, `04_water`)
-and exits. Extra views: `OW_AUTO_CHASE_S=40,1600` (chase at those metre
-marks), `OW_AUTO_LINESIDE_S=339,7500` with `OW_AUTO_LINESIDE_SIDE=1`,
-`OW_AUTO_LINESIDE_DIST=25`, `OW_AUTO_LINESIDE_HEIGHT=8` (lineside views),
-`OW_AUTO_ONLY=01,05` (keep only these views), `OW_AUTO_SETTLE=3` (frames
-to wait per view), `OW_AUTO_AHEAD=1500` (metres of chunks ahead).
-`OW_MAP_SHOT=<dir>` (and optional `OW_MAP_ZOOM=13`) opens the map, saves
-`map.png` and exits. `OW_NO_MIPS=1` and `OW_ANISO=1` shorten software
-render proof runs.
+  silently.
+- Open World is built within about 240 m of the line and terrain within
+  about 360 m; farther away only fog and sky remain. The first drive over an
+  area needs network access (or a warm cache).
+- Other Open World railway lines are fixed tracks; junctions on the driven
+  line have switch rails, but the points are not movable.
+- Live weather is forecast model data on a grid, not a station observation.
+  Fog, thunder, snow cover and the moon come from models or generated
+  effects as described in [OPEN_WORLD.md](OPEN_WORLD.md).
+- Ray-traced water and glass need a graphics card that can run the compute
+  pass; proof shots use software Vulkan with the plain sky reflection.
+- Desktop GPU frame rate, real sound output and real OpenRails content need
+  checking on your own machine.
 
 ## Licence
 

@@ -148,6 +148,7 @@ enum MenuAction {
     SharpenAmount(f32),
     Volume(f32),
     Sensitivity(f32),
+    CycleSpeedUnit(i32),
     ToggleEnforce,
     ToggleAws,
     TimeStep(i32),
@@ -239,6 +240,7 @@ pub enum MenuLabel {
     SharpenAmount,
     Volume,
     Sensitivity,
+    SpeedUnit,
     Enforce,
     Aws,
     TimeOfDay,
@@ -339,6 +341,7 @@ OPTIONS
   Z / X ................. Sharpening strength down / up
   - / = ................. Sound volume
   , / . ................. Mouse sensitivity
+  U ..................... Speed units km/h / mph
   L ..................... Speed limit assist
   K ..................... AWS signal warning
   F7 / F8 ............... Time of day

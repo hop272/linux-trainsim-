@@ -886,6 +886,7 @@ pub fn update_cab_view(
     windows: Query<&Window, With<PrimaryWindow>>,
     track: Res<TrackPath>,
     mut state: ResMut<TrainState>,
+    settings: Res<crate::settings::Settings>,
     mut rig: ResMut<CameraRig>,
     cab: Option<ResMut<OpenRailsCab>>,
     mouse: Res<ButtonInput<MouseButton>>,
@@ -1091,6 +1092,7 @@ pub fn update_cab_view(
                     cab.accel_mps2,
                     cab.elapsed_s,
                     traction,
+                    settings.speed_unit,
                 );
                 let (text_value, color) = cvf::format_digital(control, value);
                 if let Some(mut text) = text {
@@ -1119,6 +1121,7 @@ pub fn update_cab_view(
                     cab.accel_mps2,
                     cab.elapsed_s,
                     traction,
+                    settings.speed_unit,
                 );
                 let min = control.min;
                 let max = control.max;
@@ -1162,6 +1165,7 @@ pub fn update_cab_view(
                     cab.accel_mps2,
                     cab.elapsed_s,
                     traction,
+                    settings.speed_unit,
                 );
                 let frame = cvf::frame_index(control, value, cab.elapsed_s);
                 let frames_x = control.frames_x.max(1);
@@ -1204,6 +1208,7 @@ pub fn update_cab_view(
                     cab.accel_mps2,
                     cab.elapsed_s,
                     traction,
+                    settings.speed_unit,
                 );
                 let span = (control.max - control.min).abs().max(1e-6);
                 let fraction = ((value - control.min) / span).clamp(0.0, 1.0);
