@@ -136,6 +136,9 @@ pub fn emit_track_bed(chunk: &mut PhotoChunk, samples: &[TrackBedSample]) {
     if samples.len() < 2 {
         return;
     }
+    let hide_ballast = super::builder::proof_hidden("ballast");
+    let hide_sleepers = super::builder::proof_hidden("sleepers");
+    let hide_rails = super::builder::proof_hidden("rails");
     let look = TRACK_LOOK;
     let drop = Vec3::new(0.0, -BALLAST_DEPTH_M, 0.0);
     for pair in samples.windows(2) {
@@ -151,7 +154,7 @@ pub fn emit_track_bed(chunk: &mut PhotoChunk, samples: &[TrackBedSample]) {
         let bedv = |lateral: f32, arc: f32| track_uv(lateral, arc, BALLAST_UV_TILE_M);
 
         let has_bed = a.bed && b.bed;
-        if has_bed {
+        if has_bed && !hide_ballast {
             // Outer shoulders only on sides that are not joined to another bed.
             if !(a.join_l && b.join_l) {
                 let a_hi = pp + pr * -a.edge_l + drop;
@@ -251,49 +254,51 @@ pub fn emit_track_bed(chunk: &mut PhotoChunk, samples: &[TrackBedSample]) {
 
         // Rails: polished head and rusty web, at the one real gauge offset.
         let railv = |lateral: f32, arc: f32| track_uv(lateral, arc, RAIL_UV_TILE_M);
-        for side in [-RAIL_HALF_SPACING_M, RAIL_HALF_SPACING_M] {
-            let r0 = pr * side;
-            let r1 = right * side;
-            let w = RAIL_HALF_W_M;
-            let rt0 = pp + r0 + pr * -w;
-            let rt1 = pp + r0 + pr * w;
-            let nt0 = p + r1 + right * -w;
-            let nt1 = p + r1 + right * w;
-            let rail_drop = Vec3::new(0.0, -RAIL_WEB_DEPTH_M, 0.0);
-            chunk.solid(look.rail_head).quad(
-                [rt0, nt0, nt1, rt1],
-                [
-                    railv(side - w, ps),
-                    railv(side - w, s),
-                    railv(side + w, s),
-                    railv(side + w, ps),
-                ],
-                look.rail_head_colour,
-            );
-            let web = chunk.solid(look.rail_web);
-            web.quad(
-                [nt0 + rail_drop, rt0 + rail_drop, rt0, nt0],
-                [
-                    railv(side - w, ps),
-                    railv(side - w, s),
-                    railv(side - w, s),
-                    railv(side - w, ps),
-                ],
-                look.rail_web_colour,
-            );
-            web.quad(
-                [rt1 + rail_drop, nt1 + rail_drop, nt1, rt1],
-                [
-                    railv(side + w, ps),
-                    railv(side + w, s),
-                    railv(side + w, s),
-                    railv(side + w, ps),
-                ],
-                look.rail_web_colour,
-            );
+        if !hide_rails {
+            for side in [-RAIL_HALF_SPACING_M, RAIL_HALF_SPACING_M] {
+                let r0 = pr * side;
+                let r1 = right * side;
+                let w = RAIL_HALF_W_M;
+                let rt0 = pp + r0 + pr * -w;
+                let rt1 = pp + r0 + pr * w;
+                let nt0 = p + r1 + right * -w;
+                let nt1 = p + r1 + right * w;
+                let rail_drop = Vec3::new(0.0, -RAIL_WEB_DEPTH_M, 0.0);
+                chunk.solid(look.rail_head).quad(
+                    [rt0, nt0, nt1, rt1],
+                    [
+                        railv(side - w, ps),
+                        railv(side - w, s),
+                        railv(side + w, s),
+                        railv(side + w, ps),
+                    ],
+                    look.rail_head_colour,
+                );
+                let web = chunk.solid(look.rail_web);
+                web.quad(
+                    [nt0 + rail_drop, rt0 + rail_drop, rt0, nt0],
+                    [
+                        railv(side - w, ps),
+                        railv(side - w, s),
+                        railv(side - w, s),
+                        railv(side - w, ps),
+                    ],
+                    look.rail_web_colour,
+                );
+                web.quad(
+                    [rt1 + rail_drop, nt1 + rail_drop, nt1, rt1],
+                    [
+                        railv(side + w, ps),
+                        railv(side + w, s),
+                        railv(side + w, s),
+                        railv(side + w, ps),
+                    ],
+                    look.rail_web_colour,
+                );
+            }
         }
 
-        if has_bed {
+        if has_bed && !hide_sleepers {
             // Sleepers: the same timber block, spacing and shade rule everywhere.
             let seg = s - ps;
             if seg > 1e-4 {
@@ -328,6 +333,9 @@ pub fn emit_track_bed(chunk: &mut PhotoChunk, samples: &[TrackBedSample]) {
 /// Emit the ballast end cap of a dead-end siding or line. The cap uses the
 /// same ballast material, colour and texture scale as the plain line.
 pub fn emit_track_end_cap(chunk: &mut PhotoChunk, s: TrackBedSample, dir: Vec3, front: bool) {
+    if super::builder::proof_hidden("ballast") {
+        return;
+    }
     let look = TRACK_LOOK;
     let drop = Vec3::new(0.0, -BALLAST_DEPTH_M, 0.0);
     let q = s.p + drop;

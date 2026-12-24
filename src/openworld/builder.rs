@@ -280,6 +280,13 @@ impl PhotoChunk {
 }
 
 /// Vegetation density from the quality preset.
+/// Test-only switch: comma list of shape kinds to hide in proof runs.
+pub(crate) fn proof_hidden(kind: &str) -> bool {
+    std::env::var("OW_PROOF_HIDE")
+        .map(|v| v.split(',').any(|x| x.trim().eq_ignore_ascii_case(kind)))
+        .unwrap_or(false)
+}
+
 pub fn veg_density(quality: Quality) -> f32 {
     match quality {
         Quality::Low => 0.45,
@@ -827,6 +834,9 @@ fn build_rail_ground_ribbons(
     row_off: &[f32],
     weights: &[[f32; 4]],
 ) {
+    if proof_hidden("ground") {
+        return;
+    }
     let len = alignment.length_m;
     let rows = row_off.len();
     for r in &features.rails {
@@ -848,7 +858,7 @@ fn build_rail_ground_ribbons(
             let bed = other_rail_bed_at(alignment, dem, &features.rails, *p)
                 .map(|(_, b)| b)
                 .unwrap_or(natural);
-            let blend = ((natural - bed).abs() * 0.9).max(3.6).min(80.0);
+            let blend = ((natural - bed).abs() * 1.8 + 2.4).max(3.6).min(80.0);
             let outer = 3.6 + blend + 1.0;
             samples.push((*p, *right, *arc, Vec2::ZERO, Vec2::ZERO, outer));
         }
@@ -2841,6 +2851,9 @@ fn build_roads(
 ) {
     let in_chunk = |s: f32, radius: f32| s + radius >= s0 - 1.0 && s - radius <= s1 + 1.0;
     for road in &features.roads {
+        if road.crossing.is_some() && proof_hidden("ramp") {
+            continue;
+        }
         if !in_chunk(road.s, road.radius + 2.0) {
             continue;
         }
@@ -4756,15 +4769,19 @@ fn build_structures(
             AlignStructureKind::Bridge => {
                 let u0 = st.s0.max(s0);
                 let u1 = st.s1.min(s1);
-                if u1 - u0 > 0.05 {
+                if u1 - u0 > 0.05 && !proof_hidden("deck") {
                     build_bridge_deck(chunk, track, u0, u1);
                 }
-                for (e, inward) in [(st.s0, 1.0f32), (st.s1, -1.0f32)] {
-                    if owns_s(e, s0, s1, len) {
-                        build_abutment(chunk, alignment, dem, track, e, inward);
+                if !proof_hidden("abutment") {
+                    for (e, inward) in [(st.s0, 1.0f32), (st.s1, -1.0f32)] {
+                        if owns_s(e, s0, s1, len) {
+                            build_abutment(chunk, alignment, dem, track, e, inward);
+                        }
                     }
                 }
-                build_piers(chunk, alignment, dem, track, st, s0, s1);
+                if !proof_hidden("pier") {
+                    build_piers(chunk, alignment, dem, track, st, s0, s1);
+                }
             }
             AlignStructureKind::Tunnel => {
                 build_bore(chunk, track, st, s0, s1);
