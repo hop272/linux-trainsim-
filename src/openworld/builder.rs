@@ -27,7 +27,8 @@ use super::corridor::{
 use super::dem::DemCache;
 use super::materials::Surface;
 use super::mesh::{
-    centroid, frame_shift, hash01, nearest_s, point_in_poly, terrain_height, triangulate,
+    centroid, frame_shift, hash01, nearest_s, point_in_poly, terrain_height, terrain_height_at_s,
+    triangulate,
 };
 use super::route_build::{
     AlignStructure, AlignStructureKind, Alignment, RoadCrossing, RoadCrossingKind, TUNNEL_ARCH_C,
@@ -502,11 +503,44 @@ fn ground_surface(
     p2: Vec2,
     shift: Vec2,
 ) -> f32 {
+    ground_surface_with_s(alignment, dem, rails, pads, waters, p2, shift, None)
+}
+
+fn ground_surface_at_s(
+    alignment: &Alignment,
+    dem: &mut DemCache,
+    rails: &[super::world::OwRail],
+    pads: &[BuildingPad],
+    waters: &[WaterBed],
+    p2: Vec2,
+    shift: Vec2,
+    s: f32,
+) -> f32 {
+    ground_surface_with_s(alignment, dem, rails, pads, waters, p2, shift, Some(s))
+}
+
+fn ground_surface_with_s(
+    alignment: &Alignment,
+    dem: &mut DemCache,
+    rails: &[super::world::OwRail],
+    pads: &[BuildingPad],
+    waters: &[WaterBed],
+    p2: Vec2,
+    shift: Vec2,
+    s_hint: Option<f32>,
+) -> f32 {
     // `p2` is in the track frame; the DEM and the rail alignment live in the
     // alignment frame, which differs from the track frame near sharp route
     // bends. Undo the local frame shift for every ground height lookup.
     let pa = p2 - shift;
-    let mut y = terrain_height(alignment, dem, pa);
+    let height_at = |dem: &mut DemCache, p: Vec2| {
+        if let Some(s) = s_hint {
+            terrain_height_at_s(alignment, dem, p, s)
+        } else {
+            terrain_height(alignment, dem, p)
+        }
+    };
+    let mut y = height_at(dem, pa);
     // Building pads do not flatten the ground. Each building wall follows
     // the sampled ground under its own footprint, so no uphill wall is
     // swallowed by a cut pad.
@@ -516,7 +550,7 @@ fn ground_surface(
         if w.contains(p2) {
             shore_cap = f32::INFINITY;
             y = if w.flowing {
-                terrain_height(alignment, dem, pa) - 0.55
+                height_at(dem, pa) - 0.55
             } else {
                 // Land under the water outline always stays below the
                 // water sheet, so a coarse terrain grid never buries it.
@@ -847,7 +881,8 @@ fn build_terrain(
             let x = smp.position.x + right.x * off;
             let z = smp.position.z + right.z * off;
             let p2 = Vec2::new(x, z);
-            let mut y = ground_surface(alignment, dem, &features.rails, pads, waters, p2, pshift);
+            let mut y =
+                ground_surface_at_s(alignment, dem, &features.rails, pads, waters, p2, pshift, s);
             if tunnel_cover.is_finite() {
                 // Inside a tunnel the hill roof stays above the bore.
                 y = y.max(tunnel_cover);

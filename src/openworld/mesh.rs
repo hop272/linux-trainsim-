@@ -358,6 +358,24 @@ pub(crate) fn dem_ground(dem: &mut DemCache, lat: f64, lon: f64) -> Option<f32> 
 }
 
 pub(crate) fn terrain_height(alignment: &Alignment, dem: &mut DemCache, p: Vec2) -> f32 {
+    terrain_height_with_hint(alignment, dem, p, None)
+}
+
+pub(crate) fn terrain_height_at_s(
+    alignment: &Alignment,
+    dem: &mut DemCache,
+    p: Vec2,
+    s_hint: f32,
+) -> f32 {
+    terrain_height_with_hint(alignment, dem, p, Some(s_hint))
+}
+
+fn terrain_height_with_hint(
+    alignment: &Alignment,
+    dem: &mut DemCache,
+    p: Vec2,
+    s_hint: Option<f32>,
+) -> f32 {
     let ll = from_local(alignment.origin, p);
     let raw = dem_ground(dem, ll.lat, ll.lon)
         .map(|h| h - alignment.base_elev_m)
@@ -368,25 +386,41 @@ pub(crate) fn terrain_height(alignment: &Alignment, dem: &mut DemCache, p: Vec2)
     }
     // Distance to the nearest point on the rail alignment, and the rail
     // height there. Coarse scan, then a refine around the best sample.
-    let step = (n / 128).max(1);
     let mut best_i = 0usize;
     let mut best_d2 = f32::INFINITY;
-    let mut i = 0usize;
-    while i < n {
-        let d = alignment.samples[i].local.distance_squared(p);
-        if d < best_d2 {
-            best_d2 = d;
-            best_i = i;
+    if let Some(s_hint) = s_hint {
+        let insertion = alignment
+            .samples
+            .partition_point(|sample| sample.s_m < s_hint);
+        let start = insertion.saturating_sub(3);
+        let end = (insertion + 2).min(n);
+        for i in start..end {
+            let d = alignment.samples[i].local.distance_squared(p);
+            if d < best_d2 {
+                best_d2 = d;
+                best_i = i;
+            }
         }
-        i += step;
-    }
-    let lo = best_i.saturating_sub(step);
-    let hi = (best_i + step + 1).min(n);
-    for k in lo..hi {
-        let d = alignment.samples[k].local.distance_squared(p);
-        if d < best_d2 {
-            best_d2 = d;
-            best_i = k;
+    } else {
+        // Coarse scan, then refine around the best sample.
+        let step = (n / 128).max(1);
+        let mut i = 0usize;
+        while i < n {
+            let d = alignment.samples[i].local.distance_squared(p);
+            if d < best_d2 {
+                best_d2 = d;
+                best_i = i;
+            }
+            i += step;
+        }
+        let lo = best_i.saturating_sub(step);
+        let hi = (best_i + step + 1).min(n);
+        for k in lo..hi {
+            let d = alignment.samples[k].local.distance_squared(p);
+            if d < best_d2 {
+                best_d2 = d;
+                best_i = k;
+            }
         }
     }
     let mut best = (best_d2.sqrt(), 0.0f32, alignment.samples[best_i].s_m);
@@ -1435,7 +1469,13 @@ pub fn tuft_mesh() -> Mesh {
 
 #[cfg(test)]
 mod proof_ground_tests {
-    use super::{ProofGrid, grid_sample};
+    use super::{ProofGrid, grid_sample, terrain_height, terrain_height_at_s};
+    use crate::openworld::LatLon;
+    use crate::openworld::dem::DemCache;
+    use crate::openworld::route_build::{AlignSample, Alignment};
+    use bevy::math::Vec2;
+    use std::path::PathBuf;
+    use std::time::{SystemTime, UNIX_EPOCH};
 
     #[test]
     fn made_up_ground_grid_samples_bilinear_and_bounds() {
@@ -1452,5 +1492,66 @@ mod proof_ground_tests {
         assert_eq!(grid_sample(&g, 10.0, 10.0), Some(40.0));
         assert_eq!(grid_sample(&g, 5.0, 5.0), Some(25.0));
         assert_eq!(grid_sample(&g, -1.0, 5.0), None);
+    }
+
+    #[test]
+    fn terrain_height_hint_selects_the_nearby_route_branch() {
+        let points = [
+            (0.0, 0.0, 0.0),
+            (10.0, 0.0, 0.0),
+            (20.0, 0.0, 0.0),
+            (30.0, 0.0, 0.0),
+            (30.0, 10.0, 0.0),
+            (30.0, 20.0, 0.0),
+            (20.0, 20.0, 0.0),
+            (10.0, 20.0, 0.0),
+            (10.0, 0.0, 20.0),
+            (0.0, 0.0, 20.0),
+        ];
+        let alignment = Alignment {
+            origin: LatLon::new(52.0, 0.0),
+            base_elev_m: 0.0,
+            samples: points
+                .iter()
+                .enumerate()
+                .map(|(i, &(x, z, elev_m))| AlignSample {
+                    s_m: i as f32 * 10.0,
+                    pos: LatLon::new(52.0, 0.0),
+                    local: Vec2::new(x, z),
+                    elev_m,
+                    heading: 0.0,
+                    curvature: 0.0,
+                    grade_percent: 0.0,
+                })
+                .collect(),
+            length_m: 90.0,
+            stations: Vec::new(),
+            electrified: false,
+            maxspeed_kmh: None,
+            structures: Vec::new(),
+            road_crossings: Vec::new(),
+            profile_warnings: Vec::new(),
+        };
+        let dem_root = std::env::temp_dir().join(format!(
+            "linux-trainsim-terrain-hint-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir(&dem_root).unwrap();
+        let mut dem = DemCache::with_root(PathBuf::from(&dem_root));
+        let point = Vec2::new(10.0, 1.0);
+
+        let unhinted = terrain_height(&alignment, &mut dem, point);
+        let hinted = terrain_height_at_s(&alignment, &mut dem, point, 80.0);
+
+        assert!(
+            hinted > unhinted + 10.0,
+            "hinted height {hinted} should use the high branch, not {unhinted}"
+        );
+        drop(dem);
+        std::fs::remove_dir_all(dem_root).unwrap();
     }
 }
