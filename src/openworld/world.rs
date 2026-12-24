@@ -1582,10 +1582,102 @@ fn prepare_openworld(
         bbox.south, bbox.west, bbox.north, bbox.east
     );
 
+    // Source order for Britain: Network Rail Track Model first, then OS Open
+    // Zoomstack, then OpenStreetMap only for gaps. Read NWR before anything
+    // else, straight from disk near the corridor box, read-only.
+    set_progress(progress, 0.14, "Reading Network Rail Track Model...");
+    let nwr_model: Option<super::nwr::NwrTrackModel> = match super::nwr::find_nwr_zip() {
+        None => {
+            crate::content::info(
+                "Open World sources",
+                format!(
+                    "NWR: no Track Model zip was found in {}; using OS/OpenStreetMap rail",
+                    super::nwr::nwr_data_dir().display()
+                ),
+            );
+            None
+        }
+        Some(path) => {
+            let started = std::time::Instant::now();
+            match super::nwr::read_zip_near(&path, full_bbox) {
+                Ok(model) => {
+                    info!(
+                        "Network Rail Track Model: read {} in {:.2} s: {}",
+                        path.display(),
+                        started.elapsed().as_secs_f32(),
+                        model.summary()
+                    );
+                    Some(model)
+                }
+                Err(error) => {
+                    crate::content::problem(
+                        "Network Rail",
+                        format!("{error}; no valid NWR data, using OS/OpenStreetMap rail"),
+                    );
+                    None
+                }
+            }
+        }
+    };
+    // OS Open Zoomstack, when the player has installed it. The file is read
+    // read-only in this loading thread; when it is absent the corridor stays
+    // exactly as fetched from OpenStreetMap.
+    let os_corridor: Option<super::os::OsCorridor> = match super::os::OsStore::open_if_present() {
+        None => {
+            info!(
+                "OS maps data: no OS GeoPackage was found in {}; {}",
+                super::os::os_data_dir().display(),
+                if use_osm {
+                    "using OpenStreetMap only"
+                } else {
+                    "OSM is off, so only NWR and DEM will draw the world"
+                }
+            );
+            None
+        }
+        Some(Err(error)) => {
+            crate::content::problem(
+                "OS maps",
+                format!(
+                    "{error}; {}",
+                    if use_osm {
+                        "using OpenStreetMap only"
+                    } else {
+                        "OSM is off, so only NWR and DEM will draw the world"
+                    }
+                ),
+            );
+            None
+        }
+        Some(Ok(store)) => {
+            set_progress(progress, 0.22, "Reading OS maps data...");
+            match store.read_corridor(bbox) {
+                Ok(os) => {
+                    info!("Open World OS maps read: {}", os.summary());
+                    Some(os)
+                }
+                Err(error) => {
+                    crate::content::problem(
+                        "OS maps",
+                        format!(
+                            "{error}; {}",
+                            if use_osm {
+                                "using OpenStreetMap only"
+                            } else {
+                                "OSM is off; no OSM features used"
+                            }
+                        ),
+                    );
+                    None
+                }
+            }
+        }
+    };
+
     set_progress(
         progress,
-        0.12,
-        "Fetching street, building and railway map data...",
+        0.35,
+        "Fetching OpenStreetMap gaps for streets, buildings and paths...",
     );
     let proof_mode = std::env::var_os("OW_PROOF_CORRIDOR_FILE").is_some()
         || std::env::var_os("OW_PROOF_MAP_BOX").is_some();
@@ -1621,7 +1713,7 @@ fn prepare_openworld(
                 CORRIDOR_CACHE_VERSION,
                 |bbox| {
                     fetch_corridor_reply(bbox, &|fraction, message| {
-                        let overall = 0.12 + 0.25 * fraction.clamp(0.0, 1.0);
+                        let overall = 0.35 + 0.15 * fraction.clamp(0.0, 1.0);
                         set_progress(progress, overall, message);
                     })
                 },
@@ -1697,112 +1789,18 @@ fn prepare_openworld(
         Vec::new()
     };
 
-    // OS Open Zoomstack, when the player has installed it. The file is read
-    // read-only in this loading thread; when it is absent the corridor stays
-    // exactly as fetched from OpenStreetMap.
-    let os_corridor: Option<super::os::OsCorridor> = match super::os::OsStore::open_if_present() {
-        None => {
-            info!(
-                "OS maps data: no OS GeoPackage was found in {}; {}",
-                super::os::os_data_dir().display(),
-                if use_osm {
-                    "using OpenStreetMap only"
-                } else {
-                    "OSM is off, so only NWR and DEM will draw the world"
-                }
-            );
-            None
-        }
-        Some(Err(error)) => {
-            crate::content::problem(
-                "OS maps",
-                format!(
-                    "{error}; {}",
-                    if use_osm {
-                        "using OpenStreetMap only"
-                    } else {
-                        "OSM is off, so only NWR and DEM will draw the world"
-                    }
-                ),
-            );
-            None
-        }
-        Some(Ok(store)) => {
-            set_progress(progress, 0.45, "Reading OS maps data...");
-            match store.read_corridor(bbox) {
-                Ok(os) => {
-                    let summary = super::os::apply_os_to_corridor(&mut corridor, &os);
-                    info!("Open World OS maps: {summary}");
-                    Some(os)
-                }
-                Err(error) => {
-                    crate::content::problem(
-                        "OS maps",
-                        format!(
-                            "{error}; {}",
-                            if use_osm {
-                                "using OpenStreetMap only"
-                            } else {
-                                "OSM is off; no OSM features used"
-                            }
-                        ),
-                    );
-                    None
-                }
-            }
-        }
-    };
-
-    // Network Rail Track Model, when the player has installed it. The zip is
-    // read straight from disk near the corridor box, read-only. NWR links
-    // are the top track source when links lie near the planned route; when
-    // the file is missing or no link is near, the OS/OSM route stays.
     let mut plan = plan.clone();
-    let nwr_model: Option<super::nwr::NwrTrackModel> = match super::nwr::find_nwr_zip() {
-        None => {
-            crate::content::info(
-                "Open World sources",
-                format!(
-                    "NWR: no Track Model zip was found in {}; using OS/OpenStreetMap rail",
-                    super::nwr::nwr_data_dir().display()
-                ),
-            );
-            None
-        }
-        Some(path) => {
-            let started = std::time::Instant::now();
-            match super::nwr::read_zip_near(&path, full_bbox) {
-                Ok(model) => {
-                    info!(
-                        "Network Rail Track Model: read {} in {:.2} s: {}",
-                        path.display(),
-                        started.elapsed().as_secs_f32(),
-                        model.summary()
-                    );
-                    Some(model)
-                }
-                Err(error) => {
-                    crate::content::problem(
-                        "Network Rail",
-                        format!("{error}; no valid NWR data, using OS/OpenStreetMap rail"),
-                    );
-                    None
-                }
-            }
-        }
-    };
     let mut nwr_active = false;
+    let plan_stations = os_corridor
+        .as_ref()
+        .filter(|os| !os.stations.is_empty())
+        .map(|os| os.station_list())
+        .unwrap_or_else(|| corridor.rail.stations.clone());
     if let Some(model) = &nwr_model {
         if model.has_links_near(&plan.points, 250.0) {
             let start = plan.points[0];
             let end = *plan.points.last().unwrap_or(&start);
-            match model.plan_route(
-                corridor.rail.stations.clone(),
-                start,
-                end,
-                route_name,
-                route_name,
-            ) {
+            match model.plan_route(plan_stations, start, end, route_name, route_name) {
                 Ok(nwr_plan) => {
                     info!(
                         "Open World route follows {} NWR link(s), {:.0} m",
@@ -1839,6 +1837,12 @@ fn prepare_openworld(
     } else {
         None
     };
+    // Apply OS data after NWR: OS rail wins over OSM rail, while NWR links
+    // stay the top rail source. OSM keeps only the gaps OS does not cover.
+    if let Some(os) = &os_corridor {
+        let summary = super::os::apply_os_to_corridor(&mut corridor, os);
+        info!("Open World OS maps: {summary}");
+    }
     report_openworld_sources(
         &corridor,
         nwr_model.as_ref(),
