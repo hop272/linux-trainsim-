@@ -28,13 +28,40 @@ pub const USER_AGENT: &str =
 /// often says "at capacity" (HTTP 502) on a second request in a row; the
 /// Russian mirror answers in about four seconds and is steady; the kumi
 /// mirror answers with an HTML page; the French mirror often times out.
-pub const OVERPASS_ENDPOINTS: [&str; 4] = [
+pub const OVERPASS_ENDPOINTS: &[&str] = &[
+    // Fastest answering, checked 24 Dec
+    "https://overpass.osm.lat/api/interpreter",
+    "https://z.overpass-api.de/api/interpreter",
     "https://overpass-api.de/api/interpreter",
-    "https://maps.mail.ru/osm/tools/overpass/api/interpreter",
-    "https://overpass.kumi.systems/api/interpreter",
     "https://overpass.openstreetmap.fr/api/interpreter",
+    "https://overpass.atownsend.org.uk/api/interpreter",
+
+    // Dresel regional instances
+    "https://ovp.dresel.systems/api-sa/interpreter",
+    "https://ovp.dresel.systems/api-ca/interpreter",
+    "https://ovp.dresel.systems/api-af/interpreter",
+    "https://ovp.dresel.systems/api-oc/interpreter",
+    "https://ovp.dresel.systems/api-na/interpreter",
+    "https://ovp.dresel.systems/api/interpreter",
+    "https://ovp.dresel.systems/api-as/interpreter",
+
+    // Europe
+    "https://overpass-ber.bbbike.org/v1.0/osm-001/api/interpreter",
+    "https://ethiopia.overpass.openplaceguide.org/api/interpreter",
+
+    // Slow
+    "https://overpass.maprva.org/api/interpreter",
+
+    // Down on 24 Dec, kept as last hope
+    "https://overpass.private.coffee/api/interpreter",
+    "https://maps.vk.com/osm/tools/overpass/api/interpreter",
+    "https://maps.mail.ru/osm/tools/overpass/api/interpreter",
+    "https://lz4.overpass-api.de/api/interpreter",
+    "https://overpass.osm.ch/api/interpreter",
 ];
-pub const NOMINATIM_URL: &str = "https://nominatim.openstreetmap.org/search";
+
+pub const NOMINATIM_URL: &str =
+    "https://nominatim.openstreetmap.org/search";
 
 /// Limits for one Overpass request. Small rail tiles stay fast; the full
 /// corridor download gets its own long timeout that matches `[timeout:90]`
