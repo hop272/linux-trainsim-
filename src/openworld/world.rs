@@ -1451,6 +1451,10 @@ fn prepare_openworld(
         }
     };
     let mut corridor = corridor_result?;
+    // Fit OSM rail ways as real alignments (straights, arcs, transitions)
+    // before they are used as geometry or kept for structure detection.
+    let osm_fit_flagged = super::track_align::fit_corridor_osm_rail(&mut corridor);
+    info!("Open World OSM rail alignment fit: {osm_fit_flagged} way(s) flagged");
     // Keep the live OSM ways: they carry the bridge and tunnel tags when OS
     // maps or the Network Rail Track Model supply the track geometry.
     corridor.osm_live_ways = corridor
@@ -2948,6 +2952,10 @@ fn spawn_chunk(
 /// projected features and any new road crossings. The track profile stays
 /// as built.
 fn apply_corridor_outcome(data: &mut OwData, mut outcome: ChunkFetchOutcome) {
+    let osm_fit_flagged = super::track_align::fit_corridor_osm_rail(&mut outcome.data);
+    if osm_fit_flagged > 0 {
+        info!("Open World corridor chunk OSM rail alignment fit: {osm_fit_flagged} way(s) flagged");
+    }
     outcome.data.osm_live_ways = outcome
         .data
         .rail

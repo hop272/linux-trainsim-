@@ -25,6 +25,7 @@ use super::map_data::{
     nearest_point_on_polyline_m,
 };
 use super::os::{osgb36_to_wgs84, repo_root_from};
+use super::track_align::{fit_track_line, log_fit_issue};
 use super::{LatLon, data_dir};
 use bevy::math::Vec2;
 
@@ -490,7 +491,205 @@ impl NwrTrackModel {
     /// so OSM tags still work with the more accurate NWR geometry. Bridge
     /// and tunnel tags stay on the OSM ways kept for structure detection.
     pub fn rail_ways_with_tags(&self, osm_ways: &[RailWay]) -> Vec<RailWay> {
-        let mut out = Vec::with_capacity(self.links.len());
+        self.fitted_rail_ways_with_tags(osm_ways).0
+    }
+
+    /// Fit every NWR link as a real alignment. Links joined at a plain
+    /// 2-link node are fitted as one continuous chain, so tangents and
+    /// curvature join across the node. Switch and diamond links stay separate
+    /// and keep their endpoint tangents, so a diverging route is never
+    /// smoothed into the through route. Returns the ways and the number of
+    /// links with flagged bad data.
+    fn fitted_rail_ways_with_tags(&self, osm_ways: &[RailWay]) -> (Vec<RailWay>, usize) {
+        let n_links = self.links.len();
+        let mut visited = vec![false; n_links];
+        let mut points_by_link: Vec<Option<Vec<LatLon>>> = vec![None; n_links];
+        let mut flagged_links = 0usize;
+
+        let mergeable_node = |node: Option<usize>, li: usize| -> Option<usize> {
+            let ni = node?;
+            let n = self.nodes.get(ni)?;
+            if n.kind == NwrNodeKind::Plain && n.links.len() == 2 && n.links.contains(&li) {
+                Some(ni)
+            } else {
+                None
+            }
+        };
+        let other_at = |ni: usize, li: usize| -> Option<usize> {
+            self.nodes
+                .get(ni)?
+                .links
+                .iter()
+                .copied()
+                .find(|&x| x != li && x < n_links)
+        };
+        let lock_node = |node: Option<usize>| -> bool {
+            node.and_then(|ni| self.nodes.get(ni))
+                .map(|n| matches!(n.kind, NwrNodeKind::Switch | NwrNodeKind::Diamond))
+                .unwrap_or(false)
+        };
+
+        for seed in 0..n_links {
+            if visited[seed] || self.links[seed].points.len() < 2 {
+                visited[seed] = true;
+                continue;
+            }
+            // Find a free end of this link's plain-node chain to start from.
+            let mut stack = vec![(seed, None::<usize>)];
+            let mut seen = vec![seed];
+            let mut head_free: Option<(usize, bool)> = None;
+            while let Some((li, came_node)) = stack.pop() {
+                let ends = [
+                    (true, self.links[li].from_node),
+                    (false, self.links[li].to_node),
+                ];
+                for (at_from, node) in ends {
+                    let ni = mergeable_node(node, li);
+                    if ni.is_none() {
+                        head_free = Some((li, at_from));
+                        break;
+                    }
+                    let ni = ni.unwrap();
+                    if Some(ni) != came_node {
+                        if let Some(other) = other_at(ni, li) {
+                            if !visited[other] && !seen.contains(&other) {
+                                seen.push(other);
+                                stack.push((other, Some(ni)));
+                            }
+                        }
+                    }
+                }
+                if head_free.is_some() {
+                    break;
+                }
+            }
+            let head = head_free.unwrap_or((seed, true));
+            // `reversed` true means traverse the link from its to_node to its
+            // from_node. A link that is free at its from_node runs forward.
+            let mut chain: Vec<(usize, bool)> = Vec::new();
+            let mut cur = (head.0, !head.1);
+            loop {
+                chain.push(cur);
+                if visited[cur.0] && cur.0 != head.0 {
+                    break;
+                }
+                let exit_node = if cur.1 {
+                    self.links[cur.0].from_node
+                } else {
+                    self.links[cur.0].to_node
+                };
+                let Some(ni) = exit_node else { break };
+                if mergeable_node(Some(ni), cur.0).is_none() {
+                    break;
+                }
+                let Some(other) = other_at(ni, cur.0) else {
+                    break;
+                };
+                if visited[other] || chain.iter().any(|c| c.0 == other) {
+                    break;
+                }
+                let reversed = self.links[other].from_node != Some(ni);
+                cur = (other, reversed);
+            }
+            for &(li, _) in &chain {
+                visited[li] = true;
+            }
+
+            if chain.len() == 1 {
+                let li = chain[0].0;
+                let lock = lock_node(self.links[li].from_node) || lock_node(self.links[li].to_node);
+                let fit = fit_track_line(&self.links[li].points, lock);
+                if !fit.issues.is_empty() {
+                    flagged_links += 1;
+                    for issue in &fit.issues {
+                        log_fit_issue(self.links[li].id, &self.links[li].name, issue);
+                    }
+                }
+                points_by_link[li] = Some(fit.points);
+                continue;
+            }
+
+            // Concatenate the chain source points (avoid duplicating the shared
+            // node point) and fit it as one continuous alignment.
+            let mut chain_pts: Vec<LatLon> = Vec::new();
+            let mut bounds: Vec<f64> = Vec::new();
+            let mut cumulative = 0.0f64;
+            for &(li, reversed) in &chain {
+                let mut pts = self.links[li].points.clone();
+                if reversed {
+                    pts.reverse();
+                }
+                if pts.len() < 2 {
+                    bounds.push(cumulative);
+                    continue;
+                }
+                if chain_pts.is_empty() {
+                    chain_pts.push(pts[0]);
+                }
+                let mut from = 0usize;
+                if let Some(last) = chain_pts.last() {
+                    if haversine_m(*last, pts[0]) < 0.01 {
+                        from = 1;
+                    }
+                }
+                for p in &pts[from..] {
+                    if let Some(last) = chain_pts.last() {
+                        cumulative += haversine_m(*last, *p);
+                    }
+                    chain_pts.push(*p);
+                }
+                bounds.push(cumulative);
+            }
+            let first_node = chain
+                .first()
+                .map(|&(li, rev)| {
+                    if rev {
+                        self.links[li].to_node
+                    } else {
+                        self.links[li].from_node
+                    }
+                })
+                .flatten();
+            let last_node = chain
+                .last()
+                .map(|&(li, rev)| {
+                    if rev {
+                        self.links[li].from_node
+                    } else {
+                        self.links[li].to_node
+                    }
+                })
+                .flatten();
+            let lock = lock_node(first_node) || lock_node(last_node);
+            let fit = fit_track_line(&chain_pts, lock);
+            if !fit.issues.is_empty() {
+                flagged_links += 1;
+                let first_li = chain[0].0;
+                for issue in &fit.issues {
+                    log_fit_issue(self.links[first_li].id, &self.links[first_li].name, issue);
+                }
+            }
+            let total = cumulative.max(1e-6);
+            let m = fit.points.len().saturating_sub(1).max(1);
+            let step = total / m as f64;
+            let mut prev_idx = 0usize;
+            for (ci, &(li, _)) in chain.iter().enumerate() {
+                let mut idx = (bounds[ci] / step).round() as usize;
+                idx = idx.clamp(prev_idx, m);
+                if idx == prev_idx && prev_idx < m {
+                    idx = prev_idx + 1;
+                }
+                let end = if chain.len() - 1 == ci { m } else { idx };
+                if end > prev_idx {
+                    points_by_link[li] = Some(fit.points[prev_idx..=end].to_vec());
+                } else {
+                    points_by_link[li] = Some(vec![fit.points[prev_idx], fit.points[prev_idx]]);
+                }
+                prev_idx = end;
+            }
+        }
+
+        let mut out = Vec::with_capacity(n_links);
         for (i, link) in self.links.iter().enumerate() {
             if link.points.len() < 2 {
                 continue;
@@ -521,12 +720,12 @@ impl NwrTrackModel {
                     tags.name = o.name.clone();
                 }
             }
-            out.push(RailWay {
-                tags,
-                points: smooth_nwr_line(&link.points),
-            });
+            let points = points_by_link[i]
+                .take()
+                .unwrap_or_else(|| fit_track_line(&link.points, false).points);
+            out.push(RailWay { tags, points });
         }
-        out
+        (out, flagged_links)
     }
 
     /// Rail data for `plan_route`: NWR links as the track graph, plus the
@@ -552,7 +751,7 @@ impl NwrTrackModel {
     ) -> Result<RoutePlan, RouteError> {
         let data = self.rail_data(stations);
         let mut plan = plan_route(&data, start, end, start_name, end_name)?;
-        let points = smooth_nwr_line(&plan.points);
+        let points = self.fit_plan_points(&plan.points);
         if points.len() >= 2 {
             plan.length_m = points.windows(2).map(|w| haversine_m(w[0], w[1])).sum();
             plan.points = points;
@@ -568,17 +767,62 @@ impl NwrTrackModel {
             return Vec::new();
         }
         let mut out = Vec::new();
-        for (i, link) in self.links.iter().enumerate() {
-            if link.points.len() < 2 {
+        for way in self.rail_ways() {
+            if way.points.len() < 2 {
                 continue;
             }
-            let pts = smooth_nwr_line(&link.points);
-            let near = pts
+            let near = way
+                .points
                 .iter()
                 .filter(|p| distance_to_polyline_m(**p, route) <= 1.8)
                 .count();
-            if near as f32 >= pts.len() as f32 * 0.8 {
-                out.push(-(2_000_000 + i as i64));
+            if near as f32 >= way.points.len() as f32 * 0.8 {
+                out.push(way.tags.way_id);
+            }
+        }
+        out
+    }
+
+    /// Fit a planned route in pieces split at switch and diamond nodes. Plain
+    /// link joins are fitted together so their tangents and curvature join;
+    /// switch links are fitted separately with their turnout tangents locked.
+    fn fit_plan_points(&self, points: &[LatLon]) -> Vec<LatLon> {
+        if points.len() < 2 {
+            return points.to_vec();
+        }
+        let is_switch_node = |p: LatLon| {
+            self.nodes.iter().any(|n| {
+                matches!(n.kind, NwrNodeKind::Switch | NwrNodeKind::Diamond)
+                    && haversine_m(n.pos, p) <= 2.0
+            })
+        };
+        let mut cuts = vec![0usize];
+        for i in 1..points.len() - 1 {
+            if is_switch_node(points[i]) {
+                cuts.push(i);
+            }
+        }
+        cuts.push(points.len() - 1);
+        cuts.sort_unstable();
+        cuts.dedup();
+        let mut out: Vec<LatLon> = Vec::new();
+        for pair in cuts.windows(2) {
+            let (a, b) = (pair[0], pair[1]);
+            let slice = &points[a..=b];
+            if slice.len() < 2 {
+                continue;
+            }
+            let lock = is_switch_node(slice[0]) || is_switch_node(slice[slice.len() - 1]);
+            let fit = fit_track_line(slice, lock);
+            if !fit.issues.is_empty() {
+                for issue in &fit.issues {
+                    log_fit_issue(0, "route", issue);
+                }
+            }
+            if out.is_empty() {
+                out = fit.points;
+            } else {
+                out.extend_from_slice(&fit.points[1..]);
             }
         }
         out
@@ -603,7 +847,7 @@ impl NwrTrackModel {
     /// ways for structure tags (bridges and tunnels). Returns the report
     /// line, or an empty string when there are no links.
     pub fn apply_to_corridor(&self, corridor: &mut CorridorData) -> String {
-        let mut ways = self.rail_ways_with_tags(&corridor.osm_live_ways);
+        let (mut ways, fit_flagged) = self.fitted_rail_ways_with_tags(&corridor.osm_live_ways);
         if ways.is_empty() {
             return String::new();
         }
@@ -622,89 +866,21 @@ impl NwrTrackModel {
         corridor.rail.ways = ways;
         corridor.nwr_switches = self.switches().iter().map(|n| n.pos).collect();
         corridor.nwr_diamonds = self.diamonds().iter().map(|n| n.pos).collect();
-        let summary = self.summary();
+        let mut summary = self.summary();
+        summary.push_str(&format!(
+            ", {fit_flagged} NWR link(s) flagged by alignment fit"
+        ));
         crate::content::info("Network Rail", &summary);
         summary
     }
 }
 
-/// Short, even sample step for NWR link centrelines, in metres.
-pub const NWR_RESAMPLE_STEP_M: f64 = 2.0;
-/// Largest turn allowed between two samples of a smoothed NWR line, degrees.
-pub const NWR_MAX_TURN_DEG: f32 = 12.0;
-/// Smoothing half-window in 2 m samples: two passes give a small fillet at
-/// every corner along a link.
-const NWR_SMOOTH_RADIUS: usize = 6;
+/// Sample step for fitted NWR link centrelines, in metres.
+pub const NWR_RESAMPLE_STEP_M: f64 = super::track_align::TRACK_FIT_STEP_M as f64;
 
-/// Resample one NWR link centreline at a short even step and round its
-/// corners. Endpoints stay put, so link ends still meet their nodes.
-/// This is used for every NWR link, including switch and yard links, and for
-/// the concatenated route across link joins.
+/// Fit one NWR line as a real alignment and return its fitted points.
 pub fn smooth_nwr_line(pts: &[LatLon]) -> Vec<LatLon> {
-    if pts.len() < 2 {
-        return pts.to_vec();
-    }
-    let origin = pts[0];
-    let mx = 111_320.0 * origin.lat.to_radians().cos();
-    let my = 110_574.0;
-    let local: Vec<Vec2> = pts
-        .iter()
-        .map(|p| {
-            Vec2::new(
-                ((p.lon - origin.lon) * mx) as f32,
-                ((p.lat - origin.lat) * my) as f32,
-            )
-        })
-        .collect();
-    let mut dense = resample_nwr_local(&local, NWR_RESAMPLE_STEP_M as f32);
-    for _ in 0..2 {
-        if dense.len() < 3 {
-            break;
-        }
-        let src = dense.clone();
-        let n = src.len();
-        for i in 1..n - 1 {
-            let lo = i.saturating_sub(NWR_SMOOTH_RADIUS);
-            let hi = (i + NWR_SMOOTH_RADIUS).min(n - 1);
-            let mut sum = Vec2::ZERO;
-            for p in &src[lo..=hi] {
-                sum += *p;
-            }
-            dense[i] = sum / (hi - lo + 1) as f32;
-        }
-    }
-    let dense = resample_nwr_local(&dense, NWR_RESAMPLE_STEP_M as f32);
-    dense
-        .into_iter()
-        .map(|p| LatLon::new(origin.lat + p.y as f64 / my, origin.lon + p.x as f64 / mx))
-        .collect()
-}
-
-fn resample_nwr_local(pts: &[Vec2], step: f32) -> Vec<Vec2> {
-    if pts.len() < 2 {
-        return pts.to_vec();
-    }
-    let mut cum = vec![0.0f32];
-    for w in pts.windows(2) {
-        cum.push(cum.last().unwrap() + w[0].distance(w[1]));
-    }
-    let total = *cum.last().unwrap_or(&0.0);
-    if total < 1e-3 {
-        return vec![pts[0], *pts.last().unwrap()];
-    }
-    let n = ((total / step).ceil() as usize).max(1);
-    let mut out = Vec::with_capacity(n + 1);
-    for k in 0..=n {
-        let d = total * k as f32 / n as f32;
-        let mut i = 0usize;
-        while i + 2 < pts.len() && cum[i + 1] < d {
-            i += 1;
-        }
-        let span = (cum[i + 1] - cum[i]).max(1e-6);
-        let t = ((d - cum[i]) / span).clamp(0.0, 1.0);
-        out.push(pts[i].lerp(pts[i + 1], t));
-    }
-    out
+    fit_track_line(pts, false).points
 }
 
 /// A way counts as beside NWR track when any part of it lies within 30 m of
@@ -1650,8 +1826,16 @@ mod tests {
     fn max_sample_turn_deg(pts: &[LatLon]) -> f32 {
         let mut worst = 0.0f32;
         for w in pts.windows(3) {
-            let a = Vec2::new((w[1].lon - w[0].lon) as f32, (w[1].lat - w[0].lat) as f32);
-            let b = Vec2::new((w[2].lon - w[1].lon) as f32, (w[2].lat - w[1].lat) as f32);
+            let mx = 111_320.0 * w[1].lat.to_radians().cos() as f32;
+            let my = 110_574.0f32;
+            let a = Vec2::new(
+                ((w[1].lon - w[0].lon) as f32) * mx,
+                ((w[1].lat - w[0].lat) as f32) * my,
+            );
+            let b = Vec2::new(
+                ((w[2].lon - w[1].lon) as f32) * mx,
+                ((w[2].lat - w[1].lat) as f32) * my,
+            );
             if a.length() < 1e-9 || b.length() < 1e-9 {
                 continue;
             }
@@ -1663,7 +1847,9 @@ mod tests {
 
     #[test]
     fn nwr_curve_and_link_join_have_no_sharp_sample_turn() {
-        // A coarse link with several hard corners, like a raw NWR polyline.
+        // A coarse link with hard corners, like a raw NWR polyline. The old
+        // 12 degree per sample rule would pass almost anything; the real fit
+        // stays within tolerance or flags bad data and never draws a kink.
         let curve = vec![
             ll(0.0, 0.0),
             ll(40.0, 0.0),
@@ -1671,24 +1857,163 @@ mod tests {
             ll(70.0, 70.0),
             ll(40.0, 100.0),
         ];
-        let smooth = smooth_nwr_line(&curve);
+        let fit = fit_track_line(&curve, false);
+        let smooth = fit.points.clone();
         assert!(smooth.len() > 50, "resampled to a short even step");
+        if fit.max_error_m > super::super::track_align::TRACK_FIT_TOLERANCE_M {
+            assert!(!fit.issues.is_empty(), "bad fit must be flagged");
+        }
+        assert!(
+            fit.max_curvature_step
+                <= super::super::track_align::TRACK_MAX_CURVATURE_RATE
+                    * super::super::track_align::TRACK_FIT_STEP_M
+                    + 1e-4,
+            "curve curvature step {}",
+            fit.max_curvature_step
+        );
         let turn = max_sample_turn_deg(&smooth);
         assert!(
-            turn <= NWR_MAX_TURN_DEG,
-            "curve sample turn {turn} deg above limit {}",
-            NWR_MAX_TURN_DEG
+            turn <= 2.0,
+            "curve sample turn {turn} deg above small limit"
         );
         // Two links joined at a hard 90 degree node, as the route plan sees
-        // them. Smoothing the joined centre line rounds the join too.
+        // them. The fit rounds the join into a transition or flags it, but
+        // never leaves a sharp 90 degree kink.
         let joined = vec![ll(0.0, 0.0), ll(50.0, 0.0), ll(50.0, 50.0)];
-        let smooth_join = smooth_nwr_line(&joined);
-        let join_turn = max_sample_turn_deg(&smooth_join);
+        let join_fit = fit_track_line(&joined, false);
+        let join_turn = max_sample_turn_deg(&join_fit.points);
         assert!(
-            join_turn <= NWR_MAX_TURN_DEG,
-            "link join sample turn {join_turn} deg above limit {}",
-            NWR_MAX_TURN_DEG
+            join_turn <= 2.0,
+            "link join sample turn {join_turn} deg above small limit"
         );
+        assert!(
+            !join_fit.issues.is_empty(),
+            "90 degree join must be flagged as bad data"
+        );
+    }
+
+    #[test]
+    fn plain_link_join_shares_tangent_and_curvature() {
+        use super::super::track_align::TRACK_JOIN_TANGENT_LIMIT_DEG;
+        let a = 5.0f64.to_radians();
+        let model = NwrTrackModel {
+            links: vec![
+                NwrLink {
+                    id: 1,
+                    points: vec![ll(-100.0, 0.0), ll(-50.0, 0.0), ll(0.0, 0.0)],
+                    name: "SLIP".to_string(),
+                    from_node: None,
+                    to_node: Some(0),
+                },
+                NwrLink {
+                    id: 2,
+                    points: vec![
+                        ll(0.0, 0.0),
+                        ll(50.0 * a.cos(), 50.0 * a.sin()),
+                        ll(100.0 * a.cos(), 100.0 * a.sin()),
+                    ],
+                    name: "SLIP".to_string(),
+                    from_node: Some(0),
+                    to_node: None,
+                },
+            ],
+            nodes: vec![NwrNode {
+                id: 0,
+                pos: ll(0.0, 0.0),
+                links: vec![0, 1],
+                kind: NwrNodeKind::Plain,
+            }],
+            ..Default::default()
+        };
+        let ways = model.rail_ways();
+        assert_eq!(ways.len(), 2);
+        // The two fitted ways share the joint point exactly.
+        let join = *ways[0].points.last().unwrap();
+        assert!(haversine_m(join, ways[1].points[0]) < 1e-6);
+        let heading = |p: LatLon, q: LatLon| -> f32 {
+            let mx = 111_320.0 * p.lat.to_radians().cos();
+            let dx = ((q.lon - p.lon) * mx) as f32;
+            let dy = ((q.lat - p.lat) * 110_574.0) as f32;
+            dy.atan2(dx).to_degrees()
+        };
+        let before = heading(ways[0].points[ways[0].points.len() - 2], join);
+        let after = heading(join, ways[1].points[1]);
+        let mut jump = (after - before).abs();
+        if jump > 180.0 {
+            jump = 360.0 - jump;
+        }
+        assert!(
+            jump <= TRACK_JOIN_TANGENT_LIMIT_DEG,
+            "tangent jump at plain link join {jump} deg above {TRACK_JOIN_TANGENT_LIMIT_DEG}"
+        );
+    }
+
+    #[test]
+    fn made_up_switch_keeps_turnout_angle() {
+        let angle = 10.0f64.to_radians();
+        let model = NwrTrackModel {
+            links: vec![
+                NwrLink {
+                    id: 10,
+                    points: vec![ll(-100.0, 0.0), ll(-50.0, 0.0), ll(0.0, 0.0)],
+                    name: "SW".to_string(),
+                    from_node: None,
+                    to_node: Some(0),
+                },
+                NwrLink {
+                    id: 11,
+                    points: vec![ll(0.0, 0.0), ll(50.0, 0.0), ll(100.0, 0.0)],
+                    name: "SW".to_string(),
+                    from_node: Some(0),
+                    to_node: None,
+                },
+                NwrLink {
+                    id: 12,
+                    points: vec![
+                        ll(0.0, 0.0),
+                        ll(50.0 * angle.cos(), 50.0 * angle.sin()),
+                        ll(100.0 * angle.cos(), 100.0 * angle.sin()),
+                    ],
+                    name: "SW".to_string(),
+                    from_node: Some(0),
+                    to_node: None,
+                },
+            ],
+            nodes: vec![NwrNode {
+                id: 0,
+                pos: ll(0.0, 0.0),
+                links: vec![0, 1, 2],
+                kind: NwrNodeKind::Switch,
+            }],
+            ..Default::default()
+        };
+        let ways = model.rail_ways();
+        assert_eq!(ways.len(), 3);
+        let heading = |p: LatLon, q: LatLon| -> f64 {
+            let mx = 111_320.0 * p.lat.to_radians().cos();
+            let dx = (q.lon - p.lon) * mx;
+            let dy = (q.lat - p.lat) * 110_574.0;
+            dy.atan2(dx).to_degrees()
+        };
+        let through = ways
+            .iter()
+            .find(|w| w.tags.way_id == -(2_000_000 + 1))
+            .unwrap();
+        let diverging = ways
+            .iter()
+            .find(|w| w.tags.way_id == -(2_000_000 + 2))
+            .unwrap();
+        let through_angle = heading(through.points[0], through.points[1]);
+        let div_angle = heading(diverging.points[0], diverging.points[1]);
+        assert!(
+            through_angle.abs() < 0.2,
+            "through road stays straight: {through_angle}"
+        );
+        assert!(
+            (div_angle - 10.0).abs() < 0.2,
+            "diverging turnout angle {div_angle} vs 10 deg"
+        );
+        assert!(haversine_m(diverging.points[0], ll(0.0, 0.0)) < 0.01);
     }
 
     #[test]
