@@ -31,6 +31,21 @@ pub struct MenuDirty(pub bool);
 #[derive(Resource, Default, Debug)]
 pub struct OpenRailsScan(pub String);
 
+/// Result message of the last Track Model zip import. Shown in the Network
+/// Rail Track Model row in Options.
+#[derive(Resource, Default, Debug)]
+pub struct NwrImportNotice {
+    pub message: String,
+    pub error: bool,
+}
+
+impl NwrImportNotice {
+    pub fn clear(&mut self) {
+        self.message.clear();
+        self.error = false;
+    }
+}
+
 /// Kept so older resource registration stays valid; folder paths are now
 /// picked with the folder browser (`FolderBrowser`), not typed in.
 #[derive(Resource, Default, Debug)]
@@ -49,6 +64,18 @@ pub struct BrowseEntry {
     pub has_trk: bool,
     /// The folder holds a `Routes` / `ROUTES` sub-folder.
     pub has_routes: bool,
+    /// A `.zip` file listed by the Track Model zip picker.
+    pub is_zip: bool,
+}
+
+/// What the folder browser is being used for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum BrowserMode {
+    /// Pick the OpenRails content folder (folders only).
+    #[default]
+    Folders,
+    /// Pick a downloaded Network Rail Track Model zip.
+    NwrZip,
 }
 
 /// Folder browser state. Kept in a resource so it survives menu rebuilds.
@@ -60,6 +87,7 @@ pub struct FolderBrowser {
     pub scroll: usize,
     pub error: String,
     pub message: String,
+    pub mode: BrowserMode,
 }
 
 impl Default for FolderBrowser {
@@ -71,6 +99,7 @@ impl Default for FolderBrowser {
             scroll: 0,
             error: String::new(),
             message: String::new(),
+            mode: BrowserMode::Folders,
         }
     }
 }
@@ -123,6 +152,16 @@ enum MenuAction {
     ToggleAws,
     TimeStep(i32),
     CycleWeather(i32),
+    // Open World time and weather override (Options and pause menu).
+    OwTimeMode(i32),
+    OwFixedHour(i32),
+    OwStartHour(i32),
+    OwTimeSpeed(i32),
+    OwTimeLive,
+    OwWeatherCycle(i32),
+    OwWind(i32),
+    OwVisibility(i32),
+    OwWeatherLive,
     BrowseFolder,
     ReloadFolder,
     BrowserUp,
@@ -135,6 +174,8 @@ enum MenuAction {
     CancelOsDownload,
     StopOsDownload,
     ResumeOsDownload,
+    OpenNwrSite,
+    ChooseNwrZip,
     SaveFolder,
     CancelFolder,
     Start,
@@ -202,8 +243,18 @@ pub enum MenuLabel {
     Aws,
     TimeOfDay,
     Weather,
+    OwTimeMode,
+    OwTimeHour,
+    OwTimeStart,
+    OwTimeSpeed,
+    OwTimeNow,
+    OwWeatherMode,
+    OwWeatherWind,
+    OwWeatherVisibility,
+    OwWeatherNow,
     OpenRails,
     OsStatus,
+    NwrStatus,
     FolderInput,
     ResumeInfo,
     SaveNoticeLabel,
@@ -427,6 +478,7 @@ fn parent_entry(dir: &Path) -> Option<BrowseEntry> {
         is_parent: true,
         has_trk: false,
         has_routes: false,
+        is_zip: false,
     })
 }
 
@@ -460,6 +512,62 @@ fn list_dir(dir: &Path) -> Result<Vec<BrowseEntry>, String> {
             name,
             path,
             is_parent: false,
+            is_zip: false,
+        });
+    }
+    Ok(entries)
+}
+
+/// List the sub-folders of `dir` and its `.zip` files: parent link first,
+/// then folders sorted by name, then zip files sorted by name. Hidden
+/// entries are skipped. Used by the Track Model zip picker.
+fn list_dir_zip(dir: &Path) -> Result<Vec<BrowseEntry>, String> {
+    let mut entries = Vec::new();
+    if let Some(parent) = parent_entry(dir) {
+        entries.push(parent);
+    }
+    let read = std::fs::read_dir(dir).map_err(|e| format!("Cannot read {}: {e}", dir.display()))?;
+    let mut dirs: Vec<(String, PathBuf)> = Vec::new();
+    let mut zips: Vec<(String, PathBuf)> = Vec::new();
+    for entry in read.flatten() {
+        let path = entry.path();
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.starts_with('.') {
+            continue;
+        }
+        if path.is_dir() {
+            dirs.push((name, path));
+        } else if path.is_file()
+            && path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("zip"))
+        {
+            zips.push((name, path));
+        }
+    }
+    dirs.sort_by(|a, b| a.0.to_ascii_lowercase().cmp(&b.0.to_ascii_lowercase()));
+    zips.sort_by(|a, b| a.0.to_ascii_lowercase().cmp(&b.0.to_ascii_lowercase()));
+    dirs.truncate(500);
+    for (name, path) in dirs {
+        entries.push(BrowseEntry {
+            has_trk: false,
+            has_routes: false,
+            name,
+            path,
+            is_parent: false,
+            is_zip: false,
+        });
+    }
+    zips.truncate(500);
+    for (name, path) in zips {
+        entries.push(BrowseEntry {
+            has_trk: false,
+            has_routes: false,
+            name,
+            path,
+            is_parent: false,
+            is_zip: true,
         });
     }
     Ok(entries)
@@ -469,6 +577,7 @@ impl FolderBrowser {
     /// Open the browser at the saved folder (or its nearest existing parent),
     /// else the home folder, else `/`.
     pub fn open(&mut self, saved: &str) {
+        self.mode = BrowserMode::Folders;
         self.message.clear();
         self.error.clear();
         let candidate = saved.trim();
@@ -499,11 +608,34 @@ impl FolderBrowser {
         self.enter(dir);
     }
 
+    /// Open the Track Model zip picker in the user's Downloads folder (or
+    /// their home folder when Downloads does not exist).
+    pub fn open_zip_picker(&mut self) {
+        self.mode = BrowserMode::NwrZip;
+        self.message.clear();
+        self.error.clear();
+        let home = std::env::var("HOME")
+            .ok()
+            .map(PathBuf::from)
+            .filter(|p| p.is_dir());
+        let dir = home
+            .as_ref()
+            .map(|h| h.join("Downloads"))
+            .filter(|p| p.is_dir())
+            .or(home)
+            .unwrap_or_else(|| PathBuf::from("/"));
+        self.enter(dir);
+    }
+
     pub fn enter(&mut self, dir: PathBuf) {
         self.dir = dir;
         self.selected = 0;
         self.scroll = 0;
-        match list_dir(&self.dir) {
+        let listed = match self.mode {
+            BrowserMode::Folders => list_dir(&self.dir),
+            BrowserMode::NwrZip => list_dir_zip(&self.dir),
+        };
+        match listed {
             Ok(entries) => {
                 self.entries = entries;
                 self.error.clear();

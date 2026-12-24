@@ -459,6 +459,14 @@ pub fn setup_hud(mut commands: Commands, track: Res<TrackPath>) {
 }
 
 #[allow(clippy::too_many_arguments)]
+/// Open World clock resources, grouped to keep the HUD system inside the
+/// parameter limit.
+#[derive(bevy::ecs::system::SystemParam)]
+pub struct OpenWorldClock<'w> {
+    kind: Option<Res<'w, crate::openworld::SessionKind>>,
+    conditions: Option<Res<'w, crate::openworld::conditions::OwConditions>>,
+}
+
 pub fn update_hud(
     state: Res<TrainState>,
     track: Res<TrackPath>,
@@ -471,6 +479,7 @@ pub fn update_hud(
     geom: Res<MiniMapGeom>,
     hidden: Res<UiHidden>,
     paused: Res<crate::settings::Paused>,
+    ow: OpenWorldClock,
     mut fields: Query<(&mut Text, &mut TextColor, &HudField)>,
     mut marker: Query<&mut Node, (With<MapTrainMarker>, Without<CompassNeedle>)>,
     mut needle: Query<&mut UiTransform, With<CompassNeedle>>,
@@ -498,9 +507,17 @@ pub fn update_hud(
     }
     .to_string();
 
-    // OpenRails shows the in-game clock as HH:MM:SS. It follows the sim's
-    // own clock and the F7/F8 time controls, and is saved with the session.
-    let hours = settings.time_of_day.rem_euclid(24.0);
+    // OpenRails shows the in-game clock as HH:MM:SS. Open World shows the
+    // time resolved by its single clock authority (live, fixed or running);
+    // older routes follow the sim's own clock and the F7/F8 time controls.
+    let ow_time = ow
+        .kind
+        .as_deref()
+        .is_some_and(|k| *k == crate::openworld::SessionKind::OpenWorld)
+        .then_some(ow.conditions.as_deref())
+        .flatten()
+        .map(|c| c.time.local_time());
+    let hours = ow_time.unwrap_or(settings.time_of_day).rem_euclid(24.0);
     let secs = (hours * 3600.0).floor() as u32 % (24 * 3600);
     let time_text = format!(
         "{:02}:{:02}:{:02}",

@@ -452,6 +452,7 @@ fn main() {
         .add_systems(
             Update,
             (
+                openworld::conditions::ow_conditions_update,
                 openworld::weather::ow_weather_update,
                 openworld::weather::update_ow_weather_materials,
                 openworld::weather::update_ow_weather_fx,
@@ -481,6 +482,7 @@ fn main() {
         .init_resource::<menu::MenuScreen>()
         .init_resource::<menu::MenuDirty>()
         .init_resource::<menu::OpenRailsScan>()
+        .init_resource::<menu::NwrImportNotice>()
         .init_resource::<menu::FolderEdit>()
         .init_resource::<menu::FolderBrowser>()
         .init_resource::<menu::ReportPage>()
@@ -519,6 +521,7 @@ fn main() {
         .insert_resource(openworld::fetch::NetClient::start())
         .insert_resource(openworld::weather::WeatherClient::start())
         .init_resource::<openworld::weather::OwWeather>()
+        .init_resource::<openworld::conditions::OwConditions>()
         .insert_resource(openworld::auto::AutoShots::from_env())
         .add_plugins(openworld::rt::ow_rt_plugins)
         .init_resource::<save::SaveNotice>()
@@ -595,9 +598,11 @@ fn main() {
                 prepare_session,
                 (
                     (world::setup_world, upscale::setup_upscale).chain(),
-                    openworld::world::setup_openworld,
+                    // Resolve the time and weather choice and seed the sky
+                    // and materials before the world build spawns chunks.
                     openworld::sky::setup_ow_sky,
                     openworld::weather::setup_ow_weather,
+                    openworld::world::setup_openworld,
                     train::spawn_train,
                     hud::setup_hud,
                     cab::setup_cab,
@@ -630,6 +635,7 @@ fn main() {
                     upscale::update_upscale_target,
                     signals::update_signals,
                     signals::update_signal_lamps,
+                    signals::update_signal_glow,
                     cabview::update_cab_view,
                     cab::update_cab,
                     cab::update_cab_controls,

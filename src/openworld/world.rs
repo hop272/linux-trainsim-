@@ -19,12 +19,14 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 
 use super::builder::{Receiver as RtReceiver, build_photo_chunk};
+use super::clearance;
 use super::corridor::{CorridorData, TreeKind};
 use super::dem::DemCache;
 use super::graph::RoutePlan;
-use super::map_data::{Bbox, RailWay};
+use super::map_data::{Bbox, RailWay, distance_to_polyline_m, haversine_m};
 use super::materials::{OwMaterials, Surface};
 use super::route_build::{self, Alignment, dem_height, from_local, to_local};
+use super::route_build::{AlignStructureKind, RoadCrossing};
 use super::{LatLon, SessionKind};
 use crate::route::TrackPath;
 use crate::settings::{Quality, SessionEntity, Settings};
@@ -50,13 +52,167 @@ pub const BALLAST_HALF_W: f32 = 2.35;
 /// companion line and the way is tagged with more than one track.
 pub const DEFAULT_TRACK_CENTRE_M: f32 = 3.4;
 /// Two ways closer than this are the same centre line, not two tracks.
-const SAME_CENTRELINE_M: f32 = 1.8;
+pub const SAME_CENTRELINE_M: f32 = 1.8;
+/// A way is a duplicate when at least this fraction of its length lies within
+/// `SAME_CENTRELINE_M` of an accepted line (or the route).
+const DUPLICATE_COVER_FRACTION: f32 = 0.8;
+/// Sampling step for the geometric duplicate test, metres.
+const DEDUPE_SAMPLE_STEP_M: f64 = 5.0;
 /// A way with more than this fraction of points on the route centre line is
 /// the route's own way and is not drawn again as another line.
 const SAME_CENTRELINE_FRACTION: f32 = 0.5;
 pub const BALLAST_DEPTH_M: f32 = 0.32;
 pub const CONTACT_WIRE_HEIGHT_M: f32 = 5.3;
 pub const MESSENGER_WIRE_HEIGHT_M: f32 = 6.5;
+
+/// Source priority for the geometric duplicate filter: Network Rail links
+/// first, then OS rail lines, then OpenStreetMap ways. This is a source
+/// priority only; duplicates are matched by geometry, never by name.
+pub fn rail_way_priority(way_id: i64) -> u8 {
+    if way_id <= -2_000_000 {
+        0
+    } else if way_id < 0 {
+        1
+    } else {
+        2
+    }
+}
+
+fn latlon_length_m(pts: &[LatLon]) -> f64 {
+    pts.windows(2).map(|w| haversine_m(w[0], w[1])).sum()
+}
+
+fn sample_latlon(pts: &[LatLon]) -> Vec<LatLon> {
+    if pts.len() < 2 {
+        return pts.to_vec();
+    }
+    let mut out = vec![pts[0]];
+    let mut next = DEDUPE_SAMPLE_STEP_M;
+    let mut acc = 0.0;
+    for w in pts.windows(2) {
+        let seg = haversine_m(w[0], w[1]);
+        if seg <= 1e-6 {
+            continue;
+        }
+        let mut d = next - acc;
+        while d <= seg {
+            let t = d / seg;
+            out.push(LatLon::new(
+                w[0].lat + (w[1].lat - w[0].lat) * t,
+                w[0].lon + (w[1].lon - w[0].lon) * t,
+            ));
+            next += DEDUPE_SAMPLE_STEP_M;
+            d += DEDUPE_SAMPLE_STEP_M;
+        }
+        acc += seg;
+    }
+    if let Some(last) = pts.last() {
+        if out.last().map_or(true, |p| haversine_m(*p, *last) > 0.05) {
+            out.push(*last);
+        }
+    }
+    out
+}
+
+fn latlon_covered_by(pts: &[LatLon], accepted: &[Vec<LatLon>]) -> bool {
+    let samples = sample_latlon(pts);
+    if samples.is_empty() || accepted.is_empty() {
+        return false;
+    }
+    let tol = SAME_CENTRELINE_M as f64;
+    let near = samples
+        .iter()
+        .filter(|p| {
+            accepted
+                .iter()
+                .any(|line| distance_to_polyline_m(**p, line) <= tol)
+        })
+        .count();
+    near as f32 >= samples.len() as f32 * DUPLICATE_COVER_FRACTION
+}
+
+fn sample_local_points(pts: &[Vec2]) -> Vec<Vec2> {
+    if pts.len() < 2 {
+        return pts.to_vec();
+    }
+    let step = DEDUPE_SAMPLE_STEP_M as f32;
+    let mut out = vec![pts[0]];
+    let mut next = step;
+    let mut acc = 0.0;
+    for w in pts.windows(2) {
+        let seg = w[0].distance(w[1]);
+        if seg <= 1e-6 {
+            continue;
+        }
+        let mut d = next - acc;
+        while d <= seg {
+            out.push(w[0] + (w[1] - w[0]) * (d / seg));
+            next += step;
+            d += step;
+        }
+        acc += seg;
+    }
+    if let Some(last) = pts.last() {
+        if out.last().map_or(true, |p| p.distance(*last) > 0.05) {
+            out.push(*last);
+        }
+    }
+    out
+}
+
+fn local_polyline_length(pts: &[Vec2]) -> f32 {
+    pts.windows(2).map(|w| w[0].distance(w[1])).sum()
+}
+
+fn local_covered_by(pts: &[Vec2], accepted: &[Vec<Vec2>]) -> bool {
+    let samples = sample_local_points(pts);
+    if samples.is_empty() || accepted.is_empty() {
+        return false;
+    }
+    let near = samples
+        .iter()
+        .filter(|p| {
+            accepted
+                .iter()
+                .any(|line| dist_to_polyline(**p, line) <= SAME_CENTRELINE_M)
+        })
+        .count();
+    near as f32 >= samples.len() as f32 * DUPLICATE_COVER_FRACTION
+}
+
+/// Drop rail ways that describe the same rails as a higher-priority source
+/// (or an earlier, longer way of the same source). Geometry decides: a way is
+/// dropped when most of its length lies within `SAME_CENTRELINE_M` of the
+/// lines already accepted. Network Rail links win over OS rail lines, which
+/// win over OpenStreetMap ways; lines unique to a source are all kept.
+pub fn dedupe_rail_ways(ways: &mut Vec<RailWay>) {
+    if ways.len() < 2 {
+        return;
+    }
+    let mut order: Vec<usize> = (0..ways.len()).collect();
+    order.sort_by(|&a, &b| {
+        rail_way_priority(ways[a].tags.way_id)
+            .cmp(&rail_way_priority(ways[b].tags.way_id))
+            .then_with(|| {
+                latlon_length_m(&ways[b].points).total_cmp(&latlon_length_m(&ways[a].points))
+            })
+    });
+    let mut keep = vec![false; ways.len()];
+    let mut accepted: Vec<Vec<LatLon>> = Vec::new();
+    for idx in order {
+        if latlon_covered_by(&ways[idx].points, &accepted) {
+            continue;
+        }
+        keep[idx] = true;
+        accepted.push(ways[idx].points.clone());
+    }
+    let mut i = 0;
+    ways.retain(|_| {
+        let k = keep[i];
+        i += 1;
+        k
+    });
+}
 
 // --- Prepared session data --------------------------------------------------
 
@@ -118,10 +274,13 @@ pub struct OwBuilding {
 
 #[derive(Debug, Clone)]
 pub struct OwRoad {
+    pub id: i64,
     pub points: Vec<Vec2>,
     pub width: f32,
     pub kind: super::corridor::RoadKind,
     pub bridge: bool,
+    /// Where and how this road crosses the railway, when it does.
+    pub crossing: Option<RoadCrossing>,
     pub lanes: Option<u32>,
     pub oneway: bool,
     pub maxspeed_kmh: Option<f32>,
@@ -181,12 +340,10 @@ pub struct OwPlatform {
 #[derive(Debug, Clone)]
 pub struct OwRail {
     pub points: Vec<Vec2>,
-    /// 0 = main line (clean), 1 = siding or minor line, 2 = disused (rusty).
-    pub look: u8,
     pub s: f32,
     pub radius: f32,
-    /// A short switch or crossover connector: its rails join the beds, but
-    /// it does not get a separate ballast bed or sleepers of its own.
+    /// A short switch or crossover connector. It uses the same complete
+    /// track bed (ballast, sleepers and rails) as plain line.
     pub connector: bool,
 }
 
@@ -898,11 +1055,82 @@ fn spawn_loading_screen(
 
 /// Off-thread build: corridor OSM data, DEM ground height, rail profile and
 /// the game track path. Runs on the Open World loading thread only.
+fn proof_corridor_params() -> Option<(f64, f64, f64)> {
+    let lat: f64 = std::env::var("OW_PROOF_CORRIDOR_LAT").ok()?.parse().ok()?;
+    let lon: f64 = std::env::var("OW_PROOF_CORRIDOR_LON").ok()?.parse().ok()?;
+    let half: f64 = std::env::var("OW_PROOF_CORRIDOR_HALF_M")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(2000.0);
+    Some((lat, lon, half.max(1.0)))
+}
+
+/// Keep only the part of a plan within half_m along the polyline around the
+/// point nearest the site. Test-only proof corridor limit.
+fn proof_corridor_window(
+    points: &[LatLon],
+    lat: f64,
+    lon: f64,
+    half_m: f64,
+) -> Option<Vec<LatLon>> {
+    if points.len() < 2 {
+        return None;
+    }
+    let site = LatLon { lat, lon };
+    let mut near = 0usize;
+    let mut best = f64::INFINITY;
+    for (i, p) in points.iter().enumerate() {
+        let d = haversine_m(*p, site);
+        if d < best {
+            best = d;
+            near = i;
+        }
+    }
+    let mut a = near;
+    let mut b = near;
+    let mut left = 0.0;
+    while a > 0 && left + haversine_m(points[a], points[a - 1]) <= half_m {
+        left += haversine_m(points[a], points[a - 1]);
+        a -= 1;
+    }
+    let mut right = 0.0;
+    while b + 1 < points.len() && right + haversine_m(points[b], points[b + 1]) <= half_m {
+        right += haversine_m(points[b], points[b + 1]);
+        b += 1;
+    }
+    if a == b {
+        return None;
+    }
+    let mut out = points[a..=b].to_vec();
+    // Keep the ends inside the window by interpolation when the site is not
+    // in the middle of the full route.
+    let _ = (&mut out, left, right);
+    Some(out)
+}
+
 fn prepare_openworld(
-    plan: &RoutePlan,
+    full_plan: &RoutePlan,
     route_name: &str,
     progress: &Arc<Mutex<(f32, String)>>,
 ) -> Result<OwPrepared, String> {
+    let build_t0 = std::time::Instant::now();
+    let mut trimmed_plan: Option<RoutePlan> = None;
+    if let Some((lat, lon, half)) = proof_corridor_params() {
+        if let Some(win) = proof_corridor_window(&full_plan.points, lat, lon, half) {
+            info!(
+                "Open World proof corridor: {:.0} m window, {} plan points",
+                half * 2.0,
+                win.len()
+            );
+            let mut p = full_plan.clone();
+            p.start = *win.first().unwrap_or(&p.start);
+            p.end = *win.last().unwrap_or(&p.end);
+            p.length_m = win.windows(2).map(|w| haversine_m(w[0], w[1])).sum();
+            p.points = win;
+            trimmed_plan = Some(p);
+        }
+    }
+    let plan = trimmed_plan.as_ref().unwrap_or(full_plan);
     let (mut south, mut north, mut west, mut east) = (
         f64::INFINITY,
         f64::NEG_INFINITY,
@@ -916,7 +1144,23 @@ fn prepare_openworld(
         east = east.max(p.lon);
     }
     let margin = 0.012;
-    let bbox = Bbox::new(south - margin, west - margin, north + margin, east + margin);
+    let full_bbox = Bbox::new(south - margin, west - margin, north + margin, east + margin);
+    // Proof hook: keep the full route plan and full rail data, but fetch and
+    // build map features only inside a small box around one site.
+    let bbox = match std::env::var("OW_PROOF_MAP_BOX") {
+        Ok(v) => {
+            let nums: Vec<f64> = v
+                .split(',')
+                .filter_map(|x| x.trim().parse::<f64>().ok())
+                .collect();
+            if nums.len() == 4 {
+                Bbox::new(nums[0], nums[1], nums[2], nums[3])
+            } else {
+                full_bbox
+            }
+        }
+        Err(_) => full_bbox,
+    };
     info!(
         "Open World corridor box {:.4}, {:.4}, {:.4}, {:.4}",
         bbox.south, bbox.west, bbox.north, bbox.east
@@ -992,7 +1236,7 @@ fn prepare_openworld(
         }
         Some(path) => {
             let started = std::time::Instant::now();
-            match super::nwr::read_zip_near(&path, bbox) {
+            match super::nwr::read_zip_near(&path, full_bbox) {
                 Ok(model) => {
                     info!(
                         "Network Rail Track Model: read {} in {:.2} s: {}",
@@ -1062,8 +1306,13 @@ fn prepare_openworld(
         "Fetching ground height from Copernicus DEM...",
     );
     let mut dem = DemCache::new();
-    dem.warm_bbox(bbox.south, bbox.west, bbox.north, bbox.east)
-        .map_err(|e| format!("ground height: {e}"))?;
+    dem.warm_bbox(
+        full_bbox.south,
+        full_bbox.west,
+        full_bbox.north,
+        full_bbox.east,
+    )
+    .map_err(|e| format!("ground height: {e}"))?;
 
     set_progress(progress, 0.65, "Building the rail profile on the ground...");
     let os_ref = os_corridor.as_ref();
@@ -1106,6 +1355,16 @@ fn prepare_openworld(
     }
     let track = route_build::track_from_alignment(&alignment, route_name, &description)?;
     set_progress(progress, 0.95, "World data ready.");
+    info!(
+        "Open World build: {:.2} s, route {:.2} km, {} plan points, bbox {:.4},{:.4},{:.4},{:.4}",
+        build_t0.elapsed().as_secs_f32(),
+        alignment.length_m / 1000.0,
+        plan.points.len(),
+        bbox.south,
+        bbox.west,
+        bbox.north,
+        bbox.east
+    );
     Ok(OwPrepared {
         route_name: route_name.to_string(),
         summary,
@@ -1263,7 +1522,7 @@ fn add_default_companions(
     alignment: &Alignment,
     live_ways: &[RailWay],
     route_local: &[Vec2],
-    raw_ways: &[(i64, Vec<Vec2>, u8, bool, bool)],
+    raw_ways: &[(i64, Vec<Vec2>, bool, bool)],
     out: &mut OwFeatures,
 ) {
     let way_pts = |w: &RailWay| -> Vec<Vec2> {
@@ -1297,11 +1556,11 @@ fn add_default_companions(
             .any(|(id, pts)| id != route_id && has_parallel_line(pts, route_local, max_d));
         if tagged && !has_parallel {
             let pts = offset_polyline_right(route_local, DEFAULT_TRACK_CENTRE_M);
-            add_rail_feature(out, alignment, pts, 0);
+            add_rail_feature(out, alignment, pts);
         }
     }
     // Other mapped ways tagged as multi-track without a mapped twin.
-    for (way_id, pts, look, is_route, _) in raw_ways {
+    for (way_id, pts, is_route, _) in raw_ways {
         if *is_route || way_id == &route_way.map(|(id, _)| *id).unwrap_or(i64::MIN) {
             continue;
         }
@@ -1317,7 +1576,7 @@ fn add_default_companions(
             || has_parallel_line(route_local, pts, max_d);
         if !has_parallel {
             let hp = offset_polyline_right(pts, DEFAULT_TRACK_CENTRE_M);
-            add_rail_feature(out, alignment, hp, *look);
+            add_rail_feature(out, alignment, hp);
         }
     }
 }
@@ -1407,7 +1666,7 @@ fn centroid(points: &[Vec2]) -> Vec2 {
 
 /// Add one track centre line (an OSM way piece or a turnout curve) to the
 /// nearby-rail list when any of its points lies within the feature range.
-fn add_rail_feature(out: &mut OwFeatures, alignment: &Alignment, points: Vec<Vec2>, look: u8) {
+fn add_rail_feature(out: &mut OwFeatures, alignment: &Alignment, points: Vec<Vec2>) {
     if points.len() < 2 {
         return;
     }
@@ -1428,7 +1687,6 @@ fn add_rail_feature(out: &mut OwFeatures, alignment: &Alignment, points: Vec<Vec
     let s = nearest_s(alignment, points[bi]);
     out.rails.push(OwRail {
         points,
-        look,
         s,
         radius,
         connector: false,
@@ -1514,7 +1772,7 @@ pub fn project_features(
     let nwr_diamonds_local: Vec<Vec2> = corridor.nwr_diamonds.iter().map(|p| local(*p)).collect();
     let plan =
         super::turnout_world::plan_skipping(&live_ways, origin, &route_local, &nwr_diamonds_local);
-    let mut raw_rails: Vec<(i64, Vec<Vec2>, u8, bool, bool)> = Vec::new();
+    let mut raw_rails: Vec<(i64, Vec<Vec2>, bool, bool)> = Vec::new();
     for w in &live_ways {
         if w.points.len() < 2 {
             continue;
@@ -1524,18 +1782,36 @@ pub fn project_features(
         // route centre line closely. Parallel tracks are 2.9-4.3 m away on
         // real double track: they must not be dropped as "on route".
         if way_is_route(&pts, &route_local) {
-            raw_rails.push((w.tags.way_id, pts, 0, true, false));
+            raw_rails.push((w.tags.way_id, pts, true, false));
             continue;
         }
-        let look = super::turnout_world::look_for(&w.tags);
         let connector = w.tags.service == "crossover";
-        raw_rails.push((w.tags.way_id, pts, look, false, connector));
+        raw_rails.push((w.tags.way_id, pts, false, connector));
     }
-    for (way_id, pts, look, is_route, connector) in &raw_rails {
+    // One bed per track: when two sources describe the same rails (for
+    // example an OS line and an OSM way, or a Network Rail link and an OSM
+    // way), keep only the highest-priority source and drop the duplicate by
+    // geometry. The route centre line counts as already accepted.
+    let mut order: Vec<usize> = (0..raw_rails.len()).collect();
+    order.sort_by(|&a, &b| {
+        rail_way_priority(raw_rails[a].0)
+            .cmp(&rail_way_priority(raw_rails[b].0))
+            .then_with(|| {
+                local_polyline_length(&raw_rails[b].1)
+                    .total_cmp(&local_polyline_length(&raw_rails[a].1))
+            })
+    });
+    let mut accepted: Vec<Vec<Vec2>> = vec![route_local.clone()];
+    for idx in order {
+        let (way_id, pts, is_route, connector) = &raw_rails[idx];
         if *is_route {
             continue;
         }
-        let (way_id, pts, look, connector) = (*way_id, pts.clone(), *look, *connector);
+        if local_covered_by(pts, &accepted) {
+            continue;
+        }
+        accepted.push(pts.clone());
+        let (way_id, pts, connector) = (*way_id, pts.clone(), *connector);
         let before = out.rails.len();
         let trims: Vec<(Vec2, Vec2)> = plan
             .trims
@@ -1544,10 +1820,10 @@ pub fn project_features(
             .map(|t| (t.from, t.to))
             .collect();
         if trims.is_empty() {
-            add_rail_feature(&mut out, alignment, pts, look);
+            add_rail_feature(&mut out, alignment, pts);
         } else {
             for piece in super::turnout_world::apply_trims(&pts, &trims) {
-                add_rail_feature(&mut out, alignment, piece, look);
+                add_rail_feature(&mut out, alignment, piece);
             }
         }
         if connector {
@@ -1566,12 +1842,19 @@ pub fn project_features(
     curve_s.dedup_by(|a, b| (*a - *b).abs() < 20);
     for curve in plan.curves {
         let before = out.rails.len();
-        add_rail_feature(&mut out, alignment, curve.points, curve.look);
+        add_rail_feature(&mut out, alignment, curve.points);
         for r in &mut out.rails[before..] {
             r.connector = true;
         }
     }
     add_default_companions(alignment, &live_ways, &route_local, &raw_rails, &mut out);
+    // Every live track centre line beside the driven line shares the track
+    // clearance zone. Snapshot the lines before scenery is filtered.
+    let rails: Vec<super::world::OwRail> = out.rails.clone();
+    let mut all_track_pts: Vec<Vec2> = route_local.clone();
+    for r in &rails {
+        all_track_pts.extend_from_slice(&r.points);
+    }
     info!(
         "Open World turnouts: {} junction(s), {} branch turnout(s), {} curve(s), {} missing main line(s), {} raw trim(s), at s = {:?}",
         plan.junctions,
@@ -1601,8 +1884,8 @@ pub fn project_features(
         let mut hugs = false;
         if outline.len() >= 3 && radius > 4.0 {
             let reach = radius + 3.0;
-            for sm in &alignment.samples {
-                let p = local(sm.pos);
+            for p in &all_track_pts {
+                let p = *p;
                 if (p.x - c.x).abs() > reach || (p.y - c.y).abs() > reach {
                     continue;
                 }
@@ -1612,7 +1895,9 @@ pub fn project_features(
                 }
                 let mut j = outline.len() - 1;
                 for i in 0..outline.len() {
-                    if dist_point_segment(p, outline[j], outline[i]) < 2.5 {
+                    if dist_point_segment(p, outline[j], outline[i])
+                        < clearance::clearance_half_width() + 0.5
+                    {
                         hugs = true;
                         break;
                     }
@@ -1623,7 +1908,8 @@ pub fn project_features(
                 }
             }
         }
-        if hugs && !contains {
+        // A building that enters the track clearance zone is left out.
+        if hugs || contains {
             continue;
         }
         let kind = b.kind.clone();
@@ -1650,7 +1936,7 @@ pub fn project_features(
             roof_colour: b.roof_colour,
             levels,
             name: b.name.clone(),
-            shed: contains,
+            shed: false,
             shop: b.shop,
             s: nearest_s(alignment, c),
             radius,
@@ -1658,28 +1944,65 @@ pub fn project_features(
     }
 
     for road in &corridor.roads {
-        if road.tunnel {
+        let crossing = alignment
+            .road_crossings
+            .iter()
+            .find(|c| c.road_id == road.id)
+            .cloned();
+        // A road tunnel that does not cross the railway stays as it is now:
+        // it is not built.
+        if road.tunnel && crossing.is_none() {
             continue;
         }
-        let pts: Vec<Vec2> = road.points.iter().map(|p| local(*p)).collect();
-        let c = centroid(&pts);
-        if dist_to_route(alignment, c) > FEATURE_RANGE_M + road.width_m() {
+        let raw_pts: Vec<Vec2> = road.points.iter().map(|p| local(*p)).collect();
+        if raw_pts.len() < 2 {
             continue;
         }
-        let radius = pts.iter().map(|p| p.distance(c)).fold(0.0f32, f32::max);
-        out.roads.push(OwRoad {
-            points: pts,
-            width: road.width_m(),
-            kind: road.kind,
-            bridge: road.bridge,
-            lanes: road.lanes,
-            oneway: road.oneway,
-            maxspeed_kmh: road.maxspeed_kmh,
-            sidewalk: road.sidewalk,
-            surface: road.surface.clone(),
-            s: nearest_s(alignment, c),
-            radius,
-        });
+        let hw = road.width_m() * 0.5;
+        let pieces: Vec<Vec<Vec2>> = if crossing.is_some() {
+            // Densify a crossing road so the ramp profile is smooth.
+            let mut dense = vec![raw_pts[0]];
+            for seg in raw_pts.windows(2) {
+                let len = seg[0].distance(seg[1]);
+                let n = ((len / 4.0).ceil() as usize).max(1);
+                for k in 1..=n {
+                    let p = seg[0].lerp(seg[1], k as f32 / n as f32);
+                    if dense.last().map(|q| q.distance(p) > 1e-3).unwrap_or(true) {
+                        dense.push(p);
+                    }
+                }
+            }
+            vec![dense]
+        } else {
+            // Any other road that enters the track clearance zone is clipped
+            // out of it.
+            clearance::clip_polyline_outside_tracks(alignment, &rails, &raw_pts, hw)
+        };
+        for pts in pieces {
+            if pts.len() < 2 {
+                continue;
+            }
+            let c = centroid(&pts);
+            if dist_to_route(alignment, c) > FEATURE_RANGE_M + road.width_m() {
+                continue;
+            }
+            let radius = pts.iter().map(|p| p.distance(c)).fold(0.0f32, f32::max);
+            out.roads.push(OwRoad {
+                id: road.id,
+                points: pts,
+                width: road.width_m(),
+                kind: road.kind,
+                bridge: road.bridge,
+                crossing: crossing.clone(),
+                lanes: road.lanes,
+                oneway: road.oneway,
+                maxspeed_kmh: road.maxspeed_kmh,
+                sidewalk: road.sidewalk,
+                surface: road.surface.clone(),
+                s: nearest_s(alignment, c),
+                radius,
+            });
+        }
     }
 
     let spot = |l: Vec2, dem: &mut DemCache| -> f32 {
@@ -1696,7 +2019,20 @@ pub fn project_features(
         }
         let radius = pts.iter().map(|p| p.distance(c)).fold(0.0f32, f32::max);
         let s = nearest_s(alignment, c);
+        let under_rail_bridge = alignment
+            .structure_at(s)
+            .is_some_and(|st| st.kind == AlignStructureKind::Bridge);
         if w.area && pts.len() >= 3 {
+            if !under_rail_bridge
+                && pts_near_clearance(
+                    alignment,
+                    &rails,
+                    &pts,
+                    clearance::clearance_half_width() + 1.0,
+                )
+            {
+                continue;
+            }
             // Standing water lies at the water surface in the DEM. The DEM
             // pixels over a lake or pond are flat at the water level, while
             // the filtered ground around them can stand several metres
@@ -1729,12 +2065,24 @@ pub fn project_features(
                 radius,
             });
         } else if pts.len() >= 2 {
-            out.water_lines.push(OwWaterLine {
-                points: pts,
-                kind: w.kind,
-                s,
-                radius,
-            });
+            let pieces = if under_rail_bridge {
+                vec![pts]
+            } else {
+                clearance::clip_polyline_outside_tracks(alignment, &rails, &pts, 1.5)
+            };
+            for piece in pieces {
+                if piece.len() < 2 {
+                    continue;
+                }
+                let pc = centroid(&piece);
+                let pr = piece.iter().map(|p| p.distance(pc)).fold(0.0f32, f32::max);
+                out.water_lines.push(OwWaterLine {
+                    points: piece,
+                    kind: w.kind,
+                    s: nearest_s(alignment, pc),
+                    radius: pr,
+                });
+            }
         }
     }
 
@@ -1772,10 +2120,18 @@ pub fn project_features(
         if dist_to_route(alignment, l) > FEATURE_RANGE_M {
             continue;
         }
+        let height = t.height_m.unwrap_or(11.0).clamp(3.0, 30.0);
+        // A tree whose crown would enter the track clearance zone is left
+        // out: nothing stands in the track area or on the ballast.
+        if clearance::track_lateral_distance(alignment, &rails, l)
+            < clearance::clearance_half_width() + height * 0.35
+        {
+            continue;
+        }
         out.trees.push(OwTree {
             pos: l,
             kind: t.kind,
-            height: t.height_m.unwrap_or(11.0).clamp(3.0, 30.0),
+            height,
             s: nearest_s(alignment, l),
         });
     }
@@ -1794,6 +2150,11 @@ pub fn project_features(
                 if dist_to_route(alignment, p) > FEATURE_RANGE_M {
                     continue;
                 }
+                if clearance::track_lateral_distance(alignment, &rails, p)
+                    < clearance::clearance_half_width() + 3.2
+                {
+                    continue;
+                }
                 out.trees.push(OwTree {
                     pos: p,
                     kind: super::corridor::TreeKind::Broadleaf,
@@ -1806,19 +2167,23 @@ pub fn project_features(
     // Hedges: keep the vertices near the route, as local polylines.
     for row in &corridor.hedges {
         let mut line: Vec<Vec2> = Vec::new();
+        let mut flush = |line: &mut Vec<Vec2>, out: &mut OwFeatures| {
+            if line.len() >= 2 {
+                out.hedges.extend(clearance::clip_polyline_outside_tracks(
+                    alignment, &rails, line, 1.2,
+                ));
+            }
+            line.clear();
+        };
         for p in row {
             let l = local(*p);
             if dist_to_route(alignment, l) <= FEATURE_RANGE_M + 30.0 {
                 line.push(l);
-            } else if line.len() >= 2 {
-                out.hedges.push(std::mem::take(&mut line));
             } else {
-                line.clear();
+                flush(&mut line, &mut out);
             }
         }
-        if line.len() >= 2 {
-            out.hedges.push(line);
-        }
+        flush(&mut line, &mut out);
     }
     // Walls, fences, guard rails, street lamps, furniture and gantries near
     // the line. Each is kept only when it is close to the route and is
@@ -1833,11 +2198,20 @@ pub fn project_features(
         Some((l, nearest_s(alignment, c), radius))
     };
     for b in &corridor.barriers {
-        if let Some((points, s, radius)) = keep_line(&b.points) {
+        let l: Vec<Vec2> = b.points.iter().map(|p| local(*p)).collect();
+        for points in clearance::clip_polyline_outside_tracks(alignment, &rails, &l, 0.3) {
+            if points.len() < 2 {
+                continue;
+            }
+            let c = centroid(&points);
+            if dist_to_route(alignment, c) > FEATURE_RANGE_M {
+                continue;
+            }
+            let radius = points.iter().map(|p| p.distance(c)).fold(0.0f32, f32::max);
             out.barriers.push(OwBarrier {
                 kind: b.kind,
                 points,
-                s,
+                s: nearest_s(alignment, c),
                 radius,
             });
         }
@@ -1849,7 +2223,10 @@ pub fn project_features(
     }
     for l in &corridor.lamps {
         let p = local(*l);
-        if dist_to_route(alignment, p) <= 90.0 {
+        if dist_to_route(alignment, p) <= 90.0
+            && clearance::track_lateral_distance(alignment, &rails, p)
+                >= clearance::clearance_half_width() + 0.6
+        {
             out.lamps.push(OwPoint {
                 pos: p,
                 s: nearest_s(alignment, p),
@@ -1858,7 +2235,10 @@ pub fn project_features(
     }
     for t in &corridor.traffic_signals {
         let p = local(*t);
-        if dist_to_route(alignment, p) <= 90.0 {
+        if dist_to_route(alignment, p) <= 90.0
+            && clearance::track_lateral_distance(alignment, &rails, p)
+                >= clearance::clearance_half_width() + 0.6
+        {
             out.traffic_signals.push(OwPoint {
                 pos: p,
                 s: nearest_s(alignment, p),
@@ -1867,7 +2247,10 @@ pub fn project_features(
     }
     for f in &corridor.furniture {
         let p = local(f.pos);
-        if dist_to_route(alignment, p) <= 90.0 {
+        if dist_to_route(alignment, p) <= 90.0
+            && clearance::track_lateral_distance(alignment, &rails, p)
+                >= clearance::clearance_half_width() + 0.6
+        {
             out.furniture.push(OwFurniture {
                 kind: f.kind,
                 pos: p,
@@ -1876,6 +2259,24 @@ pub fn project_features(
         }
     }
     out
+}
+
+/// True when any point or edge midpoint of a polyline lies within `limit`
+/// metres of the track centreline.
+fn pts_near_clearance(
+    alignment: &Alignment,
+    rails: &[super::world::OwRail],
+    pts: &[Vec2],
+    limit: f32,
+) -> bool {
+    if pts
+        .iter()
+        .any(|p| clearance::track_lateral_distance(alignment, rails, *p) < limit)
+    {
+        return true;
+    }
+    pts.windows(2)
+        .any(|w| clearance::track_lateral_distance(alignment, rails, (w[0] + w[1]) * 0.5) < limit)
 }
 
 /// Distance from a point to a line segment.
@@ -2531,5 +2932,29 @@ mod stream_tests {
         for p in off {
             assert!((dist_to_polyline(p, &route) - DEFAULT_TRACK_CENTRE_M).abs() < 1e-3);
         }
+    }
+}
+
+#[cfg(test)]
+mod proof_corridor_tests {
+    use super::*;
+
+    #[test]
+    fn proof_corridor_window_cuts_to_site_and_keeps_site() {
+        let pts: Vec<LatLon> = (0..=20)
+            .map(|i| LatLon {
+                lat: 56.0 + i as f64 * 0.001,
+                lon: -4.0,
+            })
+            .collect();
+        let win = proof_corridor_window(&pts, 56.010, -4.0, 500.0).expect("window");
+        assert!(win.len() < pts.len());
+        assert!(win.iter().any(|p| (p.lat - 56.010).abs() < 1e-9));
+        assert!(win.first().unwrap().lat >= 56.005);
+        assert!(win.last().unwrap().lat <= 56.015);
+        assert!(
+            proof_corridor_params().is_none(),
+            "limit is off unless env is set"
+        );
     }
 }

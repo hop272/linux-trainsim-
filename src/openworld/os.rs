@@ -458,8 +458,6 @@ impl OsDownload {
             OsPhase::Done { .. } => format!("{} {OS_CREDIT}", s.message),
             OsPhase::Failed { message, .. } => message.clone(),
         };
-        text.push('\n');
-        text.push_str(&super::nwr::nwr_status_text_in(&super::nwr::nwr_data_dir()));
         text
     }
 }
@@ -1169,6 +1167,7 @@ impl OsCorridor {
                 bridge: false,
                 tunnel: false,
                 layer: 0,
+                height_m: None,
                 width_m: None,
                 lanes: None,
                 oneway: false,
@@ -2006,8 +2005,13 @@ pub fn snap_route_to_rail(plan: &[LatLon], lines: &[OsLine]) -> Option<Vec<LatLo
 /// General rules only; nothing depends on a place or route id.
 pub fn apply_os_to_corridor(corridor: &mut CorridorData, os: &OsCorridor) -> String {
     if !os.rail.is_empty() {
-        let ways = os.rail_ways();
+        let mut ways = os.rail_ways();
         if !ways.is_empty() {
+            // Keep OSM-only rails (sidings, loops, branches) and drop the OSM
+            // ways that duplicate the OS geometry by the shared geometric
+            // duplicate filter. OS lines win over OSM ways.
+            ways.extend(corridor.rail.ways.drain(..));
+            super::world::dedupe_rail_ways(&mut ways);
             corridor.rail.ways = ways;
         }
     }

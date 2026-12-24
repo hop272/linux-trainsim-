@@ -12,6 +12,8 @@
 pub mod auto;
 pub mod basemap;
 pub mod builder;
+pub mod clearance;
+pub mod conditions;
 pub mod corridor;
 pub mod dem;
 pub mod fetch;
@@ -27,6 +29,7 @@ pub mod route_build;
 pub mod rt;
 pub mod sky;
 pub mod textures;
+pub mod track_look;
 pub mod turnout;
 pub mod turnout_world;
 pub mod ui;

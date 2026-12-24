@@ -256,6 +256,8 @@ pub struct Road {
     pub bridge: bool,
     pub tunnel: bool,
     pub layer: i32,
+    /// `bridge:height` or `height` on the road way, metres.
+    pub height_m: Option<f32>,
     pub width_m: Option<f32>,
     /// Number of lanes when tagged (`lanes`).
     pub lanes: Option<u32>,
@@ -547,6 +549,13 @@ pub fn fetch_corridor_with_progress(
     bbox: Bbox,
     progress: DownloadProgress<'_>,
 ) -> (Result<CorridorData, String>, bool) {
+    if let Ok(file) = std::env::var("OW_PROOF_CORRIDOR_FILE") {
+        if let Ok(text) = std::fs::read_to_string(&file) {
+            if let Ok(parsed) = parse_overpass_corridor(&text, bbox) {
+                return (Ok(parsed), false);
+            }
+        }
+    }
     let path = corridor_cache_file(bbox);
     if let Some(parsed) = cache_parse_corridor(&path, bbox) {
         // Touch the file so pruning keeps the corridors in recent use.
@@ -1187,9 +1196,12 @@ impl CorridorParser {
                     points,
                     kind,
                     name: tag(tags, "name").unwrap_or("").to_string(),
-                    bridge: is_yes(tag(tags, "bridge")),
-                    tunnel: is_yes(tag(tags, "tunnel")),
+                    bridge: is_bridge_tag(tag(tags, "bridge")),
+                    tunnel: is_tunnel_tag(tag(tags, "tunnel"))
+                        || tag(tags, "tunnel") == Some("culvert"),
                     layer: parse_layer(tag(tags, "layer")),
+                    height_m: parse_height_m(tag(tags, "bridge:height"))
+                        .or_else(|| parse_height_m(tag(tags, "height"))),
                     width_m: parse_width_m(tag(tags, "width")),
                     lanes: tag(tags, "lanes").and_then(|t| {
                         t.trim()

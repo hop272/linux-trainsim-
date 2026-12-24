@@ -20,6 +20,7 @@ use bevy::mesh::{Indices, PrimitiveTopology};
 use bevy::prelude::*;
 
 use super::LatLon;
+use super::clearance;
 use super::corridor::{
     AreaKind, BarrierKind, FurnitureKind, RoadKind, Sidewalk, TreeKind, WaterKind,
 };
@@ -29,9 +30,14 @@ use super::mesh::{
     centroid, frame_shift, hash01, nearest_s, point_in_poly, terrain_height, triangulate,
 };
 use super::route_build::{
-    AlignStructure, AlignStructureKind, Alignment, TUNNEL_ARCH_C, TUNNEL_ARCH_R,
-    TUNNEL_BORE_FLOOR_DROP, TUNNEL_BORE_HALF_W,
+    AlignStructure, AlignStructureKind, Alignment, RoadCrossing, RoadCrossingKind, TUNNEL_ARCH_C,
+    TUNNEL_ARCH_R, TUNNEL_BORE_FLOOR_DROP, TUNNEL_BORE_HALF_W,
 };
+use super::track_look::{
+    BED_GAP_DEPTH_M, BED_GAP_HALF_M, BED_JOIN_MAX_M, MIN_TRACK_SPACING_M, RAIL_TOP_ABOVE_BED_M,
+    TrackBedSample, emit_track_bed, emit_track_end_cap,
+};
+use super::world::OwRoad;
 use super::world::{
     BALLAST_DEPTH_M, BALLAST_HALF_W, CONTACT_WIRE_HEIGHT_M, MESSENGER_WIRE_HEIGHT_M, OwFeatures,
     RAIL_HALF_SPACING_M, SLEEPER_LEN_M, SLEEPER_SPACING_M, TERRAIN_HALF_WIDTH_M,
@@ -56,6 +62,7 @@ pub struct Receiver {
 /// One textured mesh buffer (position, normal, uv, colour, indices).
 #[derive(Default, Clone, Debug)]
 pub struct PhotoMesh {
+    pub tags: Vec<&'static str>,
     pub positions: Vec<[f32; 3]>,
     pub normals: Vec<[f32; 3]>,
     pub uvs: Vec<[f32; 2]>,
@@ -77,6 +84,7 @@ impl PhotoMesh {
     }
 
     pub fn vertex(&mut self, pos: Vec3, normal: Vec3, uv: Vec2, colour: [f32; 4]) -> u32 {
+        self.tags.push(proof_tag());
         let i = self.positions.len() as u32;
         self.positions.push([pos.x, pos.y, pos.z]);
         self.normals.push([normal.x, normal.y, normal.z]);
@@ -274,6 +282,23 @@ impl PhotoChunk {
 }
 
 /// Vegetation density from the quality preset.
+thread_local! {
+    static PROOF_TAG: std::cell::Cell<&'static str> = const { std::cell::Cell::new("unlabelled") };
+}
+pub(crate) fn set_proof_tag(tag: &'static str) {
+    PROOF_TAG.with(|t| t.set(tag));
+}
+fn proof_tag() -> &'static str {
+    PROOF_TAG.with(|t| t.get())
+}
+
+/// Test-only switch: comma list of shape kinds to hide in proof runs.
+pub(crate) fn proof_hidden(kind: &str) -> bool {
+    std::env::var("OW_PROOF_HIDE")
+        .map(|v| v.split(',').any(|x| x.trim().eq_ignore_ascii_case(kind)))
+        .unwrap_or(false)
+}
+
 pub fn veg_density(quality: Quality) -> f32 {
     match quality {
         Quality::Low => 0.45,
@@ -324,7 +349,7 @@ fn mix_weights(a: [f32; 4], b: [f32; 4], t: f32) -> [f32; 4] {
 /// inside the footprint and in a 2 m apron around it, so the building
 /// sits flat and no ground pokes into its floor.
 #[derive(Clone)]
-struct BuildingPad {
+pub(crate) struct BuildingPad {
     outline: Vec<Vec2>,
     bbox: (f32, f32, f32, f32),
     y: f32,
@@ -352,7 +377,7 @@ impl BuildingPad {
 /// One water body of a chunk: outline shifted to the track frame, water
 /// level and whether it is flowing water (surface follows the valley).
 #[derive(Clone)]
-struct WaterBed {
+pub(crate) struct WaterBed {
     outline: Vec<Vec2>,
     bbox: (f32, f32, f32, f32),
     level: f32,
@@ -435,6 +460,7 @@ fn dist_to_alignment(alignment: &Alignment, p: Vec2) -> f32 {
 fn ground_surface(
     alignment: &Alignment,
     dem: &mut DemCache,
+    rails: &[super::world::OwRail],
     pads: &[BuildingPad],
     waters: &[WaterBed],
     p2: Vec2,
@@ -445,11 +471,10 @@ fn ground_surface(
     // bends. Undo the local frame shift for every ground height lookup.
     let pa = p2 - shift;
     let mut y = terrain_height(alignment, dem, pa);
-    for pad in pads {
-        if pad.contains(p2) {
-            return pad.y - 0.03;
-        }
-    }
+    // Building pads do not flatten the ground. Each building wall follows
+    // the sampled ground under its own footprint, so no uphill wall is
+    // swallowed by a cut pad.
+    let _ = pads;
     let mut shore_cap = f32::INFINITY;
     for w in waters {
         if w.contains(p2) {
@@ -510,6 +535,158 @@ fn ground_surface(
     }
     if shore_cap.is_finite() {
         y = shore_cap;
+    }
+    // Fit the ground to every other track: flat under the bed, then a smooth
+    // cutting or embankment from the ballast shoulder out to natural ground.
+    // Fits from all nearby tracks are blended, so between two parallel links
+    // the ground joins smoothly and no flat bench stands above the ground.
+    y = other_rail_bench_blend(alignment, dem, rails, pa, y);
+    y
+}
+
+/// Blend the ground fit for every other track near `pa`. A track under the
+/// point contributes its flat bed; tracks further out fade smoothly to the
+/// natural ground. Weights are normalised to at most one, so two parallel
+/// tracks share the gap between them and average back to natural ground
+/// instead of leaving a flat raised slab with a sharp edge.
+fn other_rail_bench_blend(
+    alignment: &Alignment,
+    dem: &mut DemCache,
+    rails: &[super::world::OwRail],
+    pa: Vec2,
+    natural: f32,
+) -> f32 {
+    let mut fits: Vec<(f32, f32)> = Vec::with_capacity(rails.len());
+    for r in rails {
+        if r.points.len() < 2 {
+            continue;
+        }
+        let mut best: Option<(f32, Vec2)> = None;
+        for w in r.points.windows(2) {
+            let ab = w[1] - w[0];
+            let l2 = ab.length_squared();
+            if l2 < 1e-10 {
+                continue;
+            }
+            let t = ((pa - w[0]).dot(ab) / l2).clamp(0.0, 1.0);
+            let q = w[0] + ab * t;
+            let d = pa.distance(q);
+            if best.map_or(true, |(bd, _)| d < bd) {
+                best = Some((d, q));
+            }
+        }
+        let Some((d, q)) = best else {
+            continue;
+        };
+        let q_natural = terrain_height(alignment, dem, q);
+        let bed = q_natural + RAIL_TOP_ABOVE_BED_M - BALLAST_DEPTH_M - 0.55;
+        fits.push((d, bed));
+    }
+    blend_rail_benches(natural, &fits)
+}
+
+/// Pure blend used by `other_rail_bench_blend`: takes the natural ground and
+/// each nearby track's (distance, bed height) and returns the ground height.
+fn blend_rail_benches(natural: f32, fits: &[(f32, f32)]) -> f32 {
+    const FLAT: f32 = 3.6;
+    let mut weighted_delta = 0.0f32;
+    let mut weight_sum = 0.0f32;
+    for &(d, bed) in fits {
+        let delta = bed - natural;
+        let width = (delta.abs() * 1.8 + 2.4).max(3.6).min(80.0);
+        let w = if d <= FLAT {
+            1.0
+        } else if d < FLAT + width {
+            let t = (d - FLAT) / width;
+            let smooth = t * t * (3.0 - 2.0 * t);
+            1.0 - smooth
+        } else {
+            0.0
+        };
+        if w > 0.0 {
+            weighted_delta += w * delta;
+            weight_sum += w;
+        }
+    }
+    if weight_sum > 0.0 {
+        natural + weighted_delta / weight_sum.max(1.0)
+    } else {
+        natural
+    }
+}
+
+/// Fit natural ground `y` to a track bed at `bed`: flat under the ballast
+/// shoulders (out to the bed edge) and then a smooth cutting or embankment
+/// back to natural ground. Works the same for ground above or below the bed.
+fn rail_bench_fit(y: f32, bed: f32, d: f32) -> f32 {
+    const FLAT: f32 = 3.6;
+    if d <= FLAT {
+        return bed;
+    }
+    let delta = y - bed;
+    // A real cutting or embankment has a gentle side slope, not a steep wall.
+    // Spread the change over enough width that ballast never ends in a tall
+    // sloped lip where it meets the ground.
+    let width = (delta.abs() * 1.8 + 2.4).max(3.6).min(80.0);
+    let t = ((d - FLAT) / width).clamp(0.0, 1.0);
+    let smooth = t * t * (3.0 - 2.0 * t);
+    bed + (y - bed) * smooth
+}
+
+/// Nearest other track centre line to an alignment-local point: distance and
+/// the ground bed height under that track (rail top minus ballast and bed).
+fn other_rail_bed_at(
+    alignment: &Alignment,
+    dem: &mut DemCache,
+    rails: &[super::world::OwRail],
+    pa: Vec2,
+) -> Option<(f32, f32)> {
+    let mut best: Option<(f32, Vec2)> = None;
+    for r in rails {
+        if r.points.len() < 2 {
+            continue;
+        }
+        for w in r.points.windows(2) {
+            let ab = w[1] - w[0];
+            let l2 = ab.length_squared();
+            if l2 < 1e-10 {
+                continue;
+            }
+            let t = ((pa - w[0]).dot(ab) / l2).clamp(0.0, 1.0);
+            let q = w[0] + ab * t;
+            let d = pa.distance(q);
+            if best.map_or(true, |(bd, _)| d < bd) {
+                best = Some((d, q));
+            }
+        }
+    }
+    let (d, q) = best?;
+    let natural = terrain_height(alignment, dem, q);
+    let bed = natural + RAIL_TOP_ABOVE_BED_M - BALLAST_DEPTH_M - 0.55;
+    Some((d, bed))
+}
+
+/// Water surface at a point, kept below the ground and below any track bed
+/// that crosses the water outline.
+fn water_surface_y(
+    alignment: &Alignment,
+    dem: &mut DemCache,
+    rails: &[super::world::OwRail],
+    shift: Vec2,
+    p: Vec2,
+    level: f32,
+    flowing: bool,
+) -> f32 {
+    let pa = p - shift;
+    let g = terrain_height(alignment, dem, pa);
+    let mut y = if flowing { g - 0.05 } else { level };
+    if clearance::lateral_distance(alignment, pa) < clearance::clearance_half_width() + 0.5 {
+        y = y.min(g - 0.8);
+    }
+    if let Some((d, bed)) = other_rail_bed_at(alignment, dem, rails, pa) {
+        if d <= 4.5 {
+            y = y.min(bed - 0.15);
+        }
     }
     y
 }
@@ -597,12 +774,29 @@ fn build_terrain(
         let smp = track.sample(s);
         let right = smp.right();
         let pshift = frame_shift(alignment, track, s);
+        // Over a tunnel the hill must stay above the bore roof for the whole
+        // length, even where the raw DEM dips through the tunnel line.
+        let tunnel_cover = alignment
+            .structures
+            .iter()
+            .filter(|st| st.kind == AlignStructureKind::Tunnel && s >= st.s0 && s <= st.s1)
+            .map(|_| smp.position.y + BORE_ARCH_C + BORE_ARCH_R + 1.2)
+            .fold(f32::NEG_INFINITY, f32::max);
         for r in 0..rows {
             let off = row_off[r];
             let x = smp.position.x + right.x * off;
             let z = smp.position.z + right.z * off;
             let p2 = Vec2::new(x, z);
-            let y = ground_surface(alignment, dem, pads, waters, p2, pshift);
+            let mut y = ground_surface(alignment, dem, &features.rails, pads, waters, p2, pshift);
+            if tunnel_cover.is_finite() {
+                // Inside a tunnel the hill roof stays above the bore.
+                y = y.max(tunnel_cover);
+            } else {
+                // Open track sits in the ground: flat under the bed, then a
+                // smooth cutting or embankment to natural ground.
+                let bed = smp.position.y - RAIL_TOP_ABOVE_BED_M;
+                y = rail_bench_fit(y, bed, off.abs());
+            }
             grid.push(Vec3::new(x, y, z));
             let mut w = land_weights(features, p2 - pshift);
             // Lineside shoulder: trackbed soil and gravel close to the ballast.
@@ -676,23 +870,218 @@ fn build_terrain(
             chunk.ground.indices.extend_from_slice(&[a, b, d, b, e, d]);
         }
     }
+    build_rail_ground_ribbons(
+        chunk, alignment, features, dem, track, s0, s1, pads, waters, &cols_s, &row_off, &weights,
+    );
+}
+
+/// Terrain surface weights at route coordinates (s, lateral offset), taken
+/// by bilinear interpolation from the coarse terrain grid weights. A refined
+/// strip vertex at the same place gets exactly the coarse ground blend.
+fn sample_terrain_weights(
+    cols_s: &[f32],
+    row_off: &[f32],
+    rows: usize,
+    weights: &[[f32; 4]],
+    s: f32,
+    lat: f32,
+) -> [f32; 4] {
+    if cols_s.len() < 2 || rows < 2 || weights.len() < cols_s.len() * rows {
+        return [0.0; 4];
+    }
+    let ci = cols_s
+        .windows(2)
+        .position(|w| s <= w[1])
+        .unwrap_or(cols_s.len() - 2);
+    let tx = ((s - cols_s[ci]) / (cols_s[ci + 1] - cols_s[ci]).max(1e-6)).clamp(0.0, 1.0);
+    let ri = row_off
+        .windows(2)
+        .position(|w| lat <= w[1])
+        .unwrap_or(rows - 2);
+    let ty = ((lat - row_off[ri]) / (row_off[ri + 1] - row_off[ri]).max(1e-6)).clamp(0.0, 1.0);
+    let a = weights[ci * rows + ri];
+    let b = weights[(ci + 1) * rows + ri];
+    let c = weights[ci * rows + ri + 1];
+    let d = weights[(ci + 1) * rows + ri + 1];
+    let mix = |x: f32, y: f32, t: f32| x + (y - x) * t;
+    let mut out = [0.0f32; 4];
+    for k in 0..4 {
+        let top = mix(a[k], b[k], tx);
+        let bot = mix(c[k], d[k], tx);
+        out[k] = mix(top, bot, ty);
+    }
+    out
+}
+
+/// Refined ground strip along every non-route track: extra vertices at the
+/// ballast bed edges and at points across the cutting or embankment blend,
+/// so the terrain follows a narrow siding on steep ground between the coarse
+/// route-grid points. The outer edge meets natural ground and has a small
+/// downward skirt, so it joins the coarse ground without a visible crack.
+#[allow(clippy::too_many_arguments)]
+fn build_rail_ground_ribbons(
+    chunk: &mut PhotoChunk,
+    alignment: &Alignment,
+    features: &OwFeatures,
+    dem: &mut DemCache,
+    track: &TrackPath,
+    s0: f32,
+    s1: f32,
+    pads: &[BuildingPad],
+    waters: &[WaterBed],
+    cols_s: &[f32],
+    row_off: &[f32],
+    weights: &[[f32; 4]],
+) {
+    if proof_hidden("ground") {
+        return;
+    }
+    set_proof_tag("ground_strip:build_rail_ground_ribbons");
+    let len = alignment.length_m;
+    let rows = row_off.len();
+    for r in &features.rails {
+        if r.points.len() < 2 || r.s + r.radius + 12.0 < s0 || r.s - r.radius - 12.0 > s1 {
+            continue;
+        }
+        let raw = resample_rail_line(&r.points, 2.5);
+        if raw.len() < 2 {
+            continue;
+        }
+        // Keep samples inside this chunk with a margin for the ribbon width.
+        let mut samples: Vec<(Vec2, Vec2, f32, Vec2, Vec2, f32)> = Vec::new();
+        for (p, right, arc) in &raw {
+            let (cs, _) = nearest_sd(alignment, *p);
+            if cs < s0 - 10.0 || cs > s1 + 10.0 {
+                continue;
+            }
+            let natural = terrain_height(alignment, dem, *p);
+            let bed = other_rail_bed_at(alignment, dem, &features.rails, *p)
+                .map(|(_, b)| b)
+                .unwrap_or(natural);
+            let blend = ((natural - bed).abs() * 1.8 + 2.4).max(3.6).min(80.0);
+            let outer = 3.6 + blend + 1.0;
+            samples.push((*p, *right, *arc, Vec2::ZERO, Vec2::ZERO, outer));
+        }
+        if samples.len() < 2 {
+            continue;
+        }
+        // Lateral rows across the bed: outer skirt edge, blend, shoulders,
+        // centre and mirrored on the other side.
+        let row_fracs = [
+            -1.0f32,
+            -0.72,
+            -0.5,
+            -0.22,
+            -3.1 / 4.5,
+            0.0,
+            3.1 / 4.5,
+            0.22,
+            0.5,
+            0.72,
+            1.0,
+        ];
+        let nr = row_fracs.len();
+        let nc = samples.len();
+        let mut pos: Vec<Vec3> = Vec::with_capacity(nc * nr);
+        let mut wts: Vec<[f32; 4]> = Vec::with_capacity(nc * nr);
+        let mut shifts: Vec<Vec2> = Vec::with_capacity(nc);
+        for (p, right, _arc, _a, _b, outer) in &samples {
+            let (cs, _) = nearest_sd(alignment, *p);
+            let shift = frame_shift(alignment, track, cs.clamp(0.0, len));
+            shifts.push(shift);
+            let q = *p + shift;
+            let rg = Vec2::new(right.x, right.y);
+            for f in row_fracs {
+                let lateral = f * outer;
+                let qp = q + rg * lateral;
+                let y = ground_surface(alignment, dem, &features.rails, pads, waters, qp, shift);
+                pos.push(Vec3::new(qp.x, y, qp.y));
+                // Use the same coarse terrain weights as the ground around the
+                // strip, interpolated at this point's route coordinates. This
+                // keeps the surface blend identical, so no separate green or
+                // differently coloured band can appear beside the track.
+                let (cs_r, lat_r, _) = clearance::nearest_lateral(alignment, qp - shift);
+                let w = sample_terrain_weights(cols_s, row_off, rows, weights, cs_r, lat_r);
+                wts.push(w);
+            }
+        }
+        // Proper slope normals from the strip grid, so the refined ground
+        // shades like the ground around it and leaves no bright or dark band.
+        let mut normals: Vec<Vec3> = vec![Vec3::Y; pos.len()];
+        for c in 0..nc {
+            for rr in 0..nr {
+                let c0 = c.saturating_sub(1);
+                let c1 = (c + 1).min(nc - 1);
+                let r0 = rr.saturating_sub(1);
+                let r1 = (rr + 1).min(nr - 1);
+                let along = pos[c1 * nr + rr] - pos[c0 * nr + rr];
+                let across = pos[c * nr + r1] - pos[c * nr + r0];
+                let mut n = along.cross(across).normalize_or_zero();
+                if n.y < 0.0 {
+                    n = -n;
+                }
+                if n == Vec3::ZERO {
+                    n = Vec3::Y;
+                }
+                normals[c * nr + rr] = n;
+            }
+        }
+        let base_idx = chunk.ground.positions.len() as u32;
+        for c in 0..nc {
+            for rr in 0..nr {
+                let idx = c * nr + rr;
+                let p = pos[idx];
+                chunk
+                    .ground
+                    .vertex(p, normals[idx], Vec2::new(p.x, p.z), wts[idx]);
+            }
+        }
+        for c in 0..nc - 1 {
+            for rr in 0..nr - 1 {
+                let a = base_idx + (c * nr + rr) as u32;
+                let b = a + 1;
+                let d = base_idx + ((c + 1) * nr + rr) as u32;
+                let e = d + 1;
+                // Winding matching the main terrain grid.
+                chunk.ground.indices.extend_from_slice(&[a, b, d, b, e, d]);
+            }
+        }
+        // Small vertical skirt at both outer edges hides any hairline gap
+        // between this refined strip and the coarser ground triangles.
+        for (edge_r, sgn) in [(0usize, -1.0f32), (nr - 1, 1.0)] {
+            let skirt_base = chunk.ground.positions.len() as u32;
+            for c in 0..nc {
+                let idx = c * nr + edge_r;
+                let p = pos[idx];
+                chunk.ground.vertex(
+                    p - Vec3::Y * 0.6,
+                    normals[idx],
+                    Vec2::new(p.x, p.z),
+                    wts[idx],
+                );
+            }
+            for c in 0..nc - 1 {
+                let top_a = base_idx + (c * nr + edge_r) as u32;
+                let top_b = base_idx + ((c + 1) * nr + edge_r) as u32;
+                let bot_a = skirt_base + c as u32;
+                let bot_b = skirt_base + c as u32 + 1;
+                if sgn < 0.0 {
+                    chunk
+                        .ground
+                        .indices
+                        .extend_from_slice(&[top_a, top_b, bot_b, top_b, bot_a, bot_a]);
+                } else {
+                    chunk
+                        .ground
+                        .indices
+                        .extend_from_slice(&[top_a, bot_b, top_b, top_a, bot_a, bot_b]);
+                }
+            }
+        }
+    }
 }
 
 // --- Track -------------------------------------------------------------------
-
-/// Gap half width between two joined ballast beds (one central trough).
-const BED_GAP_HALF_M: f32 = 0.18;
-/// Depth of the small central trough that joins two ballast beds.
-const BED_GAP_DEPTH_M: f32 = 0.10;
-/// Outer shoulder width beyond the ballast top edge.
-const BALLAST_SHOULDER_M: f32 = 0.75;
-/// Two track centres closer than this have overlapping ballast beds and are
-/// drawn as one joined bed with a small gap between them.
-const BED_JOIN_MAX_M: f32 = BALLAST_HALF_W * 2.0 + BED_GAP_HALF_M * 2.0;
-/// Centres closer than this are the same line, not two tracks.
-const MIN_TRACK_SPACING_M: f32 = 1.8;
-/// Rail top above the flat trackbed ground (bed + ballast + rail).
-const RAIL_TOP_ABOVE_BED_M: f32 = BALLAST_DEPTH_M + 0.55;
 
 /// Nearest point on one centre line that is parallel to the current line and
 /// on the given side. Returns (distance, side) where side is +1 right, -1 left.
@@ -713,8 +1102,14 @@ fn nearest_parallel_on_line(
         if l2 < 1e-10 {
             continue;
         }
-        let t = ((p - a).dot(ab) / l2).clamp(0.0, 1.0);
-        let q = a + ab * t;
+        let t_raw = (p - a).dot(ab) / l2;
+        // A line that only starts or ends beside this point is an end-to-end
+        // continuation or a diverging branch, not a parallel neighbour: do
+        // not shorten this bed's ballast edge for it.
+        if t_raw <= 0.0 || t_raw >= 1.0 {
+            continue;
+        }
+        let q = a + ab * t_raw;
         let d = q - p;
         let dist = d.length();
         if dist < MIN_TRACK_SPACING_M || dist > BED_JOIN_MAX_M {
@@ -722,6 +1117,9 @@ fn nearest_parallel_on_line(
         }
         let dir = ab / l2.sqrt();
         if dir.dot(tangent).abs() < 0.5 {
+            continue;
+        }
+        if (q - p).dot(tangent).abs() > 1.5 {
             continue;
         }
         let side = if d.dot(right) >= 0.0 { 1.0 } else { -1.0 };
@@ -779,19 +1177,6 @@ fn bed_edge(neighbor_d: f32) -> (f32, bool) {
     }
 }
 
-#[derive(Clone, Copy)]
-struct MainBedPoint {
-    p: Vec3,
-    right: Vec3,
-    s: f32,
-    edge_l: f32,
-    edge_r: f32,
-    nb_l: f32,
-    nb_r: f32,
-    join_l: bool,
-    join_r: bool,
-}
-
 fn build_track(
     chunk: &mut PhotoChunk,
     alignment: &Alignment,
@@ -803,8 +1188,7 @@ fn build_track(
 ) {
     let step = 2.5f32;
     let n = (((s1 - s0) / step).ceil() as usize).max(1);
-    let drop = Vec3::new(0.0, -BALLAST_DEPTH_M, 0.0);
-    let mut prev: Option<MainBedPoint> = None;
+    let mut samples: Vec<TrackBedSample> = Vec::with_capacity(n + 1);
     for k in 0..=n {
         let s = s0 + (s1 - s0) * k as f32 / n as f32;
         let smp = track.sample(s);
@@ -818,176 +1202,20 @@ fn build_track(
             bed_neighbor_dists(p_align, right2, tangent2, features, alignment, None, false);
         let (edge_r, join_r) = bed_edge(dr);
         let (edge_l, join_l) = bed_edge(dl);
-        let cur = MainBedPoint {
+        samples.push(TrackBedSample {
             p,
             right,
-            s,
+            arc: s,
             edge_l,
             edge_r,
             nb_l: if join_l { dl } else { 0.0 },
             nb_r: if join_r { dr } else { 0.0 },
             join_l,
             join_r,
-        };
-        if let Some(pp) = prev {
-            let pr = pp.right;
-            let ps = pp.s;
-            let v0 = ps / 1.6;
-            let v1 = s / 1.6;
-            // Outer shoulders only where this side is not joined to another
-            // track's bed.
-            if !(pp.join_l && join_l) {
-                let a_hi = pp.p + pr * -pp.edge_l + drop;
-                let a_lo = pp.p + pr * -3.1 + drop + Vec3::new(0.0, -0.5, 0.0);
-                let b_hi = p + right * -edge_l + drop;
-                let b_lo = p + right * 3.1 * -1.0 + drop + Vec3::new(0.0, -0.5, 0.0);
-                chunk.solid(Surface::Ballast).quad(
-                    [a_hi, b_hi, b_lo, a_lo],
-                    [
-                        Vec2::new(0.0, v0),
-                        Vec2::new(0.0, v1),
-                        Vec2::new(0.65, v1),
-                        Vec2::new(0.65, v0),
-                    ],
-                    WHITE,
-                );
-            }
-            if !(pp.join_r && join_r) {
-                let c_hi = p + right * edge_r + drop;
-                let c_lo = p + right * 3.1 + drop + Vec3::new(0.0, -0.5, 0.0);
-                let d_hi = pp.p + pr * pp.edge_r + drop;
-                let d_lo = pp.p + pr * 3.1 + drop + Vec3::new(0.0, -0.5, 0.0);
-                chunk.solid(Surface::Ballast).quad(
-                    [d_lo, c_lo, c_hi, d_hi],
-                    [
-                        Vec2::new(0.65, v0),
-                        Vec2::new(1.3, v0),
-                        Vec2::new(1.3, v1),
-                        Vec2::new(0.65, v1),
-                    ],
-                    WHITE,
-                );
-            }
-            // Ballast top between the two bed edges.
-            let e0 = pp.p + pr * -pp.edge_l + drop;
-            let e1 = pp.p + pr * pp.edge_r + drop;
-            let f0 = p + right * -edge_l + drop;
-            let f1 = p + right * edge_r + drop;
-            let w0 = (pp.edge_l + pp.edge_r) / 1.6;
-            let w1 = (edge_l + edge_r) / 1.6;
-            chunk.solid(Surface::Ballast).quad(
-                [e0, e1, f1, f0],
-                [
-                    Vec2::new(0.0, v0),
-                    Vec2::new(w0, v0),
-                    Vec2::new(w1, v1),
-                    Vec2::new(0.0, v1),
-                ],
-                WHITE,
-            );
-            // Small trough joining the two beds when a neighbour is present.
-            if pp.join_r && join_r {
-                let g0 = pp.p + pr * pp.edge_r + drop;
-                let g1 = pp.p + pr * (pp.nb_r * 0.5) + drop + Vec3::new(0.0, -BED_GAP_DEPTH_M, 0.0);
-                let h0 = p + right * edge_r + drop;
-                let h1 =
-                    p + right * (cur.nb_r * 0.5) + drop + Vec3::new(0.0, -BED_GAP_DEPTH_M, 0.0);
-                chunk.solid(Surface::Ballast).quad_n(
-                    [g0, g1, h1, h0],
-                    [
-                        Vec2::new(0.0, v0),
-                        Vec2::new(0.2, v0),
-                        Vec2::new(0.2, v1),
-                        Vec2::new(0.0, v1),
-                    ],
-                    Vec3::Y,
-                    WHITE,
-                );
-            }
-            if pp.join_l && join_l {
-                let g1 =
-                    pp.p + pr * (-pp.nb_l * 0.5) + drop + Vec3::new(0.0, -BED_GAP_DEPTH_M, 0.0);
-                let g0 = pp.p + pr * -pp.edge_l + drop;
-                let h1 =
-                    p + right * (-cur.nb_l * 0.5) + drop + Vec3::new(0.0, -BED_GAP_DEPTH_M, 0.0);
-                let h0 = p + right * -edge_l + drop;
-                chunk.solid(Surface::Ballast).quad_n(
-                    [g1, g0, h0, h1],
-                    [
-                        Vec2::new(0.0, v0),
-                        Vec2::new(0.2, v0),
-                        Vec2::new(0.2, v1),
-                        Vec2::new(0.0, v1),
-                    ],
-                    Vec3::Y,
-                    WHITE,
-                );
-            }
-            // Rail: polished head and rusty web.
-            let v0r = ps / 0.6;
-            let v1r = s / 0.6;
-            for side in [-RAIL_HALF_SPACING_M, RAIL_HALF_SPACING_M] {
-                let r0 = pr * side;
-                let r1 = right * side;
-                let w = 0.036;
-                let rt0 = pp.p + r0 + pr * -w;
-                let rt1 = pp.p + r0 + pr * w;
-                let nt0 = p + r1 + right * -w;
-                let nt1 = p + r1 + right * w;
-                let rail_drop = Vec3::new(0.0, -0.16, 0.0);
-                let top = chunk.solid(Surface::RailSteel);
-                top.quad(
-                    [rt0, nt0, nt1, rt1],
-                    [
-                        Vec2::new(0.0, v0r),
-                        Vec2::new(0.0, v1r),
-                        Vec2::new(0.12, v1r),
-                        Vec2::new(0.12, v0r),
-                    ],
-                    WHITE,
-                );
-                let web = chunk.solid(Surface::MastSteel);
-                web.quad(
-                    [nt0 + rail_drop, rt0 + rail_drop, rt0, nt0],
-                    [
-                        Vec2::new(0.0, v0r),
-                        Vec2::new(0.0, v1r),
-                        Vec2::new(0.12, v1r),
-                        Vec2::new(0.12, v0r),
-                    ],
-                    [0.62, 0.52, 0.46, 1.0],
-                );
-                web.quad(
-                    [rt1 + rail_drop, nt1 + rail_drop, nt1, rt1],
-                    [
-                        Vec2::new(0.0, v0r),
-                        Vec2::new(0.0, v1r),
-                        Vec2::new(0.12, v1r),
-                        Vec2::new(0.12, v0r),
-                    ],
-                    [0.62, 0.52, 0.46, 1.0],
-                );
-            }
-        }
-        prev = Some(cur);
+            bed: true,
+        });
     }
-
-    // Sleepers: creosoted timber blocks.
-    let first = (s0 / SLEEPER_SPACING_M).ceil() as i64;
-    let mut k = first;
-    while (k as f32) * SLEEPER_SPACING_M < s1 {
-        let s = k as f32 * SLEEPER_SPACING_M;
-        let smp = track.sample(s);
-        let shade = 0.82 + hash01(k as i32, 3, 41) * 0.3;
-        chunk.solid(Surface::Sleeper).box_yaw(
-            smp.position + Vec3::new(0.0, -0.18 - 0.075, 0.0),
-            Vec3::new(SLEEPER_LEN_M * 0.5, 0.075, 0.13),
-            smp.heading,
-            0.9,
-            [shade, shade, shade, 1.0],
-        );
-        k += 1;
-    }
+    emit_track_bed(chunk, &samples);
 
     // Signals: a post with a small head next to the line.
     for sig in &features.signals {
@@ -1089,6 +1317,14 @@ fn build_track(
         let wire_n = n.max(1);
         for k in 0..=wire_n {
             let s = s0 + (s1 - s0) * k as f32 / wire_n as f32;
+            let in_tunnel = alignment
+                .structure_at(s)
+                .map(|st| st.kind == AlignStructureKind::Tunnel)
+                .unwrap_or(false);
+            if in_tunnel {
+                prev_wire = None;
+                continue;
+            }
             let smp = track.sample(s);
             let contact = smp.position + Vec3::Y * CONTACT_WIRE_HEIGHT_M;
             let messenger = smp.position + Vec3::Y * MESSENGER_WIRE_HEIGHT_M;
@@ -1156,6 +1392,14 @@ fn build_track(
         // Droppers between messenger and contact wire.
         let mut ds = s0;
         while ds < s1 {
+            if alignment
+                .structure_at(ds)
+                .map(|st| st.kind == AlignStructureKind::Tunnel)
+                .unwrap_or(false)
+            {
+                ds += 9.0;
+                continue;
+            }
             let smp = track.sample(ds);
             let m =
                 smp.position + Vec3::Y * ((MESSENGER_WIRE_HEIGHT_M + CONTACT_WIRE_HEIGHT_M) * 0.5);
@@ -1230,6 +1474,7 @@ struct RailBedPoint {
     nb_r: f32,
     join_l: bool,
     join_r: bool,
+    bed: bool,
 }
 
 fn lerp_rail_bed(a: RailBedPoint, b: RailBedPoint, t: f32) -> RailBedPoint {
@@ -1244,6 +1489,7 @@ fn lerp_rail_bed(a: RailBedPoint, b: RailBedPoint, t: f32) -> RailBedPoint {
         nb_r: a.nb_r + (b.nb_r - a.nb_r) * t,
         join_l: a.join_l && b.join_l,
         join_r: a.join_r && b.join_r,
+        bed: a.bed && b.bed,
     }
 }
 
@@ -1318,6 +1564,41 @@ fn endpoint_connected(
     false
 }
 
+/// True when a point is within `margin` of another non-connector rail centre
+/// line. A connector there lies inside an existing bed, so only its rails are
+/// drawn and no second ballast or sleeper layer is laid on top.
+fn rail_near_other(features: &OwFeatures, self_idx: usize, p: Vec2, margin: f32) -> bool {
+    for (i, r) in features.rails.iter().enumerate() {
+        if i == self_idx || r.connector || r.points.len() < 2 {
+            continue;
+        }
+        for w in r.points.windows(2) {
+            let ab = w[1] - w[0];
+            let l2 = ab.length_squared();
+            let t = if l2 > 1e-12 {
+                ((p - w[0]).dot(ab) / l2).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            if p.distance(w[0] + ab * t) < margin {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Rail top for an other rail: in the main track corridor it follows the
+/// track path height (bridge deck or ground); outside it follows the ground.
+fn other_rail_rail_y(ground_y: f32, path_y: f32, lateral: f32) -> f32 {
+    let corridor = DECK_HALF_W + PARAPET_T_M + super::track_look::BALLAST_BED_EDGE_M;
+    if lateral <= corridor {
+        path_y + RAIL_TOP_ABOVE_BED_M
+    } else {
+        ground_y + RAIL_TOP_ABOVE_BED_M
+    }
+}
+
 fn build_other_rails(
     chunk: &mut PhotoChunk,
     alignment: &Alignment,
@@ -1327,38 +1608,10 @@ fn build_other_rails(
     s0: f32,
     s1: f32,
 ) {
-    let mut sleepers_left = 3000usize;
     for (ri, r) in features.rails.iter().enumerate() {
         if r.points.len() < 2 || r.s + r.radius + 4.0 < s0 || r.s - r.radius - 4.0 > s1 {
             continue;
         }
-        let (ballast_s, ballast_c, rail_s, rail_c, sleep_s, sleep_c) = match r.look {
-            0 => (
-                Surface::Ballast,
-                WHITE,
-                Surface::RailSteel,
-                WHITE,
-                Surface::Sleeper,
-                WHITE,
-            ),
-            1 => (
-                Surface::Ballast,
-                [0.72, 0.65, 0.56, 1.0],
-                Surface::RailSteel,
-                [0.56, 0.40, 0.32, 1.0],
-                Surface::Sleeper,
-                [0.68, 0.58, 0.46, 1.0],
-            ),
-            _ => (
-                Surface::Gravel,
-                [0.60, 0.64, 0.46, 1.0],
-                Surface::RustClad,
-                [0.60, 0.40, 0.30, 1.0],
-                Surface::RustClad,
-                [0.50, 0.38, 0.28, 1.0],
-            ),
-        };
-        let rails_only = r.connector;
         let raw = resample_rail_line(&r.points, 2.5);
         if raw.len() < 2 {
             continue;
@@ -1384,18 +1637,17 @@ fn build_other_rails(
                     nb_r: if join_r { dr } else { 0.0 },
                     join_l,
                     join_r,
+                    bed: !r.connector
+                        || (clearance::lateral_distance(alignment, *p) >= BED_JOIN_MAX_M
+                            && !rail_near_other(features, ri, *p, BED_JOIN_MAX_M)),
                 }
             })
             .collect();
-        let buv = |v: Vec3| Vec2::new(v.x / 2.6, v.z / 2.6);
-        let world = |q: Vec2, rv: Vec2, y: f32, off: f32, up: f32| -> Vec3 {
-            Vec3::new(q.x + rv.x * off, y + up, q.y + rv.y * off)
-        };
+        let len = alignment.length_m;
         for pair in samples.windows(2) {
             let Some((sa, sb)) = clip_rail_bed_pair(pair[0], pair[1], s0, s1) else {
                 continue;
             };
-            let len = alignment.length_m;
             let sha = frame_shift(alignment, track, sa.cs.clamp(0.0, len));
             let shb = frame_shift(alignment, track, sb.cs.clamp(0.0, len));
             let qa = sa.p + sha;
@@ -1405,193 +1657,49 @@ fn build_other_rails(
             }
             let ground_a = terrain_height(alignment, dem, sa.p);
             let ground_b = terrain_height(alignment, dem, sb.p);
-            let rail_a = ground_a + RAIL_TOP_ABOVE_BED_M;
-            let rail_b = ground_b + RAIL_TOP_ABOVE_BED_M;
-            let top_a = rail_a - BALLAST_DEPTH_M;
-            let top_b = rail_b - BALLAST_DEPTH_M;
-            let ra = sa.right;
-            let rb = sb.right;
-            let yaw = (qb - qa).x.atan2((qb - qa).y);
-            // Connectors draw rails only: the route and the joined line
-            // already carry the ballast bed and sleepers under the switch.
-            if !rails_only {
-                let e0 = world(qa, ra, top_a, -sa.edge_l, 0.0);
-                let e1 = world(qa, ra, top_a, sa.edge_r, 0.0);
-                let f0 = world(qb, rb, top_b, -sb.edge_l, 0.0);
-                let f1 = world(qb, rb, top_b, sb.edge_r, 0.0);
-                chunk.solid(ballast_s).quad_n(
-                    [e0, e1, f1, f0],
-                    [buv(e0), buv(e1), buv(f1), buv(f0)],
-                    Vec3::Y,
-                    ballast_c,
-                );
-                // Outer shoulders, only on sides without a joined neighbour.
-                for side in [-1.0f32, 1.0f32] {
-                    let (joined, edge_a, edge_b) = if side > 0.0 {
-                        (sa.join_r && sb.join_r, sa.edge_r, sb.edge_r)
-                    } else {
-                        (sa.join_l && sb.join_l, sa.edge_l, sb.edge_l)
-                    };
-                    if joined {
-                        continue;
-                    }
-                    let s0a = world(qa, ra, top_a, side * edge_a, 0.0);
-                    let s0b = world(
-                        qa,
-                        ra,
-                        top_a,
-                        side * (BALLAST_HALF_W + BALLAST_SHOULDER_M),
-                        -0.5,
-                    );
-                    let s1a = world(qb, rb, top_b, side * edge_b, 0.0);
-                    let s1b = world(
-                        qb,
-                        rb,
-                        top_b,
-                        side * (BALLAST_HALF_W + BALLAST_SHOULDER_M),
-                        -0.5,
-                    );
-                    let nrm = Vec3::new(rb.x * side * 0.6, 0.8, rb.y * side * 0.6);
-                    let (q, quv) = if side > 0.0 {
-                        (
-                            [s1b, s1a, s0a, s0b],
-                            [buv(s1b), buv(s1a), buv(s0a), buv(s0b)],
-                        )
-                    } else {
-                        (
-                            [s0b, s0a, s1a, s1b],
-                            [buv(s0b), buv(s0a), buv(s1a), buv(s1b)],
-                        )
-                    };
-                    chunk.solid(ballast_s).quad_n(q, quv, nrm, ballast_c);
-                }
-                // Trough halves where a neighbour joins this bed.
-                if sa.join_r && sb.join_r {
-                    let g0 = world(qa, ra, top_a, sa.edge_r, 0.0);
-                    let g1 = world(qa, ra, top_a, sa.nb_r * 0.5, -BED_GAP_DEPTH_M);
-                    let h0 = world(qb, rb, top_b, sb.edge_r, 0.0);
-                    let h1 = world(qb, rb, top_b, sb.nb_r * 0.5, -BED_GAP_DEPTH_M);
-                    chunk.solid(ballast_s).quad_n(
-                        [g0, g1, h1, h0],
-                        [buv(g0), buv(g1), buv(h1), buv(h0)],
-                        Vec3::Y,
-                        ballast_c,
-                    );
-                }
-                if sa.join_l && sb.join_l {
-                    let g0 = world(qa, ra, top_a, -sa.edge_l, 0.0);
-                    let g1 = world(qa, ra, top_a, -sa.nb_l * 0.5, -BED_GAP_DEPTH_M);
-                    let h0 = world(qb, rb, top_b, -sb.edge_l, 0.0);
-                    let h1 = world(qb, rb, top_b, -sb.nb_l * 0.5, -BED_GAP_DEPTH_M);
-                    chunk.solid(ballast_s).quad_n(
-                        [g1, g0, h0, h1],
-                        [buv(g1), buv(g0), buv(h0), buv(h1)],
-                        Vec3::Y,
-                        ballast_c,
-                    );
-                }
-            }
-            // Rails: own pair at the real gauge offset on this line.
-            for side in [-RAIL_HALF_SPACING_M, RAIL_HALF_SPACING_M] {
-                let w = 0.036f32;
-                let a_l = world(qa, ra, rail_a, side - w, 0.0);
-                let a_r = world(qa, ra, rail_a, side + w, 0.0);
-                let b_l = world(qb, rb, rail_b, side - w, 0.0);
-                let b_r = world(qb, rb, rail_b, side + w, 0.0);
-                chunk.solid(rail_s).quad_n(
-                    [a_l, b_l, b_r, a_r],
-                    [buv(a_l), buv(b_l), buv(b_r), buv(a_r)],
-                    Vec3::Y,
-                    rail_c,
-                );
-                for sd in [-1.0f32, 1.0f32] {
-                    let nrm = Vec3::new(ra.x * sd, 0.0, ra.y * sd);
-                    let t0 = world(qa, ra, rail_a, side + sd * w, 0.0);
-                    let b0 = world(qa, ra, rail_a, side + sd * w, -0.16);
-                    let t1 = world(qb, rb, rail_b, side + sd * w, 0.0);
-                    let b1 = world(qb, rb, rail_b, side + sd * w, -0.16);
-                    chunk.solid(rail_s).quad_n(
-                        [b0, t0, t1, b1],
-                        [buv(b0), buv(t0), buv(t1), buv(b1)],
-                        nrm,
-                        rail_c,
-                    );
-                }
-            }
-            // Sleepers at true spacing along this line, on top of the ballast.
-            let seg_start = sa.arc;
-            let seg_end = sb.arc;
-            let first_k = (seg_start / SLEEPER_SPACING_M).ceil() as i64;
-            let last_k = ((seg_end - 1e-4) / SLEEPER_SPACING_M).floor() as i64;
-            for k in first_k..=last_k {
-                if rails_only {
-                    break;
-                }
-                if sleepers_left == 0 {
-                    break;
-                }
-                let d = k as f32 * SLEEPER_SPACING_M;
-                let f = ((d - seg_start) / (seg_end - seg_start).max(1e-5)).clamp(0.0, 1.0);
-                let q = qa.lerp(qb, f);
-                let yy = rail_a + (rail_b - rail_a) * f;
-                let shade = 0.84 + hash01(k as i32, 5, 17) * 0.26;
-                let c = [
-                    sleep_c[0] * shade,
-                    sleep_c[1] * shade,
-                    sleep_c[2] * shade,
-                    1.0,
-                ];
-                chunk.solid(sleep_s).box_yaw(
-                    Vec3::new(q.x, yy - 0.18 - 0.075, q.y),
-                    Vec3::new(SLEEPER_LEN_M * 0.5, 0.075, 0.125),
-                    yaw,
-                    1.0,
-                    c,
-                );
-                sleepers_left -= 1;
-            }
+            let path_a = track.sample(sa.cs.clamp(0.0, len)).position.y;
+            let path_b = track.sample(sb.cs.clamp(0.0, len)).position.y;
+            let lat_a = clearance::lateral_distance(alignment, sa.p);
+            let lat_b = clearance::lateral_distance(alignment, sb.p);
+            let rail_a = other_rail_rail_y(ground_a, path_a, lat_a);
+            let rail_b = other_rail_rail_y(ground_b, path_b, lat_b);
+            let ra = Vec3::new(sa.right.x, 0.0, sa.right.y);
+            let rb = Vec3::new(sb.right.x, 0.0, sb.right.y);
+            let ma = TrackBedSample {
+                p: Vec3::new(qa.x, rail_a, qa.y),
+                right: ra,
+                arc: sa.arc,
+                edge_l: sa.edge_l,
+                edge_r: sa.edge_r,
+                nb_l: sa.nb_l,
+                nb_r: sa.nb_r,
+                join_l: sa.join_l,
+                join_r: sa.join_r,
+                bed: sa.bed,
+            };
+            let mb = TrackBedSample {
+                p: Vec3::new(qb.x, rail_b, qb.y),
+                right: rb,
+                arc: sb.arc,
+                edge_l: sb.edge_l,
+                edge_r: sb.edge_r,
+                nb_l: sb.nb_l,
+                nb_r: sb.nb_r,
+                join_l: sb.join_l,
+                join_r: sb.join_r,
+                bed: sb.bed,
+            };
+            emit_track_bed(chunk, &[ma, mb]);
             // Proper end caps: a siding or line stops at its real end.
-            let dir_w = (qb - qa).normalize_or_zero();
-            if !rails_only && sa.arc <= 1e-3 && !endpoint_connected(alignment, features, ri, sa.p) {
-                let nrm = Vec3::new(-dir_w.x, 0.0, -dir_w.y);
-                let a0 = world(qa, ra, top_a, -sa.edge_l, 0.0);
-                let a1 = world(qa, ra, top_a, sa.edge_r, 0.0);
-                let b0 = world(qa, ra, top_a, sa.edge_r, -0.6);
-                let b1 = world(qa, ra, top_a, -sa.edge_l, -0.6);
-                chunk.solid(ballast_s).quad_n(
-                    [a0, a1, b0, b1],
-                    [buv(a0), buv(a1), buv(b0), buv(b1)],
-                    nrm,
-                    ballast_c,
-                );
-                chunk.solid(ballast_s).quad_n(
-                    [a1, a0, b1, b0],
-                    [buv(a1), buv(a0), buv(b1), buv(b0)],
-                    -nrm,
-                    ballast_c,
-                );
+            let dir_w = Vec3::new(qb.x - qa.x, 0.0, qb.y - qa.y).normalize_or_zero();
+            if sa.arc <= 1e-3 && sa.bed && !endpoint_connected(alignment, features, ri, sa.p) {
+                emit_track_end_cap(chunk, ma, dir_w, false);
             }
-            if !rails_only
-                && sb.arc >= total - 1e-3
+            if sb.arc >= total - 1e-3
+                && sb.bed
                 && !endpoint_connected(alignment, features, ri, sb.p)
             {
-                let nrm = Vec3::new(dir_w.x, 0.0, dir_w.y);
-                let a0 = world(qb, rb, top_b, -sb.edge_l, 0.0);
-                let a1 = world(qb, rb, top_b, sb.edge_r, 0.0);
-                let b0 = world(qb, rb, top_b, sb.edge_r, -0.6);
-                let b1 = world(qb, rb, top_b, -sb.edge_l, -0.6);
-                chunk.solid(ballast_s).quad_n(
-                    [a0, a1, b0, b1],
-                    [buv(a0), buv(a1), buv(b0), buv(b1)],
-                    nrm,
-                    ballast_c,
-                );
-                chunk.solid(ballast_s).quad_n(
-                    [a1, a0, b1, b0],
-                    [buv(a1), buv(a0), buv(b1), buv(b0)],
-                    -nrm,
-                    ballast_c,
-                );
+                emit_track_end_cap(chunk, mb, dir_w, true);
             }
         }
     }
@@ -2039,6 +2147,83 @@ fn add_window(
     });
 }
 
+/// True when a building footprint stays clear of every track, bridge deck
+/// and tunnel bore. Uses the existing track clearance zone.
+fn building_clears_tracks(
+    alignment: &Alignment,
+    features: &OwFeatures,
+    outline: &[Vec2],
+    shift: Vec2,
+) -> bool {
+    let pts: Vec<Vec2> = outline.iter().map(|p| *p - shift).collect();
+    let centre = centroid(&pts);
+    let mut test = |p: Vec2| -> bool {
+        let d = clearance::track_lateral_distance(alignment, &features.rails, p);
+        if d < clearance::clearance_half_width() + 1.0 {
+            return false;
+        }
+        let (s, lat, _) = clearance::nearest_lateral(alignment, p);
+        if let Some(st) = alignment.structure_at(s.clamp(0.0, alignment.length_m)) {
+            match st.kind {
+                AlignStructureKind::Bridge => {
+                    if lat.abs() < DECK_HALF_W + PARAPET_T_M + 1.0 {
+                        return false;
+                    }
+                }
+                AlignStructureKind::Tunnel => {
+                    if lat.abs() < PORTAL_OUTER_HALF_W + 1.0 {
+                        return false;
+                    }
+                }
+                _ => {}
+            }
+        }
+        true
+    };
+    if !test(centre) {
+        return false;
+    }
+    let n = pts.len();
+    for i in 0..n {
+        let a = pts[i];
+        let b = pts[(i + 1) % n];
+        if !test(a) || !test((a + b) * 0.5) || !test(pts[i]) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Lowest ground under a building footprint: all corners, edge midpoints and
+/// the centre.
+fn footprint_ground_range(
+    alignment: &Alignment,
+    dem: &mut DemCache,
+    outline: &[Vec2],
+    shift: Vec2,
+) -> (f32, f32) {
+    let mut g_min = f32::INFINITY;
+    let mut g_max = f32::NEG_INFINITY;
+    let n = outline.len();
+    if n == 0 {
+        return (0.0, 0.0);
+    }
+    let local: Vec<Vec2> = outline.iter().map(|p| *p - shift).collect();
+    let mut take = |dem: &mut DemCache, p: Vec2| {
+        let g = terrain_height(alignment, dem, p);
+        g_min = g_min.min(g);
+        g_max = g_max.max(g);
+    };
+    for i in 0..n {
+        let a = local[i];
+        let b = local[(i + 1) % n];
+        take(dem, a);
+        take(dem, (a + b) * 0.5);
+    }
+    take(dem, centroid(&local));
+    (g_min, g_max)
+}
+
 fn add_building(
     chunk: &mut PhotoChunk,
     alignment: &Alignment,
@@ -2066,10 +2251,12 @@ fn add_building(
     if area < 0.0 {
         poly.reverse();
     }
-    // The terrain is levelled to `pad_y` under the footprint. The walls run
-    // 0.45 m into the pad so no gap opens at the base; the walls stand on
-    // the pad, so the building is level and never sunk into a slope.
-    let base = pad_y - 0.45;
+    // `pad_y` is the highest ground under the footprint. Every wall bottom
+    // follows the sampled ground at its own corners with a small skirt, so
+    // the building keeps its whole footprint and no corner floats.
+    let local_poly: Vec<Vec2> = poly.iter().map(|p| *p - shift).collect();
+    let corner_ground =
+        |i: usize, dem: &mut DemCache| -> f32 { terrain_height(alignment, dem, local_poly[i]) };
     let ground_ref = pad_y;
     let eaves = ground_ref + b.height;
     let seed = (centre.x * 13.0) as i32 + (centre.y * 7.0) as i32 * 31;
@@ -2232,9 +2419,13 @@ fn add_building(
         }
         let dir = e / len;
         let out = Vec2::new(dir.y, -dir.x); // outward for a CCW footprint
-        let pa = Vec3::new(a.x, base, a.y);
-        let pc = Vec3::new(c.x, base, c.y);
-        let h = eaves - base;
+        let ga = corner_ground(i, dem);
+        let gc = corner_ground((i + 1) % n, dem);
+        let pa = Vec3::new(a.x, ga - 0.45, a.y);
+        let pc = Vec3::new(c.x, gc - 0.45, c.y);
+        let ta = Vec3::new(a.x, eaves, a.y);
+        let tc = Vec3::new(c.x, eaves, c.y);
+        let h = (eaves - ga).max(0.5);
         let uv = [
             Vec2::new(0.0, 0.0),
             Vec2::new(0.0, h / wall_t),
@@ -2242,11 +2433,13 @@ fn add_building(
             Vec2::new(len / wall_t, 0.0),
         ];
         chunk.solid(wall).quad_n(
-            [pa, pa + Vec3::Y * h, pc + Vec3::Y * h, pc],
+            [pa, ta, tc, pc],
             uv,
             Vec3::new(out.x, 0.0, out.y),
             wall_tint,
         );
+        // Windows and the door sit from this wall's local ground upward.
+        let pa = Vec3::new(a.x, ga, a.y);
 
         // Windows per storey on this wall.
         let dir3 = Vec3::new(dir.x, 0.0, dir.y);
@@ -2720,6 +2913,61 @@ fn road_paint_strip(
     );
 }
 
+/// Height of a road vertex, including the bridge, underpass or level crossing
+/// profile when the road crosses the railway.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn road_profile_y(
+    alignment: &Alignment,
+    dem: &mut DemCache,
+    pads: &[BuildingPad],
+    waters: &[WaterBed],
+    road: &OwRoad,
+    shift: Vec2,
+    p: Vec2,
+) -> f32 {
+    let ground = ground_surface(alignment, dem, &[], pads, waters, p, shift);
+    let Some(cr) = &road.crossing else {
+        let lift = if road.bridge {
+            0.35
+        } else if road.kind.is_path() {
+            0.05
+        } else {
+            0.07
+        };
+        return ground + lift;
+    };
+    let rel = p - (cr.pos + shift);
+    let a = rel.dot(cr.dir).abs();
+    let lift = 0.02f32;
+    let grade = clearance::ROAD_RAMP_GRADE;
+    let y = match cr.kind {
+        RoadCrossingKind::Over => {
+            let deck_top = cr.rail_y + cr.clearance_m + clearance::ROAD_DECK_SLAB_M;
+            if a <= cr.half_span_m {
+                deck_top
+            } else {
+                ground.max(deck_top - (a - cr.half_span_m) * grade)
+            }
+        }
+        RoadCrossingKind::Under => {
+            if a <= cr.half_span_m {
+                cr.floor_y
+            } else {
+                ground.min(cr.floor_y + (a - cr.half_span_m) * grade)
+            }
+        }
+        RoadCrossingKind::AtGrade => {
+            let deck_y = cr.rail_y - 0.02;
+            if a <= cr.half_span_m {
+                deck_y
+            } else {
+                ground.max(deck_y - (a - cr.half_span_m) * grade)
+            }
+        }
+    };
+    y + lift
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_roads(
     chunk: &mut PhotoChunk,
@@ -2734,19 +2982,25 @@ fn build_roads(
 ) {
     let in_chunk = |s: f32, radius: f32| s + radius >= s0 - 1.0 && s - radius <= s1 + 1.0;
     for road in &features.roads {
+        if road.crossing.is_some() && proof_hidden("ramp") {
+            continue;
+        }
         if !in_chunk(road.s, road.radius + 2.0) {
             continue;
         }
         let shift = frame_shift(alignment, track, road.s);
         let (mat, _paved) = road_surface(road);
         let hw = road.width * 0.5;
-        let lift = if road.bridge {
+        let lift = if road.crossing.is_some() {
+            0.02
+        } else if road.bridge {
             0.35
         } else if road.kind.is_path() {
             0.05
         } else {
             0.07
         };
+        let crossing_y = road.crossing.is_some();
         let tile = match mat {
             Surface::Asphalt => 3.2,
             Surface::Gravel => 1.5,
@@ -2767,8 +3021,17 @@ fn build_roads(
             let a1 = a - nrm * hw;
             let c0 = c + nrm * hw;
             let c1 = c - nrm * hw;
-            let ya = ground_surface(alignment, dem, pads, waters, a, shift) + lift;
-            let yc = ground_surface(alignment, dem, pads, waters, c, shift) + lift;
+            let (ya, yc) = if crossing_y {
+                (
+                    road_profile_y(alignment, dem, pads, waters, road, shift, a),
+                    road_profile_y(alignment, dem, pads, waters, road, shift, c),
+                )
+            } else {
+                (
+                    ground_surface(alignment, dem, &features.rails, pads, waters, a, shift) + lift,
+                    ground_surface(alignment, dem, &features.rails, pads, waters, c, shift) + lift,
+                )
+            };
             let v0 = run / tile;
             let v1 = (run + len) / tile;
             let u0 = 0.0;
@@ -2838,7 +3101,7 @@ fn build_roads(
                 }
             }
             // Raised sidewalks from `sidewalk=both|left|right`.
-            if paved_road && !road.bridge && hw >= 2.0 {
+            if paved_road && !road.bridge && !crossing_y && hw >= 2.0 {
                 let mut walk = |chunk: &mut PhotoChunk, side: f32| {
                     let w = 1.8f32;
                     let hi = 0.14f32;
@@ -2906,7 +3169,7 @@ fn build_roads(
                 let _ = (left, right);
             }
             // Bridge deck sides.
-            if road.bridge {
+            if road.bridge && !crossing_y {
                 let depth = 0.5;
                 for (e0, e1) in [(a0, c0), (c1, a1)] {
                     chunk.solid(Surface::Concrete).quad_two_sided(
@@ -2926,7 +3189,7 @@ fn build_roads(
         // Bridge abutments: a solid block at each end of a bridge road from
         // the deck down to the ground, so the deck never hangs in the air
         // where the ground below has been carved (a shore or a cutting).
-        if road.bridge && pts.len() >= 2 {
+        if road.bridge && !crossing_y && pts.len() >= 2 {
             let ends = [(pts[0], pts[1]), (pts[pts.len() - 1], pts[pts.len() - 2])];
             for (e, inner) in ends {
                 let dir = (e - inner).normalize_or_zero();
@@ -2934,9 +3197,17 @@ fn build_roads(
                     continue;
                 }
                 let nrm = Vec2::new(-dir.y, dir.x);
-                let deck = ground_surface(alignment, dem, pads, waters, e, shift) + lift;
-                let bottom =
-                    ground_surface(alignment, dem, pads, waters, e + dir * 1.5, shift) - 0.6;
+                let deck =
+                    ground_surface(alignment, dem, &features.rails, pads, waters, e, shift) + lift;
+                let bottom = ground_surface(
+                    alignment,
+                    dem,
+                    &features.rails,
+                    pads,
+                    waters,
+                    e + dir * 1.5,
+                    shift,
+                ) - 0.6;
                 let top = deck + 0.05;
                 if top - bottom > 1.2 {
                     let yaw = dir.x.atan2(dir.y);
@@ -2951,6 +3222,203 @@ fn build_roads(
                     let _ = nrm;
                 }
             }
+        }
+        // Bridge or underpass through the railway at a crossing. The chunk
+        // that owns the crossing draws the whole structure, so no two chunks
+        // draw it twice.
+        if let Some(cr) = &road.crossing {
+            if owns_s(cr.s, s0, s1, alignment.length_m) {
+                match cr.kind {
+                    RoadCrossingKind::Over => build_road_bridge(
+                        chunk, alignment, dem, track, road, cr, &pts, shift, &pads, &waters,
+                    ),
+                    RoadCrossingKind::Under => build_road_underpass(
+                        chunk, alignment, dem, track, road, cr, &pts, shift, &pads, &waters,
+                    ),
+                    RoadCrossingKind::AtGrade => {}
+                }
+            }
+        }
+    }
+}
+
+/// Clip a road polyline to the part inside the crossing span and call `f`
+/// with each piece: start, end, unit direction and the crossing centre.
+fn for_crossing_span(
+    pts: &[Vec2],
+    centre: Vec2,
+    dir: Vec2,
+    half_span: f32,
+    mut f: impl FnMut(Vec2, Vec2, Vec2, Vec2),
+) {
+    for w in pts.windows(2) {
+        let (a, b) = (w[0], w[1]);
+        let seg = b - a;
+        let len = seg.length();
+        if len < 1e-3 {
+            continue;
+        }
+        let u = seg / len;
+        let da = (a - centre).dot(dir);
+        let db = (b - centre).dot(dir);
+        let (lo, hi) = (da.min(db), da.max(db));
+        let s0 = lo.max(-half_span);
+        let s1 = hi.min(half_span);
+        if s1 - s0 < 0.05 {
+            continue;
+        }
+        let qa = a + u * (s0 - da);
+        let qb = a + u * (s1 - da);
+        f(qa, qb, u, centre);
+    }
+}
+
+/// Road bridge over the railway: concrete deck slab, parapets on both sides
+/// and abutments at the span ends outside the track clearance zone.
+#[allow(clippy::too_many_arguments)]
+fn build_road_bridge(
+    chunk: &mut PhotoChunk,
+    alignment: &Alignment,
+    dem: &mut DemCache,
+    _track: &TrackPath,
+    road: &OwRoad,
+    cr: &RoadCrossing,
+    pts: &[Vec2],
+    shift: Vec2,
+    pads: &[BuildingPad],
+    waters: &[WaterBed],
+) {
+    let center = cr.pos + shift;
+    let dir = cr.dir;
+    let hw = road.width * 0.5;
+    let deck_top = cr.rail_y + cr.clearance_m + clearance::ROAD_DECK_SLAB_M;
+    let slab = clearance::ROAD_DECK_SLAB_M;
+    let par_h = clearance::ROAD_PARAPET_HEIGHT_M;
+    let par_t = clearance::ROAD_PARAPET_THICK_M;
+    let deck_hw = hw + par_t + 0.12;
+    let deck_col = [0.93, 0.91, 0.87, 1.0];
+    let par_col = [0.99, 0.97, 0.93, 1.0];
+    for_crossing_span(pts, center, dir, cr.half_span_m, |qa, qb, u, _| {
+        let len = qa.distance(qb);
+        let mid = (qa + qb) * 0.5;
+        let nrm = Vec2::new(-u.y, u.x);
+        let yaw = u.x.atan2(u.y);
+        let mesh = chunk.solid(Surface::Concrete);
+        mesh.box_yaw(
+            Vec3::new(mid.x, deck_top - slab * 0.5, mid.y),
+            Vec3::new(deck_hw, slab * 0.5, len * 0.5 + 0.02),
+            yaw,
+            1.6,
+            deck_col,
+        );
+        for side in [-1.0f32, 1.0] {
+            let pc = mid + nrm * (side * (hw + par_t * 0.5 + 0.04));
+            chunk.solid(Surface::Concrete).box_yaw(
+                Vec3::new(pc.x, deck_top + par_h * 0.5, pc.y),
+                Vec3::new(par_t * 0.5, par_h * 0.5, len * 0.5),
+                yaw,
+                1.6,
+                par_col,
+            );
+        }
+    });
+    // Abutments at both ends of the span, outside the track zone.
+    let yaw = dir.x.atan2(dir.y);
+    for sign in [-1.0f32, 1.0] {
+        let ap = center + dir * (sign * cr.half_span_m);
+        let g = ground_surface(alignment, dem, &[], pads, waters, ap, shift);
+        let top = deck_top - slab * 0.5;
+        let bottom = g - 0.8;
+        if top - bottom < 0.3 {
+            continue;
+        }
+        chunk.solid(Surface::Concrete).box_yaw(
+            Vec3::new(ap.x, (top + bottom) * 0.5, ap.y),
+            Vec3::new(deck_hw + 0.10, (top - bottom) * 0.5, 0.55),
+            yaw,
+            1.6,
+            [0.90, 0.88, 0.84, 1.0],
+        );
+    }
+}
+
+/// Road underpass through the railway: a concrete box tunnel under the
+/// unbroken track and ballast, with a portal headwall on each side.
+#[allow(clippy::too_many_arguments)]
+fn build_road_underpass(
+    chunk: &mut PhotoChunk,
+    alignment: &Alignment,
+    dem: &mut DemCache,
+    _track: &TrackPath,
+    road: &OwRoad,
+    cr: &RoadCrossing,
+    pts: &[Vec2],
+    shift: Vec2,
+    pads: &[BuildingPad],
+    waters: &[WaterBed],
+) {
+    let center = cr.pos + shift;
+    let dir = cr.dir;
+    let hw = road.width * 0.5;
+    let wall = clearance::UNDERPASS_WALL_M;
+    let floor = cr.floor_y;
+    let ceiling = floor + clearance::UNDERPASS_HEADROOM_M;
+    let roof_top = (cr.rail_y - clearance::TRACK_BED_DEPTH_M).max(ceiling + 0.3);
+    let outer_hw = hw + wall + 0.3;
+    let wall_col = [0.72, 0.71, 0.68, 1.0];
+    for_crossing_span(pts, center, dir, cr.half_span_m, |qa, qb, u, _| {
+        let len = qa.distance(qb);
+        let mid = (qa + qb) * 0.5;
+        let nrm = Vec2::new(-u.y, u.x);
+        let yaw = u.x.atan2(u.y);
+        // Roof slab under the track bed.
+        chunk.solid(Surface::Concrete).box_yaw(
+            Vec3::new(mid.x, (ceiling + roof_top) * 0.5, mid.y),
+            Vec3::new(outer_hw, (roof_top - ceiling) * 0.5, len * 0.5 + 0.02),
+            yaw,
+            1.6,
+            [0.86, 0.85, 0.82, 1.0],
+        );
+        // Side walls of the underpass.
+        for side in [-1.0f32, 1.0] {
+            let wc = mid + nrm * (side * (hw + wall * 0.5 + 0.04));
+            chunk.solid(Surface::Concrete).box_yaw(
+                Vec3::new(wc.x, (floor + ceiling) * 0.5, wc.y),
+                Vec3::new(wall * 0.5, (ceiling - floor) * 0.5, len * 0.5),
+                yaw,
+                1.6,
+                wall_col,
+            );
+        }
+    });
+    // Portal headwalls on both sides of the embankment.
+    let yaw = dir.x.atan2(dir.y);
+    for sign in [-1.0f32, 1.0] {
+        let ap = center + dir * (sign * cr.half_span_m);
+        let g = ground_surface(alignment, dem, &[], pads, waters, ap, shift);
+        let top = (cr.rail_y - clearance::TRACK_BED_DEPTH_M)
+            .max(g + 0.3)
+            .max(ceiling + 0.3);
+        let nrm = Vec2::new(-dir.y, dir.x);
+        let face = [0.93, 0.92, 0.88, 1.0];
+        // Lintel over the opening.
+        chunk.solid(Surface::Concrete).box_yaw(
+            Vec3::new(ap.x, (ceiling + top) * 0.5, ap.y),
+            Vec3::new(outer_hw + 0.15, (top - ceiling) * 0.5, 0.42),
+            yaw,
+            1.6,
+            face,
+        );
+        // Jambs on both sides of the road opening.
+        for side in [-1.0f32, 1.0] {
+            let jc = ap + nrm * (side * (hw + wall * 0.5 + 0.12));
+            chunk.solid(Surface::Concrete).box_yaw(
+                Vec3::new(jc.x, (floor + top) * 0.5, jc.y),
+                Vec3::new(wall * 0.5 + 0.1, (top - floor) * 0.5, 0.42),
+                yaw,
+                1.6,
+                face,
+            );
         }
     }
 }
@@ -2991,9 +3459,14 @@ fn build_street_furniture(
         if !in_chunk(l.s) {
             continue;
         }
+        if clearance::track_lateral_distance(alignment, &features.rails, l.pos)
+            < clearance::clearance_half_width() + 0.5
+        {
+            continue;
+        }
         let shift = frame_shift(alignment, track, l.s);
         let p = l.pos + shift;
-        let g = ground_surface(alignment, dem, pads, waters, p, shift);
+        let g = ground_surface(alignment, dem, &features.rails, pads, waters, p, shift);
         chunk.solid(Surface::MastSteel).box_yaw(
             Vec3::new(p.x, g + 3.6, p.y),
             Vec3::new(0.07, 3.6, 0.07),
@@ -3022,9 +3495,14 @@ fn build_street_furniture(
         if !in_chunk(t.s) {
             continue;
         }
+        if clearance::track_lateral_distance(alignment, &features.rails, t.pos)
+            < clearance::clearance_half_width() + 0.5
+        {
+            continue;
+        }
         let shift = frame_shift(alignment, track, t.s);
         let p = t.pos + shift;
-        let g = ground_surface(alignment, dem, pads, waters, p, shift);
+        let g = ground_surface(alignment, dem, &features.rails, pads, waters, p, shift);
         chunk.solid(Surface::MastSteel).box_yaw(
             Vec3::new(p.x, g + 1.9, p.y),
             Vec3::new(0.055, 1.9, 0.055),
@@ -3063,9 +3541,14 @@ fn build_street_furniture(
         if !in_chunk(f.s) {
             continue;
         }
+        if clearance::track_lateral_distance(alignment, &features.rails, f.pos)
+            < clearance::clearance_half_width() + 0.6
+        {
+            continue;
+        }
         let shift = frame_shift(alignment, track, f.s);
         let p = f.pos + shift;
-        let g = ground_surface(alignment, dem, pads, waters, p, shift);
+        let g = ground_surface(alignment, dem, &features.rails, pads, waters, p, shift);
         match f.kind {
             FurnitureKind::Bench => {
                 let wood = [0.72, 0.56, 0.40, 1.0];
@@ -3195,13 +3678,18 @@ fn build_street_furniture(
             }
             let mid = (a + c) * 0.5;
             let (cs, cd) = nearest_sd(alignment, mid);
-            if cs < s0 - 1.0 || cs > s1 + 1.0 || cd < 3.4 {
+            if cs < s0 - 1.0
+                || cs > s1 + 1.0
+                || cd < clearance::clearance_half_width() + 0.2
+                || clearance::other_track_distance(&features.rails, mid - shift)
+                    < clearance::clearance_half_width() + 0.2
+            {
                 continue;
             }
             let dir = seg / len;
             let yaw = dir.x.atan2(dir.y);
-            let ga = ground_surface(alignment, dem, pads, waters, a, shift);
-            let gc = ground_surface(alignment, dem, pads, waters, c, shift);
+            let ga = ground_surface(alignment, dem, &features.rails, pads, waters, a, shift);
+            let gc = ground_surface(alignment, dem, &features.rails, pads, waters, c, shift);
             let gm = (ga + gc) * 0.5;
             segs_left -= 1;
             match b.kind {
@@ -3296,8 +3784,24 @@ fn build_street_furniture(
                     for k in 0..n {
                         let p0 = a + seg * (k as f32 / n as f32);
                         let p1 = a + seg * ((k + 1) as f32 / n as f32);
-                        let g0 = ground_surface(alignment, dem, pads, waters, p0, shift);
-                        let g1 = ground_surface(alignment, dem, pads, waters, p1, shift);
+                        let g0 = ground_surface(
+                            alignment,
+                            dem,
+                            &features.rails,
+                            pads,
+                            waters,
+                            p0,
+                            shift,
+                        );
+                        let g1 = ground_surface(
+                            alignment,
+                            dem,
+                            &features.rails,
+                            pads,
+                            waters,
+                            p1,
+                            shift,
+                        );
                         let pm = (p0 + p1) * 0.5;
                         if in_still_water(waters, p0)
                             || in_still_water(waters, p1)
@@ -3356,8 +3860,8 @@ fn build_street_furniture(
         if in_still_water(waters, a) || in_still_water(waters, c) {
             continue;
         }
-        let ga = ground_surface(alignment, dem, pads, waters, a, shift);
-        let gc = ground_surface(alignment, dem, pads, waters, c, shift);
+        let ga = ground_surface(alignment, dem, &features.rails, pads, waters, a, shift);
+        let gc = ground_surface(alignment, dem, &features.rails, pads, waters, c, shift);
         let top = ga.max(gc) + 6.4;
         for (q, gy) in [(a, ga), (c, gc)] {
             chunk.solid(Surface::MastSteel).box_yaw(
@@ -3395,6 +3899,12 @@ fn build_street_furniture(
     // other, lay a deck across the rails flush with the rail heads.
     for r in &features.roads {
         if r.bridge || r.s + r.radius + 4.0 < s0 || r.s - r.radius - 4.0 > s1 {
+            continue;
+        }
+        if r.crossing
+            .as_ref()
+            .is_some_and(|c| c.kind != RoadCrossingKind::AtGrade)
+        {
             continue;
         }
         let shift = frame_shift(alignment, track, r.s);
@@ -3457,16 +3967,21 @@ fn build_water(
         // valley: a flat sheet at one level would flood the whole shore.
         let flowing = water_flows(w.kind);
         let mut surface = |p: Vec2| -> f32 {
-            if flowing {
-                terrain_height(alignment, dem, p - shift) - 0.05
-            } else {
-                y
-            }
+            water_surface_y(alignment, dem, &features.rails, shift, p, y, flowing)
         };
         for tri in triangulate(&w.outline) {
             let a = pts[tri[0] as usize];
             let b = pts[tri[1] as usize];
             let c = pts[tri[2] as usize];
+            // No water sheet over a track or its clearance zone.
+            if clearance::track_lateral_distance(
+                alignment,
+                &features.rails,
+                (a + b + c) / 3.0 - shift,
+            ) < clearance::clearance_half_width() + 0.3
+            {
+                continue;
+            }
             let (va, vb, vc) = (
                 Vec3::new(a.x, surface(a), a.y),
                 Vec3::new(b.x, surface(b), b.y),
@@ -3537,8 +4052,15 @@ fn build_water(
             let a1 = a - nrm * hw;
             let c0 = c + nrm * hw;
             let c1 = c - nrm * hw;
-            let ya = terrain_height(alignment, dem, a - shift) + 0.03;
-            let yc = terrain_height(alignment, dem, c - shift) + 0.03;
+            if clearance::track_lateral_distance(alignment, &features.rails, (a + c) * 0.5 - shift)
+                < clearance::clearance_half_width() + 0.3
+            {
+                continue;
+            }
+            let ya = water_surface_y(alignment, dem, &features.rails, shift, a, 0.0, true)
+                .min(terrain_height(alignment, dem, a - shift) - 0.02);
+            let yc = water_surface_y(alignment, dem, &features.rails, shift, c, 0.0, true)
+                .min(terrain_height(alignment, dem, c - shift) - 0.02);
             let p = [
                 Vec3::new(a0.x, ya, a0.y),
                 Vec3::new(a1.x, ya, a1.y),
@@ -3924,6 +4446,23 @@ fn build_vegetation(
     let mut hedge_budget = (900.0 * dens) as usize;
     let mut grass_budget = (500.0 * dens) as usize;
 
+    // Trees and bushes never grow in a building footprint or on a bridge
+    // deck, in a tunnel bore or on a tunnel portal.
+    let blocked = |p: Vec2, shift: Vec2| -> bool {
+        if pads.iter().any(|pad| pad.contains(p)) {
+            return true;
+        }
+        let (s, lat, _) = clearance::nearest_lateral(alignment, p - shift);
+        match alignment.structure_at(s.clamp(0.0, alignment.length_m)) {
+            Some(st) => match st.kind {
+                AlignStructureKind::Bridge => lat.abs() < DECK_HALF_W + PARAPET_T_M + 1.0,
+                AlignStructureKind::Tunnel => lat.abs() < PORTAL_OUTER_HALF_W + 1.0,
+                _ => false,
+            },
+            None => false,
+        }
+    };
+
     // Mapped individual trees first.
     for t in &features.trees {
         if t.s < s0 - 3.0 || t.s > s1 + 3.0 {
@@ -3934,14 +4473,23 @@ fn build_vegetation(
         }
         let shift = frame_shift(alignment, track, t.s);
         let p = t.pos + shift;
-        let (_, td) = nearest_sd(alignment, p - shift);
-        if td < 6.5 || in_still_water(waters, p) {
+        if in_still_water(waters, p) || blocked(p, shift) {
             continue;
         }
-        let ground = ground_surface(alignment, dem, pads, waters, p, shift);
+        let ground = ground_surface(alignment, dem, &features.rails, pads, waters, p, shift);
         let seed = (p.x * 17.0) as i32 + (p.y * 31.0) as i32;
         let base = Vec3::new(p.x, ground, p.y);
         let width = t.height * (0.52 + hash01(seed, 5, 43) * 0.16);
+        if !clearance::object_clears_all_tracks(
+            alignment,
+            &features.rails,
+            p - shift,
+            width * 0.5,
+            ground,
+            ground + t.height,
+        ) {
+            continue;
+        }
         match t.kind {
             TreeKind::Conifer => add_conifer(chunk, base, t.height, width, seed, 0.0),
             _ => {
@@ -3982,11 +4530,22 @@ fn build_vegetation(
                 let seed = (a.x * 53.0) as i32 + (a.y * 29.0) as i32 + k as i32 * 17;
                 let off = (hash01(seed, 1, 61) - 0.5) * 0.9;
                 let p = a.lerp(b, f) + perp * off;
-                if in_still_water(waters, p) {
+                if in_still_water(waters, p) || blocked(p, hshift) {
                     continue;
                 }
-                let ground = ground_surface(alignment, dem, pads, waters, p, hshift);
+                let ground =
+                    ground_surface(alignment, dem, &features.rails, pads, waters, p, hshift);
                 let size = 1.25 + hash01(seed, 2, 61) * 0.85;
+                if !clearance::object_clears_all_tracks(
+                    alignment,
+                    &features.rails,
+                    p - hshift,
+                    size,
+                    ground,
+                    ground + size * 1.3,
+                ) {
+                    continue;
+                }
                 add_bush(chunk, Vec3::new(p.x, ground, p.y), size, seed);
                 hedge_budget -= 1;
             }
@@ -4076,12 +4635,19 @@ fn build_vegetation(
                     if cs < s0 || cs >= s1 {
                         continue;
                     }
-                    // Keep trees and bushes clear of the track so the line
-                    // and its sightline stay open.
-                    if cd < if is_wood { 8.0 } else { 3.4 } {
+                    // Keep plants out of the track clearance zone of every
+                    // live track centre line.
+                    if cd < clearance::clearance_half_width()
+                        || clearance::other_track_distance(&features.rails, p - shift)
+                            < clearance::clearance_half_width() + 0.5
+                    {
                         continue;
                     }
-                    let ground = ground_surface(alignment, dem, pads, waters, p, shift);
+                    if blocked(p, shift) {
+                        continue;
+                    }
+                    let ground =
+                        ground_surface(alignment, dem, &features.rails, pads, waters, p, shift);
                     if is_wood {
                         if tree_budget > 0 && hash01(ix, iz, 26) > 0.18 {
                             let kind = match area.leaf_type.as_str() {
@@ -4103,28 +4669,55 @@ fn build_vegetation(
                                 _ => false,
                             };
                             let tint = 0.88 + hash01(ix, iz, 33) * 0.24;
-                            cand_trees.push((base, jx, height, width, conifer, tint));
+                            if clearance::object_clears_all_tracks(
+                                alignment,
+                                &features.rails,
+                                p - shift,
+                                width * 0.5,
+                                ground,
+                                ground + height,
+                            ) {
+                                cand_trees.push((base, jx, height, width, conifer, tint));
+                            }
                         } else if bush_budget > 0 && hash01(ix, iz, 41) > 0.55 {
-                            cand_bushes.push((
-                                Vec3::new(p.x, ground, p.y),
-                                1.0 + hash01(ix, iz, 42) * 1.1,
-                                jx,
-                            ));
+                            let size = 1.0 + hash01(ix, iz, 42) * 1.1;
+                            if clearance::object_clears_all_tracks(
+                                alignment,
+                                &features.rails,
+                                p - shift,
+                                size,
+                                ground,
+                                ground + size * 1.3,
+                            ) {
+                                cand_bushes.push((Vec3::new(p.x, ground, p.y), size, jx));
+                            }
                         }
                     } else if is_scrub {
                         if bush_budget > 0 && hash01(ix, iz, 27) > 0.45 {
-                            cand_bushes.push((
-                                Vec3::new(p.x, ground, p.y),
-                                0.7 + hash01(ix, iz, 25) * 0.9,
-                                jx,
-                            ));
+                            let size = 0.7 + hash01(ix, iz, 25) * 0.9;
+                            if clearance::object_clears_all_tracks(
+                                alignment,
+                                &features.rails,
+                                p - shift,
+                                size,
+                                ground,
+                                ground + size * 1.3,
+                            ) {
+                                cand_bushes.push((Vec3::new(p.x, ground, p.y), size, jx));
+                            }
                         }
                     } else if grass_budget > 0 && hash01(ix, iz, 27) > 0.25 {
-                        cand_grass.push((
-                            Vec3::new(p.x, ground, p.y),
-                            0.32 + hash01(ix, iz, 25) * 0.5,
-                            jx,
-                        ));
+                        let size = 0.32 + hash01(ix, iz, 25) * 0.5;
+                        if clearance::object_clears_all_tracks(
+                            alignment,
+                            &features.rails,
+                            p - shift,
+                            size * 0.6,
+                            ground,
+                            ground + size,
+                        ) {
+                            cand_grass.push((Vec3::new(p.x, ground, p.y), size, jx));
+                        }
                     }
                 }
             }
@@ -4194,9 +4787,18 @@ fn build_vegetation(
                     smp.position.z + right.z * off + fwd.y * along,
                 );
                 let gshift = frame_shift(alignment, track, gs.clamp(0.0, alignment.length_m));
-                let ground = ground_surface(alignment, dem, pads, waters, p, gshift);
-                // Keep the four-foot and ballast shoulder clear.
-                if off.abs() < 2.6 || in_still_water(waters, p) {
+                let ground =
+                    ground_surface(alignment, dem, &features.rails, pads, waters, p, gshift);
+                // Keep the track clearance zone of every live track centre
+                // line clear.
+                if off.abs() < clearance::clearance_half_width() + 0.2
+                    || in_still_water(waters, p)
+                    || blocked(p, gshift)
+                    || clearance::other_track_distance(
+                        &features.rails,
+                        Vec2::new(p.x - gshift.x, p.y - gshift.y),
+                    ) < clearance::clearance_half_width() + 0.2
+                {
                     continue;
                 }
                 add_tuft(
@@ -4298,21 +4900,34 @@ fn build_structures(
             AlignStructureKind::Bridge => {
                 let u0 = st.s0.max(s0);
                 let u1 = st.s1.min(s1);
-                if u1 - u0 > 0.05 {
+                if u1 - u0 > 0.05 && !proof_hidden("deck") {
+                    set_proof_tag("bridge_deck:build_bridge_deck");
                     build_bridge_deck(chunk, track, u0, u1);
                 }
-                for (e, inward) in [(st.s0, 1.0f32), (st.s1, -1.0f32)] {
-                    if owns_s(e, s0, s1, len) {
-                        build_abutment(chunk, alignment, dem, track, e, inward);
+                if !proof_hidden("abutment") {
+                    for (e, inward) in [(st.s0, 1.0f32), (st.s1, -1.0f32)] {
+                        if owns_s(e, s0, s1, len) {
+                            set_proof_tag("abutment:build_abutment");
+                            build_abutment(chunk, alignment, dem, track, e, inward);
+                        }
                     }
                 }
-                build_piers(chunk, alignment, dem, track, st, s0, s1);
+                if !proof_hidden("pier") {
+                    set_proof_tag("pier:build_piers");
+                    build_piers(chunk, alignment, dem, track, st, s0, s1);
+                }
             }
             AlignStructureKind::Tunnel => {
-                build_bore(chunk, track, st, s0, s1);
-                for (e, entrance) in [(st.s0, true), (st.s1, false)] {
-                    if owns_s(e, s0, s1, len) {
-                        build_portal(chunk, alignment, dem, track, e, entrance);
+                if !proof_hidden("bore") {
+                    set_proof_tag("bore:build_bore");
+                    build_bore(chunk, track, st, s0, s1);
+                }
+                if !proof_hidden("portal") {
+                    for (e, entrance) in [(st.s0, true), (st.s1, false)] {
+                        if owns_s(e, s0, s1, len) {
+                            set_proof_tag("portal:build_portal");
+                            build_portal(chunk, alignment, dem, track, e, entrance);
+                        }
                     }
                 }
             }
@@ -4483,6 +5098,30 @@ fn build_abutment(
 /// Piers under the deck at even spans, each standing on a footing buried in
 /// the lowest ground under its footprint. No pier is made where the deck is
 /// close to the ground; the abutments carry that end.
+/// Lowest ground over a pier footprint: five points across and three along
+/// it, including all corners. The pier footing goes below this, so no corner
+/// of the pier floats on a slope.
+fn pier_ground_min(
+    alignment: &Alignment,
+    dem: &mut DemCache,
+    smp: &crate::route::TrackSample,
+    r: Vec3,
+    fwd: Vec3,
+    shift: Vec2,
+    half_w: f32,
+) -> f32 {
+    let mut g_min = f32::INFINITY;
+    for k in 0..5 {
+        let lat = -half_w + 2.0 * half_w * k as f32 / 4.0;
+        for al in [-1.3f32, 0.0, 1.3] {
+            let w = smp.position + r * lat + fwd * al;
+            let g = terrain_height(alignment, dem, Vec2::new(w.x - shift.x, w.z - shift.y));
+            g_min = g_min.min(g);
+        }
+    }
+    g_min
+}
+
 fn build_piers(
     chunk: &mut PhotoChunk,
     alignment: &Alignment,
@@ -4509,22 +5148,17 @@ fn build_piers(
         let r = smp.right();
         let fwd = Vec3::new(r.z, 0.0, -r.x);
         // Lowest ground over the pier footprint.
-        let mut g_min = f32::INFINITY;
-        for lat in [-half_w, 0.0, half_w] {
-            for al in [-1.0f32, 0.0, 1.0] {
-                let w = smp.position + r * lat + fwd * al;
-                let g = terrain_height(alignment, dem, Vec2::new(w.x - shift.x, w.z - shift.y));
-                g_min = g_min.min(g);
-            }
-        }
-        let y_bot = smp.position.y - DECK_TOP_DROP - DECK_THICK_M;
+        let (g_min, y_bot) = (
+            pier_ground_min(alignment, dem, &smp, r, fwd, shift, half_w),
+            smp.position.y - DECK_TOP_DROP - DECK_THICK_M,
+        );
         if y_bot - g_min < 0.7 {
             continue;
         }
         let pm = chunk.solid(Surface::Concrete);
         let col = [0.88, 0.86, 0.82, 1.0];
         // Footing: a wide plinth from below the ground to just above it.
-        let f_bot = g_min - 1.2;
+        let f_bot = g_min - 1.5;
         let f_top = g_min + 0.25;
         if f_top > y_bot - 0.3 {
             continue;
@@ -4625,10 +5259,29 @@ fn build_portal(
     let r = smp.right();
     let fwd = Vec3::new(r.z, 0.0, -r.x);
     let inner = bore_outline(BORE_HALF_W, BORE_FLOOR_DROP, BORE_ARCH_C, BORE_ARCH_R, 8);
+    // The outer headwall must reach the hill face around the portal. Take
+    // the highest ground near the face and keep the arch above it.
+    let mut hill_top = smp.position.y + BORE_ARCH_C + BORE_ARCH_R + 0.35;
+    let pshift = frame_shift(alignment, track, face_s);
+    for ds in [0.0f32, 1.5, 3.5] {
+        let ss = (face_s + inward * ds).clamp(0.0, alignment.length_m);
+        let ps = track.sample(ss);
+        let pr = ps.right();
+        for lat in [-12.0f32, -8.0, -5.5, 0.0, 5.5, 8.0, 12.0] {
+            let px = ps.position.x + pr.x * lat;
+            let pz = ps.position.z + pr.z * lat;
+            let g = terrain_height(alignment, dem, Vec2::new(px - pshift.x, pz - pshift.y));
+            hill_top = hill_top.max(g + 0.35);
+        }
+    }
+    // Outer arch apex follows the ground at the arch, with a small margin,
+    // and still encloses the inner bore opening.
+    let min_outer_c = BORE_ARCH_C - (PORTAL_OUTER_ARCH_R - BORE_ARCH_R - 0.3);
+    let outer_arch_c = ((hill_top - smp.position.y) - PORTAL_OUTER_ARCH_R).max(min_outer_c);
     let outer = bore_outline(
         PORTAL_OUTER_HALF_W,
         PORTAL_FOOT_DROP,
-        BORE_ARCH_C,
+        outer_arch_c,
         PORTAL_OUTER_ARCH_R,
         8,
     );
@@ -4638,47 +5291,61 @@ fn build_portal(
     let soffit = [0.32, 0.31, 0.3, 1.0];
     let thick = PORTAL_THICK_M;
     let mesh = chunk.solid(Surface::StoneGrey);
+    let mut u = 0.0f32;
     for j in 0..inner.len() - 1 {
         let (ix0, iy0) = inner[j];
         let (ix1, iy1) = inner[j + 1];
         let (ox0, oy0) = outer[j];
         let (ox1, oy1) = outer[j + 1];
+        let du = ((ix1 - ix0).powi(2) + (iy1 - iy0).powi(2)).sqrt() / 1.6;
+        let dv = ((oy0 - iy0).abs() + (oy1 - iy1).abs()) * 0.5 / 1.6;
+        let dt = thick / 1.6;
+        let face_uv = [
+            Vec2::new(u, 0.0),
+            Vec2::new(u + du, 0.0),
+            Vec2::new(u + du, dv),
+            Vec2::new(u, dv),
+        ];
         // Headwall face around the opening.
-        q2(
-            mesh,
+        mesh.quad_two_sided(
             [
                 world(ix0, iy0, 0.0),
                 world(ix1, iy1, 0.0),
                 world(ox1, oy1, 0.0),
                 world(ox0, oy0, 0.0),
             ],
-            1.6,
+            face_uv,
             face_col,
         );
+        let band_uv = [
+            Vec2::new(u, 0.0),
+            Vec2::new(u + du, 0.0),
+            Vec2::new(u + du, dt),
+            Vec2::new(u, dt),
+        ];
         // Outer shell band into the hill.
-        q2(
-            mesh,
+        mesh.quad_two_sided(
             [
                 world(ox0, oy0, 0.0),
                 world(ox1, oy1, 0.0),
                 world(ox1, oy1, inward * thick),
                 world(ox0, oy0, inward * thick),
             ],
-            1.6,
+            band_uv,
             dark_face,
         );
         // Reveal of the opening (the dark edge inside the portal).
-        q2(
-            mesh,
+        mesh.quad_two_sided(
             [
                 world(ix0, iy0, 0.0),
                 world(ix1, iy1, 0.0),
                 world(ix1, iy1, inward * thick),
                 world(ix0, iy0, inward * thick),
             ],
-            1.6,
+            band_uv,
             soffit,
         );
+        u += du;
     }
     // Sill under the opening: a stone threshold from the face into the bore.
     let sill_y = -BORE_FLOOR_DROP + 0.35;
@@ -4695,37 +5362,148 @@ fn build_portal(
     );
     let _ = sill_y;
 
-    // Wing walls: from both sides of the headwall out into the cutting. The
-    // wall top follows the cut slope, so the wall stays on the ground.
-    let away = -inward;
-    let seg = 3usize;
-    let run = 5.2f32;
-    for sgn in [-1.0f32, 1.0] {
-        let mut prev: Option<(Vec3, Vec3)> = None;
-        for k in 0..=seg {
-            let t = k as f32 / seg as f32;
-            let s_pt = (face_s + away * (run * t)).clamp(0.0, alignment.length_m);
-            let ps = track.sample(s_pt);
-            let pr = ps.right();
-            let pf = Vec3::new(pr.z, 0.0, -pr.x);
-            let lat = sgn * (PORTAL_OUTER_HALF_W - 0.06 + 3.0 * t);
-            let p = ps.position + pr * lat;
-            let pshift = frame_shift(alignment, track, s_pt);
-            let g = terrain_height(alignment, dem, Vec2::new(p.x - pshift.x, p.z - pshift.y));
-            let wtop = if k == 0 {
-                (g + 0.55).max(-BORE_FLOOR_DROP + 1.0)
-            } else {
-                g + 0.55
+    let _ = PORTAL_OUTER_HALF_W;
+}
+
+/// Test-only: sample vertical lines at route s and lateral offsets and write
+/// the shape tag that owns each height. Env OW_PROOF_PROBE="s,lat0,lat1" and
+/// OW_PROOF_PROBE_OUT=path.
+fn proof_probe(chunk: &PhotoChunk, alignment: &Alignment, track: &TrackPath) {
+    let Ok(spec) = std::env::var("OW_PROOF_PROBE") else {
+        return;
+    };
+    let out = std::env::var("OW_PROOF_PROBE_OUT").unwrap_or_else(|_| "/tmp/ow_probe.txt".into());
+    let v: Vec<f32> = spec
+        .split(',')
+        .filter_map(|x| x.trim().parse().ok())
+        .collect();
+    if v.len() < 3 {
+        return;
+    }
+    let (s, lat0, lat1) = (v[0], v[1], v[2]);
+    let smp = track.sample(s.clamp(0.0, alignment.length_m));
+    let a = Vec2::new(smp.position.x, smp.position.z);
+    let right = Vec2::new(-smp.heading.cos(), smp.heading.sin());
+    let lats: Vec<f32> = (0..=20)
+        .map(|i| lat0 + (lat1 - lat0) * i as f32 / 20.0)
+        .collect();
+    let ys: Vec<f32> = (-30..=60).map(|i| i as f32 * 0.5).collect();
+    let mut best: Vec<Vec<Option<(&'static str, f32)>>> = vec![vec![None; ys.len()]; lats.len()];
+    let mut scan = |mesh: &PhotoMesh| {
+        for tri in mesh.indices.chunks_exact(3) {
+            let p = [
+                mesh.positions[tri[0] as usize],
+                mesh.positions[tri[1] as usize],
+                mesh.positions[tri[2] as usize],
+            ];
+            let xmin = p[0][0].min(p[1][0]).min(p[2][0]) - 0.5;
+            let xmax = p[0][0].max(p[1][0]).max(p[2][0]) + 0.5;
+            let zmin = p[0][2].min(p[1][2]).min(p[2][2]) - 0.5;
+            let zmax = p[0][2].max(p[1][2]).max(p[2][2]) + 0.5;
+            let ymin = p[0][1].min(p[1][1]).min(p[2][1]) - 0.5;
+            let ymax = p[0][1].max(p[1][1]).max(p[2][1]) + 0.5;
+            let tag = mesh
+                .tags
+                .get(tri[0] as usize)
+                .copied()
+                .unwrap_or("unlabelled");
+            let label: &'static str = match tag {
+                "ballast" => "ballast_bed:emit_track_bed",
+                "sleeper" => "sleeper:emit_track_bed",
+                "rail" => "rail:emit_track_bed",
+                _ => tag,
             };
-            let wbot = g - 0.9;
-            let a = Vec3::new(p.x, wtop, p.z);
-            let b = Vec3::new(p.x, wbot, p.z);
-            if let Some((pt, pbo)) = prev {
-                q2(mesh, [pt, a, b, pbo], 1.6, face_col);
+            let pv = |i: usize| Vec3::new(p[i][0], p[i][1], p[i][2]);
+            let (p0, p1, p2) = (pv(0), pv(1), pv(2));
+            let n = (p1 - p0).cross(p2 - p0);
+            let nl = n.length_squared();
+            if nl < 1e-12 {
+                continue;
             }
-            prev = Some((a, b));
-            let _ = pf;
+            let n = n / nl.sqrt();
+            for (li, lat) in lats.iter().enumerate() {
+                let wp = a + right * *lat;
+                if wp.x < xmin || wp.x > xmax || wp.y < zmin || wp.y > zmax {
+                    continue;
+                }
+                for (yi, y) in ys.iter().enumerate() {
+                    if *y < ymin || *y > ymax {
+                        continue;
+                    }
+                    let q = Vec3::new(wp.x, *y, wp.y);
+                    let proj = q - n * (q - p0).dot(n);
+                    // Inside check in the triangle plane.
+                    let c0 = (p1 - p0).cross(proj - p0).dot(n);
+                    let c1 = (p2 - p1).cross(proj - p1).dot(n);
+                    let c2 = (p0 - p2).cross(proj - p2).dot(n);
+                    let d = if (c0 >= 0.0 && c1 >= 0.0 && c2 >= 0.0)
+                        || (c0 <= 0.0 && c1 <= 0.0 && c2 <= 0.0)
+                    {
+                        (q - proj).length()
+                    } else {
+                        let edge = |a: Vec3, b: Vec3| {
+                            let ab = b - a;
+                            let t =
+                                ((q - a).dot(ab) / ab.length_squared().max(1e-9)).clamp(0.0, 1.0);
+                            (q - (a + ab * t)).length()
+                        };
+                        edge(p0, p1).min(edge(p1, p2)).min(edge(p2, p0))
+                    };
+                    if d <= 0.5 && best[li][yi].map(|(_, bd)| d < bd).unwrap_or(true) {
+                        best[li][yi] = Some((label, d));
+                    }
+                }
+            }
         }
+    };
+    scan(&chunk.ground);
+    for (_, m) in &chunk.solid {
+        scan(m);
+    }
+    let gmin = chunk
+        .ground
+        .positions
+        .iter()
+        .fold((f32::INFINITY, f32::INFINITY, f32::INFINITY), |m, p| {
+            (m.0.min(p[0]), m.1.min(p[1]), m.2.min(p[2]))
+        });
+    let gmax = chunk.ground.positions.iter().fold(
+        (f32::NEG_INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY),
+        |m, p| (m.0.max(p[0]), m.1.max(p[1]), m.2.max(p[2])),
+    );
+    let mut lines = format!(
+        "# probe s={} lat={}..{} at=({:.1},{:.1}) ground={} bbox=({:.1},{:.1},{:.1})..({:.1},{:.1},{:.1})\n",
+        s,
+        lat0,
+        lat1,
+        a.x,
+        a.y,
+        chunk.ground.positions.len(),
+        gmin.0,
+        gmin.1,
+        gmin.2,
+        gmax.0,
+        gmax.1,
+        gmax.2
+    );
+    for (li, lat) in lats.iter().enumerate() {
+        let mut prev = "";
+        for (yi, y) in ys.iter().enumerate() {
+            if let Some((tag, _)) = best[li][yi] {
+                if tag != prev {
+                    lines.push_str(&format!("lat={:.2} y={:.2} {}\n", lat, y, tag));
+                    prev = tag;
+                }
+            }
+        }
+    }
+    use std::io::Write;
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(out)
+    {
+        let _ = f.write_all(lines.as_bytes());
     }
 }
 
@@ -4755,15 +5533,16 @@ pub fn build_photo_chunk(
         }
         let shift = frame_shift(alignment, track, b.s);
         let outline: Vec<Vec2> = b.outline.iter().map(|p| *p + shift).collect();
-        let (mut g_min, mut g_max) = (f32::INFINITY, f32::NEG_INFINITY);
-        for p in &outline {
-            let g = terrain_height(alignment, dem, *p - shift);
-            g_min = g_min.min(g);
-            g_max = g_max.max(g);
+        // Keep buildings out of the track clearance zone and out of bridge
+        // decks and tunnel bores.
+        if !building_clears_tracks(alignment, features, &outline, shift) {
+            continue;
         }
-        // An over-track shed sits at the low corner, near rail level; any
-        // other building sits half-way between its lowest and highest corner.
-        let y = if b.shed { g_min } else { (g_min + g_max) * 0.5 };
+        // The roof level is the highest ground under the footprint, so the
+        // whole building stays visible on a slope. Each wall follows the
+        // ground at its own base.
+        let (_g_min, g_max) = footprint_ground_range(alignment, dem, &outline, shift);
+        let y = g_max;
         let mut bbox = (
             f32::INFINITY,
             f32::INFINITY,
@@ -4861,39 +5640,50 @@ pub fn build_photo_chunk(
         })
         .cloned()
         .collect();
-    build_terrain(
-        &mut chunk,
-        alignment,
-        features,
-        dem,
-        track,
-        s0,
-        s1,
-        &terrain_pads,
-        &terrain_waters,
-    );
+    set_proof_tag("terrain:build_terrain");
+    if !proof_hidden("terrain") {
+        build_terrain(
+            &mut chunk,
+            alignment,
+            features,
+            dem,
+            track,
+            s0,
+            s1,
+            &terrain_pads,
+            &terrain_waters,
+        );
+    }
     let t1 = std::time::Instant::now();
+    set_proof_tag("track:build_track");
     build_track(&mut chunk, alignment, features, dem, track, s0, s1);
     let t_struct = std::time::Instant::now();
     let tris_before = chunk.triangles();
+    set_proof_tag("structure:build_structures");
     build_structures(&mut chunk, alignment, dem, track, s0, s1);
     let struct_ms = t_struct.elapsed().as_millis();
     let structure_tris = chunk.triangles().saturating_sub(tris_before);
     let has_struct = structure_tris > 0;
     let t2 = std::time::Instant::now();
+    set_proof_tag("other_rail_bed:build_other_rails");
     build_other_rails(&mut chunk, alignment, features, dem, track, s0, s1);
     build_platforms(&mut chunk, alignment, features, track, s0, s1);
-    for (b, pad) in chunk_buildings.iter().zip(pads.iter()) {
-        add_building(&mut chunk, alignment, dem, track, b, pad.y);
+    if !proof_hidden("buildings") {
+        for (b, pad) in chunk_buildings.iter().zip(pads.iter()) {
+            add_building(&mut chunk, alignment, dem, track, b, pad.y);
+        }
     }
     let t3 = std::time::Instant::now();
+    set_proof_tag("road_or_ramp:build_roads");
     build_roads(
         &mut chunk, alignment, features, dem, track, s0, s1, &pads, &waters,
     );
     let t4 = std::time::Instant::now();
-    build_street_furniture(
-        &mut chunk, alignment, features, dem, track, s0, s1, &pads, &waters,
-    );
+    if !proof_hidden("fences") {
+        build_street_furniture(
+            &mut chunk, alignment, features, dem, track, s0, s1, &pads, &waters,
+        );
+    }
     build_water(&mut chunk, alignment, features, dem, track, s0, s1);
     let t5 = std::time::Instant::now();
     build_vegetation(
@@ -4944,6 +5734,7 @@ pub fn build_photo_chunk(
         (t5 - t4).as_millis(),
         (t6 - t5).as_millis()
     );
+    proof_probe(&chunk, alignment, track);
     chunk
 }
 
@@ -5191,7 +5982,6 @@ mod tests {
         let centre = pts[pts.len() / 4];
         features.rails.push(super::super::world::OwRail {
             points: pts,
-            look: 0,
             s: 30.0,
             radius: 40.0,
             connector: false,
@@ -5259,6 +6049,599 @@ mod tests {
             let d = p.distance(route[i]);
             assert!((d - 3.4).abs() < 1e-3, "default spacing: {d}");
             assert!((*p - route[i]).dot(right) > 0.0, "companion on one side");
+        }
+    }
+
+    #[test]
+    fn join_between_two_track_paths_has_same_height_material_and_surface() {
+        let (alignment, track, mut dem, mut features) = sample_alignment();
+        // Two track paths end to end at (30, 60): one NWR link and one OSM
+        // way. Both are plain other-rail paths.
+        features.rails.push(super::super::world::OwRail {
+            points: vec![Vec2::new(30.0, 30.0), Vec2::new(30.0, 60.0)],
+            s: 45.0,
+            radius: 18.0,
+            connector: false,
+        });
+        features.rails.push(super::super::world::OwRail {
+            points: vec![Vec2::new(30.0, 60.0), Vec2::new(30.0, 90.0)],
+            s: 75.0,
+            radius: 18.0,
+            connector: false,
+        });
+        let chunk = build_photo_chunk(
+            &alignment,
+            &features,
+            &mut dem,
+            &track,
+            0.0,
+            120.0,
+            Quality::Low,
+        );
+        let surfaces: Vec<Surface> = chunk.solid.iter().map(|(s, _)| *s).collect();
+        assert!(surfaces.contains(&Surface::Ballast));
+        assert!(surfaces.contains(&Surface::Sleeper));
+        assert!(surfaces.contains(&Surface::RailSteel));
+        assert!(!surfaces.contains(&Surface::Gravel));
+        assert!(!surfaces.contains(&Surface::RustClad));
+        let ballast = &chunk
+            .solid
+            .iter()
+            .find(|(s, _)| *s == Surface::Ballast)
+            .unwrap()
+            .1;
+        let head = &chunk
+            .solid
+            .iter()
+            .find(|(s, _)| *s == Surface::RailSteel)
+            .unwrap()
+            .1;
+        let sleepers = &chunk
+            .solid
+            .iter()
+            .find(|(s, _)| *s == Surface::Sleeper)
+            .unwrap()
+            .1;
+        let shift = frame_shift(&alignment, &track, 60.0);
+        let join_x = 30.0 + shift.x;
+        let join_z = 60.0 + shift.y;
+        let near_join = |p: &[f32; 3]| (p[2] - join_z).abs() < 0.05;
+        let ballast_y: Vec<f32> = ballast
+            .positions
+            .iter()
+            .filter(|p| near_join(p) && (p[0] - join_x).abs() < 3.0)
+            .map(|p| p[1])
+            .collect();
+        assert!(!ballast_y.is_empty(), "ballast reaches the join");
+        let bmin = ballast_y.iter().cloned().fold(f32::INFINITY, f32::min);
+        let bmax = ballast_y.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+        assert!(
+            (bmax - bmin).abs() < 0.01,
+            "ballast top/drop steps at the join: {bmin}..{bmax}"
+        );
+        assert!(ballast.colors.iter().all(|c| *c == WHITE));
+        let head_y: Vec<f32> = head
+            .positions
+            .iter()
+            .filter(|p| near_join(p) && (p[0] - join_x).abs() < 3.0)
+            .map(|p| p[1])
+            .collect();
+        assert!(!head_y.is_empty(), "rail heads reach the join");
+        let hmin = head_y.iter().cloned().fold(f32::INFINITY, f32::min);
+        let hmax = head_y.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+        assert!(
+            (hmax - hmin).abs() < 0.01,
+            "rail head height steps at the join: {hmin}..{hmax}"
+        );
+        assert!(head.colors.iter().all(|c| *c == WHITE));
+        // Sleeper boxes nearest the join on both sides sit at the same height
+        // and have the same size.
+        let mut near_sleepers: Vec<((Vec3, Vec3), [f32; 4])> = sleepers
+            .boxes
+            .iter()
+            .zip(sleepers.colors.iter().step_by(24))
+            .filter(|((lo, hi), _)| {
+                ((lo.z + hi.z) * 0.5 - join_z).abs() < 0.8
+                    && ((lo.x + hi.x) * 0.5 - join_x).abs() < 3.0
+            })
+            .map(|(b, c)| (*b, *c))
+            .collect();
+        near_sleepers
+            .sort_by(|a, b| ((a.0.0.z + a.0.1.z) * 0.5).total_cmp(&((b.0.0.z + b.0.1.z) * 0.5)));
+        assert!(!near_sleepers.is_empty());
+        for (b, c) in &near_sleepers {
+            let y = (b.0.y + b.1.y) * 0.5;
+            let size = b.1 - b.0;
+            assert!((size.x - SLEEPER_LEN_M).abs() < 0.01);
+            assert!(
+                (y - (hmax - 0.18 - 0.075)).abs() < 0.02,
+                "sleeper y {y} vs rail top {hmax} (head y range {hmin}..{hmax}), boxes {:?}",
+                near_sleepers
+                    .iter()
+                    .map(|(b, _)| (b.0, b.1))
+                    .collect::<Vec<_>>()
+            );
+            assert!(c[0] == c[1] && c[1] == c[2] && (0.84..=1.10).contains(&c[0]));
+        }
+    }
+
+    #[test]
+    fn connector_and_siding_use_the_same_complete_bed_as_main_line() {
+        let (alignment, track, _dem, _features) = sample_alignment();
+        let make = |connector: bool| {
+            let mut features = OwFeatures::default();
+            features.rails.push(super::super::world::OwRail {
+                points: vec![Vec2::new(30.0, 30.0), Vec2::new(30.0, 90.0)],
+                s: 60.0,
+                radius: 35.0,
+                connector,
+            });
+            let mut dem = DemCache::new();
+            build_photo_chunk(
+                &alignment,
+                &features,
+                &mut dem,
+                &track,
+                0.0,
+                120.0,
+                Quality::Low,
+            )
+        };
+        let plain = make(false);
+        let connector = make(true);
+        assert_eq!(plain.triangles(), connector.triangles());
+        for surface in [
+            Surface::Ballast,
+            Surface::Sleeper,
+            Surface::RailSteel,
+            Surface::MastSteel,
+        ] {
+            let a = plain
+                .solid
+                .iter()
+                .find(|(s, _)| *s == surface)
+                .map(|(_, m)| m.tri_count())
+                .unwrap_or(0);
+            let b = connector
+                .solid
+                .iter()
+                .find(|(s, _)| *s == surface)
+                .map(|(_, m)| m.tri_count())
+                .unwrap_or(0);
+            assert_eq!(a, b, "surface {surface:?} differs for a connector");
+        }
+        assert!(
+            !connector
+                .solid
+                .iter()
+                .any(|(s, _)| *s == Surface::Gravel || *s == Surface::RustClad),
+            "connector uses the one track look"
+        );
+    }
+
+    #[test]
+    fn other_rail_in_bridge_corridor_takes_track_path_height() {
+        assert!((other_rail_rail_y(-9.0, -2.5, 0.8) - (-2.5 + RAIL_TOP_ABOVE_BED_M)).abs() < 1e-6);
+        assert!((other_rail_rail_y(-9.0, -2.5, 20.0) - (-9.0 + RAIL_TOP_ABOVE_BED_M)).abs() < 1e-6);
+    }
+
+    #[test]
+    fn track_on_a_slope_gets_ground_that_meets_both_shoulders() {
+        // Cutting (ground above bed) and embankment (ground below bed).
+        for (natural, bed) in [(130.0f32, 120.0f32), (110.0f32, 120.0f32)] {
+            // Both ballast shoulder edges sit on the flat bed.
+            for side in [-1.0f32, 1.0] {
+                assert!((rail_bench_fit(natural, bed, side * 3.1) - bed).abs() < 1e-4);
+                assert!((rail_bench_fit(natural, bed, side * 3.6) - bed).abs() < 1e-4);
+            }
+            // Beyond the shoulder the ground blends smoothly between bed and
+            // natural ground, and far out it meets natural ground.
+            let mid = rail_bench_fit(natural, bed, 7.0);
+            assert!(mid > bed.min(natural) && mid < bed.max(natural));
+            // The side slope stays gentle just past the flat shoulder.
+            let near = rail_bench_fit(natural, bed, 8.0);
+            let span = (near - bed).abs();
+            assert!(
+                span < (natural - bed).abs() * 0.3,
+                "side slope too steep: {span}"
+            );
+            assert!((rail_bench_fit(natural, bed, 200.0) - natural).abs() < 1e-3);
+        }
+    }
+
+    #[test]
+    fn switch_connector_on_an_existing_bed_adds_no_second_layer() {
+        use super::super::track_look::{TrackBedSample, emit_track_bed};
+        let mut chunk = PhotoChunk::default();
+        let mut samples = vec![
+            TrackBedSample::plain(Vec3::new(0.0, 10.0, 0.0), Vec3::X, 0.0),
+            TrackBedSample::plain(Vec3::new(0.0, 10.0, 10.0), Vec3::X, 10.0),
+        ];
+        for s in &mut samples {
+            s.bed = false;
+        }
+        emit_track_bed(&mut chunk, &samples);
+        assert!(chunk.solid.iter().any(|(s, _)| *s == Surface::RailSteel));
+        assert!(!chunk.solid.iter().any(|(s, _)| *s == Surface::Ballast));
+        assert!(!chunk.solid.iter().any(|(s, _)| *s == Surface::Sleeper));
+    }
+
+    #[test]
+    fn building_on_a_slope_reaches_the_ground_at_every_corner() {
+        let (alignment, track, mut dem, _features) = sample_alignment();
+        let shift = frame_shift(&alignment, &track, 30.0);
+        let outline: Vec<Vec2> = vec![
+            Vec2::new(20.0, 10.0),
+            Vec2::new(32.0, 10.0),
+            Vec2::new(32.0, 20.0),
+            Vec2::new(20.0, 20.0),
+        ]
+        .into_iter()
+        .map(|p| p + shift)
+        .collect();
+        let (g_min, _g_max) = footprint_ground_range(&alignment, &mut dem, &outline, shift);
+        let b = super::super::world::OwBuilding {
+            outline: vec![
+                Vec2::new(20.0, 10.0),
+                Vec2::new(32.0, 10.0),
+                Vec2::new(32.0, 20.0),
+                Vec2::new(20.0, 20.0),
+            ],
+            height: 7.0,
+            kind: "house".to_string(),
+            roof: 2.4,
+            roof_shape: "gabled".to_string(),
+            wall_colour: None,
+            roof_colour: None,
+            levels: 2,
+            name: String::new(),
+            s: 30.0,
+            shed: false,
+            shop: false,
+            radius: 12.0,
+        };
+        let mut chunk = PhotoChunk::default();
+        add_building(&mut chunk, &alignment, &mut dem, &track, &b, g_min);
+        let wall_min = chunk
+            .solid
+            .iter()
+            .filter(|(s, _)| {
+                matches!(
+                    s,
+                    Surface::BrickRed
+                        | Surface::StoneWarm
+                        | Surface::StoneGrey
+                        | Surface::RenderWhite
+                        | Surface::RenderCream
+                        | Surface::RenderGrey
+                        | Surface::MetalClad
+                        | Surface::RustClad
+                        | Surface::BrickDark
+                )
+            })
+            .flat_map(|(_, m)| m.positions.iter().map(|p| p[1]))
+            .fold(f32::INFINITY, f32::min);
+        assert!(
+            wall_min <= g_min - 0.4,
+            "walls extend down to the lowest ground: {wall_min} vs {g_min}"
+        );
+    }
+
+    #[test]
+    fn pier_footing_goes_below_the_lowest_ground_under_it() {
+        let (alignment, track, mut dem, _features) = sample_alignment();
+        let smp = track.sample(50.0);
+        let r = smp.right();
+        let fwd = Vec3::new(r.z, 0.0, -r.x);
+        let shift = frame_shift(&alignment, &track, 50.0);
+        let half_w = DECK_HALF_W + PARAPET_T_M + 0.12;
+        let g_min = pier_ground_min(&alignment, &mut dem, &smp, r, fwd, shift, half_w);
+        for lat in [-half_w, 0.0, half_w] {
+            for al in [-1.3f32, 0.0, 1.3] {
+                let w = smp.position + r * lat + fwd * al;
+                let g = terrain_height(
+                    &alignment,
+                    &mut dem,
+                    Vec2::new(w.x - shift.x, w.z - shift.y),
+                );
+                assert!(g_min <= g + 1e-4);
+                assert!(g_min - 1.5 <= g, "footing bottom above ground at a corner");
+            }
+        }
+    }
+
+    #[test]
+    fn tree_inside_a_bridge_deck_is_dropped() {
+        let (mut alignment, track, mut dem, mut features) = sample_alignment();
+        alignment
+            .structures
+            .push(super::super::route_build::AlignStructure {
+                kind: AlignStructureKind::Bridge,
+                s0: 20.0,
+                s1: 80.0,
+                height_m: 8.0,
+                name: String::new(),
+            });
+        let tree = super::super::world::OwTree {
+            pos: Vec2::new(0.0, 50.0),
+            height: 12.0,
+            kind: TreeKind::Broadleaf,
+            s: 50.0,
+        };
+        let base = build_photo_chunk(
+            &alignment,
+            &features,
+            &mut dem,
+            &track,
+            40.0,
+            70.0,
+            Quality::Low,
+        );
+        features.trees.push(tree);
+        let with_tree = build_photo_chunk(
+            &alignment,
+            &features,
+            &mut dem,
+            &track,
+            40.0,
+            70.0,
+            Quality::Low,
+        );
+        assert_eq!(
+            base.triangles(),
+            with_tree.triangles(),
+            "a tree inside the deck must not be drawn"
+        );
+    }
+
+    #[test]
+    fn water_below_a_track_stays_below_it() {
+        let (alignment, track, mut dem, mut features) = sample_alignment();
+        let rail = super::super::world::OwRail {
+            points: vec![Vec2::new(0.0, 0.0), Vec2::new(0.0, 100.0)],
+            s: 50.0,
+            radius: 60.0,
+            connector: false,
+        };
+        features.rails.push(rail);
+        let shift = frame_shift(&alignment, &track, 50.0);
+        let p = Vec2::new(0.0, 50.0); // on both the route and the other track
+        let g = terrain_height(&alignment, &mut dem, p - shift);
+        let y = water_surface_y(
+            &alignment,
+            &mut dem,
+            &features.rails,
+            shift,
+            p,
+            200.0,
+            false,
+        );
+        assert!(
+            y <= g - 0.79,
+            "water level {y} must stay below the track ground {g}"
+        );
+    }
+
+    #[test]
+    fn refined_ground_follows_a_siding_bed_edge() {
+        let (alignment, track, mut dem, mut features) = sample_alignment();
+        let base = build_photo_chunk(
+            &alignment,
+            &features,
+            &mut dem,
+            &track,
+            40.0,
+            90.0,
+            Quality::Low,
+        );
+        features.rails.push(super::super::world::OwRail {
+            points: vec![Vec2::new(30.0, 35.0), Vec2::new(30.0, 95.0)],
+            s: 65.0,
+            radius: 35.0,
+            connector: false,
+        });
+        let with_rail = build_photo_chunk(
+            &alignment,
+            &features,
+            &mut dem,
+            &track,
+            40.0,
+            90.0,
+            Quality::Low,
+        );
+        assert!(with_rail.ground.positions.len() > base.ground.positions.len());
+        // The refined strip has ground vertices on the ballast bed edge.
+        let edge = 3.1f32;
+        let near_edge = with_rail.ground.positions.iter().any(|p| {
+            (p[0] - 30.0).abs() < 0.15
+                || (p[0] - (30.0 + edge)).abs() < 0.15
+                || (p[0] - (30.0 - edge)).abs() < 0.15
+        });
+        assert!(near_edge, "refined ground has a vertex on the bed edge");
+    }
+
+    #[test]
+    fn connector_beside_a_bed_for_a_long_stretch_adds_no_ballast() {
+        let (alignment, track, mut dem, _features) = sample_alignment();
+        let mut make = |with_connector: bool| {
+            let mut features = OwFeatures::default();
+            features.rails.push(super::super::world::OwRail {
+                points: vec![Vec2::new(30.0, 20.0), Vec2::new(30.0, 100.0)],
+                s: 60.0,
+                radius: 45.0,
+                connector: false,
+            });
+            if with_connector {
+                features.rails.push(super::super::world::OwRail {
+                    points: vec![Vec2::new(34.0, 20.0), Vec2::new(34.0, 100.0)],
+                    s: 60.0,
+                    radius: 45.0,
+                    connector: true,
+                });
+            }
+            let mut dem = DemCache::new();
+            build_photo_chunk(
+                &alignment,
+                &features,
+                &mut dem,
+                &track,
+                40.0,
+                90.0,
+                Quality::Low,
+            )
+        };
+        let plain = make(false);
+        let conn = make(true);
+        let count = |c: &PhotoChunk, s: Surface| {
+            c.solid
+                .iter()
+                .find(|(x, _)| *x == s)
+                .map(|(_, m)| m.tri_count())
+                .unwrap_or(0)
+        };
+        assert_eq!(
+            count(&plain, Surface::Ballast),
+            count(&conn, Surface::Ballast)
+        );
+        assert_eq!(
+            count(&plain, Surface::Sleeper),
+            count(&conn, Surface::Sleeper)
+        );
+        assert!(count(&conn, Surface::RailSteel) > count(&plain, Surface::RailSteel));
+    }
+
+    #[test]
+    fn building_pad_does_not_cut_the_ground_under_a_slope() {
+        let (alignment, _track, mut dem, _features) = sample_alignment();
+        let shift = frame_shift(&alignment, &_track, 30.0);
+        let outline = vec![
+            Vec2::new(20.0, 10.0) + shift,
+            Vec2::new(32.0, 10.0) + shift,
+            Vec2::new(32.0, 20.0) + shift,
+            Vec2::new(20.0, 20.0) + shift,
+        ];
+        let (gmin, gmax) = footprint_ground_range(&alignment, &mut dem, &outline, shift);
+        let pad = BuildingPad {
+            outline: outline.clone(),
+            bbox: (20.0, 10.0, 32.0, 20.0),
+            y: gmax,
+        };
+        for p in &outline {
+            let natural = terrain_height(&alignment, &mut dem, *p - shift);
+            let g = ground_surface(&alignment, &mut dem, &[], &[pad.clone()], &[], *p, shift);
+            assert!((g - natural).abs() < 1e-3, "pad must follow sampled ground");
+            assert!(natural >= gmin && natural <= gmax);
+        }
+    }
+
+    #[test]
+    fn ground_between_parallel_links_joins_smoothly_without_a_flat_slab() {
+        // Two parallel links 8 m apart on a cross slope. At the midpoint the
+        // natural ground is level with the mean of the two beds; the old
+        // nearest-track fit picked one flat bed and left a raised slab.
+        let natural = 10.0f32;
+        let slope = 0.10f32; // 10 % across the gap
+        let half_gap = 4.0f32;
+        let fits = [
+            (half_gap, natural - slope * half_gap),
+            (half_gap, natural + slope * half_gap),
+        ];
+        let g = blend_rail_benches(natural, &fits);
+        assert!(
+            (g - natural).abs() < 0.02,
+            "no flat slab above the ground between parallel links: {g} vs {natural}"
+        );
+        // Across the gap the blended surface is smooth, with no sharp step,
+        // and never rises as a flat plateau above the natural cross slope.
+        let eval = |t: f32| {
+            let n = natural + slope * t;
+            blend_rail_benches(
+                n,
+                &[
+                    (half_gap + t, natural - slope * half_gap),
+                    (half_gap - t, natural + slope * half_gap),
+                ],
+            )
+        };
+        let mut prev = eval(-half_gap);
+        for step in 1..=80 {
+            let t = -half_gap + 0.1 * step as f32;
+            let n = natural + slope * t;
+            let cur = eval(t);
+            assert!((cur - prev).abs() < 0.15, "ground step between links");
+            assert!(
+                cur <= n + 0.1,
+                "flat slab above the ground between links: {cur} vs {n}"
+            );
+            prev = cur;
+        }
+    }
+
+    #[test]
+    fn dead_end_rail_end_cap_has_no_vertical_ballast_face() {
+        let (alignment, track, mut dem, mut features) = sample_alignment();
+        features.rails.push(super::super::world::OwRail {
+            points: vec![Vec2::new(30.0, 35.0), Vec2::new(30.0, 95.0)],
+            s: 65.0,
+            radius: 35.0,
+            connector: false,
+        });
+        let chunk = build_photo_chunk(
+            &alignment,
+            &features,
+            &mut dem,
+            &track,
+            0.0,
+            120.0,
+            Quality::Low,
+        );
+        let ballast = chunk
+            .solid
+            .iter()
+            .find(|(s, _)| *s == Surface::Ballast)
+            .map(|(_, m)| m)
+            .expect("ballast");
+        for tri in ballast.indices.chunks(3) {
+            let ps: Vec<[f32; 3]> = tri.iter().map(|&i| ballast.positions[i as usize]).collect();
+            let yspan = ps.iter().map(|p| p[1]).fold(f32::NEG_INFINITY, f32::max)
+                - ps.iter().map(|p| p[1]).fold(f32::INFINITY, f32::min);
+            let xspan = ps.iter().map(|p| p[0]).fold(f32::NEG_INFINITY, f32::max)
+                - ps.iter().map(|p| p[0]).fold(f32::INFINITY, f32::min);
+            let zspan = ps.iter().map(|p| p[2]).fold(f32::NEG_INFINITY, f32::max)
+                - ps.iter().map(|p| p[2]).fold(f32::INFINITY, f32::min);
+            if xspan > 0.5 {
+                assert!(
+                    zspan > 0.05 || yspan < 0.1,
+                    "vertical ballast cliff at a link end: zspan {zspan}, yspan {yspan}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn refined_strip_vertex_has_same_surface_weight_as_coarse_ground() {
+        let cols = [0.0f32, 5.0, 10.0];
+        let rows_off = [-4.0f32, 0.0, 4.0];
+        let rows = rows_off.len();
+        let mut weights = vec![[0.0f32; 4]; cols.len() * rows];
+        for c in 0..cols.len() {
+            for r in 0..rows {
+                weights[c * rows + r] = [0.2 + 0.1 * c as f32, 0.1 * r as f32, 0.3, 0.1];
+            }
+        }
+        for c in 0..cols.len() {
+            for r in 0..rows {
+                let w =
+                    sample_terrain_weights(&cols, &rows_off, rows, &weights, cols[c], rows_off[r]);
+                for k in 0..4 {
+                    assert!((w[k] - weights[c * rows + r][k]).abs() < 1e-6);
+                }
+            }
+        }
+        let mid = sample_terrain_weights(&cols, &rows_off, rows, &weights, 2.5, 2.0);
+        let expect = [0.25, 0.15, 0.3, 0.1];
+        for k in 0..4 {
+            assert!((mid[k] - expect[k]).abs() < 1e-6);
         }
     }
 }

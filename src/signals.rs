@@ -370,6 +370,45 @@ pub fn update_signal_lamps(
     }
 }
 
+/// Scale the signal lamp glow with the night factor from the shared
+/// environment visuals: dimmer in daylight, full glow at night. Open World
+/// sets that night factor from the solar position and the time override.
+pub fn update_signal_glow(
+    visuals: Option<Res<crate::environment::EnvironmentVisuals>>,
+    mats: Option<Res<SignalMaterials>>,
+    mut materials: ResMut<Assets<StandardMaterial>>,
+    mut last: Local<Option<f32>>,
+) {
+    let Some(mats) = mats else {
+        return;
+    };
+    let night = visuals
+        .as_ref()
+        .map(|v| v.night)
+        .unwrap_or(0.0)
+        .clamp(0.0, 1.0);
+    let glow = 0.35 + 0.65 * night;
+    if last.is_some_and(|l| (l - glow).abs() < 0.002) {
+        return;
+    }
+    *last = Some(glow);
+    for (handle, colour, base) in [
+        (&mats.green, [0.15, 0.95, 0.35], 5.0_f32),
+        (&mats.amber, [1.0, 0.62, 0.10], 5.0),
+        (&mats.danger, [1.0, 0.15, 0.12], 5.5),
+    ] {
+        if let Some(mut m) = materials.get_mut(handle) {
+            let lin = Color::srgb(colour[0], colour[1], colour[2]).to_linear();
+            m.emissive = LinearRgba::new(
+                lin.red * base * glow,
+                lin.green * base * glow,
+                lin.blue * base * glow,
+                1.0,
+            );
+        }
+    }
+}
+
 /// Spawn a signal post and head for every signal in the route.
 /// Returns the lamp materials so the lamp colour can change with the aspect.
 pub fn signal_materials(materials: &mut Assets<StandardMaterial>) -> SignalMaterials {

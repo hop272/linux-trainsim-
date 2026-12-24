@@ -255,45 +255,6 @@ pub fn sky_look(pos: SolarPos) -> SkyLook {
     }
 }
 
-/// Parse `OW_TIME=YYYY-MM-DDTHH:MM` as local time (UTC+1 in summer, UTC+0 in
-/// winter). Default: 21 June 2026, 14:00 local.
-pub fn time_from_env() -> (f32, f32) {
-    let default = (172.0, 13.0);
-    let Ok(s) = std::env::var("OW_TIME") else {
-        return default;
-    };
-    let b = s.trim().as_bytes();
-    if b.len() < 16 || b[4] != b'-' || b[7] != b'-' || b[13] != b':' {
-        return default;
-    }
-    let num = |r: std::ops::Range<usize>| s[r].parse::<f32>().ok();
-    let (Some(y), Some(m), Some(d), Some(h), Some(mi)) =
-        (num(0..4), num(5..7), num(8..10), num(11..13), num(14..16))
-    else {
-        return default;
-    };
-    let leap = (y % 4.0 == 0.0 && y % 100.0 != 0.0) || y % 400.0 == 0.0;
-    let days = [
-        31.0,
-        if leap { 29.0 } else { 28.0 },
-        31.0,
-        30.0,
-        31.0,
-        30.0,
-        31.0,
-        31.0,
-        30.0,
-        31.0,
-        30.0,
-        31.0,
-    ];
-    let mi_idx = (m as usize).clamp(1, 12) - 1;
-    let doy: f32 = days[..mi_idx].iter().sum::<f32>() + d.clamp(1.0, 31.0);
-    // British Summer Time runs from late March to late October.
-    let bst = (m > 3.5 && m < 10.5) as i32 as f32;
-    (doy, (h + mi / 60.0 - bst).clamp(0.0, 24.0))
-}
-
 /// CPU copy of the sky gradient for the environment cubemap.
 fn sky_colour(dir: Vec3, zenith: Vec3, horizon: Vec3, ground: Vec3) -> Vec3 {
     let up = dir.y.clamp(-1.0, 1.0);
@@ -376,6 +337,7 @@ pub fn setup_ow_sky(
     mut commands: Commands,
     kind: Res<SessionKind>,
     data: Option<Res<super::world::OwData>>,
+    settings: Res<crate::settings::Settings>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut images: ResMut<Assets<Image>>,
     mut sky_mats: ResMut<Assets<OwSkyMaterial>>,
@@ -390,12 +352,27 @@ pub fn setup_ow_sky(
     }
     // The starting place comes from the loaded corridor, so the sky and sun
     // are right anywhere on Earth. Stirling is only the fallback.
-    let (lat, lon) = data
+    let origin = data
         .as_ref()
-        .and_then(|d| d.alignment.as_ref())
-        .map(|a| (a.origin.lat as f32, a.origin.lon as f32))
-        .unwrap_or((STIRLING_LAT, STIRLING_LON));
-    let (doy, hour_utc, local_hour) = super::weather::initial_sky_time(lon);
+        .and_then(|d| {
+            d.prepared
+                .as_ref()
+                .map(|p| p.alignment.origin)
+                .or_else(|| d.alignment.as_ref().map(|a| a.origin))
+        })
+        .unwrap_or(super::LatLon::new(STIRLING_LAT as f64, STIRLING_LON as f64));
+    let (lat, lon) = (origin.lat as f32, origin.lon as f32);
+    // One authority resolves the time: the `OW_TIME` hook, else the settings
+    // choice (live, fixed hour or running clock). This runs before the world
+    // build, so the first chunks use the selected time.
+    let (resolved, from_env) = super::conditions::resolve_time_with_env(
+        &settings,
+        0.0,
+        super::weather::unix_now(),
+        lon,
+        0,
+    );
+    let (doy, hour_utc, local_hour) = (resolved.doy, resolved.hour_utc, resolved.local_hour);
     let look = sky_look(solar_position(doy, hour_utc, lat, lon));
     let params = SkyParams {
         sun_dir: look.sun_to.extend(0.0),
@@ -432,6 +409,13 @@ pub fn setup_ow_sky(
         cloud_cover: 0.46,
         cloud_speed: 0.012,
         material,
+    });
+    commands.insert_resource(super::conditions::OwConditions {
+        elapsed_s: 0.0,
+        last_time_mode: settings.ow_time_mode,
+        time: resolved,
+        time_from_env: from_env,
+        time_label: super::conditions::time_label(&settings, from_env, resolved),
     });
     // Image based sky light.
     let cube = images.add(make_sky_cubemap(
@@ -677,12 +661,6 @@ mod tests {
         let nr = noon.horizon.x / noon.horizon.z;
         let dr = dusk.horizon.x / dusk.horizon.z;
         assert!(dr > nr * 1.3, "horizon ratio dusk {dr} vs noon {nr}");
-    }
-
-    #[test]
-    fn time_parser_reads_local_summer_time() {
-        let a = time_from_env();
-        assert!(a.0 > 0.0 && a.0 < 367.0 && a.1 >= 0.0 && a.1 <= 24.0);
     }
 
     #[test]

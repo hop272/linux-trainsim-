@@ -83,6 +83,60 @@ pub(super) fn setting_row(
         });
 }
 
+/// Bold section heading inside the Options panel.
+fn section_title(parent: &mut ChildSpawnerCommands, title: &str) {
+    parent.spawn((
+        Text::new(title),
+        bold_font(12.5),
+        TextColor(TEXT_MAIN),
+        Node {
+            width: percent(100),
+            margin: UiRect::top(px(4)),
+            padding: UiRect::axes(px(6), px(4)),
+            border: UiRect::bottom(px(1)),
+            ..default()
+        },
+        BorderColor::all(Color::srgb(0.82, 0.82, 0.82)),
+    ));
+}
+
+/// Full-width readout row: caption on the left, live value on the right.
+fn info_row(parent: &mut ChildSpawnerCommands, caption: &str, label: MenuLabel) {
+    parent
+        .spawn(Node {
+            width: percent(100),
+            min_height: px(26),
+            flex_direction: FlexDirection::Row,
+            align_items: AlignItems::Center,
+            column_gap: px(6),
+            padding: UiRect::axes(px(6), px(2)),
+            ..default()
+        })
+        .with_children(|row| {
+            row.spawn((
+                Text::new(caption),
+                bold_font(11.5),
+                TextColor(TEXT_MAIN),
+                Node {
+                    width: px(120),
+                    flex_shrink: 0.0,
+                    ..default()
+                },
+            ));
+            row.spawn((
+                Text::new(""),
+                text_font(11.5),
+                TextColor(TEXT_DIM),
+                label,
+                Node {
+                    flex_grow: 1.0,
+                    overflow: Overflow::clip(),
+                    ..default()
+                },
+            ));
+        });
+}
+
 fn dialog_title(root: &mut ChildSpawnerCommands, title: &str) {
     root.spawn((
         Text::new(title),
@@ -391,33 +445,113 @@ pub(super) fn build_settings(
                         BorderColor::all(Color::srgb(0.88, 0.88, 0.88)),
                     ))
                     .with_children(|right| {
+                        section_title(right, "Open World - Time");
+                        setting_row(
+                            right,
+                            "Time (Live / Fixed / Running)",
+                            MenuLabel::OwTimeMode,
+                            MenuAction::OwTimeMode(-1),
+                            MenuAction::OwTimeMode(1),
+                        );
+                        setting_row(
+                            right,
+                            "Fixed hour (24 hour clock)",
+                            MenuLabel::OwTimeHour,
+                            MenuAction::OwFixedHour(-1),
+                            MenuAction::OwFixedHour(1),
+                        );
+                        setting_row(
+                            right,
+                            "Running start hour",
+                            MenuLabel::OwTimeStart,
+                            MenuAction::OwStartHour(-1),
+                            MenuAction::OwStartHour(1),
+                        );
+                        setting_row(
+                            right,
+                            "Running speed",
+                            MenuLabel::OwTimeSpeed,
+                            MenuAction::OwTimeSpeed(-1),
+                            MenuAction::OwTimeSpeed(1),
+                        );
+                        info_row(right, "Now", MenuLabel::OwTimeNow);
+                        plain_button(right, "Use live time", MenuAction::OwTimeLive, false);
+
+                        section_title(right, "Open World - Weather");
+                        setting_row(
+                            right,
+                            "Weather (Live or preset)",
+                            MenuLabel::OwWeatherMode,
+                            MenuAction::OwWeatherCycle(-1),
+                            MenuAction::OwWeatherCycle(1),
+                        );
+                        setting_row(
+                            right,
+                            "Wind",
+                            MenuLabel::OwWeatherWind,
+                            MenuAction::OwWind(-1),
+                            MenuAction::OwWind(1),
+                        );
+                        setting_row(
+                            right,
+                            "Visibility",
+                            MenuLabel::OwWeatherVisibility,
+                            MenuAction::OwVisibility(-1),
+                            MenuAction::OwVisibility(1),
+                        );
+                        info_row(right, "Weather now", MenuLabel::OwWeatherNow);
+                        plain_button(right, "Use live weather", MenuAction::OwWeatherLive, false);
+
                         right.spawn((
-                            Text::new("Keyboard"),
-                            bold_font(13.0),
-                            TextColor(TEXT_MAIN),
-                        ));
-                        right.spawn((
-                            Text::new(
-                                "The full key list is on the Help page: choose Key Commands on the start screen, or press F1 in the pause menu.\n\n\
-                                 Driving: W/S throttle, A/D brake, R reverser, Space horn, X cancel AWS, G switch.\n\
-                                 Views: 1-6, C cab/chase, B snap behind, T next trackside spot.\n\
-                                 Pause: Esc, Enter resume, F6 save, F1 Key Commands, F10 content report, Backspace restart.\n\
-                                 Display: F12 hides or shows the on-screen display for clean screenshots.",
-                            ),
-                            text_font(12.0),
-                            TextColor(TEXT_MAIN),
-                            Node {
-                                width: percent(100),
-                                ..default()
-                            },
-                        ));
-                        right.spawn((
-                            Text::new("Options keys: B browse, G quality, S sharpening, Z/X sharpen strength, -/= volume, ,/. sensitivity, L speed limit assist, K AWS, F7/F8 time, Y weather, F5 reload."),
+                            Text::new("Open World time and weather drive the sky, sun and moon, clouds, fog, light, rain, snow, wet ground, water, headlights and signal lights. Live returns to real time and the Open-Meteo report. OW_TIME and OW_WEATHER still override on top. While driving, F7/F8 step the fixed hour and Y steps the weather."),
                             text_font(11.0),
                             TextColor(TEXT_DIM),
                             Node {
                                 width: percent(100),
-                                margin: UiRect::top(px(6)),
+                                margin: UiRect::top(px(8)),
+                                ..default()
+                            },
+                        ));
+
+                        // Network Rail Track Model: state, rail data site link
+                        // and the zip importer (pick a zip from Downloads).
+                        section_title(right, "Network Rail Track Model");
+                        right
+                            .spawn(Node {
+                                width: percent(100),
+                                flex_direction: FlexDirection::Row,
+                                align_items: AlignItems::Center,
+                                column_gap: px(6),
+                                padding: UiRect::axes(px(6), px(2)),
+                                ..default()
+                            })
+                            .with_children(|line| {
+                                plain_button(line, "Rail data site", MenuAction::OpenNwrSite, true);
+                                plain_button(
+                                    line,
+                                    "Choose Track Model zip",
+                                    MenuAction::ChooseNwrZip,
+                                    true,
+                                );
+                            });
+                        right.spawn((
+                            Text::new(crate::openworld::nwr::NWR_DOWNLOAD_HELP),
+                            text_font(10.5),
+                            TextColor(TEXT_DIM),
+                            Node {
+                                width: percent(100),
+                                padding: UiRect::axes(px(6), px(2)),
+                                ..default()
+                            },
+                        ));
+                        right.spawn((
+                            Text::new(""),
+                            text_font(10.5),
+                            TextColor(TEXT_DIM),
+                            MenuLabel::NwrStatus,
+                            Node {
+                                width: percent(100),
+                                padding: UiRect::axes(px(6), px(2)),
                                 ..default()
                             },
                         ));
@@ -453,7 +587,8 @@ pub(super) fn build_browser(root: &mut ChildSpawnerCommands, browser: &FolderBro
         ..default()
     })
     .with_children(|dialog| {
-        dialog_title(dialog, "Content");
+        let zip_mode = browser.mode == BrowserMode::NwrZip;
+        dialog_title(dialog, if zip_mode { "Choose Track Model zip" } else { "Content" });
 
         dialog.spawn((
             Text::new(""),
@@ -501,7 +636,11 @@ pub(super) fn build_browser(root: &mut ChildSpawnerCommands, browser: &FolderBro
             .with_children(|list| {
                 if browser.entries.is_empty() {
                     list.spawn((
-                        Text::new("No folders to show. Use 'Up one level' or Cancel."),
+                        Text::new(if zip_mode {
+                            "No folders or zip files to show. Use 'Up one level' or Cancel."
+                        } else {
+                            "No folders to show. Use 'Up one level' or Cancel."
+                        }),
                         text_font(12.0),
                         TextColor(TEXT_DIM),
                     ));
@@ -519,6 +658,12 @@ pub(super) fn build_browser(root: &mut ChildSpawnerCommands, browser: &FolderBro
                     };
                     let name = if entry.is_parent {
                         entry.name.clone()
+                    } else if zip_mode {
+                        if entry.is_zip {
+                            entry.name.clone()
+                        } else {
+                            format!("{}/", entry.name)
+                        }
                     } else {
                         format!("{}{}", entry.path.display(), marker)
                     };
@@ -532,7 +677,11 @@ pub(super) fn build_browser(root: &mut ChildSpawnerCommands, browser: &FolderBro
             });
 
         dialog.spawn((
-            Text::new("Click a folder to open it.  Up/Down: pick.  Enter: open.  Space: use this folder.  Backspace: up.  Esc: cancel."),
+            Text::new(if zip_mode {
+                "Click a folder to open it.  Click a .zip file to choose it.  Up/Down: pick.  Enter: open or choose.  Space: choose.  Backspace: up.  Esc: cancel."
+            } else {
+                "Click a folder to open it.  Up/Down: pick.  Enter: open.  Space: use this folder.  Backspace: up.  Esc: cancel."
+            }),
             text_font(11.0),
             TextColor(TEXT_DIM),
             Node {
@@ -552,7 +701,12 @@ pub(super) fn build_browser(root: &mut ChildSpawnerCommands, browser: &FolderBro
             })
             .with_children(|row| {
                 plain_button(row, "Up one level", MenuAction::BrowserUp, false);
-                plain_button(row, "Use this folder", MenuAction::BrowserSelect, true);
+                plain_button(
+                    row,
+                    if zip_mode { "Use this zip" } else { "Use this folder" },
+                    MenuAction::BrowserSelect,
+                    true,
+                );
                 plain_button(row, "Cancel", MenuAction::BrowserCancel, false);
             });
     });

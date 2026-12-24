@@ -97,6 +97,41 @@ pub struct AlignStructure {
     pub name: String,
 }
 
+/// Which level is on top where a road meets the railway.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RoadCrossingKind {
+    /// The road crosses over the railway on a bridge.
+    Over,
+    /// The road passes under the railway in a tunnel or underpass.
+    Under,
+    /// Road and rail meet at the same level (a level crossing).
+    AtGrade,
+}
+
+/// A road crossing the route, resolved from the OSM tags of the road and the
+/// rail and the ground shape where the tags do not say which is on top.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RoadCrossing {
+    pub road_id: i64,
+    pub kind: RoadCrossingKind,
+    /// Distance along the route of the crossing, metres.
+    pub s: f32,
+    /// Crossing point in the alignment local frame.
+    pub pos: Vec2,
+    /// Road direction at the crossing (unit vector in the local frame).
+    pub dir: Vec2,
+    /// Rail top height relative to the route base at the crossing.
+    pub rail_y: f32,
+    /// Bridge deck underside above the rail top, metres (Over).
+    pub clearance_m: f32,
+    /// Road surface level for an underpass, relative to the route base.
+    pub floor_y: f32,
+    /// Half length of the bridge span or underpass along the road, metres.
+    pub half_span_m: f32,
+    /// Half width of the road, metres.
+    pub road_half_width: f32,
+}
+
 /// The built rail alignment of a route.
 #[derive(Debug, Clone, Resource)]
 pub struct Alignment {
@@ -115,6 +150,8 @@ pub struct Alignment {
     pub maxspeed_kmh: Option<f64>,
     /// Bridges, tunnels, cuttings and embankments on the route, in route order.
     pub structures: Vec<AlignStructure>,
+    /// Road crossings along the route, resolved from the OSM tags and ground.
+    pub road_crossings: Vec<RoadCrossing>,
 }
 
 impl Alignment {
@@ -391,6 +428,8 @@ pub fn build_alignment_with_os(
     stations.sort_by(|a, b| a.1.total_cmp(&b.1));
     stations.dedup_by(|a, b| (a.1 - b.1).abs() < 250.0);
 
+    let road_crossings = resolve_road_crossings(corridor, &samples, &raw_g, &mut ground_height);
+
     Ok(Alignment {
         origin,
         base_elev_m,
@@ -400,7 +439,204 @@ pub fn build_alignment_with_os(
         electrified: plan.electrified,
         maxspeed_kmh: plan.maxspeed_kmh,
         structures,
+        road_crossings,
     })
+}
+
+/// Find every place where a road crosses the built route and decide which
+/// level is on top: from the road and rail OSM tags when they say so, else
+/// from the ground shape (rail on an embankment puts the road under it, rail
+/// in a cutting puts the road over it).
+fn resolve_road_crossings(
+    corridor: &CorridorData,
+    samples: &[AlignSample],
+    raw_g: &[f64],
+    ground_height: &mut impl FnMut(LatLon) -> Result<f32, String>,
+) -> Vec<RoadCrossing> {
+    use super::clearance;
+    let mut out = Vec::new();
+    if samples.len() < 2 {
+        return out;
+    }
+    let origin = samples[0].pos;
+    let base = samples[0].elev_m;
+    for road in &corridor.roads {
+        if road.points.len() < 2 {
+            continue;
+        }
+        let pts: Vec<Vec2> = road.points.iter().map(|p| to_local(origin, *p)).collect();
+        let hw = road.width_m() * 0.5;
+        let mut hits: Vec<(f32, Vec2, Vec2)> = Vec::new();
+        for seg in pts.windows(2) {
+            let (a, b) = (seg[0], seg[1]);
+            let r = b - a;
+            let rl = r.length();
+            if rl < 1e-3 {
+                continue;
+            }
+            let dir = r / rl;
+            for (wi, w) in samples.windows(2).enumerate() {
+                let (p0, p1) = (&w[0], &w[1]);
+                let t = p1.local - p0.local;
+                let denom = r.perp_dot(t);
+                if denom.abs() < 1e-9 {
+                    continue;
+                }
+                let diff = p0.local - a;
+                let u = diff.perp_dot(t) / denom;
+                let v = diff.perp_dot(r) / denom;
+                if (-0.001..=1.001).contains(&u) && (-0.001..=1.001).contains(&v) {
+                    let pos = a + r * u;
+                    let s = p0.s_m + (p1.s_m - p0.s_m) * v.clamp(0.0, 1.0);
+                    let _ = wi;
+                    hits.push((s, pos, dir));
+                }
+            }
+        }
+        hits.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let mut dedup: Vec<(f32, Vec2, Vec2)> = Vec::new();
+        for h in hits {
+            if let Some(last) = dedup.last() {
+                if (last.0 - h.0).abs() < 2.0 && last.1.distance(h.1) < 8.0 {
+                    continue;
+                }
+            }
+            dedup.push(h);
+        }
+        for (s, pos, dir) in dedup {
+            // Nearest alignment sample for the rail level and raw ground.
+            let mut bi = 0usize;
+            let mut bd = f32::INFINITY;
+            for (i, sm) in samples.iter().enumerate() {
+                let d = (sm.s_m - s).abs();
+                if d < bd {
+                    bd = d;
+                    bi = i;
+                }
+            }
+            let sm = &samples[bi];
+            let rail_abs = sm.elev_m;
+            let raw = raw_g.get(bi).copied().unwrap_or(rail_abs as f64) as f32;
+            let rail_y = rail_abs - base;
+            // Ground beside the track at the crossing: this tells an
+            // embankment (ground below the rail) from a cutting (ground
+            // above the rail) even where the DEM at the track itself sits at
+            // the embankment or cutting level.
+            let tangent = Vec2::new(sm.heading.sin(), sm.heading.cos());
+            let right = Vec2::new(tangent.y, -tangent.x);
+            let side_dist = clearance::clearance_half_width() + 10.0;
+            let mut side_sum = 0.0f32;
+            let mut side_n = 0u32;
+            for off in [-side_dist, side_dist] {
+                let ll = from_local(origin, pos + right * off);
+                if let Ok(h) = ground_height(ll) {
+                    side_sum += h;
+                    side_n += 1;
+                }
+            }
+            let side = if side_n > 0 {
+                side_sum / side_n as f32
+            } else {
+                raw
+            };
+            let ground_rel = side - base;
+            let diff = rail_abs - side;
+            let kind = if road.bridge || road.layer > 0 {
+                RoadCrossingKind::Over
+            } else if road.tunnel || road.layer < 0 {
+                RoadCrossingKind::Under
+            } else if diff > 1.2 {
+                // Rail on an embankment: the road goes under it.
+                RoadCrossingKind::Under
+            } else if diff < -1.2 {
+                // Rail in a cutting: the road goes over it.
+                RoadCrossingKind::Over
+            } else {
+                RoadCrossingKind::AtGrade
+            };
+            let side_speed = dir.dot(right).abs().max(0.1);
+            let mut half_span_m =
+                ((clearance::clearance_half_width() + 2.0) / side_speed).clamp(4.0, 80.0);
+            // The span must clear every live track centre line beside the
+            // driven line too: parallel tracks, loops and sidings at the
+            // crossing keep their ballast and their clearance under it. A
+            // track point q is inside the span when the road point over it
+            // (at the same distance along the road) lies inside the track
+            // clearance zone: |along(q)| + sqrt(r^2 - perp(q)^2), where r is
+            // the clearance half width plus a margin.
+            let r = clearance::clearance_half_width() + 1.0;
+            for w in &corridor.rail.ways {
+                if !w.tags.is_live() || w.points.len() < 2 {
+                    continue;
+                }
+                let wp: Vec<Vec2> = w.points.iter().map(|p| to_local(origin, *p)).collect();
+                // Skip the way the route itself follows: it is not a second
+                // track, so it must not stretch the span along a skew road.
+                let own = wp.iter().any(|q| {
+                    pos.distance(*q) < 15.0
+                        && samples.windows(2).any(|sw| {
+                            let a = sw[0].local;
+                            let b = sw[1].local;
+                            let ab = b - a;
+                            let l2 = ab.length_squared();
+                            let t = if l2 > 1e-9 {
+                                ((*q - a).dot(ab) / l2).clamp(0.0, 1.0)
+                            } else {
+                                0.0
+                            };
+                            q.distance(a + ab * t) < 1.0
+                        })
+                });
+                if own {
+                    continue;
+                }
+                for seg in wp.windows(2) {
+                    let (a, b) = (seg[0], seg[1]);
+                    let len = a.distance(b);
+                    if len < 1e-3 {
+                        continue;
+                    }
+                    let n = ((len / 1.0).ceil() as usize).max(1);
+                    for k in 0..=n {
+                        let q = a.lerp(b, k as f32 / n as f32);
+                        let rel = q - pos;
+                        let along = rel.dot(dir).abs();
+                        if along > 80.0 {
+                            continue;
+                        }
+                        let perp = (rel - dir * rel.dot(dir)).length();
+                        if perp >= r {
+                            continue;
+                        }
+                        let ext = (r * r - perp * perp).sqrt();
+                        half_span_m = half_span_m.max(along + ext);
+                    }
+                }
+                half_span_m = half_span_m.min(120.0);
+            }
+            let clearance_m = road
+                .height_m
+                .map(|h| h.clamp(clearance::ROAD_BRIDGE_MIN_CLEARANCE_M, 60.0))
+                .unwrap_or(clearance::ROAD_BRIDGE_MIN_CLEARANCE_M);
+            let under_depth = clearance::TRACK_BED_DEPTH_M
+                + clearance::UNDERPASS_SLAB_M
+                + clearance::UNDERPASS_HEADROOM_M;
+            let floor_y = (rail_y - under_depth).min(ground_rel);
+            out.push(RoadCrossing {
+                road_id: road.id,
+                kind,
+                s,
+                pos,
+                dir,
+                rail_y,
+                clearance_m,
+                floor_y,
+                half_span_m,
+                road_half_width: hw,
+            });
+        }
+    }
+    out
 }
 
 fn dist_point_segment(p: Vec2, a: Vec2, b: Vec2) -> f32 {

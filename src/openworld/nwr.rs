@@ -31,6 +31,27 @@ use super::{LatLon, data_dir};
 pub const NWR_CREDIT: &str =
     "Contains Network Rail Track Model data © Network Rail (Open Government Licence v3.0)";
 
+/// Where the Track Model is downloaded (needs a free account).
+pub const NWR_SITE_URL: &str = "https://raildata.org.uk";
+
+/// One-line help shown under the "Rail data site" button.
+pub const NWR_DOWNLOAD_HELP: &str = "Sign in, find \"NWR Track Model\", take the free subscription, then download the Shapefile zip.";
+
+/// Open a web page in the user's default browser. Never downloads data.
+pub fn open_in_browser(url: &str) -> Result<(), String> {
+    #[cfg(target_os = "windows")]
+    let spawned = std::process::Command::new("cmd")
+        .args(["/C", "start", "", url])
+        .spawn();
+    #[cfg(target_os = "macos")]
+    let spawned = std::process::Command::new("open").arg(url).spawn();
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let spawned = std::process::Command::new("xdg-open").arg(url).spawn();
+    spawned
+        .map(|_| ())
+        .map_err(|e| format!("Could not open the web browser: {e}"))
+}
+
 // --- Paths ------------------------------------------------------------------
 
 /// Data folder: `localdata/nwr` under the repository when run from it,
@@ -81,6 +102,8 @@ fn collect_zip_files(dir: &Path, out: &mut Vec<PathBuf>) {
 enum Layer {
     Links,
     Nodes,
+    /// Railway Reference Lines: an alternative Track Model layer set.
+    Reference,
     Waymarks,
     Other,
 }
@@ -91,16 +114,44 @@ fn layer_of_stem(stem: &str) -> Layer {
         .filter(|c| c.is_ascii_alphanumeric())
         .map(|c| c.to_ascii_lowercase())
         .collect();
+    if n.is_empty() {
+        return Layer::Other;
+    }
     if n.contains("waymark") || n.contains("milepost") {
         Layer::Waymarks
+    } else if n.contains("reference") || n.contains("elr") {
+        Layer::Reference
     } else if n.contains("node")
         && (n.contains("rail") || n.contains("nwr") || n.contains("track") || n == "node")
     {
         Layer::Nodes
-    } else if n.contains("link") && !n.contains("reference") {
+    } else if n.contains("link")
+        || n.contains("centreline")
+        || n.contains("centerline")
+        || n.contains("trackline")
+        || n.contains("centerlines")
+        || n.contains("centrelines")
+    {
         Layer::Links
     } else {
         Layer::Other
+    }
+}
+
+/// Shape type from the 100-byte .shp header: 3/13/23 are polylines,
+/// 1/11/21 are points. Read straight from the zip entry.
+fn shp_shape_type(archive: &mut ZipArchive<File>, entry: &EntryInfo) -> Option<i32> {
+    let mut file = archive.by_index(entry.index).ok()?;
+    let mut head = [0u8; 36];
+    file.read_exact(&mut head).ok()?;
+    Some(i32::from_le_bytes([head[32], head[33], head[34], head[35]]))
+}
+
+fn layer_by_shape(t: i32) -> Layer {
+    match t {
+        3 | 13 | 23 => Layer::Links,
+        1 | 11 | 21 => Layer::Nodes,
+        _ => Layer::Other,
     }
 }
 
@@ -149,7 +200,11 @@ fn entry_infos(archive: &mut ZipArchive<File>) -> Vec<EntryInfo> {
     out
 }
 
-fn layer_entries(infos: &[EntryInfo], layer: Layer) -> Vec<&EntryInfo> {
+fn layer_entries<'a>(
+    archive: &mut ZipArchive<File>,
+    infos: &'a [EntryInfo],
+    layer: Layer,
+) -> Vec<&'a EntryInfo> {
     let mut list: Vec<&EntryInfo> = infos
         .iter()
         .filter(|e| e.ext == "shp")
@@ -158,11 +213,35 @@ fn layer_entries(infos: &[EntryInfo], layer: Layer) -> Vec<&EntryInfo> {
                 .file_name()
                 .and_then(|s| s.to_str())
                 .unwrap_or("");
-            layer_of_stem(stem) == layer
+            let named = layer_of_stem(stem);
+            let got = if named == Layer::Other {
+                shp_shape_type(archive, e)
+                    .map(layer_by_shape)
+                    .unwrap_or(Layer::Other)
+            } else {
+                named
+            };
+            got == layer
         })
         .collect();
     list.sort_by(|a, b| a.path_lower.cmp(&b.path_lower));
     list
+}
+
+fn shp_layer_names(infos: &[EntryInfo]) -> Vec<String> {
+    let mut names: Vec<String> = infos
+        .iter()
+        .filter(|e| e.ext == "shp")
+        .map(|e| {
+            Path::new(&e.base_lower)
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or(&e.base_lower)
+                .to_string()
+        })
+        .collect();
+    names.sort();
+    names
 }
 
 fn companion(infos: &[EntryInfo], base_lower: &str, ext: &str) -> Option<usize> {
@@ -172,16 +251,93 @@ fn companion(infos: &[EntryInfo], base_lower: &str, ext: &str) -> Option<usize> 
         .map(|e| e.index)
 }
 
-fn is_track_model_zip(path: &Path) -> bool {
-    let Ok(file) = File::open(path) else {
-        return false;
-    };
+/// Check that `path` is a zip that holds Track Model layers: Railway Links
+/// and Railway Nodes, or Railway Reference Lines. The zip is not unpacked.
+pub fn validate_track_model_zip(path: &Path) -> Result<(), String> {
+    let is_zip_name = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("zip"));
+    if !is_zip_name {
+        return Err("That file is not a zip file. Choose the Track Model .zip file.".to_string());
+    }
+    let file = File::open(path).map_err(|e| format!("Could not open the chosen file: {e}"))?;
     let Ok(mut archive) = ZipArchive::new(file) else {
-        return false;
+        return Err("That file is not a zip file. Choose the Track Model .zip file.".to_string());
     };
     let infos = entry_infos(&mut archive);
-    !layer_entries(&infos, Layer::Links).is_empty()
-        && !layer_entries(&infos, Layer::Nodes).is_empty()
+    let links = !layer_entries(&mut archive, &infos, Layer::Links).is_empty();
+    let nodes = !layer_entries(&mut archive, &infos, Layer::Nodes).is_empty();
+    if links && nodes {
+        Ok(())
+    } else {
+        let layers = shp_layer_names(&infos);
+        let holds = if layers.is_empty() {
+            "It holds no .shp layer.".to_string()
+        } else {
+            format!("It holds these .shp layers: {}.", layers.join(", "))
+        };
+        Err(format!(
+            "That zip has no Track Model layers. It needs Railway Links and Railway Nodes. {holds}"
+        ))
+    }
+}
+
+fn is_track_model_zip(path: &Path) -> bool {
+    validate_track_model_zip(path).is_ok()
+}
+
+/// Result of a good import: the zip now in the data folder and the older
+/// Track Model zips that were removed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NwrImport {
+    pub path: PathBuf,
+    pub removed: Vec<PathBuf>,
+}
+
+/// Copy a checked Track Model zip into `target_dir`, keeping its file name
+/// and replacing any older Track Model zip there. The zip is never unpacked.
+/// Nothing is changed when the zip is bad or the copy fails.
+pub fn import_track_model_zip(source: &Path, target_dir: &Path) -> Result<NwrImport, String> {
+    validate_track_model_zip(source)?;
+    let name = source
+        .file_name()
+        .ok_or_else(|| "Could not copy the zip: the file has no name.".to_string())?;
+    fs::create_dir_all(target_dir)
+        .map_err(|e| format!("Could not copy the zip into {}: {e}", target_dir.display()))?;
+    let dest = target_dir.join(name);
+    let same_file = |a: &Path, b: &Path| -> bool {
+        match (fs::canonicalize(a), fs::canonicalize(b)) {
+            (Ok(a), Ok(b)) => a == b,
+            _ => false,
+        }
+    };
+    if !same_file(source, &dest) {
+        let tmp = target_dir.join(format!(".nwr_import_{}.tmp", std::process::id()));
+        let copy = fs::copy(source, &tmp).and_then(|_| fs::rename(&tmp, &dest));
+        if let Err(e) = copy {
+            let _ = fs::remove_file(&tmp);
+            return Err(format!(
+                "Could not copy the zip into {}: {e}",
+                target_dir.display()
+            ));
+        }
+    }
+    // Only one Track Model zip is kept: remove every other zip in the folder
+    // (including subfolders) after the new copy is safely in place.
+    let mut removed = Vec::new();
+    for other in zip_files_in(target_dir) {
+        if other == dest || same_file(&other, &dest) {
+            continue;
+        }
+        if fs::remove_file(&other).is_ok() {
+            removed.push(other);
+        }
+    }
+    Ok(NwrImport {
+        path: dest,
+        removed,
+    })
 }
 
 /// Find the first Track Model zip in `dir` and its subfolders.
@@ -205,12 +361,19 @@ pub fn nwr_data_present() -> bool {
 /// ready state and the required credit line.
 pub fn nwr_status_text_in(dir: &Path) -> String {
     match find_nwr_zip_in(dir) {
-        Some(path) => format!(
-            "Network Rail Track Model is ready at {}. The sim will use it for track geometry and switches. {NWR_CREDIT}",
-            path.display()
-        ),
+        Some(path) => {
+            let name = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("Track Model zip");
+            let folder = path.parent().unwrap_or(dir);
+            format!(
+                "Network Rail Track Model found: {name} in {}. The sim will use it for track geometry and switches. {NWR_CREDIT}",
+                folder.display()
+            )
+        }
         None => format!(
-            "Network Rail Track Model: no zip was found in {}. Put NWR_TrackModel*.zip in this folder; the sim will use OS maps or OpenStreetMap rail. {NWR_CREDIT}",
+            "Network Rail Track Model: no zip was found; nothing was found in {}. To fix it, click \"Choose Track Model zip\" and pick the Shapefile zip from your Downloads folder (or put the zip in this folder). Until then the sim uses OS maps or OpenStreetMap rail. {NWR_CREDIT}",
             dir.display()
         ),
     }
@@ -409,10 +572,22 @@ impl NwrTrackModel {
     /// ways for structure tags (bridges and tunnels). Returns the report
     /// line, or an empty string when there are no links.
     pub fn apply_to_corridor(&self, corridor: &mut CorridorData) -> String {
-        let ways = self.rail_ways_with_tags(&corridor.osm_live_ways);
+        let mut ways = self.rail_ways_with_tags(&corridor.osm_live_ways);
         if ways.is_empty() {
             return String::new();
         }
+        // NWR links win. Drop any OS/OSM rail way that runs near an NWR
+        // link: it is a duplicate or a ghost centre line beside the NWR
+        // track, so it must not be drawn again as an extra rail-only line.
+        let links: Vec<Vec<LatLon>> = self.links.iter().map(|l| l.points.clone()).collect();
+        let kept: Vec<RailWay> = corridor
+            .rail
+            .ways
+            .drain(..)
+            .filter(|w| !way_runs_near_links(&w.points, &links))
+            .collect();
+        ways.extend(kept);
+        super::world::dedupe_rail_ways(&mut ways);
         corridor.rail.ways = ways;
         corridor.nwr_switches = self.switches().iter().map(|n| n.pos).collect();
         corridor.nwr_diamonds = self.diamonds().iter().map(|n| n.pos).collect();
@@ -420,6 +595,53 @@ impl NwrTrackModel {
         crate::content::info("Network Rail", &summary);
         summary
     }
+}
+
+/// A way counts as beside NWR track when any part of it lies within 30 m of
+/// any NWR link in the corridor, whether it overlaps the link or runs beside
+/// it. When NWR track is in use it is the only rail source anywhere in the
+/// corridor, so those OSM and OS ways are ghost duplicates and are dropped
+/// whole. A far way with no NWR link near it stays.
+const NWR_SIDE_CLEAR_M: f64 = 30.0;
+const NWR_SIDE_SAMPLE_M: f64 = 5.0;
+
+fn way_runs_near_links(pts: &[LatLon], links: &[Vec<LatLon>]) -> bool {
+    if pts.is_empty() || links.is_empty() {
+        return false;
+    }
+    let mut samples: Vec<LatLon> = vec![pts[0]];
+    let mut next = NWR_SIDE_SAMPLE_M;
+    let mut acc = 0.0;
+    for w in pts.windows(2) {
+        let seg = haversine_m(w[0], w[1]);
+        if seg <= 1e-9 {
+            continue;
+        }
+        let mut d = next - acc;
+        while d <= seg {
+            let t = d / seg;
+            samples.push(LatLon::new(
+                w[0].lat + (w[1].lat - w[0].lat) * t,
+                w[0].lon + (w[1].lon - w[0].lon) * t,
+            ));
+            next += NWR_SIDE_SAMPLE_M;
+            d += NWR_SIDE_SAMPLE_M;
+        }
+        acc += seg;
+    }
+    if let Some(last) = pts.last() {
+        if samples
+            .last()
+            .map_or(true, |p| haversine_m(*p, *last) > 0.05)
+        {
+            samples.push(*last);
+        }
+    }
+    samples.iter().any(|p| {
+        links
+            .iter()
+            .any(|line| line.len() >= 2 && distance_to_polyline_m(*p, line) <= NWR_SIDE_CLEAR_M)
+    })
 }
 
 // --- Shapefile reading ------------------------------------------------------
@@ -787,11 +1009,18 @@ pub fn read_zip(path: &Path, bbox: Option<Bbox>) -> Result<NwrTrackModel, String
     let mut archive = ZipArchive::new(File::open(path).map_err(|e| format!("open zip: {e}"))?)
         .map_err(|e| format!("zip archive: {e}"))?;
     let infos = entry_infos(&mut archive);
-    drop(archive);
-    let link_entries = layer_entries(&infos, Layer::Links);
-    let node_entries = layer_entries(&infos, Layer::Nodes);
+    let link_entries = layer_entries(&mut archive, &infos, Layer::Links);
+    let node_entries = layer_entries(&mut archive, &infos, Layer::Nodes);
     if link_entries.is_empty() || node_entries.is_empty() {
-        return Err("zip has no Railway Links and Railway Nodes shapefiles".to_string());
+        let layers = shp_layer_names(&infos);
+        let holds = if layers.is_empty() {
+            "it holds no .shp layer".to_string()
+        } else {
+            format!("it holds .shp layers: {}", layers.join(", "))
+        };
+        return Err(format!(
+            "zip has no Railway Links and Railway Nodes shapefiles; {holds}"
+        ));
     }
     // Read the .prj and .shx of a shapefile layer alongside its .shp/.dbf.
     let layer_aux = |entry: &EntryInfo| -> (String, usize) {
@@ -923,7 +1152,7 @@ pub fn read_zip(path: &Path, bbox: Option<Bbox>) -> Result<NwrTrackModel, String
     }
 
     // Network Waymarks (mileposts).
-    if let Some(waymarks_entry) = layer_entries(&infos, Layer::Waymarks).first() {
+    if let Some(waymarks_entry) = layer_entries(&mut archive, &infos, Layer::Waymarks).first() {
         let (_waymark_prj, _waymark_shx_records) = layer_aux(waymarks_entry);
         let waymark_geoms = read_geoms(waymarks_entry)?;
         let waymark_attrs = {
@@ -1203,6 +1432,24 @@ mod tests {
 
     /// Build a tiny made-up Track Model zip in a temp folder.
     fn make_zip(dir: &Path, name: &str) -> PathBuf {
+        make_zip_layers(
+            dir,
+            name,
+            "Railway_Links",
+            "Railway_Nodes",
+            "Network_Waymarks",
+            Some("Railway_Reference_Lines"),
+        )
+    }
+
+    fn make_zip_layers(
+        dir: &Path,
+        name: &str,
+        link_stem: &str,
+        node_stem: &str,
+        waymark_stem: &str,
+        reference_stem: Option<&str>,
+    ) -> PathBuf {
         let net = tiny_network();
         let bng_lines: Vec<Vec<(f64, f64)>> = net
             .links
@@ -1237,22 +1484,24 @@ mod tests {
             zip.start_file(path, opts).unwrap();
             zip.write_all(bytes).unwrap();
         };
-        add("TrackModel/Railway_Links.shp", &links_shp);
-        add("TrackModel/Railway_Links.shx", &links_shx);
-        add("TrackModel/Railway_Links.dbf", &links_dbf);
-        add("TrackModel/Railway_Links.prj", prj.as_bytes());
-        add("TrackModel/Railway_Nodes.shp", &nodes_shp);
-        add("TrackModel/Railway_Nodes.shx", &nodes_shx);
-        add("TrackModel/Railway_Nodes.dbf", &nodes_dbf);
-        add("TrackModel/Railway_Nodes.prj", prj.as_bytes());
-        add("TrackModel/Network_Waymarks.shp", &waymarks_shp);
-        add("TrackModel/Network_Waymarks.shx", &waymarks_shx);
-        add("TrackModel/Network_Waymarks.dbf", &waymarks_dbf);
-        add("TrackModel/Network_Waymarks.prj", prj.as_bytes());
-        // Reference Lines layer: present in the real zip and must be ignored.
-        add("TrackModel/Railway_Reference_Lines.shp", &links_shp);
-        add("TrackModel/Railway_Reference_Lines.shx", &links_shx);
-        add("TrackModel/Railway_Reference_Lines.dbf", &links_dbf);
+        add(&format!("TrackModel/{link_stem}.shp"), &links_shp);
+        add(&format!("TrackModel/{link_stem}.shx"), &links_shx);
+        add(&format!("TrackModel/{link_stem}.dbf"), &links_dbf);
+        add(&format!("TrackModel/{link_stem}.prj"), prj.as_bytes());
+        add(&format!("TrackModel/{node_stem}.shp"), &nodes_shp);
+        add(&format!("TrackModel/{node_stem}.shx"), &nodes_shx);
+        add(&format!("TrackModel/{node_stem}.dbf"), &nodes_dbf);
+        add(&format!("TrackModel/{node_stem}.prj"), prj.as_bytes());
+        add(&format!("TrackModel/{waymark_stem}.shp"), &waymarks_shp);
+        add(&format!("TrackModel/{waymark_stem}.shx"), &waymarks_shx);
+        add(&format!("TrackModel/{waymark_stem}.dbf"), &waymarks_dbf);
+        add(&format!("TrackModel/{waymark_stem}.prj"), prj.as_bytes());
+        // Reference/ELR layer: present in the real zip and must be ignored.
+        if let Some(reference_stem) = reference_stem {
+            add(&format!("TrackModel/{reference_stem}.shp"), &links_shp);
+            add(&format!("TrackModel/{reference_stem}.shx"), &links_shx);
+            add(&format!("TrackModel/{reference_stem}.dbf"), &links_dbf);
+        }
         zip.finish().unwrap();
         zip_path
     }
@@ -1470,6 +1719,17 @@ mod tests {
         );
         assert_eq!(corridor.rail.ways.len(), 1);
         assert_eq!(corridor.rail.ways[0].tags.way_id, 7);
+        // An OSM line running right beside an NWR link (2.5 m offset) is a
+        // ghost duplicate and must not be drawn beside the NWR track.
+        corridor.rail.ways.push(RailWay {
+            tags: RailTags {
+                railway: "rail".to_string(),
+                gauge_mm: Some(1435.0),
+                way_id: 8,
+                ..Default::default()
+            },
+            points: vec![ll(-200.0, 602.5), ll(0.0, 602.5), ll(200.0, 602.5)],
+        });
         // Near a link, NWR replaces the corridor rail geometry.
         let near_route = vec![ll(-198.0, 600.0), ll(198.0, 600.0)];
         assert!(
@@ -1477,18 +1737,283 @@ mod tests {
                 .apply_to_corridor_near(&mut corridor, &near_route, 250.0)
                 .is_some()
         );
-        assert!(corridor.rail.ways.len() >= 11);
+        let nwr_count = corridor
+            .rail
+            .ways
+            .iter()
+            .filter(|w| w.tags.way_id <= -2_000_000)
+            .count();
+        assert!(nwr_count >= 11);
+        // A far OSM way with no NWR geometry near it is kept for its own
+        // sidings/branches; an OSM way on NWR geometry is dropped.
+        assert!(corridor.rail.ways.iter().any(|w| w.tags.way_id == 7));
         assert!(
-            corridor
-                .rail
-                .ways
-                .iter()
-                .all(|w| w.tags.way_id <= -2_000_000)
+            !corridor.rail.ways.iter().any(|w| w.tags.way_id == 8),
+            "OSM line beside NWR links must not stay as an extra track"
         );
         assert_eq!(corridor.nwr_switches.len(), 1);
         assert_eq!(corridor.nwr_diamonds.len(), 1);
         assert!(NWR_CREDIT.contains("Network Rail"));
         assert!(NWR_CREDIT.contains("Open Government Licence"));
+    }
+
+    #[test]
+    fn nwr_is_the_only_rail_source_near_any_link_and_drops_osm_and_os_ways() {
+        let link = |id: i64, pts: Vec<LatLon>| NwrLink {
+            id,
+            points: pts,
+            name: String::new(),
+            from_node: None,
+            to_node: None,
+        };
+        // A main line and three yard links in the same corridor box.
+        let model = NwrTrackModel {
+            links: vec![
+                link(1, vec![ll(-200.0, 0.0), ll(200.0, 0.0)]),
+                link(2, vec![ll(-100.0, 40.0), ll(100.0, 40.0)]),
+                link(3, vec![ll(-100.0, 80.0), ll(100.0, 80.0)]),
+                link(4, vec![ll(-100.0, 120.0), ll(100.0, 120.0)]),
+            ],
+            ..Default::default()
+        };
+        let tags = |id: i64| RailTags {
+            railway: "rail".to_string(),
+            gauge_mm: Some(1435.0),
+            way_id: id,
+            ..Default::default()
+        };
+        let way = |id: i64, y: f64| RailWay {
+            tags: tags(id),
+            points: vec![ll(-100.0, y), ll(100.0, y)],
+        };
+        let mut corridor = CorridorData::default();
+        // OSM rail ways 2.5 m, 10 m and 25 m from the yard links, plus one
+        // 200 m away. The one at 10 m carries speed/tunnel tags to pass on.
+        let mut near_speed = way(12, 90.0);
+        near_speed.tags.maxspeed_kmh = Some(88.0);
+        let mut near_slow = way(13, 145.0);
+        near_slow.tags.usage = "freight".to_string();
+        near_slow.tags.tunnel = true;
+        let mut near_bridge = way(15, 52.5);
+        near_bridge.tags.bridge = true;
+        near_bridge.tags.layer = 1;
+        let far = way(14, 320.0);
+        let os_near = way(-501, 50.0); // OS rail line 10 m from a yard link
+        let os_far = way(-502, 520.0); // OS rail line with no NWR link near
+        corridor.rail.ways.extend([
+            way(11, 42.5),
+            near_speed.clone(),
+            near_slow.clone(),
+            near_bridge.clone(),
+            far.clone(),
+            os_near,
+            os_far.clone(),
+        ]);
+        // Live OSM ways keep their tags for NWR links and for structures.
+        corridor.osm_live_ways.push(near_speed);
+        corridor.osm_live_ways.push(near_slow);
+        corridor.osm_live_ways.push(near_bridge);
+
+        let summary = model.apply_to_corridor(&mut corridor);
+        assert!(summary.contains("4 NWR link(s)"), "{summary}");
+        let has = |id: i64| corridor.rail.ways.iter().any(|w| w.tags.way_id == id);
+        // Only NWR track near the links: every OSM and OS way near any NWR
+        // link is dropped, whether it overlaps or runs beside that link.
+        for id in [11, 12, 13, 15, -501] {
+            assert!(!has(id), "rail way {id} near an NWR link must be dropped");
+        }
+        // Far OSM and OS lines with no NWR link near stay.
+        assert!(has(14), "far OSM way stays");
+        assert!(has(-502), "far OS way stays");
+        assert!(has(-(2_000_000 + 2)), "NWR yard link built");
+        // Tags still pass through to the NWR geometry and bridge/tunnel tags
+        // stay on the live OSM ways kept for structure handling.
+        let tagged = corridor
+            .rail
+            .ways
+            .iter()
+            .find(|w| w.tags.way_id == -(2_000_000 + 2))
+            .expect("NWR link at y = 80");
+        assert_eq!(tagged.tags.maxspeed_kmh, Some(88.0));
+        let freight = corridor
+            .rail
+            .ways
+            .iter()
+            .find(|w| w.tags.way_id == -(2_000_000 + 3))
+            .expect("NWR link at y = 120");
+        assert_eq!(freight.tags.usage, "freight");
+        assert!(
+            corridor
+                .osm_live_ways
+                .iter()
+                .any(|w| w.tags.way_id == 15 && w.tags.is_bridge()),
+            "bridge tags stay for structure handling"
+        );
+        assert!(
+            corridor
+                .osm_live_ways
+                .iter()
+                .any(|w| w.tags.way_id == 13 && w.tags.tunnel),
+            "tunnel tags stay for structure handling"
+        );
+    }
+
+    fn plain_zip(path: &Path, entries: &[(&str, &[u8])]) {
+        let file = File::create(path).unwrap();
+        let mut zip = ZipWriter::new(file);
+        let opts = SimpleFileOptions::default();
+        for (name, bytes) in entries {
+            zip.start_file(*name, opts).unwrap();
+            zip.write_all(bytes).unwrap();
+        }
+        zip.finish().unwrap();
+    }
+
+    #[test]
+    fn real_layer_names_and_shape_type_fallback_are_read() {
+        let dir = temp_dir("realnames");
+        // Real Network Rail zip layout: ELRs, TrackCentreLines, TrackNodes, Waymarks.
+        let real = make_zip_layers(
+            &dir,
+            "NWR_TrackModel20261221.zip",
+            "NWR_TrackCentreLines",
+            "NWR_TrackNodes",
+            "NWR_Waymarks",
+            Some("NWR_ELRs"),
+        );
+        assert!(validate_track_model_zip(&real).is_ok());
+        assert_eq!(find_nwr_zip_in(&dir), Some(real.clone()));
+        let model = read_zip(&real, None).expect("real layer names load");
+        assert_eq!(model.links.len(), 11, "ELRs are ignored, links read");
+        assert_eq!(model.nodes.len(), 16);
+        assert_eq!(model.waymarks.len(), 2);
+        // Unclear names fall back to the .shp shape type: polyline Links,
+        // point Nodes; a reference name is still ignored.
+        let dir2 = temp_dir("oddnames");
+        let odd = make_zip_layers(
+            &dir2,
+            "odd.zip",
+            "Linework_A",
+            "Points_B",
+            "Waymarks_C",
+            Some("NWR_ELRs"),
+        );
+        assert!(validate_track_model_zip(&odd).is_ok());
+        let model = read_zip(&odd, None).expect("shape fallback loads");
+        assert_eq!(model.links.len(), 11);
+        assert_eq!(model.nodes.len(), 16);
+        assert_eq!(model.waymarks.len(), 2);
+        // A zip with only ELRs and Waymarks is refused and names its layers.
+        let bad_dir = temp_dir("badnames");
+        let bad = bad_dir.join("only_lists.zip");
+        let (shp, shx) = polyline_shp(&[]);
+        plain_zip(
+            &bad,
+            &[
+                ("TrackModel/NWR_ELRs.shp", &shp),
+                ("TrackModel/NWR_ELRs.shx", &shx),
+                ("TrackModel/NWR_Waymarks.shp", &shp),
+            ],
+        );
+        let err = validate_track_model_zip(&bad).unwrap_err();
+        assert!(err.contains("nwr_elrs"), "{err}");
+        assert!(err.contains("nwr_waymarks"), "{err}");
+    }
+
+    #[test]
+    fn import_checks_zip_layers_and_keeps_one_track_model_zip() {
+        let work = temp_dir("import");
+        let downloads = work.join("Downloads");
+        fs::create_dir_all(&downloads).unwrap();
+        let target = work.join("localdata").join("nwr");
+
+        // A file that is not a zip: clear message, nothing changed.
+        let not_zip = downloads.join("notes.zip");
+        fs::write(&not_zip, b"this is not a zip file at all").unwrap();
+        let err = validate_track_model_zip(&not_zip).unwrap_err();
+        assert!(err.contains("not a zip"), "{err}");
+        let err = import_track_model_zip(&not_zip, &target).unwrap_err();
+        assert!(err.contains("not a zip"), "{err}");
+        assert!(!target.exists(), "bad import must not create the folder");
+
+        // A plain zip with no Track Model layers: clear message, nothing changed.
+        let plain = downloads.join("plain.zip");
+        plain_zip(&plain, &[("readme.txt", b"hello")]);
+        let err = validate_track_model_zip(&plain).unwrap_err();
+        assert!(err.contains("no Track Model layers"), "{err}");
+        let err = import_track_model_zip(&plain, &target).unwrap_err();
+        assert!(err.contains("no Track Model layers"), "{err}");
+        assert!(!target.exists(), "bad import must not create the folder");
+
+        // Reference/ELR layers alone are ignored and refused, with the layer named.
+        let reference = downloads.join("reference_only.zip");
+        let (shp, shx) = polyline_shp(&[]);
+        plain_zip(
+            &reference,
+            &[
+                ("TrackModel/NWR_ELRs.shp", &shp),
+                ("TrackModel/NWR_ELRs.shx", &shx),
+            ],
+        );
+        let err = validate_track_model_zip(&reference).unwrap_err();
+        assert!(err.contains("nwr_elrs"), "{err}");
+
+        // A good tiny Track Model zip imports into localdata/nwr, unpacked.
+        let first = make_zip(&downloads, "NWR_TrackModel_v1.zip");
+        let done = import_track_model_zip(&first, &target).unwrap();
+        assert_eq!(done.path, target.join("NWR_TrackModel_v1.zip"));
+        assert!(done.removed.is_empty());
+        assert_eq!(find_nwr_zip_in(&target), Some(done.path.clone()));
+        let files: Vec<_> = fs::read_dir(&target).unwrap().flatten().collect();
+        assert_eq!(files.len(), 1, "the zip is copied, not unpacked");
+        assert!(files[0].path().is_file());
+
+        // A newer zip with another name replaces the older one: one file left.
+        let second = make_zip(&downloads, "NWR_TrackModel_v2.zip");
+        let done = import_track_model_zip(&second, &target).unwrap();
+        assert_eq!(done.removed, vec![target.join("NWR_TrackModel_v1.zip")]);
+        assert!(!target.join("NWR_TrackModel_v1.zip").exists());
+        let zips: Vec<_> = fs::read_dir(&target)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.path().extension().is_some_and(|x| x == "zip"))
+            .collect();
+        assert_eq!(zips.len(), 1);
+        assert_eq!(zips[0].file_name(), "NWR_TrackModel_v2.zip");
+        assert_eq!(
+            find_nwr_zip_in(&target),
+            Some(target.join("NWR_TrackModel_v2.zip"))
+        );
+
+        // Importing the same file again is safe and keeps one file.
+        let again = import_track_model_zip(&second, &target).unwrap();
+        assert!(again.removed.is_empty());
+        assert_eq!(
+            find_nwr_zip_in(&target),
+            Some(target.join("NWR_TrackModel_v2.zip"))
+        );
+
+        // A bad file after a good import changes nothing and keeps the good zip.
+        assert!(import_track_model_zip(&not_zip, &target).is_err());
+        assert_eq!(
+            find_nwr_zip_in(&target),
+            Some(target.join("NWR_TrackModel_v2.zip"))
+        );
+
+        // The Options row text names the file and folder and keeps the credit.
+        let text = nwr_status_text_in(&target);
+        assert!(text.contains("found: NWR_TrackModel_v2.zip"), "{text}");
+        assert!(text.contains(&target.display().to_string()), "{text}");
+        assert!(text.contains(NWR_CREDIT), "{text}");
+
+        // With no zip the row says nothing was found and gives the fix.
+        let empty = work.join("empty").join("nwr");
+        let text = nwr_status_text_in(&empty);
+        assert!(text.contains("nothing was found in"), "{text}");
+        assert!(text.contains("Choose Track Model zip"), "{text}");
+        assert!(text.contains(NWR_CREDIT), "{text}");
+
+        let _ = fs::remove_dir_all(&work);
     }
 
     #[test]
