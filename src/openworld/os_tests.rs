@@ -387,6 +387,11 @@ fn applies_os_data_and_rejects_bad_files() {
     assert_eq!(corridor.rail.ways.len(), 1);
     assert_eq!(corridor.rail.stations.len(), 1);
     assert_eq!(corridor.roads.len(), 3);
+    assert_eq!(corridor.buildings.len(), 2);
+    assert!(corridor.buildings.iter().all(|building| building.id < 0));
+    assert_eq!(corridor.areas.len(), 1);
+    assert_eq!(corridor.areas[0].kind, AreaKind::Wood);
+    assert_eq!(corridor.areas[0].leaf_type, "mixed");
     assert_eq!(corridor.water.len(), 1);
 
     // A fake file is rejected with a clear error, not read as data.

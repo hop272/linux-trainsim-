@@ -2681,6 +2681,8 @@ fn report_openworld_sources(
     let osm_drawn = count(&|id| id >= 0);
     let os_roads_drawn = corridor.roads.iter().filter(|r| r.id < 0).count();
     let osm_roads_drawn = corridor.roads.iter().filter(|r| r.id >= 0).count();
+    let os_buildings_drawn = corridor.buildings.iter().filter(|b| b.id < 0).count();
+    let osm_buildings_drawn = corridor.buildings.iter().filter(|b| b.id >= 0).count();
     let route_source = if nwr_drawn > 0 {
         "NWR"
     } else if os_drawn > 0 {
@@ -2727,12 +2729,13 @@ fn report_openworld_sources(
         Some(os) => crate::content::info(
             "Open World sources",
             format!(
-                "OS Open Zoomstack: {} rail line(s) read, {} drawn; {} road(s) read, {} drawn; {} building(s) read, 0 added to corridor; {} station(s)",
+                "OS Open Zoomstack: {} rail line(s) read, {} drawn; {} road(s) read, {} drawn; {} building(s) read, {} added to corridor; {} station(s)",
                 os.rail.len(),
                 os_drawn,
                 os.roads.len(),
                 os_roads_drawn,
                 os.buildings.len(),
+                os_buildings_drawn,
                 os.stations.len()
             ),
         ),
@@ -2746,12 +2749,7 @@ fn report_openworld_sources(
             "Open World sources",
             format!(
                 "OSM: On; {} live rail way(s), {} road(s), {} building(s) read; drawn rail {}, roads {}, buildings {}",
-                osm_raw.0,
-                osm_raw.1,
-                osm_raw.2,
-                osm_drawn,
-                osm_roads_drawn,
-                corridor.buildings.len()
+                osm_raw.0, osm_raw.1, osm_raw.2, osm_drawn, osm_roads_drawn, osm_buildings_drawn
             ),
         );
     } else {

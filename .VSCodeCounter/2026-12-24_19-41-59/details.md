@@ -1,10 +1,10 @@
 # Details
 
-Date : 2026-12-24 18:56:58
+Date : 2026-12-24 19:41:59
 
 Directory /home/struan/Documents/linux-trainsim-
 
-Total : 128 files,  91546 codes, 7263 comments, 4858 blanks, all 103667 lines
+Total : 128 files,  92180 codes, 7265 comments, 4882 blanks, all 104327 lines
 
 [Summary](results.md) / Details / [Diff Summary](diff.md) / [Diff Details](diff-details.md)
 
@@ -14,7 +14,7 @@ Total : 128 files,  91546 codes, 7263 comments, 4858 blanks, all 103667 lines
 | [AGENTS.md](/AGENTS.md) | Markdown | 26 | 0 | 9 | 35 |
 | [CREDITS.md](/CREDITS.md) | Markdown | 168 | 0 | 29 | 197 |
 | [Cargo.toml](/Cargo.toml) | TOML | 42 | 5 | 4 | 51 |
-| [OPEN\_WORLD.md](/OPEN_WORLD.md) | Markdown | 424 | 0 | 26 | 450 |
+| [OPEN\_WORLD.md](/OPEN_WORLD.md) | Markdown | 426 | 0 | 26 | 452 |
 | [OPEN\_WORLD\_PLAN.md](/OPEN_WORLD_PLAN.md) | Markdown | 1,073 | 0 | 363 | 1,436 |
 | [README.md](/README.md) | Markdown | 440 | 0 | 75 | 515 |
 | [RENDERER\_PLAN.md](/RENDERER_PLAN.md) | Markdown | 792 | 0 | 108 | 900 |
@@ -70,7 +70,7 @@ Total : 128 files,  91546 codes, 7263 comments, 4858 blanks, all 103667 lines
 | [src/openrails/world\_openrails\_p3.rs](/src/openrails/world_openrails_p3.rs) | Rust | 789 | 90 | 24 | 903 |
 | [src/openrails/world\_openrails\_p4.rs](/src/openrails/world_openrails_p4.rs) | Rust | 640 | 58 | 16 | 714 |
 | [src/openrails/world\_openrails\_p5.rs](/src/openrails/world_openrails_p5.rs) | Rust | 552 | 48 | 20 | 620 |
-| [src/openworld/auto.rs](/src/openworld/auto.rs) | Rust | 1,451 | 115 | 23 | 1,589 |
+| [src/openworld/auto.rs](/src/openworld/auto.rs) | Rust | 1,493 | 115 | 24 | 1,632 |
 | [src/openworld/basemap.rs](/src/openworld/basemap.rs) | Rust | 192 | 12 | 17 | 221 |
 | [src/openworld/builder.rs](/src/openworld/builder.rs) | Rust | 7,935 | 560 | 191 | 8,686 |
 | [src/openworld/clearance.rs](/src/openworld/clearance.rs) | Rust | 246 | 65 | 19 | 330 |
@@ -86,7 +86,7 @@ Total : 128 files,  91546 codes, 7263 comments, 4858 blanks, all 103667 lines
 | [src/openworld/materials.rs](/src/openworld/materials.rs) | Rust | 558 | 59 | 40 | 657 |
 | [src/openworld/mesh.rs](/src/openworld/mesh.rs) | Rust | 1,335 | 76 | 46 | 1,457 |
 | [src/openworld/mod.rs](/src/openworld/mod.rs) | Rust | 173 | 32 | 19 | 224 |
-| [src/openworld/nwr.rs](/src/openworld/nwr.rs) | Rust | 2,664 | 171 | 148 | 2,983 |
+| [src/openworld/nwr.rs](/src/openworld/nwr.rs) | Rust | 2,812 | 173 | 155 | 3,140 |
 | [src/openworld/os.rs](/src/openworld/os.rs) | Rust | 1,997 | 106 | 113 | 2,216 |
 | [src/openworld/os\_tests.rs](/src/openworld/os_tests.rs) | Rust | 536 | 23 | 33 | 592 |
 | [src/openworld/route\_build.rs](/src/openworld/route_build.rs) | Rust | 1,123 | 183 | 41 | 1,347 |
@@ -105,7 +105,7 @@ Total : 128 files,  91546 codes, 7263 comments, 4858 blanks, all 103667 lines
 | [src/openworld/ui.rs](/src/openworld/ui.rs) | Rust | 1,677 | 90 | 51 | 1,818 |
 | [src/openworld/water.rs](/src/openworld/water.rs) | Rust | 172 | 37 | 12 | 221 |
 | [src/openworld/weather.rs](/src/openworld/weather.rs) | Rust | 2,284 | 264 | 128 | 2,676 |
-| [src/openworld/world.rs](/src/openworld/world.rs) | Rust | 5,856 | 360 | 188 | 6,404 |
+| [src/openworld/world.rs](/src/openworld/world.rs) | Rust | 6,298 | 360 | 204 | 6,862 |
 | [src/physics/brakes.rs](/src/physics/brakes.rs) | Rust | 298 | 58 | 28 | 384 |
 | [src/physics/couplers.rs](/src/physics/couplers.rs) | Rust | 301 | 47 | 22 | 370 |
 | [src/physics/forces.rs](/src/physics/forces.rs) | Rust | 358 | 37 | 23 | 418 |

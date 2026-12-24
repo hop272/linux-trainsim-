@@ -18,7 +18,9 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use zip::ZipArchive;
 
-use super::corridor::{CorridorData, Road, RoadKind, Water, WaterKind};
+use super::corridor::{
+    AreaKind, Building, CorridorData, LandArea, Road, RoadKind, Water, WaterKind,
+};
 use super::map_data::{Bbox, RailTags, RailWay, Station};
 use super::{LatLon, data_dir};
 
@@ -2161,7 +2163,7 @@ pub fn snap_route_to_rail(plan: &[LatLon], lines: &[OsLine]) -> Option<Vec<LatLo
 }
 
 /// Apply OS data to a fetched corridor: real OS rail and stations, OS roads
-/// near the track, and OS water/woodland/buildings counted in the report.
+/// near the track, and OS water, woodland, and buildings.
 /// General rules only; nothing depends on a place or route id.
 pub fn apply_os_to_corridor(corridor: &mut CorridorData, os: &OsCorridor) -> String {
     if !os.rail.is_empty() {
@@ -2190,6 +2192,48 @@ pub fn apply_os_to_corridor(corridor: &mut CorridorData, os: &OsCorridor) -> Str
         let mut roads = os_roads;
         roads.append(&mut kept);
         corridor.roads = roads;
+    }
+    if !os.buildings.is_empty() {
+        for (index, building) in os.buildings.iter().enumerate() {
+            if building.points.len() < 3 {
+                continue;
+            }
+            corridor.buildings.push(Building {
+                id: -(index as i64 + 1),
+                outline: building.points.clone(),
+                kind: building.class.to_ascii_lowercase(),
+                name: building.name.clone(),
+                height_m: None,
+                levels: None,
+                roof_levels: None,
+                roof_shape: String::new(),
+                roof_height_m: None,
+                min_height_m: None,
+                wall_colour: None,
+                roof_colour: None,
+                shop: false,
+            });
+        }
+    }
+    if !os.woodland.is_empty() {
+        for (index, woodland) in os.woodland.iter().enumerate() {
+            if woodland.points.len() < 3 {
+                continue;
+            }
+            let class = woodland.class.to_ascii_lowercase();
+            let leaf_type = match class.as_str() {
+                "broadleaf" | "broadleaved" | "deciduous" => "broadleaved",
+                "conifer" | "coniferous" | "needleleaf" | "needleleaved" => "needleleaved",
+                _ => "mixed",
+            };
+            corridor.areas.push(LandArea {
+                id: -(index as i64 + 1),
+                kind: AreaKind::Wood,
+                outline: woodland.points.clone(),
+                name: woodland.name.clone(),
+                leaf_type: leaf_type.to_string(),
+            });
+        }
     }
     // Use OS Surface Water areas where OSM has no water at all in the box.
     if corridor.water.is_empty() {

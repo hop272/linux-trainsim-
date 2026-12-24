@@ -1,0 +1,6 @@
+"filename", "language", "Markdown", "Rust", "comment", "blank", "total"
+"/home/struan/Documents/linux-trainsim-/OPEN_WORLD.md", "Markdown", 2, 0, 0, 0, 2
+"/home/struan/Documents/linux-trainsim-/src/openworld/auto.rs", "Rust", 0, 42, 0, 1, 43
+"/home/struan/Documents/linux-trainsim-/src/openworld/nwr.rs", "Rust", 0, 148, 2, 7, 157
+"/home/struan/Documents/linux-trainsim-/src/openworld/world.rs", "Rust", 0, 442, 0, 16, 458
+"Total", "-", 2, 632, 2, 24, 660
