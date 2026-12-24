@@ -1622,7 +1622,8 @@ fn road_over_rail_by_bridge_tag_builds_a_clear_bridge() {
     use super::clearance::*;
     use super::dem::DemCache;
     use super::materials::Surface;
-    use super::world::project_features;
+    use super::mesh::terrain_height;
+    use super::world::{CONTACT_WIRE_HEIGHT_M, project_features};
     use crate::settings::Quality;
 
     let (alignment, track, corridor) = crossing_alignment(r#","bridge":"yes","layer":"1""#, 100.0);
@@ -1631,10 +1632,21 @@ fn road_over_rail_by_bridge_tag_builds_a_clear_bridge() {
         .iter()
         .find(|c| c.kind == super::route_build::RoadCrossingKind::Over)
         .expect("road over rail crossing");
+    let required = cr.rail_y + CONTACT_WIRE_HEIGHT_M + TRAIN_HEIGHT_M + ROAD_BRIDGE_MARGIN_M;
     assert!(
-        cr.clearance_m >= ROAD_BRIDGE_MIN_CLEARANCE_M - 1e-3,
-        "deck clearance {}",
+        (cr.clearance_m - required).abs() < 1e-3,
+        "deck underside clears track top plus wire plus train plus margin: {} vs {required}",
         cr.clearance_m
+    );
+    let underside = cr.rail_y + cr.clearance_m;
+    // A train on the line: its roof and the contact wire must both stay clear.
+    let train_roof = cr.rail_y + TRAIN_HEIGHT_M;
+    let contact_wire = cr.rail_y + CONTACT_WIRE_HEIGHT_M;
+    assert!(underside > train_roof + 0.5, "deck above train roof");
+    assert!(underside > contact_wire + 0.5, "deck above contact wire");
+    assert!(
+        underside >= train_roof + ROAD_BRIDGE_MARGIN_M,
+        "margin over train roof"
     );
     assert!(
         cr.half_span_m > clearance_half_width(),
@@ -1734,6 +1746,31 @@ fn road_over_rail_by_bridge_tag_builds_a_clear_bridge() {
         abutment_outside,
         "bridge has supports outside the track zone"
     );
+    // Every deck end lands on an abutment that reaches into the ground.
+    let nrm = bevy::math::Vec2::new(-cr.dir.y, cr.dir.x);
+    for sign in [-1.0f32, 1.0] {
+        let ap = cr.pos + shift + cr.dir * (sign * cr.half_span_m);
+        let g = terrain_height(&alignment, &mut dem, ap - shift);
+        let mut low = f32::INFINITY;
+        for (surf, m) in &chunk.solid {
+            if *surf != Surface::Concrete {
+                continue;
+            }
+            for p in &m.positions {
+                let rel = bevy::math::Vec2::new(p[0] - ap.x, p[2] - ap.y);
+                if rel.dot(cr.dir).abs() <= 0.6
+                    && rel.dot(nrm).abs() <= cr.road_half_width + 0.5
+                    && p[1] <= underside + 0.02
+                {
+                    low = low.min(p[1]);
+                }
+            }
+        }
+        assert!(
+            low <= g + 0.05 && low < underside - 0.3,
+            "deck end at {sign} hangs: low {low}, ground {g}, underside {underside}"
+        );
+    }
     // No road surface is drawn through the track at the old ground level.
     for (surf, m) in &chunk.solid {
         if *surf != Surface::Asphalt {
@@ -1751,6 +1788,230 @@ fn road_over_rail_by_bridge_tag_builds_a_clear_bridge() {
                 );
             }
         }
+    }
+}
+
+/// A road bridge with a low tagged height is raised to the full clearance
+/// and ramps up from the ground on each side. The road surface stays over
+/// the deck, never at rail level.
+#[test]
+fn road_bridge_raises_a_low_tagged_height_and_ramps_up() {
+    use super::builder::{build_photo_chunk, road_profile_y};
+    use super::clearance::*;
+    use super::dem::DemCache;
+    use super::materials::Surface;
+    use super::world::project_features;
+    use crate::settings::Quality;
+
+    let (alignment, track, corridor) =
+        crossing_alignment(r#","bridge":"yes","layer":"1","height":"3.5""#, 100.0);
+    let cr = alignment
+        .road_crossings
+        .iter()
+        .find(|c| c.kind == super::route_build::RoadCrossingKind::Over)
+        .expect("road over rail crossing");
+    assert!(
+        (cr.clearance_m - ROAD_BRIDGE_MIN_CLEARANCE_M).abs() < 1e-3,
+        "low tagged height is raised: {}",
+        cr.clearance_m
+    );
+    let mut dem = DemCache::new();
+    let features = project_features(&alignment, &corridor, &mut dem);
+    let road = features
+        .roads
+        .iter()
+        .find(|r| r.crossing.is_some())
+        .expect("projected crossing road");
+    let shift = super::mesh::frame_shift(&alignment, &track, cr.s);
+    let deck_top = cr.rail_y + cr.clearance_m + ROAD_DECK_SLAB_M;
+    let mut road_y = |along: f32| -> f32 {
+        let p = cr.pos + cr.dir * along + shift;
+        road_profile_y(&alignment, &mut dem, &[], &[], road, shift, p)
+    };
+    let centre = road_y(0.0);
+    assert!(
+        (centre - (deck_top + 0.02)).abs() < 0.05,
+        "road on the raised deck: {centre} vs {}",
+        deck_top + 0.02
+    );
+    let a = cr.half_span_m + 20.0;
+    let near = road_y(a);
+    let far = road_y(a + 60.0);
+    assert!(
+        near > far + 0.5 && near > cr.rail_y + TRAIN_HEIGHT_M + ROAD_BRIDGE_MARGIN_M,
+        "road ramps up to the deck: near {near}, far {far}"
+    );
+    let chunk = build_photo_chunk(
+        &alignment,
+        &features,
+        &mut dem,
+        &track,
+        cr.s - 60.0,
+        cr.s + 60.0,
+        Quality::Medium,
+    );
+    let rail_top = track.sample(cr.s).position.y;
+    for (surf, m) in &chunk.solid {
+        if *surf != Surface::Asphalt {
+            continue;
+        }
+        for p in &m.positions {
+            let lat = clearance::lateral_distance(
+                &alignment,
+                bevy::math::Vec2::new(p[0] - shift.x, p[2] - shift.y),
+            );
+            if lat < clearance_half_width() {
+                assert!(
+                    p[1] > rail_top + TRAIN_HEIGHT_M + ROAD_BRIDGE_MARGIN_M,
+                    "road surface at rail level or in the train: {p:?}"
+                );
+            }
+        }
+    }
+}
+
+/// A road bridge over a railway in a cutting also clears the train and wires
+/// and lands on abutments at both deck ends.
+#[test]
+fn road_bridge_over_a_cutting_clears_and_lands_on_abutments() {
+    use super::builder::build_photo_chunk;
+    use super::clearance::*;
+    use super::dem::DemCache;
+    use super::materials::Surface;
+    use super::mesh::terrain_height;
+    use super::world::project_features;
+    use crate::settings::Quality;
+
+    let (alignment, track, corridor) =
+        crossing_alignment_with(r#","bridge":"yes","layer":"1""#, |p| {
+            Ok(if (p.lon + 3.0).abs() < 1e-6 {
+                100.0
+            } else {
+                106.0
+            })
+        });
+    let cr = alignment
+        .road_crossings
+        .iter()
+        .find(|c| c.kind == super::route_build::RoadCrossingKind::Over)
+        .expect("road over rail in cutting");
+    assert!(
+        cr.clearance_m >= ROAD_BRIDGE_MIN_CLEARANCE_M - 1e-3,
+        "cutting deck clearance {}",
+        cr.clearance_m
+    );
+    let mut dem = DemCache::new();
+    let features = project_features(&alignment, &corridor, &mut dem);
+    let chunk = build_photo_chunk(
+        &alignment,
+        &features,
+        &mut dem,
+        &track,
+        cr.s - 70.0,
+        cr.s + 70.0,
+        Quality::Medium,
+    );
+    let shift = super::mesh::frame_shift(&alignment, &track, cr.s);
+    let underside = cr.rail_y + cr.clearance_m;
+    let nrm = bevy::math::Vec2::new(-cr.dir.y, cr.dir.x);
+    let mut ends_supported = 0;
+    for sign in [-1.0f32, 1.0] {
+        let ap = cr.pos + shift + cr.dir * (sign * cr.half_span_m);
+        let g = terrain_height(&alignment, &mut dem, ap - shift);
+        let mut low = f32::INFINITY;
+        for (surf, m) in &chunk.solid {
+            if *surf != Surface::Concrete {
+                continue;
+            }
+            for p in &m.positions {
+                let rel = bevy::math::Vec2::new(p[0] - ap.x, p[2] - ap.y);
+                if rel.dot(cr.dir).abs() <= 0.6
+                    && rel.dot(nrm).abs() <= cr.road_half_width + 0.5
+                    && p[1] <= underside + 0.02
+                {
+                    low = low.min(p[1]);
+                }
+            }
+        }
+        if low <= g + 0.05 && low < underside - 0.3 {
+            ends_supported += 1;
+        }
+    }
+    assert_eq!(
+        ends_supported, 2,
+        "both cutting bridge ends land on abutments"
+    );
+}
+
+/// Rail bridge abutments are always built at both deck ends, including where
+/// the ground at an end is high or the deck is close to the ground.
+#[test]
+fn rail_bridge_abutments_land_at_both_deck_ends() {
+    use super::builder::build_photo_chunk;
+    use super::dem::DemCache;
+    use super::materials::Surface;
+    use super::mesh::terrain_height;
+    use super::world::OwFeatures;
+    use crate::settings::Quality;
+
+    let (alignment, track) = structures_alignment();
+    let st = alignment
+        .structures
+        .iter()
+        .find(|s| s.kind == super::route_build::AlignStructureKind::Bridge)
+        .expect("rail bridge");
+    let mut dem = DemCache::new();
+    let features = OwFeatures::default();
+    let chunk = build_photo_chunk(
+        &alignment,
+        &features,
+        &mut dem,
+        &track,
+        st.s0 - 12.0,
+        st.s1 + 12.0,
+        Quality::Medium,
+    );
+    for (e, inward) in [(st.s0, 1.0f32), (st.s1, -1.0f32)] {
+        let smp = track.sample(e);
+        let shift = super::mesh::frame_shift(&alignment, &track, e);
+        let r = smp.right();
+        let fwd = bevy::math::Vec3::new(r.z, 0.0, -r.x);
+        let g = terrain_height(
+            &alignment,
+            &mut dem,
+            bevy::math::Vec2::new(smp.position.x - shift.x, smp.position.z - shift.y),
+        );
+        let mut low = f32::INFINITY;
+        let mut top = f32::NEG_INFINITY;
+        for (surf, m) in &chunk.solid {
+            if *surf != Surface::Concrete {
+                continue;
+            }
+            for p in &m.positions {
+                let rel = bevy::math::Vec3::new(
+                    p[0] - smp.position.x,
+                    p[1] - smp.position.y,
+                    p[2] - smp.position.z,
+                );
+                let along = rel.dot(fwd) * inward;
+                let lat = rel.x * r.x + rel.z * r.z;
+                if lat.abs() <= 4.25
+                    && (-0.7..=1.3).contains(&along)
+                    && p[1] <= smp.position.y + 0.05
+                {
+                    low = low.min(p[1]);
+                    top = top.max(p[1]);
+                }
+            }
+        }
+        assert!(
+            top >= smp.position.y - 1.35,
+            "rail bridge end {e} abutment meets deck: top {top}"
+        );
+        assert!(
+            low <= g + 0.05 && low < top - 0.4,
+            "rail bridge end {e} abutment reaches ground: low {low}, top {top}, ground {g}"
+        );
     }
 }
 
@@ -1905,7 +2166,7 @@ fn road_at_same_level_is_resolved_by_ground_shape() {
     });
     let cc = &cutting.road_crossings[0];
     assert_eq!(cc.kind, RoadCrossingKind::Over);
-    assert!(cc.clearance_m >= 5.5);
+    assert!(cc.clearance_m >= super::clearance::ROAD_BRIDGE_MIN_CLEARANCE_M);
 }
 
 /// The clearance check rejects an object inside the track zone and allows a

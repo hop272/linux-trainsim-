@@ -21,9 +21,16 @@ pub const TRACK_BED_DEPTH_M: f32 = BALLAST_DEPTH_M + 0.55;
 /// metres (about 5.5 m).
 pub const CLEARANCE_TOP_M: f32 = CONTACT_WIRE_HEIGHT_M + 0.2;
 
-/// Road bridge deck underside above the rail top, metres. This clears the
-/// loading gauge and the contact wire. A tagged road height may raise it.
-pub const ROAD_BRIDGE_MIN_CLEARANCE_M: f32 = 5.5;
+/// Height of the tallest train above the rail top, metres. The roof of a
+/// Mark 3 coach is about 3.5 m.
+pub const TRAIN_HEIGHT_M: f32 = 3.6;
+/// Extra gap above the train and the overhead wire under a road bridge, metres.
+pub const ROAD_BRIDGE_MARGIN_M: f32 = 1.0;
+/// Road bridge deck underside above the rail top, metres: rail top plus the
+/// contact wire height plus the train height plus a margin. A tagged road
+/// height may raise it, never lower it.
+pub const ROAD_BRIDGE_MIN_CLEARANCE_M: f32 =
+    CONTACT_WIRE_HEIGHT_M + TRAIN_HEIGHT_M + ROAD_BRIDGE_MARGIN_M;
 /// Road bridge deck slab thickness, metres.
 pub const ROAD_DECK_SLAB_M: f32 = 0.65;
 /// Road bridge parapet height above the deck and thickness, metres.

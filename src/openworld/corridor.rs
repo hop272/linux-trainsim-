@@ -61,6 +61,9 @@ pub struct CorridorData {
     /// Live OSM rail ways before OS maps or the Network Rail Track Model
     /// replace the rail geometry. Kept for OSM bridge and tunnel tags.
     pub osm_live_ways: Vec<RailWay>,
+    /// Way IDs of the NWR links followed by the planned route, so they are
+    /// not built a second time as other rails.
+    pub nwr_routed_way_ids: Vec<i64>,
     /// Network Rail Track Model nodes with 3 links (switch nodes).
     pub nwr_switches: Vec<LatLon>,
     /// Network Rail Track Model nodes with 4 links (diamond crossings).

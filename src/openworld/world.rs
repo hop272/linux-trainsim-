@@ -1273,6 +1273,7 @@ fn prepare_openworld(
                         "Open World route follows {} NWR link(s), {:.0} m",
                         nwr_plan.way_count, nwr_plan.length_m
                     );
+                    corridor.nwr_routed_way_ids = model.routed_way_ids(&nwr_plan.points);
                     plan = nwr_plan;
                     nwr_active = true;
                 }
@@ -1773,11 +1774,37 @@ pub fn project_features(
     // Shared filter again: only lines in use reach the world. Dead lines
     // are already dropped at parse time; this keeps any other source of
     // rail ways safe too (no ballast, rails or sleepers for a dead line).
+    let nwr_present = corridor
+        .rail
+        .ways
+        .iter()
+        .any(|w| w.tags.way_id <= -2_000_000);
+    let nwr_lines_local: Vec<Vec<Vec2>> = if nwr_present {
+        corridor
+            .rail
+            .ways
+            .iter()
+            .filter(|w| w.tags.way_id <= -2_000_000 && w.points.len() >= 2)
+            .map(|w| w.points.iter().map(|p| local(*p)).collect())
+            .collect()
+    } else {
+        Vec::new()
+    };
     let live_ways: Vec<RailWay> = corridor
         .rail
         .ways
         .iter()
         .filter(|w| w.tags.is_live())
+        .filter(|w| {
+            // No old rail geometry may be built under an NWR bed.
+            if !nwr_present || w.tags.way_id <= -2_000_000 || w.points.len() < 2 {
+                return true;
+            }
+            let pts: Vec<Vec2> = w.points.iter().map(|p| local(*p)).collect();
+            !nwr_lines_local
+                .iter()
+                .any(|line| pts.iter().any(|p| dist_to_polyline(*p, line) <= 4.0))
+        })
         .cloned()
         .collect();
     let nwr_diamonds_local: Vec<Vec2> = corridor.nwr_diamonds.iter().map(|p| local(*p)).collect();
@@ -1791,8 +1818,11 @@ pub fn project_features(
         let pts: Vec<Vec2> = w.points.iter().map(|p| local(*p)).collect();
         // A way is the route's own way only when its centre line follows the
         // route centre line closely. Parallel tracks are 2.9-4.3 m away on
-        // real double track: they must not be dropped as "on route".
-        if way_is_route(&pts, &route_local) {
+        // real double track: they must not be dropped as "on route". The
+        // routed NWR links are also skipped by their exact way ID, so even a
+        // very short routed link is never built twice at a second height.
+        let routed_nwr = corridor.nwr_routed_way_ids.contains(&w.tags.way_id);
+        if routed_nwr || way_is_route(&pts, &route_local) {
             raw_rails.push((w.tags.way_id, pts, true, false));
             continue;
         }
