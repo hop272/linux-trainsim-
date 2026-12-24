@@ -562,6 +562,7 @@ fn main() {
             (
                 update_loading_label,
                 world::stream_openrails_world,
+                openworld::world::stream_initial_openworld,
                 finish_preparing,
             )
                 .chain()
@@ -1021,6 +1022,19 @@ fn finish_preparing(
     mut next: ResMut<NextState<AppState>>,
 ) {
     if *kind == openworld::SessionKind::OpenWorld {
+        if let Some(err) = ow_data.chunk_error.as_ref() {
+            let message = format!("Chunk worker error: {err}");
+            if let Ok(mut p) = task.progress.lock() {
+                *p = (0.98, message.clone());
+            }
+            set_loading_ui(0.98, &message, &mut labels, &mut fills);
+            if ow_data.initial_indices.is_empty() {
+                message_line.show(
+                    "A world chunk failed. The rest of the route is ready; see the log for the chunk error.",
+                    9.0,
+                );
+            }
+        }
         let total = ow_data.initial_total;
         let left = ow_data.initial_indices.len();
         if total > 0 && left > 0 {

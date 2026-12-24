@@ -15,7 +15,7 @@ use bevy::light::NotShadowCaster;
 use bevy::prelude::*;
 use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 
 use super::builder::{Receiver as RtReceiver, build_photo_chunk};
@@ -602,6 +602,9 @@ pub struct OwData {
     /// Chunks still to install behind the loading screen, and their total.
     pub initial_indices: HashSet<i32>,
     pub initial_total: usize,
+    /// Clear text from a failed or panicking chunk worker, shown instead of
+    /// hanging the loading screen.
+    pub chunk_error: Option<String>,
     /// Render-thread chunk streaming cost of the last frame (for timing logs).
     pub stream_ms: f32,
     /// Mesh buffers added to the scene in the last frame.
@@ -628,6 +631,7 @@ impl Default for OwData {
             stream: None,
             initial_indices: HashSet::new(),
             initial_total: 0,
+            chunk_error: None,
             stream_ms: 0.0,
             stream_pieces: 0,
         }
@@ -735,6 +739,38 @@ const URGENT_AHEAD_M: f32 = 180.0;
 struct ChunkInputs {
     track: TrackPath,
     quality: Quality,
+    /// Root of the DEM cache each worker reads. Production uses the user
+    /// data folder; tests use a private folder with a small known ground.
+    dem_root: std::path::PathBuf,
+}
+
+/// Lock-protected job queue with a condition variable. A worker never holds
+/// the lock while it builds a chunk, and an idle worker releases the lock
+/// while it waits for the next job.
+struct ChunkQueue {
+    jobs: Mutex<VecDeque<ChunkJob>>,
+    cv: Condvar,
+    closed: std::sync::atomic::AtomicBool,
+}
+
+impl ChunkQueue {
+    fn new() -> Self {
+        Self {
+            jobs: Mutex::new(VecDeque::new()),
+            cv: Condvar::new(),
+            closed: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+
+    fn close(&self) {
+        self.closed
+            .store(true, std::sync::atomic::Ordering::Release);
+        self.cv.notify_all();
+    }
+
+    fn is_closed(&self) -> bool {
+        self.closed.load(std::sync::atomic::Ordering::Acquire)
+    }
 }
 
 struct ChunkJob {
@@ -791,8 +827,8 @@ struct ChunkInstall {
 }
 
 pub struct ChunkStreamer {
-    tx: Option<Sender<ChunkJob>>,
-    rx: Mutex<Receiver<BuiltChunk>>,
+    queue: Option<Arc<ChunkQueue>>,
+    rx: Mutex<Receiver<Result<BuiltChunk, (i32, String)>>>,
     workers: Vec<JoinHandle<()>>,
     /// Jobs sent to the builder but not returned yet.
     pending: HashSet<i32>,
@@ -805,32 +841,129 @@ pub struct ChunkStreamer {
 
 impl Drop for ChunkStreamer {
     fn drop(&mut self) {
-        // Closing the job channel wakes the worker; join waits for the chunk
-        // it is building, if any, so no thread lives past its session.
-        self.tx.take();
+        // Tell idle workers to exit, then wake any worker waiting for work.
+        if let Some(queue) = self.queue.take() {
+            queue.close();
+        }
         for join in self.workers.drain(..) {
             let _ = join.join();
         }
     }
 }
 
+fn panic_text(payload: Box<dyn std::any::Any + Send>) -> String {
+    if let Some(s) = payload.downcast_ref::<&str>() {
+        (*s).to_string()
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        s.clone()
+    } else {
+        "unknown panic payload".to_string()
+    }
+}
+
 fn build_chunk_worker(
     inputs: Arc<ChunkInputs>,
-    jobs: Arc<Mutex<Receiver<ChunkJob>>>,
-    done: Sender<BuiltChunk>,
+    queue: Arc<ChunkQueue>,
+    done: Sender<Result<BuiltChunk, (i32, String)>>,
 ) {
-    let mut dem = DemCache::new();
+    let mut dem = DemCache::with_root(inputs.dem_root.clone());
     loop {
-        let job = match jobs.lock() {
-            Ok(guard) => guard.recv(),
-            Err(_) => break,
+        let job = {
+            let mut q = queue.jobs.lock().unwrap_or_else(|e| e.into_inner());
+            loop {
+                if let Some(job) = q.pop_front() {
+                    break Some(job);
+                }
+                if queue.is_closed() {
+                    break None;
+                }
+                q = queue.cv.wait(q).unwrap_or_else(|e| e.into_inner());
+            }
         };
-        let Ok(job) = job else { break };
-        let built = build_chunk_off_thread(&inputs, &mut dem, &job);
-        if done.send(built).is_err() {
+        let Some(job) = job else { break };
+        let idx = job.idx;
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            build_chunk_off_thread(&inputs, &mut dem, &job)
+        }));
+        let sent = match result {
+            Ok(built) => done.send(Ok(built)),
+            Err(payload) => {
+                let msg = panic_text(payload);
+                bevy::log::error!(
+                    "Open World chunk worker panic in chunk {idx} (s {:.0}-{:.0} m): {msg}; the worker thread stays alive",
+                    idx as f32 * CHUNK_LEN_M,
+                    (idx as f32 + 1.0) * CHUNK_LEN_M
+                );
+                done.send(Err((idx, msg)))
+            }
+        };
+        if sent.is_err() {
             break;
         }
     }
+}
+
+fn spawn_chunk_pool(inputs: Arc<ChunkInputs>) -> ChunkStreamer {
+    let queue = Arc::new(ChunkQueue::new());
+    let (res_tx, res_rx) = mpsc::channel::<Result<BuiltChunk, (i32, String)>>();
+    let worker_count = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(2)
+        .clamp(2, 4);
+    let mut workers = Vec::new();
+    for w in 0..worker_count {
+        let inputs = inputs.clone();
+        let jobs = queue.clone();
+        let done = res_tx.clone();
+        match std::thread::Builder::new()
+            .name(format!("ow-chunk-builder-{w}"))
+            .spawn(move || build_chunk_worker(inputs, jobs, done))
+        {
+            Ok(join) => workers.push(join),
+            Err(e) => {
+                warn!("Open World: chunk worker {w} failed to start ({e})");
+                break;
+            }
+        }
+    }
+    drop(res_tx);
+    ChunkStreamer {
+        queue: Some(queue),
+        rx: Mutex::new(res_rx),
+        workers,
+        pending: HashSet::new(),
+        ready: BTreeMap::new(),
+        installing: None,
+        last_dir: 1.0,
+    }
+}
+
+/// Try to take every finished chunk from the worker pool. A worker panic is
+/// logged with its chunk and message and does not abort the process; the
+/// failed chunk is dropped from the pending set so it cannot hang the load.
+fn drain_chunk_results(data: &mut OwData, stream: &mut ChunkStreamer) -> Vec<BuiltChunk> {
+    let mut raw = Vec::new();
+    if let Ok(rx) = stream.rx.lock() {
+        while let Ok(item) = rx.try_recv() {
+            raw.push(item);
+        }
+    }
+    let mut out = Vec::new();
+    for item in raw {
+        match item {
+            Ok(done) => {
+                stream.pending.remove(&done.idx);
+                out.push(done);
+            }
+            Err((idx, msg)) => {
+                stream.pending.remove(&idx);
+                data.initial_indices.remove(&idx);
+                data.chunk_error = Some(format!("chunk {idx} failed: {msg}"));
+                bevy::log::error!("Open World chunk {idx} failed: {msg}");
+            }
+        }
+    }
+    out
 }
 
 /// Build one chunk (geometry and mesh buffers) away from the render thread.
@@ -1230,13 +1363,27 @@ pub fn start_openworld_loading(
     if let Ok(mut slot) = task.receiver.lock() {
         *slot = Some(rx);
     }
-    std::thread::Builder::new()
+    let progress_thread = progress.clone();
+    let spawned = std::thread::Builder::new()
         .name("openworld-build".to_string())
         .spawn(move || {
-            let result = prepare_openworld(&plan, &thread_name, &progress, use_osm);
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                prepare_openworld(&plan, &thread_name, &progress_thread, use_osm)
+            }))
+            .unwrap_or_else(|payload| {
+                Err(format!(
+                    "Open World preparation thread panicked: {}",
+                    panic_text(payload)
+                ))
+            });
             let _ = tx.send(result);
-        })
-        .expect("openworld build thread");
+        });
+    if let Err(e) = spawned {
+        error!("Open World: could not start builder thread: {e}");
+        let msg = format!("Could not start the world builder thread: {e}");
+        set_progress(&progress, 1.0, &msg);
+        return;
+    }
     spawn_loading_screen(commands, existing, route_name);
 }
 
@@ -3201,56 +3348,28 @@ pub fn setup_openworld(
     data.initial_total = 0;
 
     // Start a small worker pool and queue the initial chunks behind the
-    // loading screen. Nothing is built on the render thread, so the window
-    // stays responsive and the pool builds several chunks at once.
+    // loading screen. The same pool code runs in the full-load test.
     let inputs = Arc::new(ChunkInputs {
         track: track.clone(),
         quality: settings.quality,
+        dem_root: super::data_dir(),
     });
-    let (job_tx, job_rx) = mpsc::channel::<ChunkJob>();
-    let job_rx = Arc::new(Mutex::new(job_rx));
-    let (res_tx, res_rx) = mpsc::channel::<BuiltChunk>();
     let worker_count = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(2)
         .clamp(2, 4);
-    let mut workers = Vec::new();
-    for w in 0..worker_count {
-        let inputs = inputs.clone();
-        let jobs = job_rx.clone();
-        let done = res_tx.clone();
-        match std::thread::Builder::new()
-            .name(format!("ow-chunk-builder-{w}"))
-            .spawn(move || build_chunk_worker(inputs, jobs, done))
-        {
-            Ok(join) => workers.push(join),
-            Err(e) => {
-                warn!("Open World: chunk worker {w} failed to start ({e})");
-                break;
-            }
-        }
-    }
-    drop(res_tx);
-    if workers.is_empty() {
+    let (lo, hi) = chunk_range(state.s_front);
+    let max_idx = (initial_alignment.length_m / CHUNK_LEN_M).ceil() as i32;
+    let initial: Vec<i32> = (lo.max(0)..=hi.min(max_idx))
+        .filter(|idx| {
+            let s0 = *idx as f32 * CHUNK_LEN_M;
+            (s0 + CHUNK_LEN_M).min(initial_alignment.length_m) > s0
+        })
+        .collect();
+    let mut stream = spawn_chunk_pool(inputs);
+    if stream.workers.is_empty() {
         warn!("Open World: no chunk worker thread could start; chunks will not be built");
     } else {
-        let (lo, hi) = chunk_range(state.s_front);
-        let max_idx = (initial_alignment.length_m / CHUNK_LEN_M).ceil() as i32;
-        let initial: Vec<i32> = (lo.max(0)..=hi.min(max_idx))
-            .filter(|idx| {
-                let s0 = *idx as f32 * CHUNK_LEN_M;
-                (s0 + CHUNK_LEN_M).min(initial_alignment.length_m) > s0
-            })
-            .collect();
-        let mut stream = ChunkStreamer {
-            tx: Some(job_tx),
-            rx: Mutex::new(res_rx),
-            workers,
-            pending: HashSet::new(),
-            ready: BTreeMap::new(),
-            installing: None,
-            last_dir: 1.0,
-        };
         data.initial_indices = initial.iter().copied().collect();
         data.initial_total = initial.len();
         for &idx in &initial {
@@ -3262,12 +3381,13 @@ pub fn setup_openworld(
         info!(
             "Open World initial chunks: {} queued on {} worker thread(s), {} of {} range",
             initial.len(),
-            worker_count,
-            initial.len(),
+            stream.workers.len(),
+            stream.pending.len(),
             data.initial_total
         );
-        data.stream = Some(stream);
     }
+    data.stream = Some(stream);
+    data.chunk_error = None;
     let _ = (&mut commands, &mut meshes, &mats);
 }
 
@@ -3509,24 +3629,72 @@ fn queue_chunk(
     if stream.pending.contains(&idx) {
         return true;
     }
-    let sent = stream
-        .tx
-        .as_ref()
-        .map(|tx| {
-            tx.send(ChunkJob {
-                idx,
-                alignment: alignment.clone(),
-                features: features.clone(),
-            })
-            .is_ok()
-        })
-        .unwrap_or(false);
-    if sent {
-        stream.pending.insert(idx);
-    } else {
-        stream.tx = None;
+    if stream.workers.is_empty() {
+        return false;
     }
-    sent
+    let Some(queue) = stream.queue.as_ref() else {
+        return false;
+    };
+    if queue.is_closed() {
+        return false;
+    }
+    {
+        let mut jobs = queue.jobs.lock().unwrap_or_else(|e| e.into_inner());
+        jobs.push_back(ChunkJob {
+            idx,
+            alignment: alignment.clone(),
+            features: features.clone(),
+        });
+    }
+    queue.cv.notify_one();
+    stream.pending.insert(idx);
+    true
+}
+
+/// Install the first chunks behind the loading screen. This runs in the
+/// Preparing state, before `finish_preparing` checks `initial_indices`, so the
+/// loading screen drains the worker results and adds the chunks without
+/// waiting for the Playing state.
+pub fn stream_initial_openworld(
+    mut commands: Commands,
+    mut data: ResMut<OwData>,
+    mut meshes: ResMut<Assets<Mesh>>,
+    mats: Option<Res<OwMaterials>>,
+) {
+    if data.initial_indices.is_empty() && data.initial_total == 0 {
+        return;
+    }
+    let Some(mats) = mats else {
+        return;
+    };
+    let Some(mut stream) = data.stream.take() else {
+        return;
+    };
+    for done in drain_chunk_results(&mut data, &mut stream) {
+        if data.initial_indices.contains(&done.idx)
+            && !data.chunks.contains(&done.idx)
+            && !stream.ready.contains_key(&done.idx)
+            && !stream
+                .installing
+                .as_ref()
+                .is_some_and(|i| i.idx == done.idx)
+        {
+            stream.ready.insert(done.idx, done);
+        }
+    }
+    step_install(
+        &mut commands,
+        &mut data,
+        &mut stream,
+        &mut meshes,
+        &mats,
+        0.0,
+        Some((
+            INSTALL_MAX_PIECES,
+            std::time::Duration::from_millis(INSTALL_BUDGET_MS),
+        )),
+    );
+    data.stream = Some(stream);
 }
 
 /// Stream chunks as the train moves, and free the chunks behind it.
@@ -3630,8 +3798,7 @@ pub fn stream_openworld(
     prune_chunks(&mut commands, &mut data, &chunks, lo, hi);
 
     // Collect finished chunks and drop anything the train has left behind.
-    while let Ok(done) = stream.rx.lock().expect("chunk result channel").try_recv() {
-        stream.pending.remove(&done.idx);
+    for done in drain_chunk_results(&mut data, &mut stream) {
         if !in_keep(done.idx, lo, hi)
             || data.chunks.contains(&done.idx)
             || stream.ready.contains_key(&done.idx)
@@ -3725,7 +3892,10 @@ pub fn stream_openworld(
     // travel direction first. At most `MAX_OUTSTANDING_CHUNKS` exist at once.
     let outstanding =
         stream.pending.len() + stream.ready.len() + usize::from(stream.installing.is_some());
-    if outstanding < MAX_OUTSTANDING_CHUNKS && stream.tx.is_some() {
+    if outstanding < MAX_OUTSTANDING_CHUNKS
+        && !stream.workers.is_empty()
+        && stream.queue.as_ref().is_some_and(|q| !q.is_closed())
+    {
         let alignment_snapshot = data.alignment.as_ref().map(|a| Arc::new(a.clone()));
         let features_snapshot = Arc::new(data.features.clone());
         let mut missing: Vec<i32> = Vec::new();
@@ -3768,29 +3938,16 @@ pub fn stream_openworld(
             let Some(alignment_arc) = alignment_snapshot.as_ref() else {
                 break;
             };
-            let sent = stream
-                .tx
-                .as_ref()
-                .map(|tx| {
-                    tx.send(ChunkJob {
-                        idx,
-                        alignment: alignment_arc.clone(),
-                        features: features_snapshot.clone(),
-                    })
-                    .is_ok()
-                })
-                .unwrap_or(false);
-            if sent {
-                stream.pending.insert(idx);
+            if queue_chunk(&mut stream, idx, alignment_arc, &features_snapshot) {
+                // queued
             } else {
-                warn!("Open World: chunk worker stopped; using synchronous build");
-                stream.tx = None;
+                warn!("Open World: chunk worker stopped; no new chunks queued");
                 break;
             }
         }
     }
 
-    if stream.tx.is_none() {
+    if stream.workers.is_empty() || stream.queue.as_ref().is_none_or(|q| q.is_closed()) {
         // Worker pool is gone: keep drawing what is already built rather
         // than freezing the render thread with synchronous chunk builds.
         data.stream = Some(stream);
@@ -3814,6 +3971,7 @@ pub fn cleanup_openworld(mut data: ResMut<OwData>) {
     data.features = OwFeatures::default();
     data.corridors = None;
     data.chunks.clear();
+    data.chunk_error = None;
     data.receivers.clear();
     data.rt_tris.clear();
     data.cam_boxes.clear();
@@ -3846,6 +4004,207 @@ mod stream_tests {
         assert!(in_keep(10, 1, 8));
         assert!(!in_keep(11, 1, 8));
         assert!(!in_keep(-2, 0, 3));
+    }
+
+    fn write_fake_dem_cache(root: &std::path::Path) {
+        use super::super::dem::tile_name;
+        use std::io::Write;
+        let tile_dir = root.join("dem").join(tile_name(56, -4));
+        std::fs::create_dir_all(&tile_dir).expect("fake DEM folder");
+        let n = 10u32;
+        let vals = vec![30.0f32; (n * n) as usize];
+        let raw: Vec<u8> = vals.iter().flat_map(|v| v.to_be_bytes()).collect();
+        let mut enc = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+        enc.write_all(&raw).expect("zlib");
+        let comp = enc.finish().expect("zlib finish");
+        std::fs::write(tile_dir.join("tile_0.bin"), comp).expect("fake DEM sub-tile");
+        let entries: [(u16, u16, u32, u32); 10] = [
+            (256, 4, 1, n),
+            (257, 4, 1, n),
+            (259, 3, 1, 8),
+            (317, 3, 1, 1),
+            (322, 4, 1, n),
+            (323, 4, 1, n),
+            (324, 4, 1, 0),
+            (325, 4, 1, 1),
+            (33550, 12, 3, 0),
+            (33922, 12, 6, 0),
+        ];
+        let ifd = 8usize;
+        let data_start = ifd + 2 + entries.len() * 12;
+        let scale_at = data_start;
+        let tie_at = scale_at + 24;
+        let mut head = vec![0u8; tie_at + 48];
+        head[0..2].copy_from_slice(b"II");
+        head[2..4].copy_from_slice(&42u16.to_le_bytes());
+        head[4..8].copy_from_slice(&(ifd as u32).to_le_bytes());
+        head[ifd..ifd + 2].copy_from_slice(&(entries.len() as u16).to_le_bytes());
+        for (i, (tag, typ, cnt, val)) in entries.iter().enumerate() {
+            let e = ifd + 2 + i * 12;
+            head[e..e + 2].copy_from_slice(&tag.to_le_bytes());
+            head[e + 2..e + 4].copy_from_slice(&typ.to_le_bytes());
+            head[e + 4..e + 8].copy_from_slice(&cnt.to_le_bytes());
+            let at = if *tag == 33550 {
+                scale_at as u32
+            } else if *tag == 33922 {
+                tie_at as u32
+            } else {
+                *val
+            };
+            head[e + 8..e + 12].copy_from_slice(&at.to_le_bytes());
+        }
+        let scale = 1.0f64 / 9.0;
+        for (i, v) in [scale, scale, 0.0].iter().enumerate() {
+            let at = scale_at + i * 8;
+            head[at..at + 8].copy_from_slice(&v.to_le_bytes());
+        }
+        for (i, v) in [0.0f64, 0.0, 0.0, -4.0, 57.0, 0.0].iter().enumerate() {
+            let at = tie_at + i * 8;
+            head[at..at + 8].copy_from_slice(&v.to_le_bytes());
+        }
+        std::fs::write(tile_dir.join("head.bin"), head).expect("fake DEM header");
+    }
+
+    #[test]
+    fn real_stirling_dunblane_full_load_queues_workers_and_readies_every_initial_chunk() {
+        use super::super::corridor::CorridorData;
+        use super::super::map_data::{Bbox, RailTags};
+        use super::super::nwr::read_zip_near;
+        use super::super::route_build::{build_alignment_with_os, track_from_alignment};
+        use std::time::{Duration, Instant};
+        let zip = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("localdata/nwr/NWR_TrackModel20261221.zip");
+        if !zip.exists() {
+            eprintln!("SKIP: committed NWR Track Model zip is not present");
+            return;
+        }
+        let stirling = LatLon::new(56.11965, -3.93430);
+        let dunblane = LatLon::new(56.18584, -3.96571);
+        let bbox = Bbox::around(stirling, dunblane, 0.04);
+        let model = read_zip_near(&zip, bbox).expect("read committed NWR zip");
+        let nearest = |target: LatLon| -> LatLon {
+            let mut best = (f64::INFINITY, target);
+            for link in &model.links {
+                for p in &link.points {
+                    let d = haversine_m(*p, target);
+                    if d < best.0 {
+                        best = (d, *p);
+                    }
+                }
+            }
+            best.1
+        };
+        let start = nearest(stirling);
+        let end = nearest(dunblane);
+        let plan = model
+            .plan_route(Vec::new(), start, end, "Stirling", "Dunblane")
+            .expect("NWR route plan");
+        let mut corridor = CorridorData::default();
+        corridor.bbox = bbox;
+        // Same competing OSM/OS input as the real load: NWR must win.
+        let competing = plan.points.clone();
+        corridor.rail.ways.push(RailWay {
+            tags: RailTags {
+                railway: "rail".to_string(),
+                gauge_mm: Some(1435.0),
+                way_id: 123456,
+                ..Default::default()
+            },
+            points: competing.clone(),
+        });
+        corridor.rail.ways.push(RailWay {
+            tags: RailTags {
+                railway: "rail".to_string(),
+                gauge_mm: Some(1435.0),
+                way_id: -500,
+                ..Default::default()
+            },
+            points: competing,
+        });
+        model.apply_to_corridor(&mut corridor);
+        let dem_root = std::env::temp_dir().join(format!(
+            "lts-job45-full-load-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        write_fake_dem_cache(&dem_root);
+        let mut dem = DemCache::with_root(dem_root.clone());
+        let alignment = build_alignment_with_os(&plan, &corridor, None, |_| Ok(30.0))
+            .expect("build NWR alignment");
+        let track =
+            track_from_alignment(&alignment, "Stirling to Dunblane", "test").expect("track path");
+        let features = project_features(&alignment, &corridor, &mut dem);
+        assert_eq!(features.route_source, "NWR");
+        let alignment = Arc::new(alignment);
+        let features = Arc::new(features);
+        let (lo, hi) = chunk_range(0.0);
+        let max_idx = (alignment.length_m / CHUNK_LEN_M).ceil() as i32;
+        let initial: Vec<i32> = (lo.max(0)..=hi.min(max_idx))
+            .filter(|idx| {
+                let s0 = *idx as f32 * CHUNK_LEN_M;
+                (s0 + CHUNK_LEN_M).min(alignment.length_m) > s0
+            })
+            .collect();
+        assert_eq!(initial.len(), 7, "the real load has 7 initial chunks");
+        let inputs = Arc::new(ChunkInputs {
+            track,
+            quality: Quality::Low,
+            dem_root: dem_root.clone(),
+        });
+        let mut stream = spawn_chunk_pool(inputs);
+        assert!(
+            !stream.workers.is_empty(),
+            "the real worker pool must start at least one thread"
+        );
+        let mut data = OwData::default();
+        data.initial_indices = initial.iter().copied().collect();
+        data.initial_total = initial.len();
+        for &idx in &initial {
+            assert!(
+                queue_chunk(&mut stream, idx, &alignment, &features),
+                "initial chunk {idx} queued"
+            );
+        }
+        assert_eq!(stream.pending.len(), initial.len());
+        let started = Instant::now();
+        let limit = Duration::from_secs(120);
+        while !data.initial_indices.is_empty() {
+            for done in drain_chunk_results(&mut data, &mut stream) {
+                data.initial_indices.remove(&done.idx);
+                data.chunks.insert(done.idx);
+            }
+            if started.elapsed() > limit {
+                panic!(
+                    "full Stirling-Dunblane load timed out after {:?}: {} of {} initial chunks ready, {} pending, {} ready, error {:?}",
+                    started.elapsed(),
+                    data.initial_total - data.initial_indices.len(),
+                    data.initial_total,
+                    stream.pending.len(),
+                    stream.ready.len(),
+                    data.chunk_error
+                );
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            data.chunk_error.is_none(),
+            "chunk error: {:?}",
+            data.chunk_error
+        );
+        assert_eq!(data.chunks.len(), initial.len());
+        assert!(stream.pending.is_empty(), "all queued chunks returned");
+        eprintln!(
+            "REAL NWR full load: {} of {} initial chunks ready in {:.2} s on {} worker threads",
+            data.chunks.len(),
+            data.initial_total,
+            started.elapsed().as_secs_f64(),
+            stream.workers.len()
+        );
+        drop(stream);
+        let _ = std::fs::remove_dir_all(&dem_root);
     }
 
     #[test]
