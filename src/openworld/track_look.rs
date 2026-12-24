@@ -47,6 +47,11 @@ pub const RAIL_TOP_ABOVE_BED_M: f32 = BALLAST_DEPTH_M + BALLAST_SHOULDER_DROP_M;
 pub const RAIL_HALF_W_M: f32 = 0.036;
 /// Depth of the rail web below the rail head.
 pub const RAIL_WEB_DEPTH_M: f32 = 0.16;
+/// Rail section: head depth, web half width, foot half width and foot depth.
+pub const RAIL_HEAD_DEPTH_M: f32 = 0.045;
+pub const RAIL_WEB_HALF_W_M: f32 = 0.014;
+pub const RAIL_FOOT_HALF_W_M: f32 = 0.075;
+pub const RAIL_FOOT_DEPTH_M: f32 = 0.025;
 /// Sleeper top is this far below the rail top.
 pub const SLEEPER_TOP_DROP_M: f32 = 0.18;
 /// Sleeper half height and half width.
@@ -284,31 +289,47 @@ fn emit_track_bed_inner(
             }
         }
 
-        // Rails: polished head and rusty web, at the one real gauge offset.
+        // Rails: polished head on a full rail section (head, web and foot)
+        // at the one real gauge offset. Every strip shares the centre line
+        // tangent, so the rails stay parallel through curves.
         let railv = |lateral: f32, arc: f32| track_uv(lateral, arc, RAIL_UV_TILE_M);
         if !hide_rails {
+            let w = RAIL_HALF_W_M;
+            let ww = RAIL_WEB_HALF_W_M;
+            let fw = RAIL_FOOT_HALF_W_M;
+            let hd = -RAIL_HEAD_DEPTH_M;
+            let web_bot = -(RAIL_WEB_DEPTH_M - RAIL_FOOT_DEPTH_M);
+            let foot_bot = -RAIL_WEB_DEPTH_M;
             for side in [-RAIL_HALF_SPACING_M, RAIL_HALF_SPACING_M] {
-                let r0 = pr * side;
-                let r1 = right * side;
-                let w = RAIL_HALF_W_M;
-                let rt0 = pp + r0 + pr * -w;
-                let rt1 = pp + r0 + pr * w;
-                let nt0 = p + r1 + right * -w;
-                let nt1 = p + r1 + right * w;
-                let rail_drop = Vec3::new(0.0, -RAIL_WEB_DEPTH_M, 0.0);
-                chunk.solid(look.rail_head).quad(
-                    [rt0, rt1, nt1, nt0],
+                let world =
+                    |r: Vec3, lat: f32, y: f32| -> Vec3 { Vec3::new(r.x * lat, y, r.z * lat) };
+                let rt0 = pp + pr * side;
+                let nt0 = p + right * side;
+                chunk.solid(look.rail_head).quad_n(
+                    [
+                        rt0 + world(pr, -w, 0.0),
+                        rt0 + world(pr, w, 0.0),
+                        nt0 + world(right, w, 0.0),
+                        nt0 + world(right, -w, 0.0),
+                    ],
                     [
                         railv(side - w, ps),
                         railv(side + w, ps),
                         railv(side + w, s),
                         railv(side - w, s),
                     ],
+                    Vec3::Y,
                     look.rail_head_colour,
                 );
                 let web = chunk.solid(look.rail_web);
+                // Head sides (full head depth, not a paper-thin top strip).
                 web.quad(
-                    [nt0 + rail_drop, rt0 + rail_drop, rt0, nt0],
+                    [
+                        nt0 + world(right, -w, hd),
+                        rt0 + world(pr, -w, hd),
+                        rt0 + world(pr, -w, 0.0),
+                        nt0 + world(right, -w, 0.0),
+                    ],
                     [
                         railv(side - w, ps),
                         railv(side - w, s),
@@ -318,7 +339,12 @@ fn emit_track_bed_inner(
                     look.rail_web_colour,
                 );
                 web.quad(
-                    [rt1 + rail_drop, nt1 + rail_drop, nt1, rt1],
+                    [
+                        rt0 + world(pr, w, hd),
+                        nt0 + world(right, w, hd),
+                        nt0 + world(right, w, 0.0),
+                        rt0 + world(pr, w, 0.0),
+                    ],
                     [
                         railv(side + w, ps),
                         railv(side + w, s),
@@ -327,6 +353,115 @@ fn emit_track_bed_inner(
                     ],
                     look.rail_web_colour,
                 );
+                // Head underside shoulders down to the thinner web.
+                for sgn in [-1.0f32, 1.0] {
+                    let outer = sgn * w;
+                    let inner = sgn * ww;
+                    web.quad_n(
+                        [
+                            rt0 + world(pr, outer, hd),
+                            rt0 + world(pr, inner, hd),
+                            nt0 + world(right, inner, hd),
+                            nt0 + world(right, outer, hd),
+                        ],
+                        [
+                            railv(side + outer, ps),
+                            railv(side + inner, ps),
+                            railv(side + inner, s),
+                            railv(side + outer, s),
+                        ],
+                        Vec3::NEG_Y,
+                        look.rail_web_colour,
+                    );
+                    // Web sides from head underside to foot top.
+                    let lo_lat = sgn * ww;
+                    if sgn < 0.0 {
+                        web.quad(
+                            [
+                                nt0 + world(right, lo_lat, web_bot),
+                                rt0 + world(pr, lo_lat, web_bot),
+                                rt0 + world(pr, lo_lat, hd),
+                                nt0 + world(right, lo_lat, hd),
+                            ],
+                            [
+                                railv(side + lo_lat, ps),
+                                railv(side + lo_lat, s),
+                                railv(side + lo_lat, s),
+                                railv(side + lo_lat, ps),
+                            ],
+                            look.rail_web_colour,
+                        );
+                    } else {
+                        web.quad(
+                            [
+                                rt0 + world(pr, lo_lat, web_bot),
+                                nt0 + world(right, lo_lat, web_bot),
+                                nt0 + world(right, lo_lat, hd),
+                                rt0 + world(pr, lo_lat, hd),
+                            ],
+                            [
+                                railv(side + lo_lat, ps),
+                                railv(side + lo_lat, s),
+                                railv(side + lo_lat, s),
+                                railv(side + lo_lat, ps),
+                            ],
+                            look.rail_web_colour,
+                        );
+                    }
+                    // Foot top from web out to the wide foot edge.
+                    let f_out = sgn * fw;
+                    let f_in = sgn * ww;
+                    web.quad_n(
+                        [
+                            rt0 + world(pr, f_out, web_bot),
+                            rt0 + world(pr, f_in, web_bot),
+                            nt0 + world(right, f_in, web_bot),
+                            nt0 + world(right, f_out, web_bot),
+                        ],
+                        [
+                            railv(side + f_out, ps),
+                            railv(side + f_in, ps),
+                            railv(side + f_in, s),
+                            railv(side + f_out, s),
+                        ],
+                        Vec3::Y,
+                        look.rail_web_colour,
+                    );
+                    // Foot outer side down to the sleeper / bed.
+                    if sgn < 0.0 {
+                        web.quad(
+                            [
+                                nt0 + world(right, f_out, foot_bot),
+                                rt0 + world(pr, f_out, foot_bot),
+                                rt0 + world(pr, f_out, web_bot),
+                                nt0 + world(right, f_out, web_bot),
+                            ],
+                            [
+                                railv(side + f_out, ps),
+                                railv(side + f_out, s),
+                                railv(side + f_out, s),
+                                railv(side + f_out, ps),
+                            ],
+                            look.rail_web_colour,
+                        );
+                    } else {
+                        web.quad(
+                            [
+                                rt0 + world(pr, f_out, foot_bot),
+                                nt0 + world(right, f_out, foot_bot),
+                                nt0 + world(right, f_out, web_bot),
+                                rt0 + world(pr, f_out, web_bot),
+                            ],
+                            [
+                                railv(side + f_out, ps),
+                                railv(side + f_out, s),
+                                railv(side + f_out, s),
+                                railv(side + f_out, ps),
+                            ],
+                            look.rail_web_colour,
+                        );
+                    }
+                }
             }
         }
 
@@ -344,8 +479,16 @@ fn emit_track_bed_inner(
             // Sleepers: the same timber block, spacing and shade rule everywhere.
             let seg = s - ps;
             if seg > 1e-4 {
-                let delta = Vec3::new(p.x - pp.x, 0.0, p.z - pp.z);
-                let yaw = delta.x.atan2(delta.z);
+                // Sleeper angle: square to the averaged smooth tangent, not
+                // to one straight chord, so sleepers turn smoothly through a
+                // curve instead of stepping at every segment.
+                let avg_right = (pr + right).normalize_or_zero();
+                let tangent = Vec2::new(avg_right.z, -avg_right.x);
+                let yaw = if tangent.length_squared() > 1e-6 {
+                    tangent.x.atan2(tangent.y)
+                } else {
+                    (p.x - pp.x).atan2(p.z - pp.z)
+                };
                 // Lay sleepers on one global arc-length grid. A small
                 // tolerance at pair boundaries makes sure a sleeper exactly
                 // on a boundary is laid once and never skipped, so no dark

@@ -2308,6 +2308,221 @@ fn add_default_companions(
     }
 }
 
+/// Signed distance from a point to the route: (route s in metres, lateral
+/// offset in metres, positive to the right of travel).
+fn route_project(alignment: &Alignment, p: Vec2) -> (f32, f32) {
+    let mut best = (f32::INFINITY, 0.0f32, 0.0f32);
+    for w in alignment.samples.windows(2) {
+        let a = w[0];
+        let b = w[1];
+        let seg = b.local - a.local;
+        let len2 = seg.length_squared();
+        let t = if len2 > 1e-8 {
+            ((p - a.local).dot(seg) / len2).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let q = a.local + seg * t;
+        let d2 = q.distance_squared(p);
+        if d2 < best.0 {
+            let tangent = if len2 > 1e-8 {
+                seg.normalize()
+            } else {
+                Vec2::Y
+            };
+            let right = Vec2::new(tangent.y, -tangent.x);
+            let s = a.s_m + (b.s_m - a.s_m) * t;
+            best = (d2, s, (p - q).dot(right));
+        }
+    }
+    (best.1, best.2)
+}
+
+/// Route local point and right vector at a distance along the alignment.
+fn route_frame_at(alignment: &Alignment, s: f32) -> (Vec2, Vec2) {
+    let sm = &alignment.samples;
+    if sm.len() < 2 {
+        return (sm.first().map_or(Vec2::ZERO, |x| x.local), Vec2::X);
+    }
+    let s = s.clamp(sm[0].s_m, sm[sm.len() - 1].s_m);
+    let i = sm
+        .partition_point(|x| x.s_m <= s)
+        .saturating_sub(1)
+        .min(sm.len() - 2);
+    let a = sm[i];
+    let b = sm[i + 1];
+    let span = (b.s_m - a.s_m).max(1e-6);
+    let t = ((s - a.s_m) / span).clamp(0.0, 1.0);
+    let seg = b.local - a.local;
+    let tangent = if seg.length_squared() > 1e-8 {
+        seg.normalize()
+    } else {
+        Vec2::Y
+    };
+    (a.local.lerp(b.local, t), Vec2::new(tangent.y, -tangent.x))
+}
+
+/// One route-parallel NWR link: the real spacing from the NWR centre lines,
+/// its covered route range and the link way IDs it replaces.
+struct NwrCompanion {
+    s0: f32,
+    s1: f32,
+    spacing: f32,
+    way_ids: Vec<i64>,
+    len: f32,
+}
+
+fn nwr_route_companions(
+    alignment: &Alignment,
+    corridor: &CorridorData,
+    local: &impl Fn(LatLon) -> Vec2,
+) -> Vec<NwrCompanion> {
+    let routed = &corridor.nwr_routed_way_ids;
+    let mut out: Vec<NwrCompanion> = Vec::new();
+    for w in &corridor.rail.ways {
+        if w.tags.way_id > -2_000_000 || w.points.len() < 2 || routed.contains(&w.tags.way_id) {
+            continue;
+        }
+        let line: Vec<Vec2> = w.points.iter().map(|p| local(*p)).collect();
+        let samples = sample_local_points(&line);
+        if samples.len() < 3 {
+            continue;
+        }
+        let mut sv: Vec<(f32, f32)> = Vec::with_capacity(samples.len());
+        let mut far = 0usize;
+        for p in &samples {
+            let (s, lat) = route_project(alignment, *p);
+            if lat.abs() > 9.0 {
+                far += 1;
+            }
+            sv.push((s, lat));
+        }
+        if far * 10 > samples.len() {
+            continue;
+        }
+        // Parallel link: keeps to one side of the route with a near-constant
+        // offset between 2.2 m and 6.5 m.
+        let mut lats: Vec<f32> = sv
+            .iter()
+            .filter(|(_, l)| l.abs() <= 9.0)
+            .map(|(_, l)| *l)
+            .collect();
+        if lats.len() < 3 {
+            continue;
+        }
+        lats.sort_by(f32::total_cmp);
+        let med = lats[lats.len() / 2];
+        let sign = med.signum();
+        if sign == 0.0 {
+            continue;
+        }
+        let abs_med = med.abs();
+        if !(2.2..=6.5).contains(&abs_med) {
+            continue;
+        }
+        let same_side = lats
+            .iter()
+            .filter(|l| l.signum() == sign && (**l - med).abs() <= 1.0)
+            .count();
+        if same_side * 10 < lats.len() * 9 {
+            continue;
+        }
+        // Route distance must advance along the link (not a crossing).
+        let mut ds = Vec::with_capacity(sv.len());
+        for w in sv.windows(2) {
+            ds.push(w[1].0 - w[0].0);
+        }
+        let forward = ds.iter().filter(|d| **d > 0.0).count();
+        let backward = ds.iter().filter(|d| **d < 0.0).count();
+        if forward.min(backward) * 5 > ds.len() {
+            continue;
+        }
+        let s0 = sv.iter().map(|(s, _)| *s).fold(f32::INFINITY, f32::min);
+        let s1 = sv.iter().map(|(s, _)| *s).fold(f32::NEG_INFINITY, f32::max);
+        if s1 - s0 < 12.0 {
+            continue;
+        }
+        out.push(NwrCompanion {
+            s0,
+            s1,
+            spacing: sign * abs_med.clamp(2.5, 6.0),
+            way_ids: vec![w.tags.way_id],
+            len: s1 - s0,
+        });
+    }
+    // Join consecutive links on the same side with the same real spacing.
+    out.sort_by(|a, b| {
+        a.s0.total_cmp(&b.s0)
+            .then_with(|| a.spacing.signum().total_cmp(&b.spacing.signum()))
+    });
+    let mut merged: Vec<NwrCompanion> = Vec::new();
+    for c in out {
+        if let Some(last) = merged.last_mut() {
+            let same_side = last.spacing.signum() == c.spacing.signum();
+            let gap = c.s0 - last.s1;
+            if same_side && gap <= 6.0 && gap > -2.0 && (last.spacing - c.spacing).abs() <= 0.5 {
+                let total = last.len + c.len;
+                last.spacing = (last.spacing * last.len + c.spacing * c.len) / total.max(1e-3);
+                last.s1 = last.s1.max(c.s1);
+                last.way_ids.extend(c.way_ids);
+                last.len = total;
+                continue;
+            }
+        }
+        merged.push(c);
+    }
+    merged
+}
+
+fn nwr_companion_points(alignment: &Alignment, s0: f32, s1: f32, spacing: f32) -> Vec<Vec2> {
+    let len = (s1 - s0).max(0.0);
+    let n = ((len / 2.5).ceil() as usize).max(1);
+    let mut pts = Vec::with_capacity(n + 1);
+    for k in 0..=n {
+        let s = s0 + len * k as f32 / n as f32;
+        let (p, right) = route_frame_at(alignment, s);
+        pts.push(p + right * spacing);
+    }
+    pts
+}
+
+/// Remove the parts of a raw NWR link that run on top of the driven route
+/// centre line. Links that cross the route at an angle stay whole; only a
+/// tangent overlap of the same centre line is cut out, so one real track
+/// never draws two lines on top of each other.
+fn trim_route_parallel_overlap(alignment: &Alignment, pts: &[Vec2]) -> Vec<Vec<Vec2>> {
+    if pts.len() < 2 {
+        return Vec::new();
+    }
+    let mut pieces: Vec<Vec<Vec2>> = Vec::new();
+    let mut cur: Vec<Vec2> = Vec::new();
+    for i in 0..pts.len() {
+        let p = pts[i];
+        let prev = if i > 0 { pts[i - 1] } else { p };
+        let next = if i + 1 < pts.len() { pts[i + 1] } else { p };
+        let dir = (next - prev).normalize_or_zero();
+        let (s, lat) = route_project(alignment, p);
+        let (_, right) = route_frame_at(alignment, s);
+        let tangent = Vec2::new(right.y, -right.x);
+        let overlaps =
+            lat.abs() < 2.2 && dir.length_squared() > 0.5 && dir.dot(tangent).abs() > 0.7;
+        if overlaps {
+            if cur.len() >= 2 {
+                pieces.push(std::mem::take(&mut cur));
+            } else {
+                cur.clear();
+            }
+        } else {
+            cur.push(p);
+        }
+    }
+    if cur.len() >= 2 {
+        pieces.push(cur);
+    }
+    pieces.retain(|pc| local_polyline_length(pc) >= 2.0);
+    pieces
+}
+
 fn link_tangent_at_node(points: &[Vec2]) -> Vec2 {
     if points.len() < 2 {
         return Vec2::Y;
@@ -2698,11 +2913,46 @@ pub fn project_features(
         .cloned()
         .collect();
     let nwr_diamonds_local: Vec<Vec2> = corridor.nwr_diamonds.iter().map(|p| local(*p)).collect();
-    let plan =
-        super::turnout_world::plan_skipping(&live_ways, origin, &route_local, &nwr_diamonds_local);
+    // Real NWR parallel links beside the route: build each as a parallel
+    // offset of the route at the spacing measured from the NWR data, for the
+    // whole range of the link. They replace the raw link geometry so the
+    // two lines never drift together, drop out or overlap.
+    let nwr_companions: Vec<NwrCompanion> = if nwr_present {
+        nwr_route_companions(alignment, corridor, &|p| local(p))
+    } else {
+        Vec::new()
+    };
+    let replaced_nwr: HashSet<i64> = nwr_companions
+        .iter()
+        .flat_map(|c| c.way_ids.iter().copied())
+        .collect();
+    if nwr_present {
+        for c in &nwr_companions {
+            let n = nwr_companion_points(alignment, c.s0, c.s1, c.spacing);
+            let id = c.way_ids.first().copied().unwrap_or(-2_000_000);
+            add_rail_feature(&mut out, alignment, n, false, id, "NWR");
+        }
+    }
+    // NWR links already carry exact switch nodes and junctions. Do not run
+    // the OSM junction/trimming planner on them: it would cut links and add
+    // duplicate synthetic curves.
+    let plan = if nwr_present {
+        super::turnout_world::WorldPlan {
+            curves: Vec::new(),
+            trims: Vec::new(),
+            junctions: 0,
+            branch_turnouts: 0,
+            missing_main: 0,
+        }
+    } else {
+        super::turnout_world::plan_skipping(&live_ways, origin, &route_local, &nwr_diamonds_local)
+    };
     let mut raw_rails: Vec<(i64, Vec<Vec2>, bool, bool)> = Vec::new();
     for w in &live_ways {
         if w.points.len() < 2 {
+            continue;
+        }
+        if replaced_nwr.contains(&w.tags.way_id) {
             continue;
         }
         let pts: Vec<Vec2> = w.points.iter().map(|p| local(*p)).collect();
@@ -2741,8 +2991,18 @@ pub fn project_features(
         if local_covered_by(pts, &accepted) {
             continue;
         }
-        accepted.push(pts.clone());
         let (way_id, pts, connector) = (*way_id, pts.clone(), *connector);
+        let keep_far = way_id <= -2_000_000;
+        let nwr_link = way_id <= -2_000_000;
+        let draw_pieces: Vec<Vec<Vec2>> = if nwr_present && nwr_link && !connector {
+            trim_route_parallel_overlap(alignment, &pts)
+        } else {
+            vec![pts.clone()]
+        };
+        if draw_pieces.is_empty() {
+            continue;
+        }
+        accepted.push(pts.clone());
         let before = out.rails.len();
         let trims: Vec<(Vec2, Vec2)> = plan
             .trims
@@ -2750,10 +3010,11 @@ pub fn project_features(
             .filter(|t| t.way_id == way_id)
             .map(|t| (t.from, t.to))
             .collect();
-        let keep_far = way_id <= -2_000_000;
         let source = track_source_label(way_id);
         if trims.is_empty() {
-            add_rail_feature(&mut out, alignment, pts, keep_far, way_id, source);
+            for piece in draw_pieces {
+                add_rail_feature(&mut out, alignment, piece, keep_far, way_id, source);
+            }
         } else {
             for piece in super::turnout_world::apply_trims(&pts, &trims) {
                 add_rail_feature(&mut out, alignment, piece, keep_far, way_id, source);
@@ -2787,7 +3048,9 @@ pub fn project_features(
             r.connector = true;
         }
     }
-    add_default_companions(alignment, &live_ways, &route_local, &raw_rails, &mut out);
+    if !nwr_present {
+        add_default_companions(alignment, &live_ways, &route_local, &raw_rails, &mut out);
+    }
     add_nwr_turnouts(alignment, corridor, &mut out);
     // Every live track centre line beside the driven line shares the track
     // clearance zone. Snapshot the lines before scenery is filtered.
@@ -4205,6 +4468,211 @@ mod stream_tests {
         );
         drop(stream);
         let _ = std::fs::remove_dir_all(&dem_root);
+    }
+
+    #[test]
+    fn stirling_dunblane_osm_off_draws_nwr_only_and_no_close_lines() {
+        use super::super::corridor::CorridorData;
+        use super::super::map_data::Bbox;
+        use super::super::nwr::read_zip_near;
+        use super::super::route_build::build_alignment_with_os;
+        let zip = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("localdata/nwr/NWR_TrackModel20261221.zip");
+        if !zip.exists() {
+            eprintln!("SKIP: committed NWR Track Model zip is not present");
+            return;
+        }
+        let stirling = LatLon::new(56.11965, -3.93430);
+        let dunblane = LatLon::new(56.18584, -3.96571);
+        let bbox = Bbox::around(stirling, dunblane, 0.04);
+        let model = read_zip_near(&zip, bbox).expect("read committed NWR zip");
+        let nearest = |target: LatLon| -> LatLon {
+            let mut best = (f64::INFINITY, target);
+            for link in &model.links {
+                for p in &link.points {
+                    let d = haversine_m(*p, target);
+                    if d < best.0 {
+                        best = (d, *p);
+                    }
+                }
+            }
+            best.1
+        };
+        let start = nearest(stirling);
+        let end = nearest(dunblane);
+        let plan = model
+            .plan_route(Vec::new(), start, end, "Stirling", "Dunblane")
+            .expect("NWR route plan");
+        // OSM off: no OSM or OS line is in the corridor at all.
+        let mut corridor = CorridorData::default();
+        corridor.bbox = bbox;
+        model.apply_to_corridor(&mut corridor);
+        let mut dem = DemCache::new();
+        let alignment = build_alignment_with_os(&plan, &corridor, None, |_| Ok(30.0))
+            .expect("build NWR alignment");
+        let features = project_features(&alignment, &corridor, &mut dem);
+        assert_eq!(features.route_source, "NWR");
+        assert!(!features.rails.is_empty(), "NWR links drawn beside route");
+        for r in &features.rails {
+            assert_eq!(r.source, "NWR", "OSM off must draw no non-NWR track source");
+        }
+        // No two drawn track lines closer than 2.5 m centre to centre,
+        // except where they meet at a real NWR switch or diamond.
+        let route: Vec<Vec2> = alignment.samples.iter().map(|s| s.local).collect();
+        let mut lines: Vec<&[Vec2]> = vec![&route];
+        for r in &features.rails {
+            if r.points.len() >= 2 {
+                lines.push(&r.points);
+            }
+        }
+        let mut nodes: Vec<Vec2> = corridor
+            .nwr_switches
+            .iter()
+            .chain(corridor.nwr_diamonds.iter())
+            .map(|p| to_local(alignment.origin, *p))
+            .collect();
+        // Every NWR link endpoint is a real track node (a switch or a
+        // crossover throat). Lines may come closer than 2.5 m there.
+        for w in &corridor.rail.ways {
+            if w.tags.way_id <= -2_000_000 && w.points.len() >= 2 {
+                nodes.push(to_local(alignment.origin, w.points[0]));
+                nodes.push(to_local(alignment.origin, w.points[w.points.len() - 1]));
+            }
+        }
+        let near_switch =
+            |p: Vec2, radius: f32| -> bool { nodes.iter().any(|n| n.distance(p) <= radius) };
+        let mut violations: Vec<(usize, usize, f32, Vec2)> = Vec::new();
+        let mut companions = 0usize;
+        let mut companion_len = 0.0f32;
+        for (i, line) in lines.iter().enumerate() {
+            if i == 0 {
+                continue;
+            }
+            let len = local_polyline_length(line);
+            let offs: Vec<f32> = line
+                .iter()
+                .map(|p| route_project(&alignment, *p).1.abs())
+                .collect();
+            if len > 200.0 && offs.iter().all(|o| (2.45..=6.2).contains(o)) {
+                companions += 1;
+                companion_len += len;
+            }
+        }
+        for i in 0..lines.len() {
+            for j in (i + 1)..lines.len() {
+                let a = lines[i];
+                let b = lines[j];
+                if a.len() < 2 || b.len() < 2 {
+                    continue;
+                }
+                let samples_a = sample_local_points(a);
+                for p in samples_a {
+                    // Skip the joined end of a link: two consecutive links
+                    // of the same track meet there at one point.
+                    if p.distance(a[0]) < 5.0 || p.distance(a[a.len() - 1]) < 5.0 {
+                        continue;
+                    }
+                    if p.distance(b[0]) < 1.0 || p.distance(b[b.len() - 1]) < 1.0 {
+                        continue;
+                    }
+                    let d = dist_to_polyline(p, b);
+                    if d < 2.45 && !near_switch(p, 100.0) {
+                        violations.push((i, j, d, p));
+                    }
+                }
+            }
+        }
+        if !violations.is_empty() {
+            for (i, r) in features.rails.iter().enumerate() {
+                eprintln!(
+                    "rail {i} (line {}): {} pts, {:.0} m, s={:.0}, first {:?}",
+                    i + 1,
+                    r.points.len(),
+                    local_polyline_length(&r.points),
+                    r.s,
+                    r.points.first()
+                );
+            }
+            let mut pairs: Vec<(usize, usize)> = violations.iter().map(|v| (v.0, v.1)).collect();
+            pairs.sort_unstable();
+            pairs.dedup();
+            eprintln!("route first {:?} last {:?}", route.first(), route.last());
+            for (a, b) in &pairs {
+                let mut best = (f32::INFINITY, Vec2::ZERO, 0.0f32);
+                let mut count = 0;
+                for p in sample_local_points(lines[*a]) {
+                    let d = dist_to_polyline(p, lines[*b]);
+                    if d < 2.45 && !near_switch(p, 100.0) {
+                        count += 1;
+                        if d < best.0 {
+                            let s = route_project(&alignment, p).0;
+                            best = (d, p, s);
+                        }
+                    }
+                }
+                let la = local_polyline_length(lines[*a]);
+                let lb = local_polyline_length(lines[*b]);
+                eprintln!(
+                    "pair ({a},{b}): count {count}, closest {:.3} at {:?} s={:.0}; lens {:.0} / {:.0}",
+                    best.0, best.1, best.2, la, lb
+                );
+            }
+        }
+        if !violations.is_empty() {
+            let mut pairs: Vec<(usize, usize)> = violations.iter().map(|v| (v.0, v.1)).collect();
+            pairs.sort_unstable();
+            pairs.dedup();
+            eprintln!("route first {:?} last {:?}", route.first(), route.last());
+            for (a, b) in &pairs {
+                let mut best = (f32::INFINITY, Vec2::ZERO, 0.0f32);
+                let mut count = 0;
+                for p in sample_local_points(lines[*a]) {
+                    let d = dist_to_polyline(p, lines[*b]);
+                    if d < 2.45 && !near_switch(p, 100.0) {
+                        count += 1;
+                        if d < best.0 {
+                            let s = route_project(&alignment, p).0;
+                            best = (d, p, s);
+                        }
+                    }
+                }
+                let la = local_polyline_length(lines[*a]);
+                let lb = local_polyline_length(lines[*b]);
+                eprintln!(
+                    "pair ({a},{b}): count {count}, closest {:.3} at {:?} s={:.0}; lens {:.0} / {:.0}",
+                    best.0, best.1, best.2, la, lb
+                );
+            }
+            for (i, r) in features.rails.iter().enumerate() {
+                if pairs.iter().any(|(a, b)| *a == i + 1 || *b == i + 1) {
+                    eprintln!(
+                        "rail {i} (line {}): {} pts, {:.0} m, s={:.0}, first {:?}, last {:?}",
+                        i + 1,
+                        r.points.len(),
+                        local_polyline_length(&r.points),
+                        r.s,
+                        r.points.first(),
+                        r.points.last()
+                    );
+                }
+            }
+        }
+        eprintln!(
+            "NWR-only lines: route + {} rail line(s), {} long companion(s) totalling {:.0} m; close pairs: {}",
+            features.rails.len(),
+            companions,
+            companion_len,
+            violations.len()
+        );
+        assert!(
+            companions >= 1 && companion_len > 1000.0,
+            "NWR double track companion lines missing: {companions} line(s), {companion_len:.0} m"
+        );
+        assert!(
+            violations.is_empty(),
+            "drawn track lines closer than 2.5 m away from a switch: {:?}",
+            &violations[..violations.len().min(8)]
+        );
     }
 
     #[test]

@@ -1597,16 +1597,28 @@ fn build_track(
 
 // --- Platforms ---------------------------------------------------------------
 
-/// Every other railway line near the line: ballast shoulder, real rail
-/// profile (head, web) and sleepers close up. Main lines are clean; sidings
-/// are duller; disused and lifted lines are rusty and overgrown.
-fn resample_rail_line(pts: &[Vec2], step: f32) -> Vec<(Vec2, Vec2, f32)> {
-    if pts.len() < 2 {
+/// Smooth, arc-length resampled centre line from a raw or fitted polyline.
+///
+/// The dense NWR centre lines carry point-to-point jitter. Drawn rails,
+/// sleepers and ballast must follow one tangent-continuous curve, so the
+/// input is first resampled at one metre, then smoothed with a small
+/// 1-2-1 kernel that keeps both ends fixed, and finally sampled through a
+/// cubic Hermite spline at the requested step. Every returned sample has a
+/// unit tangent (through the right vector) and its arc length, so both rails
+/// stay parallel at gauge and sleepers stay square to the curve.
+pub(crate) fn resample_rail_line(pts: &[Vec2], step: f32) -> Vec<(Vec2, Vec2, f32)> {
+    let mut clean: Vec<Vec2> = Vec::with_capacity(pts.len());
+    for p in pts {
+        if clean.last().map_or(true, |q: &Vec2| q.distance(*p) > 0.02) {
+            clean.push(*p);
+        }
+    }
+    if clean.len() < 2 {
         return Vec::new();
     }
-    let mut cum = Vec::with_capacity(pts.len());
+    let mut cum = Vec::with_capacity(clean.len());
     cum.push(0.0f32);
-    for w in pts.windows(2) {
+    for w in clean.windows(2) {
         let l = w[0].distance(w[1]);
         let last = *cum.last().unwrap_or(&0.0);
         cum.push(last + l);
@@ -1615,60 +1627,83 @@ fn resample_rail_line(pts: &[Vec2], step: f32) -> Vec<(Vec2, Vec2, f32)> {
     if total < 0.05 {
         return Vec::new();
     }
-    let n = ((total / step).ceil() as usize).max(1);
-    // Include every source vertex as well as the regular samples, so
-    // resampling never cuts a corner off the fitted link centreline.
-    let mut ds: Vec<f32> = (0..=n).map(|k| total * k as f32 / n as f32).collect();
-    for c in cum.iter().skip(1).take(cum.len().saturating_sub(2)) {
-        ds.push(*c);
-    }
-    ds.sort_by(f32::total_cmp);
-    ds.dedup_by(|a, b| (*a - *b).abs() < 1e-3);
-    let mut line: Vec<(Vec2, f32)> = Vec::with_capacity(ds.len());
-    for d in ds {
+    let point_at = |d: f32| -> Vec2 {
+        let d = d.clamp(0.0, total);
         let mut i = 0usize;
-        while i + 2 < pts.len() && cum[i + 1] < d {
+        while i + 2 < clean.len() && cum[i + 1] < d {
             i += 1;
         }
-        let l = (cum[i + 1] - cum[i]).max(1e-6);
-        let t = ((d - cum[i]) / l).clamp(0.0, 1.0);
-        line.push((pts[i].lerp(pts[i + 1], t), d));
-    }
-    // Tangent from the centre line itself, not from one short source chord.
-    // A centred difference over the resampled line is continuous at every
-    // sample; the one-sided second-order stencil at the link ends keeps the
-    // tangent continuous across a join between two links. The right vector is
-    // then a unit normal at every sample, so both rails stay at the same
-    // gauge and never flip or jog sideways at a source vertex.
-    let len = line.len();
-    let tangent_at = |k: usize| -> Vec2 {
-        let p = |j: usize| line[j].0;
-        let raw = if k == 0 {
-            if len >= 3 {
-                p(1) * 4.0 - p(2) - p(0) * 3.0
-            } else {
-                p(1) - p(0)
-            }
-        } else if k + 1 == len {
-            if len >= 3 {
-                p(len - 1) * 3.0 - p(len - 2) * 4.0 + p(len - 3)
-            } else {
-                p(len - 1) - p(len - 2)
-            }
-        } else {
-            p(k + 1) - p(k - 1)
-        };
-        if raw.length_squared() > 1e-12 {
-            raw.normalize()
-        } else {
-            Vec2::Y
-        }
+        let span = (cum[i + 1] - cum[i]).max(1e-6);
+        let t = ((d - cum[i]) / span).clamp(0.0, 1.0);
+        clean[i].lerp(clean[i + 1], t)
     };
-    let mut out = Vec::with_capacity(len);
-    for (k, (p, d)) in line.iter().enumerate() {
-        let t = tangent_at(k);
-        let right = Vec2::new(-t.y, t.x);
-        out.push((*p, right, *d));
+    // Uniform dense centre line at 1 m, then two light smoothing passes.
+    let dense_n = (total / 1.0).ceil().max(1.0) as usize;
+    let h = total / dense_n as f32;
+    let mut dense: Vec<Vec2> = (0..=dense_n).map(|k| point_at(k as f32 * h)).collect();
+    dense[0] = clean[0];
+    let last_dense = dense.len() - 1;
+    dense[last_dense] = clean[clean.len() - 1];
+    for _ in 0..2 {
+        let mut next = dense.clone();
+        for i in 1..last_dense {
+            next[i] = (dense[i - 1] + dense[i] * 2.0 + dense[i + 1]) * 0.25;
+        }
+        next[0] = clean[0];
+        next[last_dense] = clean[clean.len() - 1];
+        dense = next;
+    }
+    // Unit tangents of the smoothed dense line (central difference inside,
+    // one-sided cubic stencil at the two ends).
+    let tangents: Vec<Vec2> = (0..=last_dense)
+        .map(|i| {
+            let raw = if last_dense < 2 {
+                dense[last_dense] - dense[0]
+            } else if i == 0 {
+                dense[1] * 4.0 - dense[2] - dense[0] * 3.0
+            } else if i == last_dense {
+                dense[last_dense] * 3.0 - dense[last_dense - 1] * 4.0 + dense[last_dense - 2]
+            } else {
+                dense[i + 1] - dense[i - 1]
+            };
+            if raw.length_squared() > 1e-12 {
+                raw.normalize()
+            } else {
+                Vec2::Y
+            }
+        })
+        .collect();
+    let step = step.max(0.5);
+    let out_n = ((total / step).ceil() as usize).max(1);
+    let mut out = Vec::with_capacity(out_n + 1);
+    for k in 0..=out_n {
+        let s = if k == out_n {
+            total
+        } else {
+            k as f32 * total / out_n as f32
+        };
+        let i = ((s / h).floor() as usize).min(last_dense - 1);
+        let u = ((s - i as f32 * h) / h).clamp(0.0, 1.0);
+        let (p0, p1) = (dense[i], dense[i + 1]);
+        let (t0, t1) = (tangents[i], tangents[i + 1]);
+        let (u2, u3) = (u * u, u * u * u);
+        let h00 = 2.0 * u3 - 3.0 * u2 + 1.0;
+        let h10 = u3 - 2.0 * u2 + u;
+        let h01 = -2.0 * u3 + 3.0 * u2;
+        let h11 = u3 - u2;
+        // Hermite with derivatives in metres per unit u (t * h).
+        let p = p0 * h00 + t0 * (h * h10) + p1 * h01 + t1 * (h * h11);
+        let dh00 = 6.0 * u2 - 6.0 * u;
+        let dh10 = 3.0 * u2 - 4.0 * u + 1.0;
+        let dh01 = -6.0 * u2 + 6.0 * u;
+        let dh11 = 3.0 * u2 - 2.0 * u;
+        let dp = (p0 * dh00 + t0 * (h * dh10) + p1 * dh01 + t1 * (h * dh11)) / h.max(1e-6);
+        let t = if dp.length_squared() > 1e-12 {
+            dp.normalize()
+        } else {
+            t1
+        };
+        out.push((p, Vec2::new(-t.y, t.x), s));
     }
     out
 }
@@ -8492,5 +8527,104 @@ mod tests {
         assert!(
             centres.first().copied().unwrap() > 0.0 && centres.last().copied().unwrap() < z_end
         );
+    }
+    #[test]
+    fn smooth_curve_has_no_kinks_parallel_rails_and_full_rail_section() {
+        // A 220 m radius curve from a coarse, jittered NWR-like polyline.
+        let radius = 220.0f32;
+        let mut raw: Vec<Vec2> = Vec::new();
+        for i in 0..=20 {
+            let a = i as f32 * 0.025;
+            let jitter = if i == 0 || i == 20 {
+                0.0
+            } else if i % 2 == 0 {
+                0.035
+            } else {
+                -0.025
+            };
+            let r = radius + jitter;
+            raw.push(Vec2::new(30.0 + r * a.cos(), 100.0 + r * a.sin()));
+        }
+        let line = resample_rail_line(&raw, 2.5);
+        assert!(line.len() > 40, "curve resampled to enough samples");
+        assert!((line.first().unwrap().0 - raw[0]).length() < 0.01);
+        assert!((line.last().unwrap().0 - raw[raw.len() - 1]).length() < 0.01);
+        // No kink: the tangent turns by about step/radius at every sample,
+        // never by a source-vertex jog.
+        let mut max_turn = 0.0f32;
+        let mut max_off = 0.0f32;
+        for w in line.windows(2) {
+            let t0 = Vec2::new(w[0].1.y, -w[0].1.x).normalize();
+            let t1 = Vec2::new(w[1].1.y, -w[1].1.x).normalize();
+            let turn = t0.dot(t1).clamp(-1.0, 1.0).acos();
+            max_turn = max_turn.max(turn);
+            let chord_dir = (w[1].0 - w[0].0).normalize();
+            let off = t0.dot(chord_dir).clamp(-1.0, 1.0).acos();
+            max_off = max_off.max(off);
+            let chord = w[0].0.distance(w[1].0);
+            assert!(chord > 0.5 && chord < 3.0, "arc sample step {chord}");
+        }
+        let expect_turn = 2.5 / radius;
+        assert!(
+            max_turn < expect_turn * 3.0 + 0.004,
+            "tangent kink on curve: max turn {max_turn:.4} rad, expected about {expect_turn:.4}"
+        );
+        assert!(
+            max_off < 0.02,
+            "rail right vector is not normal to the curve: {max_off:.4} rad"
+        );
+        // Both rails at 1.435 m gauge, unit normals, full head/web/foot.
+        for (p, right, arc) in &line {
+            assert!((right.length() - 1.0).abs() < 1e-4);
+            let gauge =
+                (2.0 * (RAIL_HALF_SPACING_M - super::super::track_look::RAIL_HALF_W_M)) as f32;
+            assert!((gauge - super::super::world::GAUGE_M).abs() < 1e-5);
+            assert!(right.is_finite() && p.is_finite() && arc.is_finite());
+        }
+        let samples: Vec<super::super::track_look::TrackBedSample> = line
+            .iter()
+            .map(|(p, right, arc)| super::super::track_look::TrackBedSample {
+                p: Vec3::new(p.x, 10.0, p.y),
+                right: Vec3::new(right.x, 0.0, right.y),
+                arc: *arc,
+                edge_l: 2.05,
+                edge_r: 2.05,
+                nb_l: 0.0,
+                nb_r: 0.0,
+                join_l: false,
+                join_r: false,
+                bed: true,
+            })
+            .collect();
+        let mut chunk = PhotoChunk::default();
+        super::super::track_look::emit_track_bed(&mut chunk, &samples);
+        let head = mesh_of(&chunk, Surface::RailSteel).expect("rail head mesh");
+        assert_eq!(head.positions.len() % 8, 0);
+        for n in &head.normals {
+            let v = Vec3::from_array(*n);
+            assert!(v.is_finite() && v.length() > 0.99);
+            assert!(v.y > 0.99, "rail head normal must face up, got {v:?}");
+        }
+        let web = mesh_of(&chunk, Surface::MastSteel).expect("rail web and foot mesh");
+        assert!(
+            web.positions.len() > head.positions.len() * 2,
+            "rail section must include head sides, web and foot"
+        );
+        assert!(
+            web.positions
+                .iter()
+                .any(|p| (p[1] - (10.0 - super::super::track_look::RAIL_WEB_DEPTH_M)).abs() < 1e-4),
+            "foot bottom missing"
+        );
+        for n in &web.normals {
+            let v = Vec3::from_array(*n);
+            assert!(
+                v.is_finite() && v.length() > 0.99,
+                "bad rail web normal {v:?}"
+            );
+        }
+        // Sleepers: 0.65 m spacing at the mid-curve.
+        let sleepers = mesh_of(&chunk, Surface::Sleeper).expect("sleepers");
+        assert!(sleepers.boxes.len() > 20, "sleepers emitted on curve");
     }
 }

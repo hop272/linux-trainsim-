@@ -491,15 +491,61 @@ pub fn build_alignment_with_os(
     let (points, s_vals, total) = if nwr_route {
         let origin = route_points[0];
         let locals: Vec<Vec2> = route_points.iter().map(|p| to_local(origin, *p)).collect();
-        let mut s_vals = Vec::with_capacity(route_points.len());
+        // Smooth the NWR centre line with arc-length resampling and a
+        // tangent-continuous Hermite spline, but never across a switch or
+        // diamond node: those points stay fixed so turnouts keep their exact
+        // geometry.
+        let mut cuts = vec![0usize];
+        for node in corridor
+            .nwr_switches
+            .iter()
+            .chain(corridor.nwr_diamonds.iter())
+        {
+            let q = to_local(origin, *node);
+            let mut best = (f32::INFINITY, 0usize);
+            for (i, p) in locals.iter().enumerate() {
+                let d = p.distance(q);
+                if d < best.0 {
+                    best = (d, i);
+                }
+            }
+            if best.0 <= 6.0 && best.1 > 0 && best.1 + 1 < locals.len() {
+                cuts.push(best.1);
+            }
+        }
+        cuts.push(locals.len() - 1);
+        cuts.sort_unstable();
+        cuts.dedup();
+        let mut smooth_points: Vec<LatLon> = Vec::new();
+        for w in cuts.windows(2) {
+            let seg = &locals[w[0]..=w[1]];
+            let smooth = super::builder::resample_rail_line(seg, 2.0);
+            if smooth_points.is_empty() {
+                smooth_points.push(from_local(origin, seg[0]));
+            }
+            if smooth.len() >= 2 {
+                for (p, _, _) in smooth.iter().skip(1) {
+                    smooth_points.push(from_local(origin, *p));
+                }
+            } else {
+                for p in seg.iter().skip(1) {
+                    smooth_points.push(from_local(origin, *p));
+                }
+            }
+        }
+        if smooth_points.len() < 2 {
+            smooth_points = route_points.clone();
+        }
+        let out_locals: Vec<Vec2> = smooth_points.iter().map(|p| to_local(origin, *p)).collect();
+        let mut s_vals = Vec::with_capacity(smooth_points.len());
         let mut acc = 0.0f32;
         s_vals.push(0.0);
-        for w in locals.windows(2) {
+        for w in out_locals.windows(2) {
             acc += w[0].distance(w[1]);
             s_vals.push(acc);
         }
         let total = acc as f64;
-        (route_points, s_vals, total)
+        (smooth_points, s_vals, total)
     } else {
         let (points, _, total) = resample_polyline(&route_points, ALIGN_STEP_M)?;
         let n = points.len();
