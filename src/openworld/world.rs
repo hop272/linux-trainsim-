@@ -22,9 +22,8 @@ use super::builder::{Receiver as RtReceiver, build_photo_chunk};
 use super::clearance;
 use super::corridor::{CorridorData, TreeKind};
 use super::corridor_stream::{
-    CORRIDOR_CACHE_VERSION, CORRIDOR_CHUNK_LEN_M, CORRIDOR_SOURCE_OVERPASS, CORRIDOR_STOP_MARGIN_M,
-    ChunkFetchOutcome, CorridorChunkSpec, CorridorStream, fetch_corridor_reply,
-    load_corridor_chunk_cached,
+    CORRIDOR_CACHE_VERSION, CORRIDOR_CHUNK_LEN_M, CORRIDOR_SOURCE_OVERPASS, ChunkFetchOutcome,
+    CorridorChunkSpec, CorridorStream, fetch_corridor_reply, load_corridor_chunk_cached,
 };
 use super::dem::DemCache;
 use super::graph::RoutePlan;
@@ -836,6 +835,9 @@ pub struct ChunkStreamer {
     ready: BTreeMap<i32, BuiltChunk>,
     /// Chunk whose mesh buffers are being added a few per frame.
     installing: Option<ChunkInstall>,
+    /// Chunks whose in-flight worker result is out of date after new corridor
+    /// features arrived; the result is dropped and the chunk is built again.
+    stale: HashSet<i32>,
     last_dir: f32,
 }
 
@@ -934,6 +936,7 @@ fn spawn_chunk_pool(inputs: Arc<ChunkInputs>) -> ChunkStreamer {
         pending: HashSet::new(),
         ready: BTreeMap::new(),
         installing: None,
+        stale: HashSet::new(),
         last_dir: 1.0,
     }
 }
@@ -953,6 +956,9 @@ fn drain_chunk_results(data: &mut OwData, stream: &mut ChunkStreamer) -> Vec<Bui
         match item {
             Ok(done) => {
                 stream.pending.remove(&done.idx);
+                if stream.stale.remove(&done.idx) {
+                    continue;
+                }
                 out.push(done);
             }
             Err((idx, msg)) => {
@@ -4167,25 +4173,49 @@ pub fn stream_openworld(
                 finished = true;
             }
         }
+        let mut refreshed: Vec<(i32, i32)> = Vec::new();
         for outcome in got {
+            let s0 = outcome.spec.s0;
+            let s1 = outcome.spec.s1;
             apply_corridor_outcome(&mut data, outcome);
+            let lo = (s0 / CHUNK_LEN_M).floor() as i32;
+            let hi = (((s1 - 1e-3) / CHUNK_LEN_M).floor() as i32).max(lo);
+            refreshed.push((lo, hi));
+        }
+        // New map data adds features to chunks already built or in flight:
+        // drop those chunks so they are built again with the full features.
+        // The train is never held for this; track chunks build without
+        // waiting for background map fetches.
+        for (lo, hi) in refreshed {
+            for idx in lo..=hi {
+                let mut existed = data.chunks.remove(&idx);
+                data.rt_tris.remove(&idx);
+                data.cam_boxes.remove(&idx);
+                data.receivers.remove(&idx);
+                for (entity, chunk) in &chunks {
+                    if chunk.0 == idx {
+                        commands.entity(entity).try_despawn();
+                        existed = true;
+                    }
+                }
+                if let Some(stream) = data.stream.as_mut() {
+                    stream.ready.remove(&idx);
+                    if stream.installing.as_ref().is_some_and(|i| i.idx == idx) {
+                        stream.installing = None;
+                        existed = true;
+                    }
+                    if stream.pending.contains(&idx) {
+                        stream.stale.insert(idx);
+                    }
+                }
+                let _ = existed;
+            }
         }
         if let Some(error) = failed {
             warn!("Open World corridor chunk fetch failed: {error}; will retry on next visit");
         }
         if finished {
             data.corridor_fetch = None;
-        }
-    }
-    // Never let the train reach the end of the built corridor. If a chunk is
-    // late, hold the train before it and keep the unfinished chunk invisible.
-    if data.corridor_fetch.is_some() {
-        let limit = (data.corridor_ready_until_s - CORRIDOR_STOP_MARGIN_M).max(0.0);
-        if state.s_front > limit {
-            state.s_front = limit;
-            if state.speed_mps > 0.0 {
-                state.speed_mps = 0.0;
-            }
         }
     }
     let centre = state.s_front;
@@ -4327,8 +4357,6 @@ pub fn stream_openworld(
                 || stream.pending.contains(&idx)
                 || stream.ready.contains_key(&idx)
                 || stream.installing.as_ref().is_some_and(|i| i.idx == idx)
-                || (data.corridor_fetch.is_some()
-                    && idx as f32 * CHUNK_LEN_M > data.corridor_ready_until_s - 1.0)
             {
                 continue;
             }
@@ -4831,6 +4859,84 @@ mod stream_tests {
             violations.is_empty(),
             "drawn track lines closer than 2.5 m away from a switch: {:?}",
             &violations[..violations.len().min(8)]
+        );
+    }
+
+    #[test]
+    fn stirling_to_dunblane_train_drives_full_route_without_stopping() {
+        use super::super::corridor::CorridorData;
+        use super::super::map_data::Bbox;
+        use super::super::nwr::read_zip_near;
+        use super::super::route_build::{build_alignment_with_os, track_from_alignment};
+        let zip = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("localdata/nwr/NWR_TrackModel20261221.zip");
+        if !zip.exists() {
+            eprintln!("SKIP: committed NWR Track Model zip is not present");
+            return;
+        }
+        let stirling = LatLon::new(56.11965, -3.93430);
+        let dunblane = LatLon::new(56.18584, -3.96571);
+        let bbox = Bbox::around(stirling, dunblane, 0.04);
+        let model = read_zip_near(&zip, bbox).expect("read committed NWR zip");
+        let nearest = |target: LatLon| -> LatLon {
+            let mut best = (f64::INFINITY, target);
+            for link in &model.links {
+                for p in &link.points {
+                    let d = haversine_m(*p, target);
+                    if d < best.0 {
+                        best = (d, *p);
+                    }
+                }
+            }
+            best.1
+        };
+        let start = nearest(stirling);
+        let end = nearest(dunblane);
+        let plan = model
+            .plan_route(Vec::new(), start, end, "Stirling", "Dunblane")
+            .expect("NWR route plan");
+        let mut corridor = CorridorData::default();
+        corridor.bbox = bbox;
+        model.apply_to_corridor(&mut corridor);
+        corridor.nwr_routed_way_ids = model.routed_way_ids(&plan.points);
+        let mut dem = DemCache::new();
+        let alignment = build_alignment_with_os(&plan, &corridor, None, |_| Ok(30.0))
+            .expect("build NWR alignment");
+        let track =
+            track_from_alignment(&alignment, "Stirling to Dunblane", "test").expect("track path");
+        let _ = project_features(&alignment, &corridor, &mut dem);
+        let catalog = crate::trains::TrainCatalog::builtin();
+        let spec = catalog.trains[0].spec.clone();
+        let mut state = crate::train::TrainState::new(track.length, spec);
+        use crate::train::Reverser;
+        state.s_front = state.lower_bound().min(track.length);
+        state
+            .runtime
+            .set_positions(state.s_front - state.loco_center_offset);
+        state.throttle = crate::train::MAX_THROTTLE;
+        state.reverser = Reverser::Forward;
+        state.brake = 0;
+        let mut t = 0.0f32;
+        let mut moving = false;
+        while t < 700.0 && state.s_front < track.length - 2.0 {
+            crate::train::step_physics_on_track(&mut state, &track, 0.05);
+            t += 0.05;
+            if state.speed_mps > 0.5 {
+                moving = true;
+            }
+            assert!(
+                !moving || state.speed_mps > 0.0,
+                "train stopped at s={:.1} m after {:.1} s; full route is {:.1} m",
+                state.s_front,
+                t,
+                track.length
+            );
+        }
+        assert!(
+            state.s_front >= track.length - 2.0,
+            "train was held short at s={:.1} m of {:.1} m",
+            state.s_front,
+            track.length
         );
     }
 
