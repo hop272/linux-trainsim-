@@ -452,6 +452,8 @@ def main(argv=None):
     ap.add_argument("--report-only", action="store_true")
     ap.add_argument("--cache-dir", default="/tmp/linux-trainsim-proof-cache")
     ap.add_argument("--view-mode", default="auto")
+    ap.add_argument("--made-up-rail", default=None,
+                    help="made-up straight rail corridor through LAT,LON, no live fetch")
     ap.add_argument("--made-up-valley", action="store_true",
                     help="write a proof-only ground dip under the chosen bridge site")
     args = ap.parse_args(argv)
@@ -470,6 +472,18 @@ def main(argv=None):
     f_lon = args.from_lon if args.from_lon is not None else f_lon
     t_lat = args.to_lat if args.to_lat is not None else t_lat
     t_lon = args.to_lon if args.to_lon is not None else t_lon
+    made_up_corridor = None
+    made_up_lines = None
+    if args.made_up_rail:
+        mlat, mlon = [float(v) for v in args.made_up_rail.split(",")]
+        # Straight north-south rail line: 1.5 km each side, 100 m tunnel.
+        def ll(north_m):
+            return (mlat + north_m / 111320.0, mlon)
+        made_up_lines = [[ll(y) for y in range(-1500, -50, 25)],
+                         [ll(y) for y in range(-50, 51, 25)],
+                         [ll(y) for y in range(50, 1501, 25)]]
+        f_lat, f_lon = made_up_lines[0][0]
+        t_lat, t_lon = made_up_lines[-1][-1]
     cache_dir = Path(args.cache_dir).expanduser(); cache_dir.mkdir(parents=True, exist_ok=True)
     shots = Path(args.shots).resolve(); shots.mkdir(parents=True, exist_ok=True)
     binary = Path(args.binary).resolve()
@@ -503,7 +517,22 @@ def main(argv=None):
             valley_grid = vpath
         cropped = True
     bbox = bbox_for(f_lat, f_lon, t_lat, t_lon, 900.0)
-    lines = fetch_osm_cached(cache_dir, bbox)
+    if made_up_lines is not None:
+        lines = made_up_lines
+        made_up_corridor = cache_dir / "made_up_corridor.json"
+        elements = []
+        for i, line in enumerate(made_up_lines, 1):
+            tags = {"railway": "rail", "gauge": "1435", "usage": "main"}
+            if i == 2:
+                tags["tunnel"] = "yes"
+            elements.append({"type": "way", "id": i, "tags": tags,
+                             "geometry": [{"lat": la, "lon": lo} for la, lo in line]})
+        made_up_corridor.write_text(json.dumps({"elements": elements}))
+        key = "_".join(f"{v:.4f}" for v in bbox)
+        (cache_dir / f"osm_{key}.json").write_text(json.dumps(made_up_lines))
+        print(f"proof: made-up rail corridor through {mlat:.5f},{mlon:.5f} (no live fetch)")
+    else:
+        lines = fetch_osm_cached(cache_dir, bbox)
     if not lines:
         print("no OSM rail ways in the route box", file=sys.stderr)
         return 2
@@ -528,6 +557,8 @@ def main(argv=None):
             "OW_NO_MIPS": "1",
             "OW_ANISO": "1",
         })
+        if made_up_corridor is not None:
+            env["OW_PROOF_CORRIDOR_FILE"] = str(made_up_corridor)
         if map_box is not None:
             env["OW_PROOF_MAP_BOX"] = ",".join(f"{v:.6f}" for v in map_box)
         if valley_grid is not None:

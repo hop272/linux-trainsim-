@@ -549,6 +549,13 @@ pub fn fetch_corridor_with_progress(
     bbox: Bbox,
     progress: DownloadProgress<'_>,
 ) -> (Result<CorridorData, String>, bool) {
+    if let Ok(file) = std::env::var("OW_PROOF_CORRIDOR_FILE") {
+        if let Ok(text) = std::fs::read_to_string(&file) {
+            if let Ok(parsed) = parse_overpass_corridor(&text, bbox) {
+                return (Ok(parsed), false);
+            }
+        }
+    }
     let path = corridor_cache_file(bbox);
     if let Some(parsed) = cache_parse_corridor(&path, bbox) {
         // Touch the file so pruning keeps the corridors in recent use.
