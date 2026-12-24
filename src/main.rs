@@ -49,6 +49,56 @@ use std::sync::{Arc, Mutex};
 use train::{TrainState, step_physics_on_track, update_vehicle_transforms};
 use trains::TrainCatalog;
 
+#[derive(Clone, Debug)]
+pub(crate) struct LoadingProgress {
+    pub(crate) message: String,
+    pub(crate) done: usize,
+    pub(crate) total: Option<usize>,
+}
+
+impl LoadingProgress {
+    pub(crate) fn stage(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            done: 0,
+            total: None,
+        }
+    }
+
+    pub(crate) fn measured(message: impl Into<String>, done: usize, total: usize) -> Self {
+        Self {
+            message: message.into(),
+            done: done.min(total),
+            total: Some(total),
+        }
+    }
+
+    fn fraction(&self) -> Option<f32> {
+        self.total
+            .filter(|total| *total > 0)
+            .map(|total| self.done.min(total) as f32 / total as f32)
+    }
+
+    fn display_text(&self) -> String {
+        match self.total {
+            Some(total) if total > 0 => {
+                format!("{} ({}/{})", self.message, self.done.min(total), total)
+            }
+            _ if self.done > 0 => format!("{} ({} complete)", self.message, self.done),
+            _ => self.message.clone(),
+        }
+    }
+}
+
+pub(crate) fn report_loading_progress(
+    progress: &Arc<Mutex<LoadingProgress>>,
+    update: LoadingProgress,
+) {
+    if let Ok(mut current) = progress.lock() {
+        *current = update;
+    }
+}
+
 /// Route data built on a background thread so the window stays responsive.
 struct PreloadedRoute {
     route_index: usize,
@@ -67,14 +117,14 @@ struct PreloadedRouteSlot(Option<PreloadedRoute>);
 #[derive(Resource)]
 struct LoadingTask {
     receiver: Mutex<Option<Receiver<Result<PreloadedRoute, String>>>>,
-    progress: Arc<Mutex<(f32, String)>>,
+    progress: Arc<Mutex<LoadingProgress>>,
 }
 
 impl Default for LoadingTask {
     fn default() -> Self {
         Self {
             receiver: Mutex::new(None),
-            progress: Arc::new(Mutex::new((0.0, "Waiting...".to_string()))),
+            progress: Arc::new(Mutex::new(LoadingProgress::stage("Waiting..."))),
         }
     }
 }
@@ -85,6 +135,8 @@ pub(crate) struct LoadingRoot;
 pub(crate) struct LoadingText;
 #[derive(Component)]
 pub(crate) struct LoadingFill;
+#[derive(Component)]
+pub(crate) struct LoadingSpinner;
 
 /// True when the selected train has no cab vehicle, so the cab view is not
 /// available and the session starts in the chase camera.
@@ -109,18 +161,30 @@ struct StartNoticeRefs<'w> {
 }
 
 /// Update the loading screen text and progress bar.
-fn set_loading_ui(
-    fraction: f32,
-    message: &str,
+pub(crate) fn set_loading_ui(
+    progress: &LoadingProgress,
     labels: &mut Query<&mut Text, With<LoadingText>>,
     fills: &mut Query<&mut Node, With<LoadingFill>>,
 ) {
-    let pct = (fraction.clamp(0.0, 1.0) * 100.0).round() as u32;
-    for mut text in labels {
-        text.0 = format!("{message}  ({pct}%)");
+    let display = progress.display_text();
+    for mut label in labels {
+        label.0 = display.clone();
     }
     for mut node in fills {
-        node.width = Val::Percent(fraction.clamp(0.0, 1.0) * 100.0);
+        node.width = Val::Percent(progress.fraction().unwrap_or(0.0) * 100.0);
+    }
+}
+
+fn animate_loading_spinner(
+    time: Res<Time>,
+    mut elapsed: Local<f32>,
+    mut labels: Query<&mut Text, With<LoadingSpinner>>,
+) {
+    *elapsed += time.delta_secs();
+    let frame = (*elapsed / 0.12).floor() as usize % 4;
+    let glyph = ["|", "/", "-", "\\"][frame];
+    for mut text in &mut labels {
+        text.0 = glyph.to_string();
     }
 }
 
@@ -163,7 +227,7 @@ fn start_loading(
     let routes_clone = routes.clone();
     let progress = task.progress.clone();
     if let Ok(mut p) = progress.lock() {
-        *p = (0.05, "Reading route track...".to_string());
+        *p = LoadingProgress::stage("Reading route track...");
     }
     let (tx, rx) = std::sync::mpsc::channel();
     if let Ok(mut slot) = task.receiver.lock() {
@@ -184,7 +248,7 @@ fn start_loading(
             let mut world_index = world::RouteWorldIndex::default();
             let mut sigcfg = None;
             if let Ok(mut p) = progress.lock() {
-                *p = (0.25, "Indexing route terrain...".to_string());
+                *p = LoadingProgress::stage("Indexing route terrain...");
             }
             let terrain = folder
                 .as_ref()
@@ -198,10 +262,7 @@ fn start_loading(
                     // Real route: only read the tile file names, road shape
                     // table and sigcfg now. Tiles are streamed on demand.
                     if let Ok(mut p) = progress.lock() {
-                        *p = (
-                            0.45,
-                            "Indexing route world tiles and signals...".to_string(),
-                        );
+                        *p = LoadingProgress::stage("Indexing route world tiles and signals...");
                     }
                     let files: std::collections::HashMap<_, _> =
                         openrails::world_tile_files(path).into_iter().collect();
@@ -221,14 +282,14 @@ fn start_loading(
                     );
                 } else {
                     if let Ok(mut p) = progress.lock() {
-                        *p = (0.45, "Loading route scenery...".to_string());
+                        *p = LoadingProgress::stage("Loading route scenery...");
                     }
                     scenery = openrails::world_scenery(path);
                     openrails::align_scenery(&track, &mut scenery);
                 }
             }
             if let Ok(mut p) = progress.lock() {
-                *p = (0.68, "Route data ready.".to_string());
+                *p = LoadingProgress::stage("Route data ready.");
             }
             Ok(PreloadedRoute {
                 route_index,
@@ -288,6 +349,16 @@ fn start_loading(
                 },
             ));
             root.spawn((
+                LoadingSpinner,
+                Text::new("|"),
+                ui_theme::text_font(20.0),
+                TextColor(Color::srgb(0.35, 0.72, 1.0)),
+                Node {
+                    margin: UiRect::top(Val::Px(8.0)),
+                    ..default()
+                },
+            ));
+            root.spawn((
                 Node {
                     position_type: PositionType::Absolute,
                     left: Val::Px(0.0),
@@ -326,8 +397,7 @@ fn poll_loading(
         return;
     }
     if let Ok(p) = task.progress.lock() {
-        let (fraction, ref message) = *p;
-        set_loading_ui(fraction, message, &mut labels, &mut fills);
+        set_loading_ui(&p, &mut labels, &mut fills);
     }
     let received = task
         .receiver
@@ -341,7 +411,7 @@ fn poll_loading(
                 *slot = None;
             }
             if let Ok(mut p) = task.progress.lock() {
-                *p = (0.72, "Preparing the world...".to_string());
+                *p = LoadingProgress::stage("Preparing the world...");
             }
             next.set(AppState::Preparing);
         }
@@ -553,6 +623,7 @@ fn main() {
         .add_systems(OnEnter(AppState::Loading), start_loading)
         .add_systems(OnExit(AppState::Preparing), cleanup_loading)
         .add_systems(Update, poll_loading.run_if(in_state(AppState::Loading)))
+        .add_systems(Update, animate_loading_spinner)
         .add_systems(
             Update,
             openworld::world::poll_openworld_loading.run_if(in_state(AppState::Loading)),
@@ -1003,8 +1074,7 @@ fn update_loading_label(
         return;
     }
     if let Ok(p) = task.progress.lock() {
-        let (fraction, ref message) = *p;
-        set_loading_ui(fraction, message, &mut labels, &mut fills);
+        set_loading_ui(&p, &mut labels, &mut fills);
     }
 }
 
@@ -1025,9 +1095,13 @@ fn finish_preparing(
         if let Some(err) = ow_data.chunk_error.as_ref() {
             let message = format!("Chunk worker error: {err}");
             if let Ok(mut p) = task.progress.lock() {
-                *p = (0.98, message.clone());
+                *p = LoadingProgress::stage(message.clone());
             }
-            set_loading_ui(0.98, &message, &mut labels, &mut fills);
+            set_loading_ui(
+                &LoadingProgress::stage(message.clone()),
+                &mut labels,
+                &mut fills,
+            );
             if ow_data.initial_indices.is_empty() {
                 message_line.show(
                     "A world chunk failed. The rest of the route is ready; see the log for the chunk error.",
@@ -1039,35 +1113,33 @@ fn finish_preparing(
         let left = ow_data.initial_indices.len();
         if total > 0 && left > 0 {
             let done = total.saturating_sub(left).min(total);
-            let fraction = 0.98 + 0.02 * (done as f32 / total as f32);
-            let message = format!("Loading chunks {done} of {total}");
+            let progress = LoadingProgress::measured("Loading world chunks", done, total);
             if let Ok(mut p) = task.progress.lock() {
-                *p = (fraction, message.clone());
+                *p = progress.clone();
             }
-            set_loading_ui(fraction, &message, &mut labels, &mut fills);
+            set_loading_ui(&progress, &mut labels, &mut fills);
             return;
         }
     }
     if stream.initial {
         let total = stream.initial_total.max(1);
-        let fraction = 0.72 + 0.27 * (stream.initial_loaded as f32 / total as f32);
-        let message = format!(
-            "Loading route tiles ({}/{})",
+        let progress = LoadingProgress::measured(
+            "Loading route tiles",
             stream.initial_loaded.min(total),
-            total
+            total,
         );
         if let Ok(mut p) = task.progress.lock() {
-            *p = (fraction, message.clone());
+            *p = progress.clone();
         }
-        set_loading_ui(fraction, &message, &mut labels, &mut fills);
+        set_loading_ui(&progress, &mut labels, &mut fills);
         return;
     }
     if *kind != openworld::SessionKind::OpenWorld {
         if let Ok(mut p) = task.progress.lock() {
-            *p = (1.0, "Ready".to_string());
+            *p = LoadingProgress::stage("Ready");
         }
     }
-    set_loading_ui(1.0, "Ready", &mut labels, &mut fills);
+    set_loading_ui(&LoadingProgress::stage("Ready"), &mut labels, &mut fills);
     if cab_missing.0 {
         message_line.show(
             "Route ready.  Cab not found for this train - using chase view.",

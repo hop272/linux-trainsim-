@@ -1,7 +1,8 @@
 //! Proof-shot harness for the Open World renderer.
 //!
 //! Set `OW_AUTO_DIR` to a folder and start the game. The harness plans the
-//! Stirling to Dunblane route from live OpenStreetMap data, loads it, drives
+//! Stirling to Dunblane route from local Network Rail data when available,
+//! with live OpenStreetMap as a fallback, loads it, drives
 //! the camera through a fixed set of proof views and writes one PNG per view
 //! into `OW_AUTO_DIR`, then exits. It is off unless `OW_AUTO_DIR` is set.
 
@@ -897,26 +898,52 @@ pub fn auto_start(
         from.lat.max(to.lat) + pad_lat,
         from.lon.max(to.lon) + pad_lon,
     );
-    let (rail, cached) = fetch::fetch_rail_for_auto(bbox, FetchPurpose::Preview);
-    let rail = match rail {
-        Ok(r) => r,
-        Err(e) => {
-            error!("Open World auto: rail fetch failed: {e}");
-            return;
-        }
-    };
-    info!(
-        "Open World auto: rail data from {}",
-        if cached { "cache" } else { "network" }
-    );
-    let plan = match plan_route(&rail, from, to, &auto.from_name, &auto.to_name) {
-        Ok(p) => p,
-        Err(e) => {
-            error!(
-                "Open World auto: plan failed: {}",
-                e.message(&auto.from_name, &auto.to_name)
-            );
-            return;
+    let nwr_plan =
+        super::nwr::find_nwr_zip().and_then(|path| match super::nwr::read_zip_near(&path, bbox) {
+            Ok(model) => {
+                match model.plan_route(Vec::new(), from, to, &auto.from_name, &auto.to_name) {
+                    Ok(plan) => {
+                        info!("Open World auto: route planned from local Network Rail Track Model");
+                        Some(plan)
+                    }
+                    Err(error) => {
+                        warn!(
+                            "Open World auto: NWR route plan failed: {}",
+                            error.message(&auto.from_name, &auto.to_name)
+                        );
+                        None
+                    }
+                }
+            }
+            Err(error) => {
+                warn!("Open World auto: NWR data unavailable: {error}");
+                None
+            }
+        });
+    let plan = if let Some(plan) = nwr_plan {
+        plan
+    } else {
+        let (rail, cached) = fetch::fetch_rail_for_auto(bbox, FetchPurpose::Preview);
+        let rail = match rail {
+            Ok(rail) => rail,
+            Err(error) => {
+                error!("Open World auto: rail fetch failed: {error}");
+                return;
+            }
+        };
+        info!(
+            "Open World auto: fallback rail data from {}",
+            if cached { "cache" } else { "network" }
+        );
+        match plan_route(&rail, from, to, &auto.from_name, &auto.to_name) {
+            Ok(plan) => plan,
+            Err(error) => {
+                error!(
+                    "Open World auto: plan failed: {}",
+                    error.message(&auto.from_name, &auto.to_name)
+                );
+                return;
+            }
         }
     };
     info!(

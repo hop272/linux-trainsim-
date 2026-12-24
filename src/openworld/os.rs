@@ -15,6 +15,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use rusqlite::{Connection, OpenFlags, OptionalExtension};
+use serde::{Deserialize, Serialize};
 use zip::ZipArchive;
 
 use super::corridor::{CorridorData, Road, RoadKind, Water, WaterKind};
@@ -150,9 +151,19 @@ fn collect_gpkg_files(dir: &Path, out: &mut Vec<PathBuf>) {
 /// Zoomstack tables (old or real names).
 fn is_zoomstack_gpkg(path: &Path) -> bool {
     match OsStore::open(path) {
-        Ok(store) => OS_REQUIRED_TABLES
-            .iter()
-            .all(|names| !store.find_tables(names).is_empty()),
+        Ok(store) => {
+            let tables: Vec<String> = store
+                .all_tables()
+                .iter()
+                .map(|name| normalize_layer_name(name))
+                .collect();
+            OS_REQUIRED_TABLES.iter().all(|aliases| {
+                aliases.iter().any(|alias| {
+                    let normalized = normalize_layer_name(alias);
+                    tables.iter().any(|table| table == &normalized)
+                })
+            })
+        }
         Err(_) => false,
     }
 }
@@ -1066,27 +1077,27 @@ fn transform_point(srs: i64, x: f64, y: f64) -> Result<LatLon, String> {
 
 // --- GeoPackage reading ----------------------------------------------------
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct OsLine {
     pub points: Vec<LatLon>,
     pub name: String,
     pub class: String,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct OsStation {
     pub name: String,
     pub pos: LatLon,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct OsContour {
     pub height_m: f32,
     pub points: Vec<LatLon>,
 }
 
 /// OS features that fall inside the corridor box.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct OsCorridor {
     pub rail: Vec<OsLine>,
     pub stations: Vec<OsStation>,
@@ -1490,7 +1501,7 @@ impl OsStore {
                 Ok(l) => l,
                 Err(_) => continue,
             };
-            if lines.is_empty() {
+            if lines.is_empty() || !geometry_overlaps_bbox(&lines, bbox) {
                 continue;
             }
             let mut name = String::new();
@@ -1592,6 +1603,16 @@ impl OsStore {
     /// names in the GeoPackage or the older names. Split tables (all road
     /// tables, both building tables) are read together.
     pub fn read_corridor(&self, bbox: Bbox) -> Result<OsCorridor, String> {
+        self.read_corridor_with_progress(bbox, |_, _, _| {})
+    }
+
+    /// Read the spatially indexed corridor layers and report each completed
+    /// layer so callers can show measurable progress.
+    pub fn read_corridor_with_progress(
+        &self,
+        bbox: Bbox,
+        mut progress: impl FnMut(usize, usize, &str),
+    ) -> Result<OsCorridor, String> {
         let mut out = OsCorridor::default();
         let mut missing = Vec::new();
         for (label, names) in OS_LAYER_TABLES {
@@ -1612,6 +1633,7 @@ impl OsStore {
             }
             Ok(features)
         };
+        let total = OS_LAYER_TABLES.len();
         for f in read(OS_LAYER_TABLES[0].1)? {
             for points in f.lines {
                 out.rail.push(OsLine {
@@ -1621,6 +1643,7 @@ impl OsStore {
                 });
             }
         }
+        progress(1, total, OS_LAYER_TABLES[0].0);
         for f in read(OS_LAYER_TABLES[1].1)? {
             for points in f.lines {
                 for pos in points {
@@ -1635,6 +1658,7 @@ impl OsStore {
                 }
             }
         }
+        progress(2, total, OS_LAYER_TABLES[1].0);
         for f in read(OS_LAYER_TABLES[2].1)? {
             for points in f.lines {
                 out.roads.push(OsLine {
@@ -1644,6 +1668,7 @@ impl OsStore {
                 });
             }
         }
+        progress(3, total, OS_LAYER_TABLES[2].0);
         for f in read(OS_LAYER_TABLES[5].1)? {
             let height = f.height.unwrap_or(0.0);
             for points in f.lines {
@@ -1653,6 +1678,7 @@ impl OsStore {
                 });
             }
         }
+        progress(4, total, OS_LAYER_TABLES[5].0);
         for f in read(OS_LAYER_TABLES[3].1)? {
             for points in f.lines {
                 out.buildings.push(OsLine {
@@ -1662,6 +1688,7 @@ impl OsStore {
                 });
             }
         }
+        progress(5, total, OS_LAYER_TABLES[3].0);
         for f in read(OS_LAYER_TABLES[4].1)? {
             for points in f.lines {
                 out.woodland.push(OsLine {
@@ -1671,6 +1698,7 @@ impl OsStore {
                 });
             }
         }
+        progress(6, total, OS_LAYER_TABLES[4].0);
         for f in read(OS_LAYER_TABLES[6].1)? {
             for points in f.lines {
                 out.surface_water.push(OsLine {
@@ -1680,8 +1708,117 @@ impl OsStore {
                 });
             }
         }
+        progress(7, total, OS_LAYER_TABLES[6].0);
         Ok(out)
     }
+
+    /// Read a corridor from the local compressed cache, or spatially query
+    /// the GeoPackage and cache the result for the next visit.
+    pub fn read_corridor_cached(
+        &self,
+        bbox: Bbox,
+        progress: impl FnMut(usize, usize, &str),
+    ) -> Result<(OsCorridor, bool), String> {
+        let cache_dir = super::fetch::cache_root()
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .join("os_corridors");
+        self.read_corridor_cached_in(bbox, &cache_dir, progress)
+    }
+
+    fn read_corridor_cached_in(
+        &self,
+        bbox: Bbox,
+        cache_dir: &Path,
+        progress: impl FnMut(usize, usize, &str),
+    ) -> Result<(OsCorridor, bool), String> {
+        let metadata = self
+            .path
+            .metadata()
+            .map_err(|e| format!("cannot inspect OS maps file {}: {e}", self.path.display()))?;
+        let modified = metadata
+            .modified()
+            .ok()
+            .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|time| time.as_nanos())
+            .unwrap_or_default();
+        let key = cache_hash(&format!(
+            "{}|{}|{}|{:.5},{:.5},{:.5},{:.5}",
+            self.path.display(),
+            metadata.len(),
+            modified,
+            bbox.south,
+            bbox.west,
+            bbox.north,
+            bbox.east
+        ));
+        let cache_path = cache_dir.join(format!("{key}.json.z"));
+        if let Ok(file) = File::open(&cache_path) {
+            let decoder = flate2::read::ZlibDecoder::new(file);
+            match serde_json::from_reader(decoder) {
+                Ok(corridor) => return Ok((corridor, true)),
+                Err(error) => {
+                    bevy::log::warn!(
+                        "OS corridor cache {} is invalid: {error}; reading GeoPackage",
+                        cache_path.display()
+                    );
+                }
+            }
+        }
+        let corridor = self.read_corridor_with_progress(bbox, progress)?;
+        if let Err(error) = write_os_corridor_cache(cache_dir, &cache_path, &corridor) {
+            bevy::log::warn!("could not cache OS corridor data: {error}");
+        }
+        Ok((corridor, false))
+    }
+}
+
+fn geometry_overlaps_bbox(lines: &[Vec<LatLon>], bbox: Bbox) -> bool {
+    let mut south = f64::INFINITY;
+    let mut north = f64::NEG_INFINITY;
+    let mut west = f64::INFINITY;
+    let mut east = f64::NEG_INFINITY;
+    for point in lines.iter().flatten() {
+        south = south.min(point.lat);
+        north = north.max(point.lat);
+        west = west.min(point.lon);
+        east = east.max(point.lon);
+    }
+    south <= bbox.north && north >= bbox.south && west <= bbox.east && east >= bbox.west
+}
+
+fn cache_hash(text: &str) -> String {
+    let mut hash = 0xcbf29ce484222325u64;
+    for byte in text.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    format!("{hash:016x}")
+}
+
+fn write_os_corridor_cache(dir: &Path, path: &Path, corridor: &OsCorridor) -> Result<(), String> {
+    fs::create_dir_all(dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
+    let tmp = dir.join(format!(
+        ".{}.tmp{}",
+        path.file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("os-corridor"),
+        std::process::id()
+    ));
+    let file = File::create(&tmp).map_err(|e| format!("create {}: {e}", tmp.display()))?;
+    let mut encoder = flate2::write::ZlibEncoder::new(file, flate2::Compression::fast());
+    if let Err(error) = serde_json::to_writer(&mut encoder, corridor) {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("write {}: {error}", tmp.display()));
+    }
+    if let Err(error) = encoder.finish() {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("finish {}: {error}", tmp.display()));
+    }
+    fs::rename(&tmp, path).map_err(|e| {
+        let _ = fs::remove_file(&tmp);
+        format!("rename {} to {}: {e}", tmp.display(), path.display())
+    })
 }
 
 struct OsFeature {

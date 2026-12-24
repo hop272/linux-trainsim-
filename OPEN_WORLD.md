@@ -6,11 +6,19 @@ the game builds the world around the line from real open data while you
 drive. The line can be any connected standard gauge line in
 OpenStreetMap, in any country the map data covers.
 
-The world is streamed in 400 m chunks along the line. Each chunk holds the
+The world is streamed in 500 m chunks along the line. Each chunk holds the
 terrain and track under and beside the train, the nearby railway lines,
 buildings, roads, walls and fences, street lamps, platforms, signals,
 catenary and water. A chunk stays in memory for a while after the train
 passes it.
+
+In Britain, the Network Rail Track Model provides the route first. OS
+Open Zoomstack adds nearby stations, roads and contours. OS reads use the
+GeoPackage spatial index and a local cache. The game reads only the start
+area before driving; it reads later areas in the background ahead of the
+train. OpenStreetMap requests run after the OS read for each area and fill
+gaps. A missing or empty Overpass reply does not prevent the drive from
+starting.
 
 ## Start a drive
 
@@ -27,12 +35,14 @@ passes it.
    can be used on any route.
 6. Choose **Start Driving**. The game fetches the map and elevation data it
    needs (saved in a local cache), builds the first chunks and starts the
-   session.
+   session. The loading screen shows completed NWR records, OS layers, route
+   ground samples and initial chunks. Its spinner keeps moving while work
+   runs.
 
-Data sources: OpenStreetMap (Overpass API) for the line, buildings, roads
-and land cover; OpenStreetMap Nominatim for the search; Natural Earth for
-the map background; Copernicus DEM GLO-30 for ground heights; Open-Meteo for
-live weather.
+Data sources: Network Rail Track Model and OS Open Zoomstack in Britain;
+OpenStreetMap (Overpass API) for other railway data and remaining gaps;
+OpenStreetMap Nominatim for the search; Natural Earth for the map background;
+Copernicus DEM GLO-30 for ground heights; Open-Meteo for live weather.
 
 ## Controls
 

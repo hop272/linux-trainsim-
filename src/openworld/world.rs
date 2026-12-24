@@ -13,7 +13,7 @@
 
 use bevy::light::NotShadowCaster;
 use bevy::prelude::*;
-use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
@@ -23,7 +23,7 @@ use super::clearance;
 use super::corridor::{CorridorData, TreeKind};
 use super::corridor_stream::{
     CORRIDOR_CACHE_VERSION, CORRIDOR_CHUNK_LEN_M, CORRIDOR_SOURCE_OVERPASS, ChunkFetchOutcome,
-    CorridorChunkSpec, CorridorStream, fetch_corridor_reply, load_corridor_chunk_cached,
+    CorridorChunkSpec, fetch_corridor_reply, load_corridor_chunk_cached, plan_corridor_chunks,
 };
 use super::dem::DemCache;
 use super::graph::RoutePlan;
@@ -81,7 +81,6 @@ pub fn rail_way_priority(way_id: i64) -> u8 {
         2
     }
 }
-
 fn latlon_length_m(pts: &[LatLon]) -> f64 {
     pts.windows(2).map(|w| haversine_m(w[0], w[1])).sum()
 }
@@ -118,28 +117,93 @@ fn sample_latlon(pts: &[LatLon]) -> Vec<LatLon> {
     out
 }
 
-fn latlon_covered_by(pts: &[LatLon], accepted: &[Vec<LatLon>]) -> bool {
+const DEDUPE_CELL_DEG: f64 = 0.001;
+
+#[derive(Default)]
+struct AcceptedRailIndex {
+    segments: Vec<(LatLon, LatLon)>,
+    cells: HashMap<(i32, i32), Vec<usize>>,
+}
+
+impl AcceptedRailIndex {
+    fn insert(&mut self, line: &[LatLon]) {
+        let cell = |lat: f64, lon: f64| {
+            (
+                (lat / DEDUPE_CELL_DEG).floor() as i32,
+                (lon / DEDUPE_CELL_DEG).floor() as i32,
+            )
+        };
+        let tolerance = f64::from(SAME_CENTRELINE_M);
+        for pair in line.windows(2) {
+            let mid_lat = (pair[0].lat + pair[1].lat) * 0.5;
+            let lat_margin = tolerance / 110_574.0;
+            let lon_margin = tolerance / (111_320.0 * mid_lat.to_radians().cos().abs().max(0.01));
+            let min_lat = pair[0].lat.min(pair[1].lat) - lat_margin;
+            let max_lat = pair[0].lat.max(pair[1].lat) + lat_margin;
+            let min_lon = pair[0].lon.min(pair[1].lon) - lon_margin;
+            let max_lon = pair[0].lon.max(pair[1].lon) + lon_margin;
+            let (min_y, min_x) = cell(min_lat, min_lon);
+            let (max_y, max_x) = cell(max_lat, max_lon);
+            let index = self.segments.len();
+            for y in min_y..=max_y {
+                for x in min_x..=max_x {
+                    self.cells.entry((y, x)).or_default().push(index);
+                }
+            }
+            self.segments.push((pair[0], pair[1]));
+        }
+    }
+
+    fn is_near(&self, point: LatLon) -> bool {
+        let cell = (
+            (point.lat / DEDUPE_CELL_DEG).floor() as i32,
+            (point.lon / DEDUPE_CELL_DEG).floor() as i32,
+        );
+        self.cells.get(&cell).is_some_and(|indices| {
+            indices.iter().any(|&index| {
+                point_segment_distance_m(point, self.segments[index])
+                    <= f64::from(SAME_CENTRELINE_M)
+            })
+        })
+    }
+}
+
+fn point_segment_distance_m(point: LatLon, segment: (LatLon, LatLon)) -> f64 {
+    let mx = 111_320.0 * point.lat.to_radians().cos();
+    let my = 110_574.0;
+    let (a, b) = (segment.0, segment.1);
+    let (ax, ay) = ((a.lon - point.lon) * mx, (a.lat - point.lat) * my);
+    let (bx, by) = ((b.lon - point.lon) * mx, (b.lat - point.lat) * my);
+    let (dx, dy) = (bx - ax, by - ay);
+    let length_squared = dx * dx + dy * dy;
+    let t = if length_squared <= f64::EPSILON {
+        0.0
+    } else {
+        (-(ax * dx + ay * dy) / length_squared).clamp(0.0, 1.0)
+    };
+    (ax + t * dx).hypot(ay + t * dy)
+}
+
+fn latlon_covered_by(pts: &[LatLon], accepted: &AcceptedRailIndex) -> bool {
     let samples = sample_latlon(pts);
-    if samples.is_empty() || accepted.is_empty() {
+    if samples.is_empty() {
         return false;
     }
-    let tol = SAME_CENTRELINE_M as f64;
     let near = samples
         .iter()
-        .filter(|p| {
-            accepted
-                .iter()
-                .any(|line| distance_to_polyline_m(**p, line) <= tol)
-        })
+        .filter(|point| accepted.is_near(**point))
         .count();
     near as f32 >= samples.len() as f32 * DUPLICATE_COVER_FRACTION
 }
 
 fn sample_local_points(pts: &[Vec2]) -> Vec<Vec2> {
+    sample_local_points_at_step(pts, DEDUPE_SAMPLE_STEP_M as f32)
+}
+
+fn sample_local_points_at_step(pts: &[Vec2], step: f32) -> Vec<Vec2> {
     if pts.len() < 2 {
         return pts.to_vec();
     }
-    let step = DEDUPE_SAMPLE_STEP_M as f32;
     let mut out = vec![pts[0]];
     let mut next = step;
     let mut acc = 0.0;
@@ -168,18 +232,202 @@ fn local_polyline_length(pts: &[Vec2]) -> f32 {
     pts.windows(2).map(|w| w[0].distance(w[1])).sum()
 }
 
-fn local_covered_by(pts: &[Vec2], accepted: &[Vec<Vec2>]) -> bool {
+const LOCAL_SPATIAL_CELL_M: f32 = 100.0;
+
+#[derive(Clone, Copy)]
+struct LocalSegment {
+    a: Vec2,
+    b: Vec2,
+    s0: f32,
+    s1: f32,
+}
+
+#[derive(Default)]
+struct LocalSegmentIndex {
+    segments: Vec<LocalSegment>,
+    cells: HashMap<(i32, i32), Vec<usize>>,
+    bounds: Option<(i32, i32, i32, i32)>,
+}
+
+impl LocalSegmentIndex {
+    fn from_alignment(alignment: &Alignment) -> Self {
+        let mut index = Self::default();
+        for pair in alignment.samples.windows(2) {
+            index.insert_segment(LocalSegment {
+                a: pair[0].local,
+                b: pair[1].local,
+                s0: pair[0].s_m,
+                s1: pair[1].s_m,
+            });
+        }
+        index
+    }
+
+    fn insert_polyline(&mut self, points: &[Vec2]) {
+        for pair in points.windows(2) {
+            self.insert_segment(LocalSegment {
+                a: pair[0],
+                b: pair[1],
+                s0: 0.0,
+                s1: 0.0,
+            });
+        }
+    }
+
+    fn insert_segment(&mut self, segment: LocalSegment) {
+        let cell = |p: Vec2| {
+            (
+                (p.x / LOCAL_SPATIAL_CELL_M).floor() as i32,
+                (p.y / LOCAL_SPATIAL_CELL_M).floor() as i32,
+            )
+        };
+        let min = cell(segment.a.min(segment.b));
+        let max = cell(segment.a.max(segment.b));
+        let index = self.segments.len();
+        for y in min.1..=max.1 {
+            for x in min.0..=max.0 {
+                self.cells.entry((x, y)).or_default().push(index);
+            }
+        }
+        self.bounds = Some(match self.bounds {
+            Some((min_x, min_y, max_x, max_y)) => (
+                min_x.min(min.0),
+                min_y.min(min.1),
+                max_x.max(max.0),
+                max_y.max(max.1),
+            ),
+            None => (min.0, min.1, max.0, max.1),
+        });
+        self.segments.push(segment);
+    }
+
+    fn project(&self, point: Vec2, max_distance: f32) -> Option<(f32, f32, f32)> {
+        if !max_distance.is_finite() || max_distance < 0.0 {
+            return None;
+        }
+        let cell_x = (point.x / LOCAL_SPATIAL_CELL_M).floor() as i32;
+        let cell_y = (point.y / LOCAL_SPATIAL_CELL_M).floor() as i32;
+        let radius_cells = (max_distance / LOCAL_SPATIAL_CELL_M).ceil() as i32 + 1;
+        let mut best = (max_distance * max_distance, 0.0, 0.0, max_distance);
+        let mut found = false;
+        for y in cell_y - radius_cells..=cell_y + radius_cells {
+            for x in cell_x - radius_cells..=cell_x + radius_cells {
+                let Some(indices) = self.cells.get(&(x, y)) else {
+                    continue;
+                };
+                for &index in indices {
+                    let segment = self.segments[index];
+                    let delta = segment.b - segment.a;
+                    let len2 = delta.length_squared();
+                    let t = if len2 > 1e-8 {
+                        ((point - segment.a).dot(delta) / len2).clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    };
+                    let closest = segment.a + delta * t;
+                    let offset = point - closest;
+                    let d2 = offset.length_squared();
+                    if d2 <= best.0 {
+                        let tangent = if len2 > 1e-8 {
+                            delta / len2.sqrt()
+                        } else {
+                            Vec2::Y
+                        };
+                        let right = Vec2::new(tangent.y, -tangent.x);
+                        best = (
+                            d2,
+                            segment.s0 + (segment.s1 - segment.s0) * t,
+                            offset.dot(right),
+                            d2.sqrt(),
+                        );
+                        found = true;
+                    }
+                }
+            }
+        }
+        found.then_some((best.1, best.2, best.3))
+    }
+
+    fn nearest(&self, point: Vec2) -> Option<(f32, f32, f32)> {
+        if self.segments.is_empty() {
+            return None;
+        }
+        let cell_x = (point.x / LOCAL_SPATIAL_CELL_M).floor() as i32;
+        let cell_y = (point.y / LOCAL_SPATIAL_CELL_M).floor() as i32;
+        let Some((min_x, min_y, max_x, max_y)) = self.bounds else {
+            return None;
+        };
+        let max_ring = (cell_x - min_x)
+            .abs()
+            .max((cell_x - max_x).abs())
+            .max((cell_y - min_y).abs())
+            .max((cell_y - max_y).abs());
+        let mut best = (f32::INFINITY, 0.0, 0.0);
+        for ring in 0..=max_ring {
+            for y in cell_y - ring..=cell_y + ring {
+                for x in cell_x - ring..=cell_x + ring {
+                    if ring > 0
+                        && x != cell_x - ring
+                        && x != cell_x + ring
+                        && y != cell_y - ring
+                        && y != cell_y + ring
+                    {
+                        continue;
+                    }
+                    let Some(indices) = self.cells.get(&(x, y)) else {
+                        continue;
+                    };
+                    for &index in indices {
+                        let segment = self.segments[index];
+                        let delta = segment.b - segment.a;
+                        let len2 = delta.length_squared();
+                        let t = if len2 > 1e-8 {
+                            ((point - segment.a).dot(delta) / len2).clamp(0.0, 1.0)
+                        } else {
+                            0.0
+                        };
+                        let closest = segment.a + delta * t;
+                        let offset = point - closest;
+                        let d2 = offset.length_squared();
+                        if d2 < best.0 {
+                            let tangent = if len2 > 1e-8 {
+                                delta / len2.sqrt()
+                            } else {
+                                Vec2::Y
+                            };
+                            best = (
+                                d2,
+                                segment.s0 + (segment.s1 - segment.s0) * t,
+                                offset.dot(Vec2::new(tangent.y, -tangent.x)),
+                            );
+                        }
+                    }
+                }
+            }
+            if best.0.is_finite()
+                && best.0.sqrt() <= (ring.saturating_sub(1) as f32) * LOCAL_SPATIAL_CELL_M
+            {
+                break;
+            }
+        }
+        best.0
+            .is_finite()
+            .then_some((best.1, best.2, best.0.sqrt()))
+    }
+
+    fn is_near(&self, point: Vec2, max_distance: f32) -> bool {
+        self.project(point, max_distance).is_some()
+    }
+}
+
+fn local_covered_by(pts: &[Vec2], accepted: &LocalSegmentIndex) -> bool {
     let samples = sample_local_points(pts);
-    if samples.is_empty() || accepted.is_empty() {
+    if samples.is_empty() || accepted.segments.is_empty() {
         return false;
     }
     let near = samples
         .iter()
-        .filter(|p| {
-            accepted
-                .iter()
-                .any(|line| dist_to_polyline(**p, line) <= SAME_CENTRELINE_M)
-        })
+        .filter(|p| accepted.is_near(**p, SAME_CENTRELINE_M))
         .count();
     near as f32 >= samples.len() as f32 * DUPLICATE_COVER_FRACTION
 }
@@ -202,13 +450,13 @@ pub fn dedupe_rail_ways(ways: &mut Vec<RailWay>) {
             })
     });
     let mut keep = vec![false; ways.len()];
-    let mut accepted: Vec<Vec<LatLon>> = Vec::new();
+    let mut accepted = AcceptedRailIndex::default();
     for idx in order {
         if latlon_covered_by(&ways[idx].points, &accepted) {
             continue;
         }
         keep[idx] = true;
-        accepted.push(ways[idx].points.clone());
+        accepted.insert(&ways[idx].points);
     }
     let mut i = 0;
     ways.retain(|_| {
@@ -234,6 +482,7 @@ pub struct OwPrepared {
     /// Chunk plan for the rest of the corridor, and the first unfetched chunk.
     pub corridor_chunks: Vec<CorridorChunkSpec>,
     pub corridor_next_chunk: usize,
+    pub os_chunks: Vec<CorridorChunkSpec>,
     /// End distance of the chunks fetched before driving starts.
     pub corridor_ready_until_s: f32,
 }
@@ -245,14 +494,14 @@ pub struct OwPreparedSlot(pub Option<OwPrepared>);
 #[derive(Resource)]
 pub struct OwLoadingTask {
     pub receiver: Mutex<Option<Receiver<Result<OwPrepared, String>>>>,
-    pub progress: Arc<Mutex<(f32, String)>>,
+    pub progress: Arc<Mutex<crate::LoadingProgress>>,
 }
 
 impl Default for OwLoadingTask {
     fn default() -> Self {
         Self {
             receiver: Mutex::new(None),
-            progress: Arc::new(Mutex::new((0.0, "Waiting...".to_string()))),
+            progress: Arc::new(Mutex::new(crate::LoadingProgress::stage("Waiting..."))),
         }
     }
 }
@@ -578,6 +827,11 @@ impl OwFeatures {
 pub struct OwData {
     /// Background corridor chunk fetcher for the rest of the route.
     pub corridor_fetch: Option<CorridorFetcher>,
+    corridor_specs: Vec<CorridorChunkSpec>,
+    corridor_fetched: HashSet<i32>,
+    os_fetcher: Option<OsFetcher>,
+    os_specs: Vec<CorridorChunkSpec>,
+    os_fetched: HashSet<i32>,
     /// End distance of the contiguous corridor chunks ready to build into.
     pub corridor_ready_until_s: f32,
     /// Whether all planned corridor data has arrived.
@@ -588,6 +842,7 @@ pub struct OwData {
     /// Prepared session data handed over by `prepare_session`.
     pub prepared: Option<OwPrepared>,
     pub alignment: Option<Alignment>,
+    route_index: Option<Arc<LocalSegmentIndex>>,
     pub features: OwFeatures,
     pub corridors: Option<CorridorData>,
     pub dem: Option<DemCache>,
@@ -613,6 +868,7 @@ pub struct OwData {
     pub stream_ms: f32,
     /// Mesh buffers added to the scene in the last frame.
     pub stream_pieces: u32,
+    feature_revision: u64,
 }
 
 impl Default for OwData {
@@ -620,10 +876,16 @@ impl Default for OwData {
         Self {
             prepared: None,
             corridor_fetch: None,
+            corridor_specs: Vec::new(),
+            corridor_fetched: HashSet::new(),
+            os_fetcher: None,
+            os_specs: Vec::new(),
+            os_fetched: HashSet::new(),
             corridor_ready_until_s: 0.0,
             corridor_data_complete: true,
             corridor_ready_chunks: HashSet::new(),
             alignment: None,
+            route_index: None,
             features: OwFeatures::default(),
             corridors: None,
             dem: None,
@@ -640,15 +902,89 @@ impl Default for OwData {
             chunk_error: None,
             stream_ms: 0.0,
             stream_pieces: 0,
+            feature_revision: 0,
         }
     }
 }
 
 /// Background fetcher for the corridor chunks after the initial look-ahead.
 pub struct CorridorFetcher {
-    rx: Mutex<Receiver<Result<ChunkFetchOutcome, String>>>,
+    rx: Mutex<Receiver<Result<ChunkFetchOutcome, (i32, String)>>>,
     join: Option<JoinHandle<()>>,
     remaining: usize,
+}
+
+struct OsFetchOutcome {
+    spec: CorridorChunkSpec,
+    data: super::os::OsCorridor,
+    cached: bool,
+}
+
+struct OsFetcher {
+    rx: Mutex<Receiver<Result<OsFetchOutcome, (i32, String)>>>,
+    join: Option<JoinHandle<()>>,
+    remaining: usize,
+    indices: Vec<i32>,
+}
+
+impl Drop for OsFetcher {
+    fn drop(&mut self) {
+        if let Some(join) = self.join.take() {
+            let _ = join.join();
+        }
+    }
+}
+
+impl OsFetcher {
+    fn spawn(chunks: Vec<CorridorChunkSpec>) -> Option<Self> {
+        if chunks.is_empty() {
+            return None;
+        }
+        let indices: Vec<i32> = chunks.iter().map(|spec| spec.index).collect();
+        let worker_indices = indices.clone();
+        let remaining = chunks.len();
+        let (tx, rx) = mpsc::channel();
+        let join = std::thread::Builder::new()
+            .name("ow-os-read".into())
+            .spawn(move || {
+                let store = match super::os::OsStore::open_if_present() {
+                    Some(Ok(store)) => store,
+                    Some(Err(error)) => {
+                        for index in &worker_indices {
+                            let _ = tx.send(Err((*index, error.clone())));
+                        }
+                        return;
+                    }
+                    None => {
+                        for index in &worker_indices {
+                            let _ = tx.send(Err((*index, "OS maps file is not installed".into())));
+                        }
+                        return;
+                    }
+                };
+                for spec in chunks {
+                    match store.read_corridor_cached(spec.bbox, |_, _, _| {}) {
+                        Ok((data, cached)) => {
+                            if tx.send(Ok(OsFetchOutcome { spec, data, cached })).is_err() {
+                                return;
+                            }
+                        }
+                        Err(error) => {
+                            if tx.send(Err((spec.index, error))).is_err() {
+                                return;
+                            }
+                        }
+                    }
+                }
+            })
+            .ok()?;
+        Some(Self {
+            rx: Mutex::new(rx),
+            join: Some(join),
+            remaining,
+            indices,
+        })
+    }
 }
 
 impl Drop for CorridorFetcher {
@@ -660,8 +996,7 @@ impl Drop for CorridorFetcher {
 }
 
 impl CorridorFetcher {
-    fn spawn(chunks: Vec<CorridorChunkSpec>, next: usize) -> Option<Self> {
-        let remaining: Vec<CorridorChunkSpec> = chunks.into_iter().skip(next).collect();
+    fn spawn(remaining: Vec<CorridorChunkSpec>) -> Option<Self> {
         if remaining.is_empty() {
             return None;
         }
@@ -692,9 +1027,12 @@ impl CorridorFetcher {
                             Err(error) => {
                                 attempts += 1;
                                 if attempts >= 3 {
-                                    let _ = tx.send(Err(format!(
-                                        "corridor chunk {} ({:.0}-{:.0} m): {error}",
-                                        spec.index, spec.s0, spec.s1
+                                    let _ = tx.send(Err((
+                                        spec.index,
+                                        format!(
+                                            "corridor chunk {} ({:.0}-{:.0} m): {error}",
+                                            spec.index, spec.s0, spec.s1
+                                        ),
                                     )));
                                     return;
                                 }
@@ -846,6 +1184,7 @@ pub struct ChunkStreamer {
     /// features arrived; the result is dropped and the chunk is built again.
     stale: HashSet<i32>,
     last_dir: f32,
+    snapshot: Option<(u64, Arc<Alignment>, Arc<OwFeatures>)>,
 }
 
 impl Drop for ChunkStreamer {
@@ -945,6 +1284,7 @@ fn spawn_chunk_pool(inputs: Arc<ChunkInputs>) -> ChunkStreamer {
         installing: None,
         stale: HashSet::new(),
         last_dir: 1.0,
+        snapshot: None,
     }
 }
 
@@ -1388,10 +1728,16 @@ pub fn sway_vegetation(
 
 // --- Loading -----------------------------------------------------------------
 
-fn set_progress(progress: &Arc<Mutex<(f32, String)>>, fraction: f32, message: &str) {
-    if let Ok(mut p) = progress.lock() {
-        *p = (fraction, message.to_string());
-    }
+fn set_progress(
+    progress: &Arc<Mutex<crate::LoadingProgress>>,
+    message: &str,
+    done: usize,
+    total: Option<usize>,
+) {
+    let update = total
+        .map(|total| crate::LoadingProgress::measured(message, done, total))
+        .unwrap_or_else(|| crate::LoadingProgress::stage(message));
+    crate::report_loading_progress(progress, update);
 }
 
 /// Start the background Open World build for the route in the map preview.
@@ -1418,7 +1764,7 @@ pub fn start_openworld_loading(
     let route_name = format!("{start_name} to {end_name}");
     let thread_name = route_name.clone();
     let progress = task.progress.clone();
-    set_progress(&progress, 0.03, "Reading the route...");
+    set_progress(&progress, "Reading the route...", 0, None);
     let (tx, rx) = std::sync::mpsc::channel();
     if let Ok(mut slot) = task.receiver.lock() {
         *slot = Some(rx);
@@ -1441,7 +1787,7 @@ pub fn start_openworld_loading(
     if let Err(e) = spawned {
         error!("Open World: could not start builder thread: {e}");
         let msg = format!("Could not start the world builder thread: {e}");
-        set_progress(&progress, 1.0, &msg);
+        set_progress(&progress, &msg, 0, None);
         return;
     }
     spawn_loading_screen(commands, existing, route_name);
@@ -1492,6 +1838,16 @@ fn spawn_loading_screen(
                 Text::new("Building the world...  (3%)"),
                 crate::ui_theme::text_font(13.0),
                 TextColor(Color::srgb(0.78, 0.82, 0.88)),
+                Node {
+                    margin: UiRect::top(Val::Px(8.0)),
+                    ..default()
+                },
+            ));
+            root.spawn((
+                crate::LoadingSpinner,
+                Text::new("|"),
+                crate::ui_theme::text_font(20.0),
+                TextColor(Color::srgb(0.35, 0.72, 1.0)),
                 Node {
                     margin: UiRect::top(Val::Px(8.0)),
                     ..default()
@@ -1577,10 +1933,57 @@ fn proof_corridor_window(
     Some(out)
 }
 
+const OS_STARTUP_CHUNKS: usize = 8;
+
+fn startup_os_bbox(points: &[LatLon]) -> Option<Bbox> {
+    let first = *points.first()?;
+    let target = f64::from(CORRIDOR_CHUNK_LEN_M) * OS_STARTUP_CHUNKS as f64;
+    let mut path = vec![first];
+    let mut distance = 0.0;
+    for pair in points.windows(2) {
+        let segment = haversine_m(pair[0], pair[1]);
+        if distance + segment >= target {
+            let fraction = ((target - distance) / segment.max(1e-6)).clamp(0.0, 1.0);
+            path.push(LatLon::new(
+                pair[0].lat + (pair[1].lat - pair[0].lat) * fraction,
+                pair[0].lon + (pair[1].lon - pair[0].lon) * fraction,
+            ));
+            break;
+        }
+        path.push(pair[1]);
+        distance += segment;
+    }
+    let (south, north, west, east) = path.iter().fold(
+        (
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+        ),
+        |(south, north, west, east), point| {
+            (
+                south.min(point.lat),
+                north.max(point.lat),
+                west.min(point.lon),
+                east.max(point.lon),
+            )
+        },
+    );
+    let mid_lat = (south + north) * 0.5;
+    let margin_lat = 380.0 / 110_574.0;
+    let margin_lon = 380.0 / (111_320.0 * mid_lat.to_radians().cos().abs().max(0.01));
+    Some(Bbox::new(
+        south - margin_lat,
+        west - margin_lon,
+        north + margin_lat,
+        east + margin_lon,
+    ))
+}
+
 fn prepare_openworld(
     full_plan: &RoutePlan,
     route_name: &str,
-    progress: &Arc<Mutex<(f32, String)>>,
+    progress: &Arc<Mutex<crate::LoadingProgress>>,
     use_osm: bool,
 ) -> Result<OwPrepared, String> {
     let build_t0 = std::time::Instant::now();
@@ -1639,7 +2042,7 @@ fn prepare_openworld(
     // Source order for Britain: Network Rail Track Model first, then OS Open
     // Zoomstack, then OpenStreetMap only for gaps. Read NWR before anything
     // else, straight from disk near the corridor box, read-only.
-    set_progress(progress, 0.14, "Reading Network Rail Track Model...");
+    set_progress(progress, "Reading Network Rail Track Model...", 0, None);
     let nwr_model: Option<super::nwr::NwrTrackModel> = match super::nwr::find_nwr_zip() {
         None => {
             crate::content::info(
@@ -1653,7 +2056,9 @@ fn prepare_openworld(
         }
         Some(path) => {
             let started = std::time::Instant::now();
-            match super::nwr::read_zip_near(&path, full_bbox) {
+            match super::nwr::read_zip_near_with_progress(&path, full_bbox, |done, total| {
+                set_progress(progress, "Reading Network Rail link records", done, total);
+            }) {
                 Ok(model) => {
                     info!(
                         "Network Rail Track Model: read {} in {:.2} s: {}",
@@ -1673,10 +2078,75 @@ fn prepare_openworld(
             }
         }
     };
-    // OS Open Zoomstack, when the player has installed it. The file is read
-    // read-only in this loading thread; when it is absent the corridor stays
-    // exactly as fetched from OpenStreetMap.
-    let os_corridor: Option<super::os::OsCorridor> = match super::os::OsStore::open_if_present() {
+    let mut corridor = CorridorData::default();
+    corridor.bbox = bbox;
+    let mut plan = plan.clone();
+    let mut nwr_active = false;
+    if let Some(model) = &nwr_model {
+        let coverage_started = std::time::Instant::now();
+        let has_nwr_coverage = model.has_links_near(&plan.points, 250.0);
+        info!(
+            "Open World NWR coverage check: {:.2} s",
+            coverage_started.elapsed().as_secs_f32()
+        );
+        if has_nwr_coverage {
+            let start = plan.points[0];
+            let end = *plan.points.last().unwrap_or(&start);
+            let route_started = std::time::Instant::now();
+            match model.plan_route(Vec::new(), start, end, route_name, route_name) {
+                Ok(nwr_plan) => {
+                    info!(
+                        "Open World route follows {} NWR link(s), {:.0} m (planned in {:.2} s)",
+                        nwr_plan.way_count,
+                        nwr_plan.length_m,
+                        route_started.elapsed().as_secs_f32()
+                    );
+                    let links_started = std::time::Instant::now();
+                    corridor.nwr_routed_way_ids = model.routed_way_ids(&nwr_plan.points);
+                    info!(
+                        "Open World NWR routed-link match: {} link(s) in {:.2} s",
+                        corridor.nwr_routed_way_ids.len(),
+                        links_started.elapsed().as_secs_f32()
+                    );
+                    plan = nwr_plan;
+                    nwr_active = true;
+                }
+                Err(error) => {
+                    let message = format!(
+                        "NWR route plan failed ({}); NWR data is present for this corridor, so OS/OpenStreetMap rail is NOT used",
+                        error.message(route_name, route_name)
+                    );
+                    crate::content::problem("Network Rail", &message);
+                    return Err(message);
+                }
+            }
+        } else {
+            crate::content::info(
+                "Open World sources",
+                format!(
+                    "NWR: no NWR link lies near this route ({} loaded in corridor); using {} rail",
+                    model.links.len(),
+                    if use_osm { "OS/OpenStreetMap" } else { "OS" }
+                ),
+            );
+        }
+    }
+    // Read only the OS area needed to start driving. Later chunks use the
+    // same spatial index and cache as the train moves along the route.
+    let os_bbox_started = std::time::Instant::now();
+    let os_startup_bbox = startup_os_bbox(&plan.points).unwrap_or(bbox);
+    info!(
+        "Open World OS startup area: computed in {:.2} s",
+        os_bbox_started.elapsed().as_secs_f32()
+    );
+    set_progress(progress, "Opening OS map index...", 0, None);
+    let os_index_started = std::time::Instant::now();
+    let os_store = super::os::OsStore::open_if_present();
+    info!(
+        "Open World OS map index: lookup and open in {:.2} s",
+        os_index_started.elapsed().as_secs_f32()
+    );
+    let os_corridor: Option<super::os::OsCorridor> = match os_store {
         None => {
             info!(
                 "OS maps data: no OS GeoPackage was found in {}; {}",
@@ -1704,10 +2174,30 @@ fn prepare_openworld(
             None
         }
         Some(Ok(store)) => {
-            set_progress(progress, 0.22, "Reading OS maps data...");
-            match store.read_corridor(bbox) {
-                Ok(os) => {
-                    info!("Open World OS maps read: {}", os.summary());
+            set_progress(progress, "Reading OS maps near the start...", 0, None);
+            let started = std::time::Instant::now();
+            match store.read_corridor_cached(os_startup_bbox, |done, total, layer| {
+                set_progress(
+                    progress,
+                    &format!("OS maps: {layer} layer"),
+                    done,
+                    Some(total),
+                );
+            }) {
+                Ok((os, cached)) => {
+                    info!(
+                        "Open World OS maps: {} in {:.2} s ({}): {}",
+                        if cached { "cache hit" } else { "spatial read" },
+                        started.elapsed().as_secs_f32(),
+                        format!(
+                            "startup area {:.4},{:.4} to {:.4},{:.4}",
+                            os_startup_bbox.south,
+                            os_startup_bbox.west,
+                            os_startup_bbox.north,
+                            os_startup_bbox.east
+                        ),
+                        os.summary()
+                    );
                     Some(os)
                 }
                 Err(error) => {
@@ -1727,86 +2217,19 @@ fn prepare_openworld(
             }
         }
     };
-
-    set_progress(
-        progress,
-        0.35,
-        "Fetching OpenStreetMap gaps for streets, buildings and paths...",
-    );
-    let proof_mode = std::env::var_os("OW_PROOF_CORRIDOR_FILE").is_some()
-        || std::env::var_os("OW_PROOF_MAP_BOX").is_some();
     let mut corridor_chunks: Vec<CorridorChunkSpec> = Vec::new();
-    let mut corridor_next_chunk = 0usize;
-    let mut corridor_ready_until_s = 0.0f32;
-    let (corridor_result, corridor_cached) = if !use_osm {
+    let mut os_chunks: Vec<CorridorChunkSpec> = Vec::new();
+    let corridor_next_chunk = 0usize;
+    let corridor_cached = if !use_osm {
         info!(
             "Open World mode: Use OSM in Open World = Off; using NWR, OS Open Zoomstack and DEM only, with zero OpenStreetMap features"
         );
-        let mut empty = CorridorData::default();
-        empty.bbox = bbox;
-        (Ok(empty), true)
+        true
     } else {
-        info!("Open World mode: Use OSM in Open World = On");
-        if proof_mode {
-            super::corridor::fetch_corridor_with_progress(bbox, &|fraction, message| {
-                let overall = 0.12 + 0.33 * fraction.clamp(0.0, 1.0);
-                set_progress(progress, overall, message);
-            })
-        } else {
-            // Cut the route into about 500 m chunks. Fetch only the chunks under
-            // the train and the 60 s look-ahead before driving starts; the rest
-            // stream in from the background fetcher.
-            let mut stream = CorridorStream::new(&plan.points, CORRIDOR_CHUNK_LEN_M);
-            let cache_dir = super::corridor_stream::corridor_chunk_cache_dir();
-            let (outcomes, error) = stream.update(
-                0.0,
-                0.0,
-                100,
-                &cache_dir,
-                CORRIDOR_SOURCE_OVERPASS,
-                CORRIDOR_CACHE_VERSION,
-                |bbox| {
-                    fetch_corridor_reply(bbox, &|fraction, message| {
-                        let overall = 0.35 + 0.15 * fraction.clamp(0.0, 1.0);
-                        set_progress(progress, overall, message);
-                    })
-                },
-            );
-            let mut merged = CorridorData::default();
-            let mut all_cached = true;
-            let mut got_any = false;
-            for outcome in outcomes {
-                got_any = true;
-                all_cached &= outcome.cached;
-                merged.merge_from(&outcome.data);
-                if merged.bbox.south == 0.0 && merged.bbox.north == 0.0 {
-                    merged.bbox = outcome.spec.bbox;
-                }
-            }
-            corridor_chunks = stream.chunks.clone();
-            corridor_next_chunk = stream.cursor;
-            corridor_ready_until_s = stream.contiguous_until_s;
-            info!(
-                "Open World corridor chunks: {} of {} fetched before driving ({:.0} m ready), cache dir {}",
-                stream.fetched.len(),
-                stream.chunks.len(),
-                corridor_ready_until_s,
-                cache_dir.display()
-            );
-            if got_any {
-                if let Some(e) = error {
-                    warn!("Open World corridor chunk fetch stopped: {e}");
-                }
-                (Ok(merged), all_cached)
-            } else {
-                (
-                    Err(error.unwrap_or_else(|| "no corridor chunks fetched".to_string())),
-                    false,
-                )
-            }
-        }
+        info!("Open World mode: OSM gap data will load in the background after NWR and OS");
+        false
     };
-    let mut corridor = corridor_result?;
+    corridor.bbox = bbox;
     let osm_raw = if use_osm {
         (
             corridor
@@ -1843,47 +2266,13 @@ fn prepare_openworld(
         Vec::new()
     };
 
-    let mut plan = plan.clone();
-    let mut nwr_active = false;
-    let plan_stations = os_corridor
-        .as_ref()
-        .filter(|os| !os.stations.is_empty())
-        .map(|os| os.station_list())
-        .unwrap_or_else(|| corridor.rail.stations.clone());
-    if let Some(model) = &nwr_model {
-        if model.has_links_near(&plan.points, 250.0) {
-            let start = plan.points[0];
-            let end = *plan.points.last().unwrap_or(&start);
-            match model.plan_route(plan_stations, start, end, route_name, route_name) {
-                Ok(nwr_plan) => {
-                    info!(
-                        "Open World route follows {} NWR link(s), {:.0} m",
-                        nwr_plan.way_count, nwr_plan.length_m
-                    );
-                    corridor.nwr_routed_way_ids = model.routed_way_ids(&nwr_plan.points);
-                    plan = nwr_plan;
-                    nwr_active = true;
-                }
-                Err(error) => {
-                    let message = format!(
-                        "NWR route plan failed ({}); NWR data is present for this corridor, so OS/OpenStreetMap rail is NOT used",
-                        error.message(route_name, route_name)
-                    );
-                    crate::content::problem("Network Rail", &message);
-                    return Err(message);
-                }
-            }
-        } else {
-            crate::content::info(
-                "Open World sources",
-                format!(
-                    "NWR: no NWR link lies near this route ({} loaded in corridor); using {} rail",
-                    model.links.len(),
-                    if use_osm { "OS/OpenStreetMap" } else { "OS" }
-                ),
-            );
-        }
+    if use_osm {
+        corridor_chunks = plan_corridor_chunks(&plan.points, CORRIDOR_CHUNK_LEN_M);
     }
+    if os_corridor.is_some() {
+        os_chunks = plan_corridor_chunks(&plan.points, CORRIDOR_CHUNK_LEN_M);
+    }
+    let nwr_apply_started = std::time::Instant::now();
     let nwr_summary = if nwr_active {
         nwr_model
             .as_ref()
@@ -1891,11 +2280,20 @@ fn prepare_openworld(
     } else {
         None
     };
+    info!(
+        "Open World NWR corridor apply: {:.2} s",
+        nwr_apply_started.elapsed().as_secs_f32()
+    );
     // Apply OS data after NWR: OS rail wins over OSM rail, while NWR links
     // stay the top rail source. OSM keeps only the gaps OS does not cover.
     if let Some(os) = &os_corridor {
+        let os_apply_started = std::time::Instant::now();
         let summary = super::os::apply_os_to_corridor(&mut corridor, os);
         info!("Open World OS maps: {summary}");
+        info!(
+            "Open World OS corridor apply: {:.2} s",
+            os_apply_started.elapsed().as_secs_f32()
+        );
     }
     report_openworld_sources(
         &corridor,
@@ -1907,19 +2305,18 @@ fn prepare_openworld(
 
     set_progress(
         progress,
-        0.48,
-        "Fetching ground height from Copernicus DEM...",
+        "Sampling ground height along the route...",
+        0,
+        None,
     );
     let mut dem = DemCache::new();
-    dem.warm_bbox(
-        full_bbox.south,
-        full_bbox.west,
-        full_bbox.north,
-        full_bbox.east,
-    )
-    .map_err(|e| format!("ground height: {e}"))?;
 
-    set_progress(progress, 0.65, "Building the rail profile on the ground...");
+    set_progress(
+        progress,
+        "Building the rail profile on the ground...",
+        0,
+        None,
+    );
     let os_ref = os_corridor.as_ref();
     // With the Network Rail Track Model in use the route follows the NWR link
     // geometry. Do not snap it to an OS rail centre line, which can sit
@@ -1929,11 +2326,24 @@ fn prepare_openworld(
     } else {
         os_ref.map(|os| os.rail.as_slice())
     };
-    let alignment = route_build::build_alignment_with_os(&plan, &corridor, os_snap, |p| {
-        let h = super::mesh::dem_ground(&mut dem, p.lat, p.lon)
-            .ok_or_else(|| format!("DEM height at {:.5}, {:.5}", p.lat, p.lon))?;
-        Ok(os_ref.and_then(|os| os.steady_height(p, h)).unwrap_or(h))
-    })?;
+    let profile_started = std::time::Instant::now();
+    let alignment = route_build::build_alignment_with_os_progress(
+        &plan,
+        &corridor,
+        os_snap,
+        |p| {
+            let h = super::mesh::dem_ground(&mut dem, p.lat, p.lon)
+                .ok_or_else(|| format!("DEM height at {:.5}, {:.5}", p.lat, p.lon))?;
+            Ok(os_ref.and_then(|os| os.steady_height(p, h)).unwrap_or(h))
+        },
+        |done, total| {
+            set_progress(progress, "Sampling route ground height", done, Some(total));
+        },
+    )?;
+    info!(
+        "Open World rail profile build: {:.2} s",
+        profile_started.elapsed().as_secs_f32()
+    );
     for st in &alignment.structures {
         info!(
             "Open World structure {:?} s {:.0}-{:.0} m, height {:.1} m, name {:?}",
@@ -1982,7 +2392,8 @@ fn prepare_openworld(
         ));
     }
     let track = route_build::track_from_alignment(&alignment, route_name, &description)?;
-    set_progress(progress, 0.95, "World data ready.");
+    let corridor_ready_until_s = alignment.length_m;
+    set_progress(progress, "World data ready.", 0, None);
     info!(
         "Open World build: {:.2} s, route {:.2} km, {} plan points, bbox {:.4},{:.4},{:.4},{:.4}",
         build_t0.elapsed().as_secs_f32(),
@@ -2000,6 +2411,7 @@ fn prepare_openworld(
         corridor_cached,
         corridor_chunks,
         corridor_next_chunk,
+        os_chunks,
         corridor_ready_until_s,
         alignment,
         track: Some(track),
@@ -2126,14 +2538,7 @@ pub fn poll_openworld_loading(
     mut dirty: ResMut<crate::menu::MenuDirty>,
 ) {
     if let Ok(p) = task.progress.lock() {
-        let (fraction, ref message) = *p;
-        let pct = (fraction.clamp(0.0, 1.0) * 100.0).round() as u32;
-        for mut text in &mut labels {
-            text.0 = format!("{message}  ({pct}%)");
-        }
-        for mut node in &mut fills {
-            node.width = Val::Percent(fraction.clamp(0.0, 1.0) * 100.0);
-        }
+        crate::set_loading_ui(&p, &mut labels, &mut fills);
     }
     let received = task
         .receiver
@@ -2147,7 +2552,7 @@ pub fn poll_openworld_loading(
                 *s = None;
             }
             if let Ok(mut p) = task.progress.lock() {
-                *p = (0.98, "Preparing the world...".to_string());
+                *p = crate::LoadingProgress::stage("Preparing the world...");
             }
             next.set(crate::AppState::Preparing);
         }
@@ -2265,7 +2670,7 @@ fn parallel_neighbour_at(p: Vec2, lines: &[&[Vec2]], max_d: f32) -> bool {
 /// part of its length gets the missing companion only where it is missing.
 fn add_companion_runs(
     out: &mut OwFeatures,
-    alignment: &Alignment,
+    route_index: &LocalSegmentIndex,
     base: &[Vec2],
     candidates: &[&[Vec2]],
     max_d: f32,
@@ -2286,7 +2691,7 @@ fn add_companion_runs(
         }
         if i - start >= 2 {
             let pts = offset_polyline_right(&base[start..i], DEFAULT_TRACK_CENTRE_M);
-            add_rail_feature(out, alignment, pts, false, way_id, source);
+            add_rail_feature(out, route_index, pts, false, way_id, source);
         }
     }
 }
@@ -2295,6 +2700,7 @@ fn add_companion_runs(
 /// (or more) but only one centre line is mapped.
 fn add_default_companions(
     alignment: &Alignment,
+    route_index: &LocalSegmentIndex,
     live_ways: &[RailWay],
     route_local: &[Vec2],
     raw_ways: &[(i64, Vec<Vec2>, bool, bool)],
@@ -2315,7 +2721,7 @@ fn add_default_companions(
     let route_way = all_pts.iter().find(|(_, pts)| {
         let near = pts
             .iter()
-            .filter(|p| dist_to_polyline(**p, route_local) < SAME_CENTRELINE_M)
+            .filter(|p| route_index.is_near(**p, SAME_CENTRELINE_M))
             .count();
         near * 2 > pts.len()
     });
@@ -2334,7 +2740,7 @@ fn add_default_companions(
                 .collect();
             add_companion_runs(
                 out,
-                alignment,
+                route_index,
                 route_local,
                 &cand,
                 max_d,
@@ -2362,7 +2768,7 @@ fn add_default_companions(
         cand.push(route_local);
         add_companion_runs(
             out,
-            alignment,
+            route_index,
             pts,
             &cand,
             max_d,
@@ -2437,9 +2843,9 @@ struct NwrCompanion {
 }
 
 fn nwr_route_companions(
-    alignment: &Alignment,
     corridor: &CorridorData,
     local: &impl Fn(LatLon) -> Vec2,
+    route_index: &LocalSegmentIndex,
 ) -> Vec<NwrCompanion> {
     let routed = &corridor.nwr_routed_way_ids;
     let mut out: Vec<NwrCompanion> = Vec::new();
@@ -2452,18 +2858,31 @@ fn nwr_route_companions(
         if samples.len() < 3 {
             continue;
         }
-        let mut sv: Vec<(f32, f32)> = Vec::with_capacity(samples.len());
+        let mut projected = Vec::with_capacity(samples.len());
         let mut far = 0usize;
         for p in &samples {
-            let (s, lat) = route_project(alignment, *p);
-            if lat.abs() > 9.0 {
+            let result = route_index.project(*p, 9.0);
+            if result.is_none() {
                 far += 1;
             }
-            sv.push((s, lat));
+            projected.push(result);
+            if far * 10 > samples.len() {
+                break;
+            }
         }
         if far * 10 > samples.len() {
             continue;
         }
+        let sv: Vec<(f32, f32)> = samples
+            .iter()
+            .zip(projected)
+            .map(|(point, projection)| {
+                projection
+                    .map(|(s, lat, _)| (s, lat))
+                    .or_else(|| route_index.nearest(*point).map(|(s, lat, _)| (s, lat)))
+                    .unwrap_or((0.0, f32::INFINITY))
+            })
+            .collect();
         // Parallel link: keeps to one side of the route with a near-constant
         // offset between 2.2 m and 6.5 m.
         let mut lats: Vec<f32> = sv
@@ -2554,7 +2973,11 @@ fn nwr_companion_points(alignment: &Alignment, s0: f32, s1: f32, spacing: f32) -
 /// centre line. Links that cross the route at an angle stay whole; only a
 /// tangent overlap of the same centre line is cut out, so one real track
 /// never draws two lines on top of each other.
-fn trim_route_parallel_overlap(alignment: &Alignment, pts: &[Vec2]) -> Vec<Vec<Vec2>> {
+fn trim_route_parallel_overlap(
+    alignment: &Alignment,
+    route_index: &LocalSegmentIndex,
+    pts: &[Vec2],
+) -> Vec<Vec<Vec2>> {
     if pts.len() < 2 {
         return Vec::new();
     }
@@ -2565,7 +2988,10 @@ fn trim_route_parallel_overlap(alignment: &Alignment, pts: &[Vec2]) -> Vec<Vec<V
         let prev = if i > 0 { pts[i - 1] } else { p };
         let next = if i + 1 < pts.len() { pts[i + 1] } else { p };
         let dir = (next - prev).normalize_or_zero();
-        let (s, lat) = route_project(alignment, p);
+        let Some((s, lat, _)) = route_index.project(p, 2.2) else {
+            cur.push(p);
+            continue;
+        };
         let (_, right) = route_frame_at(alignment, s);
         let tangent = Vec2::new(right.y, -right.x);
         let overlaps =
@@ -2596,26 +3022,71 @@ fn merge_nwr_chains(
     replaced: &HashSet<i64>,
     origin: LatLon,
 ) -> Vec<(i64, Vec<Vec2>, bool, bool)> {
+    const ENDPOINT_CELL_M: f32 = 1.0;
+    const JUNCTION_CELL_M: f32 = 5.0;
+    let cell = |point: Vec2, size: f32| {
+        (
+            (point.x / size).floor() as i32,
+            (point.y / size).floor() as i32,
+        )
+    };
     let junctions: Vec<Vec2> = corridor
         .nwr_switches
         .iter()
         .chain(corridor.nwr_diamonds.iter())
         .map(|p| to_local(origin, *p))
         .collect();
-    let mut all_ends: Vec<Vec2> = Vec::new();
     let mut nwr_idx: Vec<usize> = Vec::new();
     let mut chains: Vec<(i64, Vec<Vec2>, bool, bool)> = Vec::new();
     for (i, e) in raw.iter().enumerate() {
         if e.0 <= -2_000_000 && !e.2 && !e.3 && !replaced.contains(&e.0) && e.1.len() >= 2 {
             nwr_idx.push(i);
-            all_ends.push(e.1[0]);
-            all_ends.push(e.1[e.1.len() - 1]);
         } else {
             chains.push(e.clone());
         }
     }
-    let near_junction = |p: Vec2| junctions.iter().any(|n| n.distance(p) < 2.5);
-    let junction_degree = |p: Vec2| all_ends.iter().filter(|q| q.distance(p) <= 0.5).count();
+    let mut endpoint_cells: HashMap<(i32, i32), Vec<(usize, Vec2, bool)>> = HashMap::new();
+    for (k, &ri) in nwr_idx.iter().enumerate() {
+        let points = &raw[ri].1;
+        endpoint_cells
+            .entry(cell(points[0], ENDPOINT_CELL_M))
+            .or_default()
+            .push((k, points[0], true));
+        let last = points[points.len() - 1];
+        endpoint_cells
+            .entry(cell(last, ENDPOINT_CELL_M))
+            .or_default()
+            .push((k, last, false));
+    }
+    let mut junction_cells: HashMap<(i32, i32), Vec<Vec2>> = HashMap::new();
+    for point in junctions {
+        junction_cells
+            .entry(cell(point, JUNCTION_CELL_M))
+            .or_default()
+            .push(point);
+    }
+    let endpoint_candidates = |p: Vec2| {
+        let (cx, cy) = cell(p, ENDPOINT_CELL_M);
+        let mut candidates = Vec::new();
+        for y in cy - 1..=cy + 1 {
+            for x in cx - 1..=cx + 1 {
+                if let Some(endpoints) = endpoint_cells.get(&(x, y)) {
+                    candidates.extend(endpoints.iter().copied());
+                }
+            }
+        }
+        candidates
+    };
+    let near_junction = |p: Vec2| {
+        let (cx, cy) = cell(p, JUNCTION_CELL_M);
+        (cy - 1..=cy + 1).any(|y| {
+            (cx - 1..=cx + 1).any(|x| {
+                junction_cells
+                    .get(&(x, y))
+                    .is_some_and(|points| points.iter().any(|n| n.distance(p) < 2.5))
+            })
+        })
+    };
     let used = &mut vec![false; nwr_idx.len()];
     for si in 0..nwr_idx.len() {
         if used[si] {
@@ -2630,27 +3101,38 @@ fn merge_nwr_chains(
         // reversal or a fan of yard links at one point).
         loop {
             let tail = *end.last().unwrap();
-            if near_junction(tail) || junction_degree(tail) > 2 {
+            let endpoints = endpoint_candidates(tail);
+            if near_junction(tail)
+                || endpoints
+                    .iter()
+                    .filter(|(_, point, _)| point.distance(tail) <= 0.5)
+                    .count()
+                    > 2
+            {
                 break;
             }
             let in_len = end.len().min(9);
             let in_dir = (end[end.len() - 1] - end[end.len() - in_len]).normalize_or_zero();
             let mut best: Option<(usize, Vec<Vec2>, f32)> = None;
-            for (k, &ri) in nwr_idx.iter().enumerate() {
+            let mut candidate_links: Vec<usize> = endpoints
+                .iter()
+                .filter(|(_, endpoint, _)| endpoint.distance(tail) <= 0.5)
+                .map(|(k, _, _)| *k)
+                .collect();
+            candidate_links.sort_unstable();
+            candidate_links.dedup();
+            for k in candidate_links {
                 if used[k] {
                     continue;
                 }
+                let ri = nwr_idx[k];
                 let q = &raw[ri].1;
                 let (a, b) = (q[0], q[q.len() - 1]);
-                let mut cand = None;
-                if a.distance(tail) <= 0.5 {
-                    cand = Some(q.clone());
+                let next = if a.distance(tail) <= 0.5 {
+                    q.clone()
                 } else if b.distance(tail) <= 0.5 {
-                    let mut rev = q.clone();
-                    rev.reverse();
-                    cand = Some(rev);
-                }
-                let Some(next) = cand else {
+                    q.iter().rev().copied().collect()
+                } else {
                     continue;
                 };
                 let out_len = next.len().min(9);
@@ -2677,27 +3159,38 @@ fn merge_nwr_chains(
         // Extend backward the same way.
         loop {
             let head = start[0];
-            if near_junction(head) || junction_degree(head) > 2 {
+            let endpoints = endpoint_candidates(head);
+            if near_junction(head)
+                || endpoints
+                    .iter()
+                    .filter(|(_, point, _)| point.distance(head) <= 0.5)
+                    .count()
+                    > 2
+            {
                 break;
             }
             let in_len = start.len().min(9);
             let in_dir = (start[in_len - 1] - start[0]).normalize_or_zero();
             let mut best: Option<(usize, Vec<Vec2>, f32)> = None;
-            for (k, &ri) in nwr_idx.iter().enumerate() {
+            let mut candidate_links: Vec<usize> = endpoints
+                .iter()
+                .filter(|(_, endpoint, _)| endpoint.distance(head) <= 0.5)
+                .map(|(k, _, _)| *k)
+                .collect();
+            candidate_links.sort_unstable();
+            candidate_links.dedup();
+            for k in candidate_links {
                 if used[k] {
                     continue;
                 }
+                let ri = nwr_idx[k];
                 let q = &raw[ri].1;
                 let (a, b) = (q[0], q[q.len() - 1]);
-                let mut cand = None;
-                if b.distance(head) <= 0.5 {
-                    cand = Some(q.clone());
+                let prev = if b.distance(head) <= 0.5 {
+                    q.clone()
                 } else if a.distance(head) <= 0.5 {
-                    let mut rev = q.clone();
-                    rev.reverse();
-                    cand = Some(rev);
-                }
-                let Some(prev) = cand else {
+                    q.iter().rev().copied().collect()
+                } else {
                     continue;
                 };
                 let out_len = prev.len().min(9);
@@ -2761,7 +3254,12 @@ fn link_tangent_at_node(points: &[Vec2]) -> Vec2 {
 /// Find every NWR VALANCY 3 switch node and build its three-link turnout
 /// description. The node position and link endpoints come from the NWR
 /// Track Model; no angle or turnout length is invented.
-fn add_nwr_turnouts(alignment: &Alignment, corridor: &CorridorData, out: &mut OwFeatures) {
+fn add_nwr_turnouts(
+    alignment: &Alignment,
+    route_index: &LocalSegmentIndex,
+    corridor: &CorridorData,
+    out: &mut OwFeatures,
+) {
     if corridor.nwr_switches.is_empty() {
         return;
     }
@@ -2847,28 +3345,27 @@ fn add_nwr_turnouts(alignment: &Alignment, corridor: &CorridorData, out: &mut Ow
                 links[pair.1].1.clone(),
                 links[div_idx].1.clone(),
             ],
-            s: nearest_s(alignment, node),
+            s: nearest_s_index(route_index, node),
             radius,
         });
     }
 }
 
-fn dist_to_route(alignment: &Alignment, p: Vec2) -> f32 {
-    let mut best = f32::INFINITY;
-    for sm in &alignment.samples {
-        let d = sm.local.distance(p);
-        if d < best {
-            best = d;
-        }
-    }
-    best
+fn dist_to_route_index(index: &LocalSegmentIndex, p: Vec2, max_distance: f32) -> f32 {
+    index
+        .project(p, max_distance)
+        .map_or(f32::INFINITY, |(_, _, distance)| distance)
+}
+
+fn nearest_s_index(index: &LocalSegmentIndex, p: Vec2) -> f32 {
+    index.nearest(p).map_or(0.0, |(s, _, _)| s)
 }
 
 /// True when a rail way is the route's own centre line. A way that follows
 /// the route for most of its length counts, and so does a way that carries
 /// most of the route (for example a long NWR link with the route ends inside
 /// it). Parallel tracks and diamond crossings do not count.
-fn way_is_route(way_pts: &[Vec2], route_local: &[Vec2]) -> bool {
+fn way_is_route(way_pts: &[Vec2], route_local: &[Vec2], route_index: &LocalSegmentIndex) -> bool {
     if way_pts.len() < 2 || route_local.is_empty() {
         return false;
     }
@@ -2885,7 +3382,7 @@ fn way_is_route(way_pts: &[Vec2], route_local: &[Vec2]) -> bool {
             let t = (k as f32 + 0.5) / n as f32;
             let p = w[0].lerp(w[1], t);
             total += piece;
-            if dist_to_polyline(p, route_local) < SAME_CENTRELINE_M {
+            if route_index.is_near(p, SAME_CENTRELINE_M) {
                 near += piece;
             }
         }
@@ -2903,10 +3400,15 @@ fn way_is_route(way_pts: &[Vec2], route_local: &[Vec2]) -> bool {
     let stride = (route_local.len() / 64).max(1);
     let mut tested = 0usize;
     let mut covered = 0usize;
+    let way_index = {
+        let mut index = LocalSegmentIndex::default();
+        index.insert_polyline(way_pts);
+        index
+    };
     let mut i = 0usize;
     while i < route_local.len() {
         tested += 1;
-        if dist_to_polyline(route_local[i], way_pts) < SAME_CENTRELINE_M {
+        if way_index.is_near(route_local[i], SAME_CENTRELINE_M) {
             covered += 1;
         }
         i += stride;
@@ -2952,7 +3454,7 @@ pub fn track_source_label(way_id: i64) -> &'static str {
 
 fn add_rail_feature(
     out: &mut OwFeatures,
-    alignment: &Alignment,
+    route_index: &LocalSegmentIndex,
     points: Vec<Vec2>,
     keep_far: bool,
     way_id: i64,
@@ -2962,12 +3464,14 @@ fn add_rail_feature(
         return false;
     }
     let mut best = f32::INFINITY;
-    let mut bi = 0usize;
-    for (i, p) in points.iter().enumerate() {
-        let d = dist_to_route(alignment, *p);
-        if d < best {
-            best = d;
-            bi = i;
+    let mut nearest = points[0];
+    if !keep_far {
+        for p in sample_local_points_at_step(&points, 50.0) {
+            let d = dist_to_route_index(route_index, p, 170.0);
+            if d < best {
+                best = d;
+                nearest = p;
+            }
         }
     }
     // Every Network Rail link in the corridor box is built, even a link well
@@ -2978,7 +3482,11 @@ fn add_rail_feature(
     }
     let c = centroid(&points);
     let radius = points.iter().map(|p| p.distance(c)).fold(0.0f32, f32::max);
-    let s = nearest_s(alignment, points[bi]);
+    let s = if keep_far {
+        nearest_s_index(route_index, c)
+    } else {
+        nearest_s_index(route_index, nearest)
+    };
     let len: f32 = points.windows(2).map(|w| w[0].distance(w[1])).sum();
     crate::content::info(
         "Track line",
@@ -3006,6 +3514,17 @@ pub fn project_features(
     corridor: &CorridorData,
     dem: &mut DemCache,
 ) -> OwFeatures {
+    let route_index = LocalSegmentIndex::from_alignment(alignment);
+    project_features_indexed(alignment, corridor, dem, &route_index)
+}
+
+fn project_features_indexed(
+    alignment: &Alignment,
+    corridor: &CorridorData,
+    dem: &mut DemCache,
+    route_index: &LocalSegmentIndex,
+) -> OwFeatures {
+    let projection_started = std::time::Instant::now();
     let origin = alignment.origin;
     let local = |p: LatLon| to_local(origin, p);
     let route_bbox_pad = 0.02_f64;
@@ -3040,7 +3559,7 @@ pub fn project_features(
         out.platforms.push(OwPlatform {
             outline: pts,
             area: pf.area,
-            s: nearest_s(alignment, c),
+            s: nearest_s_index(route_index, c),
             radius,
         });
     }
@@ -3048,7 +3567,7 @@ pub fn project_features(
     // Rail nodes: masts and signals next to the line.
     for n in &corridor.rail_nodes {
         let l = local(n.pos);
-        if dist_to_route(alignment, l) > 9.0 {
+        if !route_index.is_near(l, 9.0) {
             continue;
         }
         match n.kind.as_str() {
@@ -3103,6 +3622,10 @@ pub fn project_features(
     } else {
         Vec::new()
     };
+    let mut nwr_centerlines = LocalSegmentIndex::default();
+    for line in &nwr_lines_local {
+        nwr_centerlines.insert_polyline(line);
+    }
     let live_ways: Vec<RailWay> = corridor
         .rail
         .ways
@@ -3119,11 +3642,7 @@ pub fn project_features(
             // away: it is its own track and must stay.
             let near = pts
                 .iter()
-                .filter(|p| {
-                    nwr_lines_local
-                        .iter()
-                        .any(|line| dist_to_polyline(**p, line) <= SAME_CENTRELINE_M)
-                })
+                .filter(|p| nwr_centerlines.is_near(**p, SAME_CENTRELINE_M))
                 .count();
             near * 5 < pts.len() * 4
         })
@@ -3135,10 +3654,15 @@ pub fn project_features(
     // whole range of the link. They replace the raw link geometry so the
     // two lines never drift together, drop out or overlap.
     let nwr_companions: Vec<NwrCompanion> = if nwr_present {
-        nwr_route_companions(alignment, corridor, &|p| local(p))
+        nwr_route_companions(corridor, &|p| local(p), route_index)
     } else {
         Vec::new()
     };
+    info!(
+        "Open World projection: {} NWR companion(s), elapsed {:.2} s",
+        nwr_companions.len(),
+        projection_started.elapsed().as_secs_f32()
+    );
     let replaced_nwr: HashSet<i64> = nwr_companions
         .iter()
         .flat_map(|c| c.way_ids.iter().copied())
@@ -3147,7 +3671,7 @@ pub fn project_features(
         for c in &nwr_companions {
             let n = nwr_companion_points(alignment, c.s0, c.s1, c.spacing);
             let id = c.way_ids.first().copied().unwrap_or(-2_000_000);
-            add_rail_feature(&mut out, alignment, n, false, id, "NWR");
+            add_rail_feature(&mut out, route_index, n, false, id, "NWR");
         }
     }
     // NWR links already carry exact switch nodes and junctions. Do not run
@@ -3179,7 +3703,7 @@ pub fn project_features(
         // routed NWR links are also skipped by their exact way ID, so even a
         // very short routed link is never built twice at a second height.
         let routed_nwr = corridor.nwr_routed_way_ids.contains(&w.tags.way_id);
-        if routed_nwr || way_is_route(&pts, &route_local) {
+        if routed_nwr || way_is_route(&pts, &route_local, route_index) {
             raw_rails.push((w.tags.way_id, pts, true, false));
             continue;
         }
@@ -3187,26 +3711,35 @@ pub fn project_features(
         raw_rails.push((w.tags.way_id, pts, false, connector));
     }
     // Continuous NWR runs: smooth across ordinary link joins as one path.
+    let chain_merge_started = std::time::Instant::now();
     let raw_rails = if nwr_present {
         merge_nwr_chains(corridor, raw_rails, &replaced_nwr, origin)
     } else {
         raw_rails
     };
+    if nwr_present {
+        info!(
+            "Open World projection: NWR chains merged in {:.2} s",
+            chain_merge_started.elapsed().as_secs_f32()
+        );
+    }
     // One bed per track: when two sources describe the same rails (for
     // example an OS line and an OSM way, or a Network Rail link and an OSM
     // way), keep only the highest-priority source and drop the duplicate by
     // geometry. The route centre line counts as already accepted.
-    let mut order: Vec<usize> = (0..raw_rails.len()).collect();
-    order.sort_by(|&a, &b| {
-        rail_way_priority(raw_rails[a].0)
-            .cmp(&rail_way_priority(raw_rails[b].0))
-            .then_with(|| {
-                local_polyline_length(&raw_rails[b].1)
-                    .total_cmp(&local_polyline_length(&raw_rails[a].1))
-            })
+    let mut order: Vec<(usize, f32)> = raw_rails
+        .iter()
+        .enumerate()
+        .map(|(index, rail)| (index, local_polyline_length(&rail.1)))
+        .collect();
+    order.sort_by(|(a, length_a), (b, length_b)| {
+        rail_way_priority(raw_rails[*a].0)
+            .cmp(&rail_way_priority(raw_rails[*b].0))
+            .then_with(|| length_b.total_cmp(length_a))
     });
-    let mut accepted: Vec<Vec<Vec2>> = vec![route_local.clone()];
-    for idx in order {
+    let mut accepted = LocalSegmentIndex::default();
+    accepted.insert_polyline(&route_local);
+    for (idx, _) in order {
         let (way_id, pts, is_route, connector) = &raw_rails[idx];
         if *is_route {
             continue;
@@ -3218,14 +3751,14 @@ pub fn project_features(
         let keep_far = way_id <= -2_000_000;
         let nwr_link = way_id <= -2_000_000;
         let draw_pieces: Vec<Vec<Vec2>> = if nwr_present && nwr_link && !connector {
-            trim_route_parallel_overlap(alignment, &pts)
+            trim_route_parallel_overlap(alignment, route_index, &pts)
         } else {
             vec![pts.clone()]
         };
         if draw_pieces.is_empty() {
             continue;
         }
-        accepted.push(pts.clone());
+        accepted.insert_polyline(&pts);
         let before = out.rails.len();
         let trims: Vec<(Vec2, Vec2)> = plan
             .trims
@@ -3236,11 +3769,11 @@ pub fn project_features(
         let source = track_source_label(way_id);
         if trims.is_empty() {
             for piece in draw_pieces {
-                add_rail_feature(&mut out, alignment, piece, keep_far, way_id, source);
+                add_rail_feature(&mut out, route_index, piece, keep_far, way_id, source);
             }
         } else {
             for piece in super::turnout_world::apply_trims(&pts, &trims) {
-                add_rail_feature(&mut out, alignment, piece, keep_far, way_id, source);
+                add_rail_feature(&mut out, route_index, piece, keep_far, way_id, source);
             }
         }
         if connector {
@@ -3253,7 +3786,7 @@ pub fn project_features(
     let mut curve_s: Vec<i32> = plan
         .curves
         .iter()
-        .map(|c| nearest_s(alignment, centroid(&c.points)) as i32)
+        .map(|c| nearest_s_index(route_index, centroid(&c.points)) as i32)
         .collect();
     curve_s.sort();
     curve_s.dedup_by(|a, b| (*a - *b).abs() < 20);
@@ -3266,15 +3799,22 @@ pub fn project_features(
         } else {
             "OSM"
         };
-        add_rail_feature(&mut out, alignment, curve.points, false, 0, curve_source);
+        add_rail_feature(&mut out, route_index, curve.points, false, 0, curve_source);
         for r in &mut out.rails[before..] {
             r.connector = true;
         }
     }
     if !nwr_present {
-        add_default_companions(alignment, &live_ways, &route_local, &raw_rails, &mut out);
+        add_default_companions(
+            alignment,
+            route_index,
+            &live_ways,
+            &route_local,
+            &raw_rails,
+            &mut out,
+        );
     }
-    add_nwr_turnouts(alignment, corridor, &mut out);
+    add_nwr_turnouts(alignment, route_index, corridor, &mut out);
     // Every live track centre line beside the driven line shares the track
     // clearance zone. Snapshot the lines before scenery is filtered.
     let rails: Vec<super::world::OwRail> = out.rails.clone();
@@ -3298,7 +3838,7 @@ pub fn project_features(
         }
         let outline: Vec<Vec2> = b.outline.iter().map(|p| local(*p)).collect();
         let c = centroid(&outline);
-        if dist_to_route(alignment, c) > FEATURE_RANGE_M {
+        if !route_index.is_near(c, FEATURE_RANGE_M) {
             continue;
         }
         let radius = outline.iter().map(|p| p.distance(c)).fold(0.0f32, f32::max);
@@ -3365,7 +3905,7 @@ pub fn project_features(
             name: b.name.clone(),
             shed: false,
             shop: b.shop,
-            s: nearest_s(alignment, c),
+            s: nearest_s_index(&route_index, c),
             radius,
         });
     }
@@ -3410,7 +3950,7 @@ pub fn project_features(
                 continue;
             }
             let c = centroid(&pts);
-            if dist_to_route(alignment, c) > FEATURE_RANGE_M + road.width_m() {
+            if !route_index.is_near(c, FEATURE_RANGE_M + road.width_m()) {
                 continue;
             }
             let radius = pts.iter().map(|p| p.distance(c)).fold(0.0f32, f32::max);
@@ -3426,7 +3966,7 @@ pub fn project_features(
                 maxspeed_kmh: road.maxspeed_kmh,
                 sidewalk: road.sidewalk,
                 surface: road.surface.clone(),
-                s: nearest_s(alignment, c),
+                s: nearest_s_index(&route_index, c),
                 radius,
             });
         }
@@ -3441,11 +3981,11 @@ pub fn project_features(
     for w in &corridor.water {
         let pts: Vec<Vec2> = w.points.iter().map(|p| local(*p)).collect();
         let c = centroid(&pts);
-        if dist_to_route(alignment, c) > FEATURE_RANGE_M + 15.0 {
+        if !route_index.is_near(c, FEATURE_RANGE_M + 15.0) {
             continue;
         }
         let radius = pts.iter().map(|p| p.distance(c)).fold(0.0f32, f32::max);
-        let s = nearest_s(alignment, c);
+        let s = nearest_s_index(&route_index, c);
         let under_rail_bridge = alignment
             .structure_at(s)
             .is_some_and(|st| st.kind == AlignStructureKind::Bridge);
@@ -3506,7 +4046,7 @@ pub fn project_features(
                 out.water_lines.push(OwWaterLine {
                     points: piece,
                     kind: w.kind,
-                    s: nearest_s(alignment, pc),
+                    s: nearest_s_index(&route_index, pc),
                     radius: pr,
                 });
             }
@@ -3516,7 +4056,7 @@ pub fn project_features(
     for a in &corridor.areas {
         let pts: Vec<Vec2> = a.outline.iter().map(|p| local(*p)).collect();
         let c = centroid(&pts);
-        if dist_to_route(alignment, c) > FEATURE_RANGE_M + 40.0 {
+        if !route_index.is_near(c, FEATURE_RANGE_M + 40.0) {
             continue;
         }
         let mut bbox = (
@@ -3537,14 +4077,14 @@ pub fn project_features(
             kind: a.kind,
             bbox,
             leaf_type: a.leaf_type.clone(),
-            s: nearest_s(alignment, c),
+            s: nearest_s_index(&route_index, c),
             radius,
         });
     }
 
     for t in &corridor.trees {
         let l = local(t.pos);
-        if dist_to_route(alignment, l) > FEATURE_RANGE_M {
+        if !route_index.is_near(l, FEATURE_RANGE_M) {
             continue;
         }
         let height = t.height_m.unwrap_or(11.0).clamp(3.0, 30.0);
@@ -3559,7 +4099,7 @@ pub fn project_features(
             pos: l,
             kind: t.kind,
             height,
-            s: nearest_s(alignment, l),
+            s: nearest_s_index(&route_index, l),
         });
     }
     // Tree rows: plant a tree every 6 m along each row.
@@ -3574,7 +4114,7 @@ pub fn project_features(
             let n = (len / 6.0).floor().max(1.0) as usize;
             for k in 0..=n {
                 let p = a.lerp(b, k as f32 / n as f32);
-                if dist_to_route(alignment, p) > FEATURE_RANGE_M {
+                if !route_index.is_near(p, FEATURE_RANGE_M) {
                     continue;
                 }
                 if clearance::track_lateral_distance(alignment, &rails, p)
@@ -3586,7 +4126,7 @@ pub fn project_features(
                     pos: p,
                     kind: super::corridor::TreeKind::Broadleaf,
                     height: 9.0,
-                    s: nearest_s(alignment, p),
+                    s: nearest_s_index(&route_index, p),
                 });
             }
         }
@@ -3604,7 +4144,7 @@ pub fn project_features(
         };
         for p in row {
             let l = local(*p);
-            if dist_to_route(alignment, l) <= FEATURE_RANGE_M + 30.0 {
+            if route_index.is_near(l, FEATURE_RANGE_M + 30.0) {
                 line.push(l);
             } else {
                 flush(&mut line, &mut out);
@@ -3618,11 +4158,11 @@ pub fn project_features(
     let mut keep_line = |pts: &[LatLon]| -> Option<(Vec<Vec2>, f32, f32)> {
         let l: Vec<Vec2> = pts.iter().map(|p| local(*p)).collect();
         let c = centroid(&l);
-        if dist_to_route(alignment, c) > FEATURE_RANGE_M {
+        if !route_index.is_near(c, FEATURE_RANGE_M) {
             return None;
         }
         let radius = l.iter().map(|p| p.distance(c)).fold(0.0f32, f32::max);
-        Some((l, nearest_s(alignment, c), radius))
+        Some((l, nearest_s_index(&route_index, c), radius))
     };
     for b in &corridor.barriers {
         let l: Vec<Vec2> = b.points.iter().map(|p| local(*p)).collect();
@@ -3631,14 +4171,14 @@ pub fn project_features(
                 continue;
             }
             let c = centroid(&points);
-            if dist_to_route(alignment, c) > FEATURE_RANGE_M {
+            if !route_index.is_near(c, FEATURE_RANGE_M) {
                 continue;
             }
             let radius = points.iter().map(|p| p.distance(c)).fold(0.0f32, f32::max);
             out.barriers.push(OwBarrier {
                 kind: b.kind,
                 points,
-                s: nearest_s(alignment, c),
+                s: nearest_s_index(&route_index, c),
                 radius,
             });
         }
@@ -3650,41 +4190,45 @@ pub fn project_features(
     }
     for l in &corridor.lamps {
         let p = local(*l);
-        if dist_to_route(alignment, p) <= 90.0
+        if route_index.is_near(p, 90.0)
             && clearance::track_lateral_distance(alignment, &rails, p)
                 >= clearance::clearance_half_width() + 0.6
         {
             out.lamps.push(OwPoint {
                 pos: p,
-                s: nearest_s(alignment, p),
+                s: nearest_s_index(&route_index, p),
             });
         }
     }
     for t in &corridor.traffic_signals {
         let p = local(*t);
-        if dist_to_route(alignment, p) <= 90.0
+        if route_index.is_near(p, 90.0)
             && clearance::track_lateral_distance(alignment, &rails, p)
                 >= clearance::clearance_half_width() + 0.6
         {
             out.traffic_signals.push(OwPoint {
                 pos: p,
-                s: nearest_s(alignment, p),
+                s: nearest_s_index(&route_index, p),
             });
         }
     }
     for f in &corridor.furniture {
         let p = local(f.pos);
-        if dist_to_route(alignment, p) <= 90.0
+        if route_index.is_near(p, 90.0)
             && clearance::track_lateral_distance(alignment, &rails, p)
                 >= clearance::clearance_half_width() + 0.6
         {
             out.furniture.push(OwFurniture {
                 kind: f.kind,
                 pos: p,
-                s: nearest_s(alignment, p),
+                s: nearest_s_index(&route_index, p),
             });
         }
     }
+    info!(
+        "Open World projection: completed in {:.2} s",
+        projection_started.elapsed().as_secs_f32()
+    );
     out
 }
 
@@ -3792,9 +4336,17 @@ pub fn setup_openworld(
         bbox,
         corridor_chunks,
         corridor_next_chunk,
+        os_chunks,
         corridor_ready_until_s,
         ..
     } = prepared;
+    let index_started = std::time::Instant::now();
+    let route_index = Arc::new(LocalSegmentIndex::from_alignment(&alignment));
+    info!(
+        "Open World route index: {} segment(s) built in {:.2} s",
+        route_index.segments.len(),
+        index_started.elapsed().as_secs_f32()
+    );
     info!(
         "Open World: {} | corridor {} ({:.4}, {:.4}, {:.4}, {:.4}) {} | OSM {}",
         route_name,
@@ -3806,7 +4358,7 @@ pub fn setup_openworld(
         summary,
         osm_timestamp
     );
-    let features = project_features(&alignment, &corridor, &mut dem);
+    let features = project_features_indexed(&alignment, &corridor, &mut dem, route_index.as_ref());
     info!(
         "Open World local features: {} building(s), {} road(s), {} tree(s), {} platform(s), {} area(s), {} mast(s)",
         features.buildings.len(),
@@ -3818,12 +4370,32 @@ pub fn setup_openworld(
     );
     let corridor_data_complete = corridor_next_chunk >= corridor_chunks.len();
     data.stream = None;
-    data.corridor_fetch = CorridorFetcher::spawn(corridor_chunks, corridor_next_chunk);
+    data.corridor_specs = corridor_chunks.clone();
+    data.corridor_fetched.clear();
+    let startup_corridor_chunks = corridor_chunks
+        .iter()
+        .filter(|spec| spec.s0 < AHEAD_M)
+        .cloned()
+        .collect();
+    data.corridor_fetch = CorridorFetcher::spawn(startup_corridor_chunks);
+    if !data.corridor_specs.is_empty() && data.corridor_fetch.is_none() {
+        warn!("Open World: could not start the nearby OSM fetch worker");
+    }
+    data.os_specs = os_chunks.clone();
+    data.os_fetched.clear();
+    data.os_fetched.extend(
+        os_chunks
+            .iter()
+            .take(OS_STARTUP_CHUNKS)
+            .map(|spec| spec.index),
+    );
+    data.os_fetcher = None;
     data.corridor_ready_until_s = corridor_ready_until_s;
     data.corridor_data_complete = corridor_data_complete;
     let initial_alignment = Arc::new(alignment.clone());
     let initial_features = Arc::new(features.clone());
     data.alignment = Some(alignment);
+    data.route_index = Some(route_index);
     data.features = features;
     data.corridors = Some(corridor);
     data.dem = Some(dem);
@@ -3838,6 +4410,7 @@ pub fn setup_openworld(
     data.receivers.clear();
     data.initial_indices.clear();
     data.initial_total = 0;
+    data.feature_revision = data.feature_revision.wrapping_add(1);
 
     // Start a small worker pool and queue the initial chunks behind the
     // loading screen. The same pool code runs in the full-load test.
@@ -4074,6 +4647,12 @@ fn spawn_chunk(
 /// projected features and any new road crossings. The track profile stays
 /// as built.
 fn apply_corridor_outcome(data: &mut OwData, mut outcome: ChunkFetchOutcome) {
+    data.corridor_fetched.insert(outcome.spec.index);
+    let osm_counts = (
+        outcome.data.rail.ways.len(),
+        outcome.data.roads.len(),
+        outcome.data.buildings.len(),
+    );
     let osm_fit_flagged = super::track_align::fit_corridor_osm_rail(&mut outcome.data);
     if osm_fit_flagged > 0 {
         info!("Open World corridor chunk OSM rail alignment fit: {osm_fit_flagged} way(s) flagged");
@@ -4086,6 +4665,7 @@ fn apply_corridor_outcome(data: &mut OwData, mut outcome: ChunkFetchOutcome) {
         .filter(|w| w.tags.is_live())
         .cloned()
         .collect();
+    let route_index = data.route_index.clone();
     let Some(alignment) = data.alignment.as_mut() else {
         return;
     };
@@ -4093,11 +4673,20 @@ fn apply_corridor_outcome(data: &mut OwData, mut outcome: ChunkFetchOutcome) {
         return;
     };
     route_build::extend_road_crossings(alignment, &outcome.data, dem);
-    let new_features = project_features(alignment, &outcome.data, dem);
+    let new_features = if let Some(route_index) = route_index {
+        project_features_indexed(alignment, &outcome.data, dem, &route_index)
+    } else {
+        project_features(alignment, &outcome.data, dem)
+    };
     data.features.merge_from(new_features);
     if let Some(corridor) = data.corridors.as_mut() {
         corridor.merge_from(&outcome.data);
     }
+    data.feature_revision = data.feature_revision.wrapping_add(1);
+    info!(
+        "Open World source fill: OSM chunk {} supplied {} rail way(s), {} road(s), {} building(s); NWR and OS retain higher priority",
+        outcome.spec.index, osm_counts.0, osm_counts.1, osm_counts.2
+    );
     data.corridor_ready_until_s = data.corridor_ready_until_s.max(outcome.spec.s1);
     refresh_corridor_ready_chunks(data);
     info!(
@@ -4110,6 +4699,67 @@ fn apply_corridor_outcome(data: &mut OwData, mut outcome: ChunkFetchOutcome) {
         } else {
             ", cached on disk"
         }
+    );
+}
+
+fn stable_os_feature_id(points: &[LatLon]) -> i64 {
+    let mut hash = 0xcbf29ce484222325u64;
+    for point in points {
+        for byte in point
+            .lat
+            .to_bits()
+            .to_le_bytes()
+            .into_iter()
+            .chain(point.lon.to_bits().to_le_bytes())
+        {
+            hash ^= u64::from(byte);
+            hash = hash.wrapping_mul(0x100000001b3);
+        }
+    }
+    -((hash % 1_999_998 + 1) as i64)
+}
+
+fn apply_os_outcome(data: &mut OwData, outcome: OsFetchOutcome) {
+    let mut local = CorridorData::default();
+    local.bbox = outcome.spec.bbox;
+    let summary = super::os::apply_os_to_corridor(&mut local, &outcome.data);
+    for way in &mut local.rail.ways {
+        way.tags.way_id = stable_os_feature_id(&way.points);
+    }
+    for road in &mut local.roads {
+        road.id = stable_os_feature_id(&road.points);
+    }
+    for water in &mut local.water {
+        water.id = stable_os_feature_id(&water.points);
+    }
+    let route_index = data.route_index.clone();
+    let Some(alignment) = data.alignment.as_mut() else {
+        return;
+    };
+    let Some(dem) = data.dem.as_mut() else {
+        return;
+    };
+    route_build::extend_road_crossings(alignment, &local, dem);
+    let new_features = if let Some(route_index) = route_index {
+        project_features_indexed(alignment, &local, dem, &route_index)
+    } else {
+        project_features(alignment, &local, dem)
+    };
+    data.features.merge_from(new_features);
+    if let Some(corridor) = data.corridors.as_mut() {
+        corridor.merge_from(&local);
+    }
+    data.os_fetched.insert(outcome.spec.index);
+    data.feature_revision = data.feature_revision.wrapping_add(1);
+    info!(
+        "Open World source fill: OS chunk {} ({}) {}",
+        outcome.spec.index,
+        if outcome.cached {
+            "cache"
+        } else {
+            "spatial read"
+        },
+        summary
     );
 }
 
@@ -4217,16 +4867,20 @@ pub fn stream_openworld(
     // features before new geometry chunks are queued.
     {
         let mut got: Vec<ChunkFetchOutcome> = Vec::new();
-        let mut failed: Option<String> = None;
+        let mut failed: Vec<(i32, String)> = Vec::new();
         let mut finished = false;
+        let mut received = 0usize;
         if let Some(fetcher) = data.corridor_fetch.as_ref() {
             if let Ok(rx) = fetcher.rx.lock() {
                 loop {
                     match rx.try_recv() {
-                        Ok(Ok(outcome)) => got.push(outcome),
+                        Ok(Ok(outcome)) => {
+                            received += 1;
+                            got.push(outcome);
+                        }
                         Ok(Err(error)) => {
-                            failed = Some(error);
-                            break;
+                            received += 1;
+                            failed.push(error);
                         }
                         Err(std::sync::mpsc::TryRecvError::Empty) => break,
                         Err(std::sync::mpsc::TryRecvError::Disconnected) => break,
@@ -4235,10 +4889,8 @@ pub fn stream_openworld(
             }
         }
         if let Some(fetcher) = data.corridor_fetch.as_mut() {
-            fetcher.remaining = fetcher.remaining.saturating_sub(got.len());
-            if fetcher.remaining == 0 && failed.is_none() {
-                finished = true;
-            }
+            fetcher.remaining = fetcher.remaining.saturating_sub(received);
+            finished = fetcher.remaining == 0 || !failed.is_empty();
         }
         let mut refreshed: Vec<(i32, i32)> = Vec::new();
         for outcome in got {
@@ -4263,13 +4915,78 @@ pub fn stream_openworld(
                 invalidate_chunk(&mut data, idx);
             }
         }
-        if let Some(error) = failed {
-            warn!("Open World corridor chunk fetch failed: {error}; will retry on next visit");
+        for (index, error) in failed {
+            data.corridor_fetched.insert(index);
+            warn!(
+                "Open World corridor chunk {index} failed: {error}; continuing with NWR, OS and cache"
+            );
         }
         if finished {
             data.corridor_fetch = None;
-            data.corridor_data_complete = true;
+            data.corridor_data_complete = data.corridor_fetched.len() >= data.corridor_specs.len();
             refresh_corridor_ready_chunks(&mut data);
+        }
+    }
+    {
+        let mut got = Vec::new();
+        let mut failed = Vec::new();
+        let mut finished = false;
+        if let Some(fetcher) = data.os_fetcher.as_ref() {
+            if let Ok(rx) = fetcher.rx.lock() {
+                loop {
+                    match rx.try_recv() {
+                        Ok(Ok(outcome)) => got.push(outcome),
+                        Ok(Err(error)) => failed.push(error),
+                        Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                        Err(std::sync::mpsc::TryRecvError::Disconnected) => break,
+                    }
+                }
+            }
+        }
+        if let Some(fetcher) = data.os_fetcher.as_mut() {
+            fetcher.remaining = fetcher
+                .remaining
+                .saturating_sub(got.len().saturating_add(failed.len()));
+            finished = fetcher.remaining == 0;
+        }
+        let mut refreshed = Vec::new();
+        for outcome in got {
+            let index = outcome.spec.index;
+            let start = outcome.spec.s0;
+            let end = outcome.spec.s1;
+            let has_features = !outcome.data.rail.is_empty()
+                || !outcome.data.stations.is_empty()
+                || !outcome.data.roads.is_empty()
+                || !outcome.data.contours.is_empty()
+                || !outcome.data.buildings.is_empty()
+                || !outcome.data.woodland.is_empty()
+                || !outcome.data.surface_water.is_empty();
+            if has_features {
+                apply_os_outcome(&mut data, outcome);
+                refreshed.push((start, end));
+            } else {
+                data.os_fetched.insert(index);
+                info!("Open World source fill: OS chunk {index} contains no mapped features");
+            }
+        }
+        for (index, error) in failed {
+            data.os_fetched.insert(index);
+            warn!("Open World OS chunk {index} read failed: {error}; using NWR and cached data");
+        }
+        for (start, end) in refreshed {
+            let lo = (start / CHUNK_LEN_M).floor() as i32;
+            let hi = (((end - 1e-3) / CHUNK_LEN_M).floor() as i32).max(lo);
+            for idx in lo..=hi {
+                for (entity, chunk) in &chunks {
+                    if chunk.0 == idx {
+                        commands.entity(entity).try_despawn();
+                    }
+                }
+                invalidate_chunk(&mut data, idx);
+            }
+        }
+        if finished {
+            data.os_fetcher = None;
         }
     }
     let centre = state.s_front;
@@ -4284,6 +5001,23 @@ pub fn stream_openworld(
         data.stream = Some(stream);
         return;
     };
+    if stream
+        .snapshot
+        .as_ref()
+        .is_none_or(|(revision, _, _)| *revision != data.feature_revision)
+    {
+        stream.snapshot = data.alignment.as_ref().map(|alignment| {
+            (
+                data.feature_revision,
+                Arc::new(alignment.clone()),
+                Arc::new(data.features.clone()),
+            )
+        });
+    }
+    let snapshot = stream
+        .snapshot
+        .as_ref()
+        .map(|(_, alignment, features)| (alignment.clone(), features.clone()));
     let max_idx = (alignment_len / CHUNK_LEN_M).ceil() as i32;
     // Prefetch along the direction of travel; when stopped keep the last one.
     // Direction comes from the sign of the train's speed. Small noise while
@@ -4302,6 +5036,71 @@ pub fn stream_openworld(
     let (ahead_m, behind_m) = range_limits(speed);
     let (lo, hi) = chunk_range_dir(centre, ahead_m, behind_m, dir);
     prune_chunks(&mut commands, &mut data, &chunks, lo, hi);
+
+    if data.os_fetcher.is_none() && !data.os_specs.is_empty() {
+        let mut requested: Vec<CorridorChunkSpec> = data
+            .os_specs
+            .iter()
+            .filter(|spec| {
+                spec.s1 >= centre - behind_m
+                    && spec.s0 <= centre + ahead_m
+                    && !data.os_fetched.contains(&spec.index)
+            })
+            .cloned()
+            .collect();
+        requested.sort_by(|a, b| {
+            let da = ((a.s0 + a.s1) * 0.5 - centre).abs();
+            let db = ((b.s0 + b.s1) * 0.5 - centre).abs();
+            da.total_cmp(&db)
+        });
+        requested.truncate((ahead_m / CORRIDOR_CHUNK_LEN_M).ceil() as usize + 1);
+        if !requested.is_empty() {
+            info!(
+                "Open World OS: reading {} nearby indexed chunk(s) around {:.0} m",
+                requested.len(),
+                centre
+            );
+            let requested_ids: Vec<i32> = requested.iter().map(|spec| spec.index).collect();
+            data.os_fetcher = OsFetcher::spawn(requested);
+            if data.os_fetcher.is_none() {
+                error!("Open World: could not start the nearby OS read worker");
+                data.os_fetched.extend(requested_ids);
+            }
+        }
+    }
+
+    if data.corridor_fetch.is_none() && !data.corridor_specs.is_empty() {
+        let mut requested: Vec<CorridorChunkSpec> = data
+            .corridor_specs
+            .iter()
+            .filter(|spec| {
+                spec.s1 >= centre - behind_m
+                    && spec.s0 <= centre + ahead_m
+                    && (data.os_specs.is_empty() || data.os_fetched.contains(&spec.index))
+                    && !data.corridor_fetched.contains(&spec.index)
+            })
+            .cloned()
+            .collect();
+        requested.sort_by(|a, b| {
+            let da = ((a.s0 + a.s1) * 0.5 - centre).abs();
+            let db = ((b.s0 + b.s1) * 0.5 - centre).abs();
+            da.total_cmp(&db)
+        });
+        requested.truncate((ahead_m / CORRIDOR_CHUNK_LEN_M).ceil() as usize + 1);
+        if !requested.is_empty() {
+            let requested_ids: Vec<i32> = requested.iter().map(|spec| spec.index).collect();
+            info!(
+                "Open World OSM: requesting {} nearby gap chunk(s) around {:.0} m",
+                requested.len(),
+                centre
+            );
+            data.corridor_fetch = CorridorFetcher::spawn(requested);
+            if data.corridor_fetch.is_none() {
+                warn!("Open World: could not start the nearby OSM fetch worker");
+                data.corridor_fetched.extend(requested_ids);
+            }
+        }
+    }
 
     // Collect finished chunks and drop anything the train has left behind.
     for done in drain_chunk_results(&mut data, &mut stream) {
@@ -4382,10 +5181,8 @@ pub fn stream_openworld(
         }
         // Queue the urgent chunk on the worker pool. Never build it on the
         // render thread, so driving never freezes waiting for a chunk.
-        if let Some(alignment) = data.alignment.as_ref() {
-            let a = Arc::new(alignment.clone());
-            let f = Arc::new(data.features.clone());
-            if queue_chunk(&mut stream, idx, &a, &f) {
+        if let Some((alignment, features)) = snapshot.as_ref() {
+            if queue_chunk(&mut stream, idx, alignment, features) {
                 info!(
                     "Open World urgent chunk {:.0}-{:.0}: queued on worker pool",
                     idx as f32 * CHUNK_LEN_M,
@@ -4403,8 +5200,6 @@ pub fn stream_openworld(
         && !stream.workers.is_empty()
         && stream.queue.as_ref().is_some_and(|q| !q.is_closed())
     {
-        let alignment_snapshot = data.alignment.as_ref().map(|a| Arc::new(a.clone()));
-        let features_snapshot = Arc::new(data.features.clone());
         let mut missing: Vec<i32> = Vec::new();
         for idx in lo..=hi.min(max_idx) {
             if idx < 0
@@ -4441,10 +5236,10 @@ pub fn stream_openworld(
             if outstanding >= MAX_OUTSTANDING_CHUNKS {
                 break;
             }
-            let Some(alignment_arc) = alignment_snapshot.as_ref() else {
+            let Some((alignment_arc, features_arc)) = snapshot.as_ref() else {
                 break;
             };
-            if queue_chunk(&mut stream, idx, alignment_arc, &features_snapshot) {
+            if queue_chunk(&mut stream, idx, alignment_arc, features_arc) {
                 // queued
             } else {
                 warn!("Open World: chunk worker stopped; no new chunks queued");
@@ -4471,11 +5266,17 @@ pub fn cleanup_openworld(mut data: ResMut<OwData>) {
     // Stop and join the chunk worker before the session data goes away.
     data.stream = None;
     data.corridor_fetch = None;
+    data.os_fetcher = None;
+    data.os_specs.clear();
+    data.os_fetched.clear();
+    data.corridor_specs.clear();
+    data.corridor_fetched.clear();
     data.corridor_ready_until_s = 0.0;
     data.corridor_data_complete = true;
     data.corridor_ready_chunks.clear();
     data.prepared = None;
     data.alignment = None;
+    data.route_index = None;
     data.features = OwFeatures::default();
     data.corridors = None;
     data.chunks.clear();
@@ -4500,6 +5301,147 @@ mod stream_tests {
     use super::*;
 
     #[test]
+    fn startup_os_query_covers_only_the_initial_route_area() {
+        let points: Vec<LatLon> = (0..60)
+            .map(|i| LatLon::new(56.0 + f64::from(i) * 0.001, -4.0))
+            .collect();
+        let startup = startup_os_bbox(&points).expect("startup area");
+        let full = Bbox::new(
+            points.first().unwrap().lat - 0.012,
+            points.first().unwrap().lon - 0.012,
+            points.last().unwrap().lat + 0.012,
+            points.last().unwrap().lon + 0.012,
+        );
+        assert!(
+            startup.north - startup.south < full.north - full.south,
+            "startup reads must not span the full route: {startup:?} vs {full:?}"
+        );
+        assert!(
+            startup.north < full.north,
+            "startup query should stop near the train"
+        );
+    }
+
+    #[test]
+    fn british_rail_source_priority_is_nwr_then_os_then_osm() {
+        assert!(rail_way_priority(-2_000_001) < rail_way_priority(-1));
+        assert!(rail_way_priority(-1) < rail_way_priority(1));
+    }
+
+    #[test]
+    fn local_route_index_matches_linear_projection_near_and_far() {
+        let origin = LatLon::new(56.0, -4.0);
+        let samples: Vec<route_build::AlignSample> = (0..=200)
+            .map(|i| {
+                let x = i as f32 * 10.0;
+                let y = (x / 300.0).sin() * 80.0;
+                route_build::AlignSample {
+                    s_m: x,
+                    pos: origin,
+                    local: Vec2::new(x, y),
+                    elev_m: 0.0,
+                    heading: 0.0,
+                    curvature: 0.0,
+                    grade_percent: 0.0,
+                }
+            })
+            .collect();
+        let alignment = Alignment {
+            origin,
+            base_elev_m: 0.0,
+            samples,
+            length_m: 2000.0,
+            stations: Vec::new(),
+            electrified: false,
+            maxspeed_kmh: None,
+            structures: Vec::new(),
+            road_crossings: Vec::new(),
+            profile_warnings: Vec::new(),
+        };
+        let index = LocalSegmentIndex::from_alignment(&alignment);
+        let route: Vec<Vec2> = alignment
+            .samples
+            .iter()
+            .map(|sample| sample.local)
+            .collect();
+        for point in [
+            Vec2::new(525.0, 70.0),
+            Vec2::new(1150.0, -95.0),
+            Vec2::new(2050.0, 360.0),
+        ] {
+            let (s, lateral) = route_project(&alignment, point);
+            let indexed = index
+                .nearest(point)
+                .expect("indexed nearest route projection");
+            let exact_distance = dist_to_polyline(point, &route);
+            assert!((indexed.0 - s).abs() < 1e-3);
+            assert!((indexed.1 - lateral).abs() < 1e-3);
+            assert!((indexed.2 - exact_distance).abs() < 1e-3);
+            let tolerance = indexed.2 + 0.01;
+            assert!(index.project(point, tolerance).is_some());
+            if indexed.2 > 0.1 {
+                assert!(index.project(point, indexed.2 - 0.1).is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn ground_profile_progress_reports_completed_route_samples() {
+        use super::super::graph::RoutePlan;
+        use super::super::route_build::build_alignment_with_os_progress;
+
+        let start = LatLon::new(56.0, -4.0);
+        let end = LatLon::new(56.03, -4.0);
+        let plan = RoutePlan {
+            start,
+            end,
+            points: vec![start, end],
+            length_m: haversine_m(start, end),
+            stations: Vec::new(),
+            start_snap_m: 0.0,
+            end_snap_m: 0.0,
+            electrified: false,
+            electrified_fraction: 0.0,
+            gauge_assumed: false,
+            maxspeed_kmh: None,
+            tracks_max: 1,
+            warnings: Vec::new(),
+            way_count: 0,
+        };
+        let mut progress = Vec::new();
+        let alignment = build_alignment_with_os_progress(
+            &plan,
+            &CorridorData::default(),
+            None,
+            |_| Ok(0.0),
+            |done, total| progress.push((done, total)),
+        )
+        .expect("build profile");
+
+        assert!(progress.len() > 2, "long profiles report incremental work");
+        assert_eq!(progress.first().map(|sample| sample.0), Some(0));
+        let ground_sample_count = progress.first().map(|sample| sample.1).unwrap_or(0);
+        assert!(
+            ground_sample_count < alignment.samples.len(),
+            "ground sampling is coarser than the track geometry"
+        );
+        assert!(
+            progress
+                .iter()
+                .all(|sample| sample.1 == ground_sample_count)
+        );
+        assert_eq!(
+            progress.last(),
+            Some(&(ground_sample_count, ground_sample_count))
+        );
+        assert!(
+            progress
+                .windows(2)
+                .all(|pair| { pair[0].0 < pair[1].0 && pair[0].1 == pair[1].1 })
+        );
+    }
+
+    #[test]
     fn lookahead_points_in_the_travel_direction() {
         // Forward: long range ahead (larger s), short tail behind.
         let (lo, hi) = chunk_range_dir(1000.0, 2600.0, 300.0, 1.0);
@@ -4518,7 +5460,7 @@ mod stream_tests {
     fn late_corridor_data_rebuilds_a_chunk_with_scenery() {
         use super::super::corridor::{Building, CorridorData, Road, RoadKind, Sidewalk, Tree};
         use super::super::map_data::Bbox;
-        use super::super::nwr::read_zip_near;
+        use super::super::nwr::read_zip_near_with_progress;
         use super::super::route_build::{
             build_alignment_with_os, from_local, track_from_alignment,
         };
@@ -4532,7 +5474,17 @@ mod stream_tests {
         let stirling = LatLon::new(56.11965, -3.93430);
         let dunblane = LatLon::new(56.18584, -3.96571);
         let bbox = Bbox::around(stirling, dunblane, 0.04);
-        let model = read_zip_near(&zip, bbox).expect("read committed NWR zip");
+        let mut nwr_progress = Vec::new();
+        let model = read_zip_near_with_progress(&zip, bbox, |done, total| {
+            nwr_progress.push((done, total));
+        })
+        .expect("read committed NWR zip");
+        assert!(nwr_progress.len() > 2);
+        assert!(nwr_progress.windows(2).all(|pair| pair[0].0 < pair[1].0));
+        assert_eq!(
+            nwr_progress.last(),
+            Some(&(model.links_scanned, Some(model.links_scanned)))
+        );
         let nearest = |target: LatLon| -> LatLon {
             let mut best = (f64::INFINITY, target);
             for link in &model.links {

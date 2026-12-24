@@ -146,6 +146,12 @@ fn make_test_gpkg(path: &Path) {
         [gpkg_blob(2, &[rail.clone()], 4326)],
     )
     .unwrap();
+    let distant_rail = vec![(-3.0, 54.0), (-2.99, 54.01)];
+    conn.execute(
+        "INSERT INTO rail (fid, geom, type) VALUES (2, ?1, 'Multi Track')",
+        [gpkg_blob(2, &[distant_rail], 4326)],
+    )
+    .unwrap();
     conn.execute(
         "INSERT INTO railway_stations (fid, geom, type, name) VALUES (1, ?1, 'Station', 'Test Halt')",
         [gpkg_blob(1, &[vec![(-4.190, 56.112)]], 4326)],
@@ -301,6 +307,35 @@ fn reads_all_seven_layers_from_geopackage() {
     let steady = os.steady_height(p, 100.0).expect("near contour");
     assert!(steady > 100.0 && steady < 123.5, "steady {steady}");
     fs::remove_dir_all(dir).ok();
+}
+
+#[test]
+fn corridor_reads_only_nearby_features_reports_work_and_reuses_cache() {
+    let dir = temp_dir("spatial-cache");
+    let path = dir.join("tiny.gpkg");
+    let cache_dir = dir.join("cache");
+    make_test_gpkg(&path);
+    let store = OsStore::open(&path).expect("open gpkg");
+    let bbox = Bbox::new(56.09, -4.22, 56.13, -4.17);
+    let mut progress = Vec::new();
+    let (corridor, cached) = store
+        .read_corridor_cached_in(bbox, &cache_dir, |done, total, layer| {
+            progress.push((done, total, layer.to_string()));
+        })
+        .expect("read cached corridor");
+    assert!(!cached);
+    assert_eq!(corridor.rail.len(), 1, "distant rail must be excluded");
+    assert_eq!(progress.len(), 7);
+    assert_eq!(progress.last().map(|p| (p.0, p.1)), Some((7, 7)));
+
+    let mut cache_progress = 0;
+    let (cached_corridor, cached) = store
+        .read_corridor_cached_in(bbox, &cache_dir, |_, _, _| cache_progress += 1)
+        .expect("read cached corridor");
+    assert!(cached);
+    assert_eq!(cache_progress, 0);
+    assert_eq!(cached_corridor.summary(), corridor.summary());
+    fs::remove_dir_all(dir).expect("remove test files");
 }
 
 #[test]
