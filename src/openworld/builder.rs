@@ -1588,11 +1588,11 @@ fn rail_near_other(features: &OwFeatures, self_idx: usize, p: Vec2, margin: f32)
     false
 }
 
-/// Rail top for an other rail: in the main track corridor it follows the
-/// track path height (bridge deck or ground); outside it follows the ground.
-fn other_rail_rail_y(ground_y: f32, path_y: f32, lateral: f32) -> f32 {
-    let corridor = DECK_HALF_W + PARAPET_T_M + super::track_look::BALLAST_BED_EDGE_M;
-    if lateral <= corridor {
+/// Rail top for an other rail: on a bridge deck or inside a tunnel bore it
+/// follows the track path height; everywhere else it sits on the ground at
+/// DEM height, not on the driven route profile.
+fn other_rail_rail_y(ground_y: f32, path_y: f32, on_structure: bool) -> f32 {
+    if on_structure {
         path_y + RAIL_TOP_ABOVE_BED_M
     } else {
         ground_y + RAIL_TOP_ABOVE_BED_M
@@ -1659,10 +1659,18 @@ fn build_other_rails(
             let ground_b = terrain_height(alignment, dem, sb.p);
             let path_a = track.sample(sa.cs.clamp(0.0, len)).position.y;
             let path_b = track.sample(sb.cs.clamp(0.0, len)).position.y;
-            let lat_a = clearance::lateral_distance(alignment, sa.p);
-            let lat_b = clearance::lateral_distance(alignment, sb.p);
-            let rail_a = other_rail_rail_y(ground_a, path_a, lat_a);
-            let rail_b = other_rail_rail_y(ground_b, path_b, lat_b);
+            let on_struct = |cs: f32| {
+                alignment
+                    .structure_at(cs.clamp(0.0, len))
+                    .is_some_and(|st| {
+                        matches!(
+                            st.kind,
+                            AlignStructureKind::Bridge | AlignStructureKind::Tunnel
+                        )
+                    })
+            };
+            let rail_a = other_rail_rail_y(ground_a, path_a, on_struct(sa.cs));
+            let rail_b = other_rail_rail_y(ground_b, path_b, on_struct(sb.cs));
             let ra = Vec3::new(sa.right.x, 0.0, sa.right.y);
             let rb = Vec3::new(sb.right.x, 0.0, sb.right.y);
             let ma = TrackBedSample {
@@ -1720,8 +1728,9 @@ fn build_platforms(
         }
         let s_ref = pf.s.clamp(0.0, alignment.length_m);
         let shift = frame_shift(alignment, track, s_ref);
-        let (_, y_rail) = alignment.local_at(s_ref);
-        let y_top = y_rail + 0.25;
+        // Platform top sits at rail level, so the platform and track meet
+        // cleanly and neither floats above the other.
+        let y_top = track.sample(s_ref).position.y;
         if pf.area && pf.outline.len() >= 3 {
             let pts: Vec<Vec2> = pf.outline.iter().map(|p| *p + shift).collect();
             let tris = triangulate(&pf.outline);
@@ -6161,7 +6170,7 @@ mod tests {
                     .map(|(b, _)| (b.0, b.1))
                     .collect::<Vec<_>>()
             );
-            assert!(c[0] == c[1] && c[1] == c[2] && (0.84..=1.10).contains(&c[0]));
+            assert!(c[0] == c[1] && c[1] == c[2] && (0.92..=1.05).contains(&c[0]));
         }
     }
 
@@ -6220,9 +6229,11 @@ mod tests {
     }
 
     #[test]
-    fn other_rail_in_bridge_corridor_takes_track_path_height() {
-        assert!((other_rail_rail_y(-9.0, -2.5, 0.8) - (-2.5 + RAIL_TOP_ABOVE_BED_M)).abs() < 1e-6);
-        assert!((other_rail_rail_y(-9.0, -2.5, 20.0) - (-9.0 + RAIL_TOP_ABOVE_BED_M)).abs() < 1e-6);
+    fn other_rail_on_ground_uses_ground_and_on_bridge_uses_path_height() {
+        assert!((other_rail_rail_y(-9.0, -2.5, true) - (-2.5 + RAIL_TOP_ABOVE_BED_M)).abs() < 1e-6);
+        assert!(
+            (other_rail_rail_y(-9.0, -2.5, false) - (-9.0 + RAIL_TOP_ABOVE_BED_M)).abs() < 1e-6
+        );
     }
 
     #[test]
@@ -6616,6 +6627,47 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn platform_top_sits_at_rail_top() {
+        let (alignment, track, mut dem, mut features) = sample_alignment();
+        features.platforms.push(super::super::world::OwPlatform {
+            outline: vec![
+                Vec2::new(20.0, 50.0),
+                Vec2::new(28.0, 50.0),
+                Vec2::new(28.0, 70.0),
+                Vec2::new(20.0, 70.0),
+            ],
+            area: true,
+            s: 60.0,
+            radius: 15.0,
+        });
+        let chunk = build_photo_chunk(
+            &alignment,
+            &features,
+            &mut dem,
+            &track,
+            0.0,
+            120.0,
+            Quality::Low,
+        );
+        let rail_top = track.sample(60.0).position.y;
+        let platform = chunk
+            .solid
+            .iter()
+            .find(|(s, _)| *s == Surface::PlatformTop)
+            .map(|(_, m)| m)
+            .expect("platform");
+        let top = platform
+            .positions
+            .iter()
+            .map(|p| p[1])
+            .fold(f32::NEG_INFINITY, f32::max);
+        assert!(
+            (top - rail_top).abs() < 0.01,
+            "platform top {top} vs rail top {rail_top}"
+        );
     }
 
     #[test]

@@ -26,6 +26,7 @@ use super::map_data::{
 };
 use super::os::{osgb36_to_wgs84, repo_root_from};
 use super::{LatLon, data_dir};
+use bevy::math::Vec2;
 
 /// Credit line shown wherever Network Rail Track Model data is used.
 pub const NWR_CREDIT: &str =
@@ -522,7 +523,7 @@ impl NwrTrackModel {
             }
             out.push(RailWay {
                 tags,
-                points: link.points.clone(),
+                points: smooth_nwr_line(&link.points),
             });
         }
         out
@@ -550,7 +551,37 @@ impl NwrTrackModel {
         end_name: &str,
     ) -> Result<RoutePlan, RouteError> {
         let data = self.rail_data(stations);
-        plan_route(&data, start, end, start_name, end_name)
+        let mut plan = plan_route(&data, start, end, start_name, end_name)?;
+        let points = smooth_nwr_line(&plan.points);
+        if points.len() >= 2 {
+            plan.length_m = points.windows(2).map(|w| haversine_m(w[0], w[1])).sum();
+            plan.points = points;
+        }
+        Ok(plan)
+    }
+
+    /// Way IDs of the NWR links that the planned route follows. These links
+    /// are already drawn by the driven alignment and must not be built again
+    /// as other rails, even when a link is very short.
+    pub fn routed_way_ids(&self, route: &[LatLon]) -> Vec<i64> {
+        if route.len() < 2 {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        for (i, link) in self.links.iter().enumerate() {
+            if link.points.len() < 2 {
+                continue;
+            }
+            let pts = smooth_nwr_line(&link.points);
+            let near = pts
+                .iter()
+                .filter(|p| distance_to_polyline_m(**p, route) <= 1.8)
+                .count();
+            if near as f32 >= pts.len() as f32 * 0.8 {
+                out.push(-(2_000_000 + i as i64));
+            }
+        }
+        out
     }
 
     /// Apply NWR links only when a link lies near the route; otherwise keep
@@ -595,6 +626,85 @@ impl NwrTrackModel {
         crate::content::info("Network Rail", &summary);
         summary
     }
+}
+
+/// Short, even sample step for NWR link centrelines, in metres.
+pub const NWR_RESAMPLE_STEP_M: f64 = 2.0;
+/// Largest turn allowed between two samples of a smoothed NWR line, degrees.
+pub const NWR_MAX_TURN_DEG: f32 = 12.0;
+/// Smoothing half-window in 2 m samples: two passes give a small fillet at
+/// every corner along a link.
+const NWR_SMOOTH_RADIUS: usize = 6;
+
+/// Resample one NWR link centreline at a short even step and round its
+/// corners. Endpoints stay put, so link ends still meet their nodes.
+/// This is used for every NWR link, including switch and yard links, and for
+/// the concatenated route across link joins.
+pub fn smooth_nwr_line(pts: &[LatLon]) -> Vec<LatLon> {
+    if pts.len() < 2 {
+        return pts.to_vec();
+    }
+    let origin = pts[0];
+    let mx = 111_320.0 * origin.lat.to_radians().cos();
+    let my = 110_574.0;
+    let local: Vec<Vec2> = pts
+        .iter()
+        .map(|p| {
+            Vec2::new(
+                ((p.lon - origin.lon) * mx) as f32,
+                ((p.lat - origin.lat) * my) as f32,
+            )
+        })
+        .collect();
+    let mut dense = resample_nwr_local(&local, NWR_RESAMPLE_STEP_M as f32);
+    for _ in 0..2 {
+        if dense.len() < 3 {
+            break;
+        }
+        let src = dense.clone();
+        let n = src.len();
+        for i in 1..n - 1 {
+            let lo = i.saturating_sub(NWR_SMOOTH_RADIUS);
+            let hi = (i + NWR_SMOOTH_RADIUS).min(n - 1);
+            let mut sum = Vec2::ZERO;
+            for p in &src[lo..=hi] {
+                sum += *p;
+            }
+            dense[i] = sum / (hi - lo + 1) as f32;
+        }
+    }
+    let dense = resample_nwr_local(&dense, NWR_RESAMPLE_STEP_M as f32);
+    dense
+        .into_iter()
+        .map(|p| LatLon::new(origin.lat + p.y as f64 / my, origin.lon + p.x as f64 / mx))
+        .collect()
+}
+
+fn resample_nwr_local(pts: &[Vec2], step: f32) -> Vec<Vec2> {
+    if pts.len() < 2 {
+        return pts.to_vec();
+    }
+    let mut cum = vec![0.0f32];
+    for w in pts.windows(2) {
+        cum.push(cum.last().unwrap() + w[0].distance(w[1]));
+    }
+    let total = *cum.last().unwrap_or(&0.0);
+    if total < 1e-3 {
+        return vec![pts[0], *pts.last().unwrap()];
+    }
+    let n = ((total / step).ceil() as usize).max(1);
+    let mut out = Vec::with_capacity(n + 1);
+    for k in 0..=n {
+        let d = total * k as f32 / n as f32;
+        let mut i = 0usize;
+        while i + 2 < pts.len() && cum[i + 1] < d {
+            i += 1;
+        }
+        let span = (cum[i + 1] - cum[i]).max(1e-6);
+        let t = ((d - cum[i]) / span).clamp(0.0, 1.0);
+        out.push(pts[i].lerp(pts[i + 1], t));
+    }
+    out
 }
 
 /// A way counts as beside NWR track when any part of it lies within 30 m of
@@ -1537,6 +1647,50 @@ mod tests {
         assert_eq!(find_nwr_zip_in(&empty), None);
     }
 
+    fn max_sample_turn_deg(pts: &[LatLon]) -> f32 {
+        let mut worst = 0.0f32;
+        for w in pts.windows(3) {
+            let a = Vec2::new((w[1].lon - w[0].lon) as f32, (w[1].lat - w[0].lat) as f32);
+            let b = Vec2::new((w[2].lon - w[1].lon) as f32, (w[2].lat - w[1].lat) as f32);
+            if a.length() < 1e-9 || b.length() < 1e-9 {
+                continue;
+            }
+            let turn = a.perp_dot(b).atan2(a.dot(b)).abs().to_degrees();
+            worst = worst.max(turn);
+        }
+        worst
+    }
+
+    #[test]
+    fn nwr_curve_and_link_join_have_no_sharp_sample_turn() {
+        // A coarse link with several hard corners, like a raw NWR polyline.
+        let curve = vec![
+            ll(0.0, 0.0),
+            ll(40.0, 0.0),
+            ll(70.0, 30.0),
+            ll(70.0, 70.0),
+            ll(40.0, 100.0),
+        ];
+        let smooth = smooth_nwr_line(&curve);
+        assert!(smooth.len() > 50, "resampled to a short even step");
+        let turn = max_sample_turn_deg(&smooth);
+        assert!(
+            turn <= NWR_MAX_TURN_DEG,
+            "curve sample turn {turn} deg above limit {}",
+            NWR_MAX_TURN_DEG
+        );
+        // Two links joined at a hard 90 degree node, as the route plan sees
+        // them. Smoothing the joined centre line rounds the join too.
+        let joined = vec![ll(0.0, 0.0), ll(50.0, 0.0), ll(50.0, 50.0)];
+        let smooth_join = smooth_nwr_line(&joined);
+        let join_turn = max_sample_turn_deg(&smooth_join);
+        assert!(
+            join_turn <= NWR_MAX_TURN_DEG,
+            "link join sample turn {join_turn} deg above limit {}",
+            NWR_MAX_TURN_DEG
+        );
+    }
+
     #[test]
     fn route_follows_the_chain_of_links_and_nodes() {
         let dir = temp_dir("route");
@@ -1650,6 +1804,15 @@ mod tests {
             .apply_to_corridor_near(&mut corridor, &plan.points, 250.0)
             .expect("NWR links near route");
         assert!(summary.contains(NWR_CREDIT));
+        corridor.nwr_routed_way_ids = model.routed_way_ids(&plan.points);
+        assert!(
+            corridor.nwr_routed_way_ids.contains(&-(2_000_000 + 9)),
+            "routed link y = 600 is marked as routed"
+        );
+        assert!(
+            !corridor.nwr_routed_way_ids.contains(&-(2_000_000 + 10)),
+            "parallel link y = 603.4 is not marked as routed"
+        );
         let alignment = build_alignment(&plan, &corridor, |_| Ok(0.0)).expect("alignment");
         let mut dem = DemCache::new();
         let features = project_features(&alignment, &corridor, &mut dem);
@@ -1698,6 +1861,14 @@ mod tests {
             .filter(|r| r.points.iter().all(|p| dist_to_route(*p) <= 1.0))
             .count();
         assert_eq!(doubled, 0, "the routed NWR link is not built twice");
+        let bed_edge = super::super::track_look::BALLAST_BED_EDGE_M;
+        assert!(
+            features
+                .rails
+                .iter()
+                .all(|r| r.points.iter().all(|p| dist_to_route(*p) > bed_edge - 0.2)),
+            "no rail geometry is built under the NWR bed"
+        );
         let edge = best * 0.5 - super::super::track_look::BED_GAP_HALF_M;
         assert!(
             edge > 1.0 && 2.0 * edge < best,

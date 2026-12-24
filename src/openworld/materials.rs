@@ -249,9 +249,9 @@ impl Surface {
     /// Texture set name, sRGB tint, roughness, metallic, reflectance.
     pub fn spec(self) -> (Option<&'static str>, [f32; 3], f32, f32, f32) {
         match self {
-            Surface::Ballast => (Some("ballast"), [0.72, 0.68, 0.64], 0.95, 0.0, 0.35),
-            Surface::Sleeper => (Some("wood"), [0.44, 0.38, 0.33], 0.90, 0.0, 0.35),
-            Surface::RailSteel => (None, [0.62, 0.63, 0.66], 0.28, 0.88, 0.55),
+            Surface::Ballast => (Some("ballast"), [0.88, 0.87, 0.85], 0.95, 0.0, 0.35),
+            Surface::Sleeper => (Some("concrete"), [0.66, 0.63, 0.58], 0.90, 0.0, 0.35),
+            Surface::RailSteel => (None, [0.38, 0.37, 0.36], 0.34, 0.40, 0.55),
             Surface::MastSteel => (Some("metal"), [0.40, 0.42, 0.44], 0.58, 0.35, 0.5),
             Surface::Wire => (None, [0.52, 0.53, 0.56], 0.50, 0.15, 0.5),
             Surface::Concrete => (Some("concrete"), [0.86, 0.85, 0.82], 0.90, 0.0, 0.4),
@@ -577,7 +577,7 @@ mod tests {
             wet_rail < 0.10 && wet_rail < dry_rail * 0.4,
             "wet rail {wet_rail}"
         );
-        assert!(wet_rail_tint[0] > 0.62, "wet rail stays bright");
+        assert!(wet_rail_tint[0] > 0.40, "wet rail stays bright");
         let (dry_roof, dry_roof_tint) = surface_weather_look(Surface::SlateRoof, 0.0, 0.0);
         let (wet_roof, wet_roof_tint) = surface_weather_look(Surface::SlateRoof, 1.0, 0.0);
         assert!(wet_roof < dry_roof * 0.85);
