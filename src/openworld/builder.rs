@@ -4832,10 +4832,16 @@ fn build_structures(
                 }
             }
             AlignStructureKind::Tunnel => {
-                build_bore(chunk, track, st, s0, s1);
-                for (e, entrance) in [(st.s0, true), (st.s1, false)] {
-                    if owns_s(e, s0, s1, len) {
-                        build_portal(chunk, alignment, dem, track, e, entrance);
+                if !proof_hidden("bore") {
+                    set_proof_tag("bore:build_bore");
+                    build_bore(chunk, track, st, s0, s1);
+                }
+                if !proof_hidden("portal") {
+                    for (e, entrance) in [(st.s0, true), (st.s1, false)] {
+                        if owns_s(e, s0, s1, len) {
+                            set_proof_tag("portal:build_portal");
+                            build_portal(chunk, alignment, dem, track, e, entrance);
+                        }
                     }
                 }
             }
@@ -5532,17 +5538,19 @@ pub fn build_photo_chunk(
         .cloned()
         .collect();
     set_proof_tag("terrain:build_terrain");
-    build_terrain(
-        &mut chunk,
-        alignment,
-        features,
-        dem,
-        track,
-        s0,
-        s1,
-        &terrain_pads,
-        &terrain_waters,
-    );
+    if !proof_hidden("terrain") {
+        build_terrain(
+            &mut chunk,
+            alignment,
+            features,
+            dem,
+            track,
+            s0,
+            s1,
+            &terrain_pads,
+            &terrain_waters,
+        );
+    }
     let t1 = std::time::Instant::now();
     set_proof_tag("track:build_track");
     build_track(&mut chunk, alignment, features, dem, track, s0, s1);
@@ -5557,8 +5565,10 @@ pub fn build_photo_chunk(
     set_proof_tag("other_rail_bed:build_other_rails");
     build_other_rails(&mut chunk, alignment, features, dem, track, s0, s1);
     build_platforms(&mut chunk, alignment, features, track, s0, s1);
-    for (b, pad) in chunk_buildings.iter().zip(pads.iter()) {
-        add_building(&mut chunk, alignment, dem, track, b, pad.y);
+    if !proof_hidden("buildings") {
+        for (b, pad) in chunk_buildings.iter().zip(pads.iter()) {
+            add_building(&mut chunk, alignment, dem, track, b, pad.y);
+        }
     }
     let t3 = std::time::Instant::now();
     set_proof_tag("road_or_ramp:build_roads");
@@ -5566,9 +5576,11 @@ pub fn build_photo_chunk(
         &mut chunk, alignment, features, dem, track, s0, s1, &pads, &waters,
     );
     let t4 = std::time::Instant::now();
-    build_street_furniture(
-        &mut chunk, alignment, features, dem, track, s0, s1, &pads, &waters,
-    );
+    if !proof_hidden("fences") {
+        build_street_furniture(
+            &mut chunk, alignment, features, dem, track, s0, s1, &pads, &waters,
+        );
+    }
     build_water(&mut chunk, alignment, features, dem, track, s0, s1);
     let t5 = std::time::Instant::now();
     build_vegetation(
