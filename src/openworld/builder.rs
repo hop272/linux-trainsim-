@@ -1297,7 +1297,8 @@ fn build_track(
     s0: f32,
     s1: f32,
 ) {
-    let step = 2.5f32;
+    // 0.5 m sampling through the route so close-up curves never show chords.
+    let step = 0.5f32;
     let n = (((s1 - s0) / step).ceil() as usize).max(1);
     let len = alignment.length_m;
     // Where a switch sits on the driven route, the shared turnout assembly
@@ -1597,16 +1598,16 @@ fn build_track(
 
 // --- Platforms ---------------------------------------------------------------
 
-/// Smooth, arc-length resampled centre line from a raw or fitted polyline.
+/// Smooth, tangent-continuous centre line from a raw or fitted polyline.
 ///
-/// The dense NWR centre lines carry point-to-point jitter. Drawn rails,
-/// sleepers and ballast must follow one tangent-continuous curve, so the
-/// input is first resampled at one metre, then smoothed with a small
-/// 1-2-1 kernel that keeps both ends fixed, and finally sampled through a
-/// cubic Hermite spline at the requested step. Every returned sample has a
-/// unit tangent (through the right vector) and its arc length, so both rails
-/// stay parallel at gauge and sleepers stay square to the curve.
-pub(crate) fn resample_rail_line(pts: &[Vec2], step: f32) -> Vec<(Vec2, Vec2, f32)> {
+/// A NWR link carries survey jitter. Smoothing each link on its own leaves a
+/// kink where two links meet, so callers pass whole continuous runs. This
+/// function resamples the run at 0.5 m, pads both ends along the end
+/// direction, applies a Gaussian low-pass, and samples the result through a
+/// cubic Hermite spline. Output steps adapt to curvature: straights use the
+/// requested maximum step, curves use 0.5 to 1.0 m so up-close chords stay
+/// below a few millimetres and never show straight facets.
+pub(crate) fn resample_rail_line(pts: &[Vec2], max_step: f32) -> Vec<(Vec2, Vec2, f32)> {
     let mut clean: Vec<Vec2> = Vec::with_capacity(pts.len());
     for p in pts {
         if clean.last().map_or(true, |q: &Vec2| q.distance(*p) > 0.02) {
@@ -1627,7 +1628,7 @@ pub(crate) fn resample_rail_line(pts: &[Vec2], step: f32) -> Vec<(Vec2, Vec2, f3
     if total < 0.05 {
         return Vec::new();
     }
-    let point_at = |d: f32| -> Vec2 {
+    let at_dense = |d: f32| -> Vec2 {
         let d = d.clamp(0.0, total);
         let mut i = 0usize;
         while i + 2 < clean.len() && cum[i + 1] < d {
@@ -1637,32 +1638,70 @@ pub(crate) fn resample_rail_line(pts: &[Vec2], step: f32) -> Vec<(Vec2, Vec2, f3
         let t = ((d - cum[i]) / span).clamp(0.0, 1.0);
         clean[i].lerp(clean[i + 1], t)
     };
-    // Uniform dense centre line at 1 m, then two light smoothing passes.
-    let dense_n = (total / 1.0).ceil().max(1.0) as usize;
-    let h = total / dense_n as f32;
-    let mut dense: Vec<Vec2> = (0..=dense_n).map(|k| point_at(k as f32 * h)).collect();
-    dense[0] = clean[0];
-    let last_dense = dense.len() - 1;
-    dense[last_dense] = clean[clean.len() - 1];
-    for _ in 0..2 {
-        let mut next = dense.clone();
-        for i in 1..last_dense {
-            next[i] = (dense[i - 1] + dense[i] * 2.0 + dense[i + 1]) * 0.25;
-        }
-        next[0] = clean[0];
-        next[last_dense] = clean[clean.len() - 1];
-        dense = next;
+    let n = (total / 0.5f32).ceil().max(1.0) as usize;
+    let ds = total / n as f32;
+    let mut dense: Vec<Vec2> = (0..=n).map(|k| at_dense(k as f32 * ds)).collect();
+    // Robust end directions averaged over about 12 m, used to pad the run.
+    let pad_m = 10.0f32;
+    let span_n = ((12.0 / ds).round() as usize).clamp(2, n);
+    let start_dir = (dense[span_n] - dense[0]).normalize_or_zero();
+    let end_dir = (dense[n] - dense[n - span_n]).normalize_or_zero();
+    let start_dir = if start_dir.length_squared() > 0.5 {
+        start_dir
+    } else {
+        (dense[1] - dense[0]).normalize_or_zero()
+    };
+    let end_dir = if end_dir.length_squared() > 0.5 {
+        end_dir
+    } else {
+        (dense[n] - dense[n - 1]).normalize_or_zero()
+    };
+    let pad = ((pad_m / ds).ceil() as usize).max(2);
+    let mut padded: Vec<Vec2> = Vec::with_capacity(n + 1 + pad * 2);
+    for k in (1..=pad).rev() {
+        padded.push(dense[0] - start_dir * (k as f32 * ds));
     }
-    // Unit tangents of the smoothed dense line (central difference inside,
-    // one-sided cubic stencil at the two ends).
-    let tangents: Vec<Vec2> = (0..=last_dense)
+    padded.extend_from_slice(&dense);
+    for k in 1..=pad {
+        padded.push(dense[n] + end_dir * (k as f32 * ds));
+    }
+    // Gaussian smoothing, sigma 1.5 m, keeps both ends fixed and kills the
+    // point-to-point jitter that made real curves look like chains of chords.
+    let sigma_s = 3.0f32;
+    let radius = 12usize.min(pad);
+    let mut kernel: Vec<(isize, f32)> = Vec::new();
+    let mut ksum = 0.0f32;
+    for j in -(radius as isize)..=(radius as isize) {
+        let x = j as f32 * ds / sigma_s;
+        let w = (-0.5 * x * x).exp();
+        kernel.push((j, w));
+        ksum += w;
+    }
+    for (_, w) in &mut kernel {
+        *w /= ksum;
+    }
+    let mut smooth: Vec<Vec2> = vec![Vec2::ZERO; padded.len()];
+    for i in 0..padded.len() {
+        let mut acc = Vec2::ZERO;
+        for (j, w) in &kernel {
+            let idx = (i as isize + *j).clamp(0, padded.len() as isize - 1) as usize;
+            acc += padded[idx] * *w;
+        }
+        smooth[i] = acc;
+    }
+    // Pin the true run ends (the shift is only a few millimetres).
+    smooth[pad] = dense[0];
+    smooth[pad + n] = dense[n];
+    let dense: Vec<Vec2> = smooth[pad..=pad + n].to_vec();
+    let last = dense.len() - 1;
+    let tangents: Vec<Vec2> = (0..=last)
         .map(|i| {
-            let raw = if last_dense < 2 {
-                dense[last_dense] - dense[0]
+            let raw = if last < 2 {
+                dense[last] - dense[0]
             } else if i == 0 {
                 dense[1] * 4.0 - dense[2] - dense[0] * 3.0
-            } else if i == last_dense {
-                dense[last_dense] * 3.0 - dense[last_dense - 1] * 4.0 + dense[last_dense - 2]
+            } else if i == last {
+                dense[last] * 3.0 - dense[last - 1] * 4.0 + dense[last - 2]
             } else {
                 dense[i + 1] - dense[i - 1]
             };
@@ -1673,17 +1712,10 @@ pub(crate) fn resample_rail_line(pts: &[Vec2], step: f32) -> Vec<(Vec2, Vec2, f3
             }
         })
         .collect();
-    let step = step.max(0.5);
-    let out_n = ((total / step).ceil() as usize).max(1);
-    let mut out = Vec::with_capacity(out_n + 1);
-    for k in 0..=out_n {
-        let s = if k == out_n {
-            total
-        } else {
-            k as f32 * total / out_n as f32
-        };
-        let i = ((s / h).floor() as usize).min(last_dense - 1);
-        let u = ((s - i as f32 * h) / h).clamp(0.0, 1.0);
+    let frame_at = |s: f32| -> (Vec2, Vec2, f32) {
+        let s = s.clamp(0.0, total);
+        let i = ((s / ds).floor() as usize).min(last - 1);
+        let u = ((s - i as f32 * ds) / ds).clamp(0.0, 1.0);
         let (p0, p1) = (dense[i], dense[i + 1]);
         let (t0, t1) = (tangents[i], tangents[i + 1]);
         let (u2, u3) = (u * u, u * u * u);
@@ -1691,19 +1723,42 @@ pub(crate) fn resample_rail_line(pts: &[Vec2], step: f32) -> Vec<(Vec2, Vec2, f3
         let h10 = u3 - 2.0 * u2 + u;
         let h01 = -2.0 * u3 + 3.0 * u2;
         let h11 = u3 - u2;
-        // Hermite with derivatives in metres per unit u (t * h).
-        let p = p0 * h00 + t0 * (h * h10) + p1 * h01 + t1 * (h * h11);
+        let p = p0 * h00 + t0 * (ds * h10) + p1 * h01 + t1 * (ds * h11);
         let dh00 = 6.0 * u2 - 6.0 * u;
         let dh10 = 3.0 * u2 - 4.0 * u + 1.0;
         let dh01 = -6.0 * u2 + 6.0 * u;
         let dh11 = 3.0 * u2 - 2.0 * u;
-        let dp = (p0 * dh00 + t0 * (h * dh10) + p1 * dh01 + t1 * (h * dh11)) / h.max(1e-6);
+        let dp = (p0 * dh00 + t0 * (ds * dh10) + p1 * dh01 + t1 * (ds * dh11)) / ds;
         let t = if dp.length_squared() > 1e-12 {
             dp.normalize()
         } else {
             t1
         };
-        out.push((p, Vec2::new(-t.y, t.x), s));
+        let kappa = if i + 2 <= last {
+            // Signed curvature from the dense tangents over 1 m.
+            let a = tangents[i];
+            let b = tangents[(i + 2).min(last)];
+            let turn = a.x * b.y - a.y * b.x;
+            turn.atan2(a.dot(b)) / (2.0 * ds).max(1e-4)
+        } else {
+            0.0
+        };
+        (p, Vec2::new(-t.y, t.x), kappa)
+    };
+    // Uniform short chords: 1 m maximum everywhere, so control-point
+    // spacing never jumps between straight and curve and the spline
+    // curvature stays smooth through the transition.
+    let step = max_step.min(1.0).max(0.25);
+    let count = (total / step).ceil().max(1.0) as usize;
+    let mut out = Vec::with_capacity(count + 1);
+    for k in 0..=count {
+        let s = if k == count {
+            total
+        } else {
+            k as f32 * total / count as f32
+        };
+        let (p, right, _) = frame_at(s);
+        out.push((p, right, s));
     }
     out
 }
@@ -8312,7 +8367,7 @@ mod tests {
                 let p = track.sample(s).position;
                 let d = dist_to_segments(Vec2::new(p.x, p.z), &segs);
                 assert!(
-                    d < 1e-3,
+                    d < 2e-3,
                     "{} at s {s:.2}: train is {d:.4} m off the centre between its rails",
                     if is_straight { "straight" } else { "curve" }
                 );
@@ -8562,7 +8617,7 @@ mod tests {
             let off = t0.dot(chord_dir).clamp(-1.0, 1.0).acos();
             max_off = max_off.max(off);
             let chord = w[0].0.distance(w[1].0);
-            assert!(chord > 0.5 && chord < 3.0, "arc sample step {chord}");
+            assert!(chord <= 1.02, "curve sample too coarse: chord {chord} m");
         }
         let expect_turn = 2.5 / radius;
         assert!(

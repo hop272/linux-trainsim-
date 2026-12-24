@@ -933,14 +933,60 @@ impl TrackPath {
         if s >= total {
             return line[last].1;
         }
-        let idx = line.partition_point(|v| v.0 <= s).clamp(1, line.len() - 1);
+        let n = line.len();
+        let idx = line.partition_point(|v| v.0 <= s).clamp(1, n - 1);
         let (sa, a) = line[idx - 1];
         let (sb, b) = line[idx];
-        let f = ((s - sa) / (sb - sa).max(1e-6)).clamp(0.0, 1.0);
+        let span = (sb - sa).max(1e-6);
+        let f = ((s - sa) / span).clamp(0.0, 1.0);
+        let tangent = |j: usize| -> Vec3 {
+            if n < 2 {
+                Vec3::ZERO
+            } else if j == 0 {
+                (line[1].1.position - line[0].1.position) / (line[1].0 - line[0].0).max(1e-6)
+            } else if j + 1 == n {
+                (line[n - 1].1.position - line[n - 2].1.position)
+                    / (line[n - 1].0 - line[n - 2].0).max(1e-6)
+            } else {
+                (line[j + 1].1.position - line[j - 1].1.position)
+                    / (line[j + 1].0 - line[j - 1].0).max(1e-6)
+            }
+        };
+        let (u2, u3) = (f * f, f * f * f);
+        let h00 = 2.0 * u3 - 3.0 * u2 + 1.0;
+        let h10 = u3 - 2.0 * u2 + f;
+        let h01 = -2.0 * u3 + 3.0 * u2;
+        let h11 = u3 - u2;
+        let position = a.position * h00
+            + tangent(idx - 1) * (span * h10)
+            + b.position * h01
+            + tangent(idx) * (span * h11);
+        let dh00 = 6.0 * u2 - 6.0 * f;
+        let dh10 = 3.0 * u2 - 4.0 * f + 1.0;
+        let dh01 = -6.0 * u2 + 6.0 * f;
+        let dh11 = 3.0 * u2 - 2.0 * f;
+        let dp = (a.position * dh00
+            + tangent(idx - 1) * (span * dh10)
+            + b.position * dh01
+            + tangent(idx) * (span * dh11))
+            / span;
+        let horizontal = (dp.x * dp.x + dp.z * dp.z).sqrt().max(1e-6);
+        // Heading comes from the smoothed alignment heading field, linear
+        // between its short samples. This avoids small curvature spikes that
+        // a derivative of a C1 position spline has at every control point.
+        let mut dh = b.heading - a.heading;
+        while dh > std::f32::consts::PI {
+            dh -= std::f32::consts::TAU;
+        }
+        while dh < -std::f32::consts::PI {
+            dh += std::f32::consts::TAU;
+        }
+        let heading = a.heading + dh * f;
+        let grade_percent = (dp.y / horizontal * 100.0).clamp(-20.0, 20.0);
         TrackSample {
-            position: a.position.lerp(b.position, f),
-            heading: a.heading + (b.heading - a.heading) * f,
-            grade_percent: a.grade_percent + (b.grade_percent - a.grade_percent) * f,
+            position,
+            heading,
+            grade_percent,
             curvature: a.curvature + (b.curvature - a.curvature) * f,
             cant_m: 0.0,
         }

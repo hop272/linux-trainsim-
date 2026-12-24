@@ -305,6 +305,16 @@ fn emit_track_bed_inner(
                     |r: Vec3, lat: f32, y: f32| -> Vec3 { Vec3::new(r.x * lat, y, r.z * lat) };
                 let rt0 = pp + pr * side;
                 let nt0 = p + right * side;
+                let seg3 = p - pp;
+                let mut up = seg3
+                    .cross((pr + right).normalize_or_zero())
+                    .normalize_or_zero();
+                if up.y < 0.0 {
+                    up = -up;
+                }
+                if up == Vec3::ZERO {
+                    up = Vec3::Y;
+                }
                 chunk.solid(look.rail_head).quad_n(
                     [
                         rt0 + world(pr, -w, 0.0),
@@ -318,7 +328,7 @@ fn emit_track_bed_inner(
                         railv(side + w, s),
                         railv(side - w, s),
                     ],
-                    Vec3::Y,
+                    up,
                     look.rail_head_colour,
                 );
                 let web = chunk.solid(look.rail_web);
@@ -424,7 +434,7 @@ fn emit_track_bed_inner(
                             railv(side + f_in, s),
                             railv(side + f_out, s),
                         ],
-                        Vec3::Y,
+                        up,
                         look.rail_web_colour,
                     );
                     // Foot outer side down to the sleeper / bed.

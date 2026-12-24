@@ -2523,6 +2523,159 @@ fn trim_route_parallel_overlap(alignment: &Alignment, pts: &[Vec2]) -> Vec<Vec<V
     pieces
 }
 
+/// Merge NWR links that meet end to end at an ordinary node into one
+/// continuous run before smoothing. A switch or diamond node stays a break,
+/// because its turnout geometry owns that junction.
+fn merge_nwr_chains(
+    corridor: &CorridorData,
+    raw: Vec<(i64, Vec<Vec2>, bool, bool)>,
+    replaced: &HashSet<i64>,
+    origin: LatLon,
+) -> Vec<(i64, Vec<Vec2>, bool, bool)> {
+    let junctions: Vec<Vec2> = corridor
+        .nwr_switches
+        .iter()
+        .chain(corridor.nwr_diamonds.iter())
+        .map(|p| to_local(origin, *p))
+        .collect();
+    let mut all_ends: Vec<Vec2> = Vec::new();
+    let mut nwr_idx: Vec<usize> = Vec::new();
+    let mut chains: Vec<(i64, Vec<Vec2>, bool, bool)> = Vec::new();
+    for (i, e) in raw.iter().enumerate() {
+        if e.0 <= -2_000_000 && !e.2 && !e.3 && !replaced.contains(&e.0) && e.1.len() >= 2 {
+            nwr_idx.push(i);
+            all_ends.push(e.1[0]);
+            all_ends.push(e.1[e.1.len() - 1]);
+        } else {
+            chains.push(e.clone());
+        }
+    }
+    let near_junction = |p: Vec2| junctions.iter().any(|n| n.distance(p) < 2.5);
+    let junction_degree = |p: Vec2| all_ends.iter().filter(|q| q.distance(p) <= 0.5).count();
+    let used = &mut vec![false; nwr_idx.len()];
+    for si in 0..nwr_idx.len() {
+        if used[si] {
+            continue;
+        }
+        used[si] = true;
+        let (way_id, pts, is_route, connector) = &raw[nwr_idx[si]];
+        let mut start = pts.clone();
+        let mut end = pts.clone();
+        // Extend forward only through an ordinary degree-2 node, and only
+        // when the next link carries on in the same direction (never a
+        // reversal or a fan of yard links at one point).
+        loop {
+            let tail = *end.last().unwrap();
+            if near_junction(tail) || junction_degree(tail) > 2 {
+                break;
+            }
+            let in_len = end.len().min(9);
+            let in_dir = (end[end.len() - 1] - end[end.len() - in_len]).normalize_or_zero();
+            let mut best: Option<(usize, Vec<Vec2>, f32)> = None;
+            for (k, &ri) in nwr_idx.iter().enumerate() {
+                if used[k] {
+                    continue;
+                }
+                let q = &raw[ri].1;
+                let (a, b) = (q[0], q[q.len() - 1]);
+                let mut cand = None;
+                if a.distance(tail) <= 0.5 {
+                    cand = Some(q.clone());
+                } else if b.distance(tail) <= 0.5 {
+                    let mut rev = q.clone();
+                    rev.reverse();
+                    cand = Some(rev);
+                }
+                let Some(next) = cand else {
+                    continue;
+                };
+                let out_len = next.len().min(9);
+                let out_dir = (next[out_len - 1] - next[0]).normalize_or_zero();
+                let dot = if in_len >= 2 && out_len >= 2 {
+                    in_dir.dot(out_dir)
+                } else {
+                    1.0
+                };
+                if dot > 0.98 && best.as_ref().map_or(true, |x| dot > x.2) {
+                    best = Some((k, next, dot));
+                }
+            }
+            let Some((k, next, _)) = best else {
+                break;
+            };
+            used[k] = true;
+            for p in next.into_iter().skip(1) {
+                if end.last().map_or(true, |q: &Vec2| q.distance(p) > 0.05) {
+                    end.push(p);
+                }
+            }
+        }
+        // Extend backward the same way.
+        loop {
+            let head = start[0];
+            if near_junction(head) || junction_degree(head) > 2 {
+                break;
+            }
+            let in_len = start.len().min(9);
+            let in_dir = (start[in_len - 1] - start[0]).normalize_or_zero();
+            let mut best: Option<(usize, Vec<Vec2>, f32)> = None;
+            for (k, &ri) in nwr_idx.iter().enumerate() {
+                if used[k] {
+                    continue;
+                }
+                let q = &raw[ri].1;
+                let (a, b) = (q[0], q[q.len() - 1]);
+                let mut cand = None;
+                if b.distance(head) <= 0.5 {
+                    cand = Some(q.clone());
+                } else if a.distance(head) <= 0.5 {
+                    let mut rev = q.clone();
+                    rev.reverse();
+                    cand = Some(rev);
+                }
+                let Some(prev) = cand else {
+                    continue;
+                };
+                let out_len = prev.len().min(9);
+                let out_dir = (prev[out_len - 1] - prev[0]).normalize_or_zero();
+                let dot = if in_len >= 2 && out_len >= 2 {
+                    in_dir.dot(out_dir)
+                } else {
+                    1.0
+                };
+                if dot > 0.98 && best.as_ref().map_or(true, |x| dot > x.2) {
+                    best = Some((k, prev, dot));
+                }
+            }
+            let Some((k, prev, _)) = best else {
+                break;
+            };
+            used[k] = true;
+            let mut joined: Vec<Vec2> = Vec::new();
+            for p in prev {
+                if joined.last().map_or(true, |q: &Vec2| q.distance(p) > 0.05) {
+                    joined.push(p);
+                }
+            }
+            for p in start {
+                if joined.last().map_or(true, |q: &Vec2| q.distance(p) > 0.05) {
+                    joined.push(p);
+                }
+            }
+            start = joined;
+        }
+        let start_len = start.len();
+        let mut merged = start;
+        for p in end.into_iter().skip(start_len) {
+            if merged.last().map_or(true, |q: &Vec2| q.distance(p) > 0.05) {
+                merged.push(p);
+            }
+        }
+        chains.push((*way_id, merged, *is_route, *connector));
+    }
+    chains
+}
+
 fn link_tangent_at_node(points: &[Vec2]) -> Vec2 {
     if points.len() < 2 {
         return Vec2::Y;
@@ -2969,6 +3122,12 @@ pub fn project_features(
         let connector = w.tags.service == "crossover";
         raw_rails.push((w.tags.way_id, pts, false, connector));
     }
+    // Continuous NWR runs: smooth across ordinary link joins as one path.
+    let raw_rails = if nwr_present {
+        merge_nwr_chains(corridor, raw_rails, &replaced_nwr, origin)
+    } else {
+        raw_rails
+    };
     // One bed per track: when two sources describe the same rails (for
     // example an OS line and an OSM way, or a Network Rail link and an OSM
     // way), keep only the highest-priority source and drop the duplicate by
@@ -4672,6 +4831,159 @@ mod stream_tests {
             violations.is_empty(),
             "drawn track lines closer than 2.5 m away from a switch: {:?}",
             &violations[..violations.len().min(8)]
+        );
+    }
+
+    #[test]
+    fn nwr_route_and_link_joins_have_smooth_curvature() {
+        use super::super::corridor::CorridorData;
+        use super::super::map_data::Bbox;
+        use super::super::nwr::read_zip_near;
+        use super::super::route_build::{build_alignment_with_os, track_from_alignment};
+        let zip = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("localdata/nwr/NWR_TrackModel20261221.zip");
+        if !zip.exists() {
+            eprintln!("SKIP: committed NWR Track Model zip is not present");
+            return;
+        }
+        let stirling = LatLon::new(56.11965, -3.93430);
+        let dunblane = LatLon::new(56.18584, -3.96571);
+        let bbox = Bbox::around(stirling, dunblane, 0.04);
+        let model = read_zip_near(&zip, bbox).expect("read committed NWR zip");
+        let nearest = |target: LatLon| -> LatLon {
+            let mut best = (f64::INFINITY, target);
+            for link in &model.links {
+                for p in &link.points {
+                    let d = haversine_m(*p, target);
+                    if d < best.0 {
+                        best = (d, *p);
+                    }
+                }
+            }
+            best.1
+        };
+        let start = nearest(stirling);
+        let end = nearest(dunblane);
+        let plan = model
+            .plan_route(Vec::new(), start, end, "Stirling", "Dunblane")
+            .expect("NWR route plan");
+        let mut corridor = CorridorData::default();
+        corridor.bbox = bbox;
+        model.apply_to_corridor(&mut corridor);
+        corridor.nwr_routed_way_ids = model.routed_way_ids(&plan.points);
+        let mut dem = DemCache::new();
+        let alignment = build_alignment_with_os(&plan, &corridor, None, |_| Ok(30.0))
+            .expect("build NWR alignment");
+        let track =
+            track_from_alignment(&alignment, "Stirling to Dunblane", "test").expect("track path");
+        let features = project_features(&alignment, &corridor, &mut dem);
+        let wrap = |mut a: f32| -> f32 {
+            while a > std::f32::consts::PI {
+                a -= std::f32::consts::TAU;
+            }
+            while a < -std::f32::consts::PI {
+                a += std::f32::consts::TAU;
+            }
+            a
+        };
+        // Heading change per metre along the whole driven route, sampled at
+        // 1 m. Skip the physical switch zones where a route changes road.
+        let step = 1.0f32;
+        let n = (alignment.length_m / step).floor() as usize;
+        let h: Vec<f32> = (0..=n)
+            .map(|i| track.sample(i as f32 * step).heading)
+            .collect();
+        let node_s: Vec<f32> = corridor
+            .nwr_switches
+            .iter()
+            .chain(corridor.nwr_diamonds.iter())
+            .map(|p| nearest_s(&alignment, to_local(alignment.origin, *p)))
+            .collect();
+        let near_node = |s: f32| node_s.iter().any(|ns| (s - *ns).abs() < 25.0);
+        let mut max_route_jump = 0.0f32;
+        let mut max_route_at = 0.0f32;
+        let mut max_k = 0.0f32;
+        for i in 1..n.saturating_sub(1) {
+            let s = i as f32 * step;
+            if near_node(s) || s < 10.0 || s > alignment.length_m - 10.0 {
+                continue;
+            }
+            let k0 = wrap(h[i] - h[i - 1]) / step;
+            let k1 = wrap(h[i + 1] - h[i]) / step;
+            let jump = ((k1 - k0) / step).abs();
+            if jump > max_route_jump {
+                max_route_jump = jump;
+                max_route_at = s;
+            }
+            max_k = max_k.max(k0.abs());
+        }
+        // The same check at routed NWR link joins: the route plan is built
+        // from several NWR links and the smoothing spans every join.
+        let routed: Vec<&RailWay> = corridor
+            .rail
+            .ways
+            .iter()
+            .filter(|w| corridor.nwr_routed_way_ids.contains(&w.tags.way_id))
+            .collect();
+        let mut join_s: Vec<f32> = Vec::new();
+        for w in &routed {
+            for p in [w.points[0], w.points[w.points.len() - 1]] {
+                let s = nearest_s(&alignment, to_local(alignment.origin, p));
+                if s > 10.0 && s < alignment.length_m - 10.0 {
+                    join_s.push(s);
+                }
+            }
+        }
+        let mut max_join_jump = 0.0f32;
+        for js in &join_s {
+            let i = (*js / step).round() as usize;
+            for j in i.saturating_sub(4)..=(i + 4).min(n.saturating_sub(2)) {
+                if j == 0 || j + 1 >= h.len() {
+                    continue;
+                }
+                let k0 = wrap(h[j] - h[j - 1]) / step;
+                let k1 = wrap(h[j + 1] - h[j]) / step;
+                max_join_jump = max_join_jump.max(((k1 - k0) / step).abs());
+            }
+        }
+        // Train path and the drawn centre line use the same alignment.
+        let mut max_path_gap = 0.0f32;
+        for k in 1..20 {
+            let s = alignment.length_m * k as f32 / 20.0;
+            let (local, elev) = alignment.local_at(s);
+            let smp = track.sample(s);
+            let gap = (Vec2::new(smp.position.x, smp.position.z) - local).length()
+                + (smp.position.y - elev).abs();
+            max_path_gap = max_path_gap.max(gap);
+        }
+        eprintln!(
+            "NWR smoothness: route max curvature {:.5} 1/m, max jump {:.5} rad/m^2 at s={:.0} m; {} routed link join(s), max join jump {:.5}; path gap {:.4} m",
+            max_k,
+            max_route_jump,
+            max_route_at,
+            join_s.len(),
+            max_join_jump,
+            max_path_gap
+        );
+        assert!(
+            routed.len() >= 2 && !join_s.is_empty(),
+            "the committed NWR route must span link joins"
+        );
+        assert!(
+            max_route_jump < 0.002,
+            "route curvature jumps by {max_route_jump:.5} rad/m^2 at s={max_route_at:.0} m; a real transition curve stays below 0.002"
+        );
+        assert!(
+            max_join_jump < 0.002,
+            "curvature jumps at a routed NWR link join by {max_join_jump:.5} rad/m^2"
+        );
+        assert!(
+            max_path_gap < 0.02,
+            "train path differs from the drawn centre line by {max_path_gap:.3} m"
+        );
+        assert!(
+            max_k < 0.05,
+            "unexpectedly tight route curve {max_k:.4} 1/m"
         );
     }
 

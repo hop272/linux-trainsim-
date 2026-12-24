@@ -216,9 +216,52 @@ impl Alignment {
     /// and elevation in metres at a distance along the route.
     pub fn local_at(&self, s: f32) -> (Vec2, f32) {
         let (i, f) = self.at(s);
+        let n = self.samples.len();
         let (a, b) = (&self.samples[i], &self.samples[i + 1]);
-        let local = a.local.lerp(b.local, f);
-        let elev = a.elev_m + (b.elev_m - a.elev_m) * f;
+        let span = (b.s_m - a.s_m).max(1e-6);
+        let vec_tangent = |j: usize| -> Vec2 {
+            if n < 2 {
+                return Vec2::ZERO;
+            } else if j == 0 {
+                (self.samples[1].local - self.samples[0].local)
+                    / (self.samples[1].s_m - self.samples[0].s_m).max(1e-6)
+            } else if j + 1 == n {
+                (self.samples[n - 1].local - self.samples[n - 2].local)
+                    / (self.samples[n - 1].s_m - self.samples[n - 2].s_m).max(1e-6)
+            } else {
+                (self.samples[j + 1].local - self.samples[j - 1].local)
+                    / (self.samples[j + 1].s_m - self.samples[j - 1].s_m).max(1e-6)
+            }
+        };
+        let elev_tangent = |j: usize| -> f32 {
+            if n < 2 {
+                return 0.0;
+            } else if j == 0 {
+                ((self.samples[1].elev_m - self.samples[0].elev_m)
+                    / (self.samples[1].s_m - self.samples[0].s_m).max(1e-6)) as f32
+            } else if j + 1 == n {
+                ((self.samples[n - 1].elev_m - self.samples[n - 2].elev_m)
+                    / (self.samples[n - 1].s_m - self.samples[n - 2].s_m).max(1e-6))
+                    as f32
+            } else {
+                ((self.samples[j + 1].elev_m - self.samples[j - 1].elev_m)
+                    / (self.samples[j + 1].s_m - self.samples[j - 1].s_m).max(1e-6))
+                    as f32
+            }
+        };
+        let (u2, u3) = (f * f, f * f * f);
+        let h00 = 2.0 * u3 - 3.0 * u2 + 1.0;
+        let h10 = u3 - 2.0 * u2 + f;
+        let h01 = -2.0 * u3 + 3.0 * u2;
+        let h11 = u3 - u2;
+        let local = a.local * h00
+            + vec_tangent(i) * (span * h10)
+            + b.local * h01
+            + vec_tangent(i + 1) * (span * h11);
+        let elev = a.elev_m * h00
+            + elev_tangent(i) * (span * h10)
+            + b.elev_m * h01
+            + elev_tangent(i + 1) * (span * h11);
         (local, elev - self.base_elev_m)
     }
 
@@ -491,49 +534,17 @@ pub fn build_alignment_with_os(
     let (points, s_vals, total) = if nwr_route {
         let origin = route_points[0];
         let locals: Vec<Vec2> = route_points.iter().map(|p| to_local(origin, *p)).collect();
-        // Smooth the NWR centre line with arc-length resampling and a
-        // tangent-continuous Hermite spline, but never across a switch or
-        // diamond node: those points stay fixed so turnouts keep their exact
-        // geometry.
-        let mut cuts = vec![0usize];
-        for node in corridor
-            .nwr_switches
-            .iter()
-            .chain(corridor.nwr_diamonds.iter())
-        {
-            let q = to_local(origin, *node);
-            let mut best = (f32::INFINITY, 0usize);
-            for (i, p) in locals.iter().enumerate() {
-                let d = p.distance(q);
-                if d < best.0 {
-                    best = (d, i);
-                }
-            }
-            if best.0 <= 6.0 && best.1 > 0 && best.1 + 1 < locals.len() {
-                cuts.push(best.1);
-            }
-        }
-        cuts.push(locals.len() - 1);
-        cuts.sort_unstable();
-        cuts.dedup();
+        // Smooth the whole continuous NWR route as one run, across ordinary
+        // link joins and switch nodes alike. Resampling with the shared
+        // spline gives one tangent-continuous centre line for the rails,
+        // the train path, terrain and features.
+        let smooth = super::builder::resample_rail_line(&locals, 2.0);
         let mut smooth_points: Vec<LatLon> = Vec::new();
-        for w in cuts.windows(2) {
-            let seg = &locals[w[0]..=w[1]];
-            let smooth = super::builder::resample_rail_line(seg, 2.0);
-            if smooth_points.is_empty() {
-                smooth_points.push(from_local(origin, seg[0]));
+        if smooth.len() >= 2 {
+            for (p, _, _) in &smooth {
+                smooth_points.push(from_local(origin, *p));
             }
-            if smooth.len() >= 2 {
-                for (p, _, _) in smooth.iter().skip(1) {
-                    smooth_points.push(from_local(origin, *p));
-                }
-            } else {
-                for p in seg.iter().skip(1) {
-                    smooth_points.push(from_local(origin, *p));
-                }
-            }
-        }
-        if smooth_points.len() < 2 {
+        } else {
             smooth_points = route_points.clone();
         }
         let out_locals: Vec<Vec2> = smooth_points.iter().map(|p| to_local(origin, *p)).collect();
