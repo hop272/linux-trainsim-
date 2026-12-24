@@ -314,14 +314,16 @@ def make_site_views(site):
     if kind == "bridge":
         views = [
             ("side_deck", pt(30.0, 0.0, max(4.0, g - y + 6.0)), look_at(0.0, 0.0, y + 0.5)),
-            ("abutment_low", pt(12.0, -ext * 0.5 - 6.0, max(1.2, g + 1.2 - y)), look_at(0.0, -ext * 0.5, y - 1.2)),
             ("pier_low", pt(-22.0, 0.0, max(1.0, g + 1.0 - y)), look_at(0.0, 0.0, y - 0.8)),
+            ("under_bridge", pt(4.0, -min(ext * 0.25, 40.0), max(1.0, g + 1.0 - y)),
+             look_at(0.0, min(ext * 0.25, 40.0), y - 0.8)),
         ]
     elif kind == "switch":
         views = [
-            ("side_close", pt(10.0, 0.0, 3.0), look_at(0.0, 0.0, y + 0.5)),
-            ("along_track", pt(0.0, -18.0, 2.8), look_at(0.0, 12.0, y + 0.4)),
-            ("side_low", pt(-12.0, -4.0, 1.6), look_at(0.0, 2.0, y + 0.3)),
+            ("side_2m", pt(2.0, 0.0, 2.0), look_at(0.0, 0.0, y + 0.25)),
+            ("side_8m", pt(8.0, 0.0, 2.0), look_at(0.0, 0.0, y + 0.25)),
+            ("side_2m_other", pt(-2.0, 0.0, 2.0), look_at(0.0, 0.0, y + 0.25)),
+            ("side_8m_other", pt(-8.0, 0.0, 2.0), look_at(0.0, 0.0, y + 0.25)),
         ]
     else:
         views = [
@@ -368,6 +370,37 @@ def match_site(full_site, report, tol_m=1.0):
         f"({full_site.get('kind')} {full_site.get('name')!r}): {detail}"
     )
 
+
+def write_valley_grid(path, site, base_elev, depth_m=14.0, half_deg=0.008, n=41):
+    """Write a proof-only height grid with a valley under one site.
+
+    The ground is just below the rail at the edges of the box and drops by
+    depth_m in a smooth dip centred on the site. It is used only by the test
+    path through OW_PROOF_GROUND_GRID.
+    """
+    lat, lon = float(site["lat"]), float(site["lon"])
+    fx, fz = float(site.get("fx", 0.0)), float(site.get("fz", 1.0))
+    south, north = lat - half_deg, lat + half_deg
+    west, east = lon - half_deg / max(math.cos(math.radians(lat)), 0.2), lon + half_deg / max(math.cos(math.radians(lat)), 0.2)
+    # Keep the rail profile close to the full-route height at the bridge:
+    # the valley smoothing lowers the midpoint a little, so the high ground
+    # here sits slightly above the old rail level.
+    ground_y = float(site["y"]) + 0.5
+    heights = []
+    for r in range(n):
+        la = south + (north - south) * r / (n - 1)
+        for c in range(n):
+            lo = west + (east - west) * c / (n - 1)
+            dz = (la - lat) * 111320.0
+            dx = (lo - lon) * 111320.0 * math.cos(math.radians(lat))
+            along = dx * fx + dz * fz
+            dip = depth_m * math.exp(-((along / 45.0) ** 2))
+            heights.append(float(base_elev) + ground_y - dip)
+    grid = {"south": south, "north": north, "west": west, "east": east,
+            "rows": n, "cols": n, "heights": heights}
+    Path(path).write_text(json.dumps(grid))
+    return grid
+
 def fetch_osm_cached(cache_dir, bbox, timeout=60):
     cache_dir = Path(cache_dir); cache_dir.mkdir(parents=True, exist_ok=True)
     key = "_".join(f"{v:.4f}" for v in bbox)
@@ -397,6 +430,8 @@ def main(argv=None):
     ap.add_argument("--sites-from-report", nargs="?", const="__auto__", default=None)
     ap.add_argument("--report-only", action="store_true")
     ap.add_argument("--cache-dir", default="/tmp/linux-trainsim-proof-cache")
+    ap.add_argument("--made-up-valley", action="store_true",
+                    help="write a proof-only ground dip under the chosen bridge site")
     args = ap.parse_args(argv)
     # On a bare machine there is no DISPLAY. Re-run inside proof_display.sh,
     # which starts Xvfb and software Vulkan and removes its temp root.
@@ -427,6 +462,7 @@ def main(argv=None):
     # A small route box around one site is used when the full route report is
     # already cached: the game then only builds around that site.
     map_box = None
+    valley_grid = None
     if args.site and full_report.exists() and not args.report_only:
         orig = pick_site(load_report(full_report), args.site)
         if orig is None:
@@ -438,6 +474,11 @@ def main(argv=None):
         # Keep the full route endpoints and full rail data. Only the map
         # features (roads, buildings, land use) are fetched in a small box.
         map_box = (lat - dlat, lon - dlon, lat + dlat, lon + dlon)
+        if args.made_up_valley:
+            report_full = load_report(full_report)
+            vpath = cache_dir / f"valley_{orig['id']}.json"
+            write_valley_grid(vpath, orig, float(report_full.get("base_elev_m", 0.0)))
+            valley_grid = vpath
         cropped = True
     bbox = bbox_for(f_lat, f_lon, t_lat, t_lon, 900.0)
     lines = fetch_osm_cached(cache_dir, bbox)
@@ -467,6 +508,8 @@ def main(argv=None):
         })
         if map_box is not None:
             env["OW_PROOF_MAP_BOX"] = ",".join(f"{v:.6f}" for v in map_box)
+        if valley_grid is not None:
+            env["OW_PROOF_GROUND_GRID"] = str(valley_grid)
         if args.auto_only:
             env["OW_AUTO_ONLY"] = args.auto_only
         if args.auto_ahead:
@@ -518,7 +561,7 @@ def main(argv=None):
                 vpath.write_text(json.dumps(views))
                 env["OW_AUTO_SITE_VIEWS"] = str(vpath)
                 if not args.auto_only:
-                    env["OW_AUTO_ONLY"] = "05,06,07"
+                    env["OW_AUTO_ONLY"] = ",".join(f"{5 + i:02d}" for i in range(len(views)))
                 print(f"site {site.get('id')} {site.get('kind')} s={site.get('s'):.0f} -> {[v['name'] for v in views]}")
         # Run from the temp folder so nothing is written into the repository.
         return run_game({})

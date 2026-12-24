@@ -1038,7 +1038,11 @@ fn write_site_report(
         );
         sw += 1;
     }
-    let body = serde_json::json!({"route": data.route_name, "sites": sites});
+    let body = serde_json::json!({
+        "route": data.route_name,
+        "base_elev_m": alignment.base_elev_m,
+        "sites": sites
+    });
     if let Some(parent) = std::path::Path::new(path).parent() {
         let _ = std::fs::create_dir_all(parent);
     }
@@ -1331,7 +1335,9 @@ pub fn auto_shoot(
             let Some(v) = auto.site_views.get(i).cloned() else {
                 return;
             };
-            state.s_front = s;
+            // Keep the train clear of a close site view; the streamer still
+            // loads the chunks around the site camera.
+            state.s_front = (s - 60.0).clamp(1.0, (alignment.length_m - 5.0).max(1.0));
             aim_free(&mut rig, Vec3::from_array(v.eye), Vec3::from_array(v.look));
             info!(
                 "Open World auto: site view {} eye {:?} look {:?}",

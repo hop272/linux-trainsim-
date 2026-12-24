@@ -281,7 +281,67 @@ fn ring_ground(dem: &mut DemCache, lat: f64, lon: f64) -> Option<f32> {
 /// by several metres from one place to the next, and that noise looks like
 /// pits and cliffs at the shore of a lake. The mean of three ring estimates
 /// 70 m apart is used, so the ground changes smoothly.
+/// Proof-only made-up height grid. It is read only when the harness sets
+/// `OW_PROOF_GROUND_GRID`; normal runs have no grid and use the DEM.
+struct ProofGrid {
+    south: f64,
+    north: f64,
+    west: f64,
+    east: f64,
+    rows: usize,
+    cols: usize,
+    heights: Vec<f32>,
+}
+
+fn grid_sample(g: &ProofGrid, lat: f64, lon: f64) -> Option<f32> {
+    if lat < g.south || lat > g.north || lon < g.west || lon > g.east {
+        return None;
+    }
+    if g.rows < 2 || g.cols < 2 || g.heights.len() < g.rows * g.cols {
+        return None;
+    }
+    let fy = ((lat - g.south) / (g.north - g.south)).clamp(0.0, 1.0) * (g.rows - 1) as f64;
+    let fx = ((lon - g.west) / (g.east - g.west)).clamp(0.0, 1.0) * (g.cols - 1) as f64;
+    let r0 = (fy.floor() as usize).min(g.rows - 2);
+    let c0 = (fx.floor() as usize).min(g.cols - 2);
+    let ty = (fy - r0 as f64) as f32;
+    let tx = (fx - c0 as f64) as f32;
+    let at = |r: usize, c: usize| g.heights[r * g.cols + c];
+    let top = at(r0, c0) + (at(r0, c0 + 1) - at(r0, c0)) * tx;
+    let bot = at(r0 + 1, c0) + (at(r0 + 1, c0 + 1) - at(r0 + 1, c0)) * tx;
+    Some(top + (bot - top) * ty)
+}
+
+fn proof_ground(lat: f64, lon: f64) -> Option<f32> {
+    use std::sync::OnceLock;
+    static GRID: OnceLock<Option<ProofGrid>> = OnceLock::new();
+    let g = GRID.get_or_init(|| {
+        let path = std::env::var("OW_PROOF_GROUND_GRID").ok()?;
+        let text = std::fs::read_to_string(path).ok()?;
+        let v: serde_json::Value = serde_json::from_str(&text).ok()?;
+        let heights = v
+            .get("heights")?
+            .as_array()?
+            .iter()
+            .filter_map(|x| x.as_f64().map(|n| n as f32))
+            .collect::<Vec<f32>>();
+        Some(ProofGrid {
+            south: v.get("south")?.as_f64()?,
+            north: v.get("north")?.as_f64()?,
+            west: v.get("west")?.as_f64()?,
+            east: v.get("east")?.as_f64()?,
+            rows: v.get("rows")?.as_u64()? as usize,
+            cols: v.get("cols")?.as_u64()? as usize,
+            heights,
+        })
+    });
+    g.as_ref().and_then(|grid| grid_sample(grid, lat, lon))
+}
+
 pub(crate) fn dem_ground(dem: &mut DemCache, lat: f64, lon: f64) -> Option<f32> {
+    if let Some(h) = proof_ground(lat, lon) {
+        return Some(h);
+    }
     let (mx, mz) = super::route_build::metres_per_deg(lat);
     let mut sum = 0.0f32;
     let mut n = 0u32;
@@ -1370,4 +1430,26 @@ pub fn tuft_mesh() -> Mesh {
     mesh.insert_attribute(Mesh::ATTRIBUTE_COLOR, colors);
     mesh.insert_indices(Indices::U32(indices));
     mesh
+}
+
+#[cfg(test)]
+mod proof_ground_tests {
+    use super::{ProofGrid, grid_sample};
+
+    #[test]
+    fn made_up_ground_grid_samples_bilinear_and_bounds() {
+        let g = ProofGrid {
+            south: 0.0,
+            north: 10.0,
+            west: 0.0,
+            east: 10.0,
+            rows: 2,
+            cols: 2,
+            heights: vec![10.0, 20.0, 30.0, 40.0],
+        };
+        assert_eq!(grid_sample(&g, 0.0, 0.0), Some(10.0));
+        assert_eq!(grid_sample(&g, 10.0, 10.0), Some(40.0));
+        assert_eq!(grid_sample(&g, 5.0, 5.0), Some(25.0));
+        assert_eq!(grid_sample(&g, -1.0, 5.0), None);
+    }
 }

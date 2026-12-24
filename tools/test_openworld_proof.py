@@ -62,6 +62,19 @@ class ProofHarnessTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             proof.match_site(full, {"sites": [bad_name]})
 
+    def test_made_up_valley_grid_dips_under_the_site(self):
+        with tempfile.TemporaryDirectory() as d:
+            site = {"lat": 51.38, "lon": -2.39, "x": 0.0, "y": 10.0, "z": 0.0,
+                    "fx": 0.0, "fz": 1.0}
+            p = Path(d) / "valley.json"
+            g = proof.write_valley_grid(p, site, 100.0)
+            self.assertTrue(p.exists())
+            self.assertEqual(g["rows"], 41)
+            mid = 20 * 41 + 20
+            edge = 0
+            self.assertLess(g["heights"][mid], g["heights"][edge] - 10.0)
+            self.assertAlmostEqual(g["heights"][edge], 100.0 + 10.5, places=3)
+
 
 if __name__ == "__main__":
     unittest.main()
