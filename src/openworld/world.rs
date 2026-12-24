@@ -1073,7 +1073,23 @@ fn prepare_openworld(
         east = east.max(p.lon);
     }
     let margin = 0.012;
-    let bbox = Bbox::new(south - margin, west - margin, north + margin, east + margin);
+    let full_bbox = Bbox::new(south - margin, west - margin, north + margin, east + margin);
+    // Proof hook: keep the full route plan and full rail data, but fetch and
+    // build map features only inside a small box around one site.
+    let bbox = match std::env::var("OW_PROOF_MAP_BOX") {
+        Ok(v) => {
+            let nums: Vec<f64> = v
+                .split(',')
+                .filter_map(|x| x.trim().parse::<f64>().ok())
+                .collect();
+            if nums.len() == 4 {
+                Bbox::new(nums[0], nums[1], nums[2], nums[3])
+            } else {
+                full_bbox
+            }
+        }
+        Err(_) => full_bbox,
+    };
     info!(
         "Open World corridor box {:.4}, {:.4}, {:.4}, {:.4}",
         bbox.south, bbox.west, bbox.north, bbox.east
@@ -1149,7 +1165,7 @@ fn prepare_openworld(
         }
         Some(path) => {
             let started = std::time::Instant::now();
-            match super::nwr::read_zip_near(&path, bbox) {
+            match super::nwr::read_zip_near(&path, full_bbox) {
                 Ok(model) => {
                     info!(
                         "Network Rail Track Model: read {} in {:.2} s: {}",
@@ -1219,8 +1235,13 @@ fn prepare_openworld(
         "Fetching ground height from Copernicus DEM...",
     );
     let mut dem = DemCache::new();
-    dem.warm_bbox(bbox.south, bbox.west, bbox.north, bbox.east)
-        .map_err(|e| format!("ground height: {e}"))?;
+    dem.warm_bbox(
+        full_bbox.south,
+        full_bbox.west,
+        full_bbox.north,
+        full_bbox.east,
+    )
+    .map_err(|e| format!("ground height: {e}"))?;
 
     set_progress(progress, 0.65, "Building the rail profile on the ground...");
     let os_ref = os_corridor.as_ref();

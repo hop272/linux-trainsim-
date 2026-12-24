@@ -63,10 +63,10 @@ def fetch_osm_rail(bbox, timeout=60):
         "out geom;"
     )
     urls = [
+        "https://overpass.openstreetmap.fr/api/interpreter",
         "https://overpass-api.de/api/interpreter",
         "https://overpass.kumi.systems/api/interpreter",
         "https://overpass.private.coffee/api/interpreter",
-        "https://overpass.openstreetmap.fr/api/interpreter",
         "https://maps.mail.ru/osm/tools/overpass/api/interpreter",
     ]
     data = None
@@ -330,11 +330,43 @@ def make_site_views(site):
             ("other_side", pt(-18.0, -4.0, 4.0), look_at(0.0, -20.0, y + 0.4)),
         ]
     out = []
+    base_s = float(site.get("s", 0.0))
     for name, eye, look in views:
         e = list(eye); e[1] = max(e[1], g + 0.8)
-        out.append({"name": name, "s": float(site.get("s", 0.0)), "eye": e, "look": look})
+        # Keep the streamed world centred where the camera stands, so a view
+        # at a far bridge end does not look at unloaded ground.
+        along = (e[0] - x) * fx + (e[2] - z) * fz
+        out.append({"name": name, "s": base_s + along, "eye": e, "look": look})
     return out
 
+
+
+def match_site(full_site, report, tol_m=1.0):
+    """Find the same site in a cropped run's report.
+
+    It must have the same kind, the same id or a non-empty matching name, and
+    a world position within tol_m metres of the full-route site.
+    """
+    problems = []
+    for st in report.get("sites", []):
+        if st.get("kind") != full_site.get("kind"):
+            continue
+        same_id = st.get("id") == full_site.get("id")
+        same_name = bool(full_site.get("name")) and st.get("name") == full_site.get("name")
+        if not (same_id or same_name):
+            continue
+        dx = float(st["x"]) - float(full_site["x"])
+        dy = float(st["y"]) - float(full_site["y"])
+        dz = float(st["z"]) - float(full_site["z"])
+        d = (dx * dx + dy * dy + dz * dz) ** 0.5
+        if d <= tol_m:
+            return st
+        problems.append(f"{st.get('id')} moved {d:.2f} m")
+    detail = "; ".join(problems) if problems else "no site of the same kind, id or name"
+    raise ValueError(
+        f"cropped site does not match the full report site {full_site.get('id')} "
+        f"({full_site.get('kind')} {full_site.get('name')!r}): {detail}"
+    )
 
 def fetch_osm_cached(cache_dir, bbox, timeout=60):
     cache_dir = Path(cache_dir); cache_dir.mkdir(parents=True, exist_ok=True)
@@ -394,19 +426,20 @@ def main(argv=None):
         want_full_report = True
     # A small route box around one site is used when the full route report is
     # already cached: the game then only builds around that site.
+    map_box = None
     if args.site and full_report.exists() and not args.report_only:
         orig = pick_site(load_report(full_report), args.site)
         if orig is None:
             print(f"site not in report: {args.site}", file=sys.stderr)
             return 2
         lat, lon = float(orig["lat"]), float(orig["lon"])
-        fx, fz = float(orig.get("fx", 0.0)), float(orig.get("fz", 1.0))
-        dlat = 420.0 / 111320.0
-        dlon = 420.0 / (111320.0 * max(math.cos(math.radians(lat)), 0.2))
-        f_lat, f_lon = lat - dlat * fz, lon - dlon * fx
-        t_lat, t_lon = lat + dlat * fz, lon + dlon * fx
+        dlat = 0.014
+        dlon = 0.014 / max(math.cos(math.radians(lat)), 0.2)
+        # Keep the full route endpoints and full rail data. Only the map
+        # features (roads, buildings, land use) are fetched in a small box.
+        map_box = (lat - dlat, lon - dlon, lat + dlat, lon + dlon)
         cropped = True
-    bbox = bbox_for(f_lat, f_lon, t_lat, t_lon, 700.0 if cropped else 900.0)
+    bbox = bbox_for(f_lat, f_lon, t_lat, t_lon, 900.0)
     lines = fetch_osm_cached(cache_dir, bbox)
     if not lines:
         print("no OSM rail ways in the route box", file=sys.stderr)
@@ -432,6 +465,8 @@ def main(argv=None):
             "OW_NO_MIPS": "1",
             "OW_ANISO": "1",
         })
+        if map_box is not None:
+            env["OW_PROOF_MAP_BOX"] = ",".join(f"{v:.6f}" for v in map_box)
         if args.auto_only:
             env["OW_AUTO_ONLY"] = args.auto_only
         if args.auto_ahead:
@@ -469,13 +504,12 @@ def main(argv=None):
                 report = load_report(rp)
                 site = pick_site(report, args.site)
                 if cropped:
-                    # Short route report: choose the site nearest the original
-                    # site position, matching by kind and id prefix.
                     orig = pick_site(load_report(full_report), args.site)
-                    if orig is not None:
-                        cand = [st for st in report.get("sites", []) if st.get("kind") == orig.get("kind")]
-                        if cand:
-                            site = min(cand, key=lambda st: (st["lat"] - orig["lat"]) ** 2 + (st["lon"] - orig["lon"]) ** 2)
+                    try:
+                        site = match_site(orig, report)
+                    except ValueError as exc:
+                        print(str(exc), file=sys.stderr)
+                        return 2
                 if site is None:
                     print(f"site not found in report: {args.site}", file=sys.stderr)
                     return 2

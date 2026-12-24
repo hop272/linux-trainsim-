@@ -959,7 +959,7 @@ fn write_site_report(
 ) {
     use super::route_build::AlignStructureKind;
     let mut sites = Vec::new();
-    let mut add = |id: String, kind: &str, name: &str, s: f32, extent: [f32; 3], ground: f32| {
+    let mut add = |_id: String, kind: &str, name: &str, s: f32, extent: [f32; 3], ground: f32| {
         let len = alignment.length_m;
         let smp = track.sample(s.clamp(0.0, len));
         let r = smp.right();
@@ -968,6 +968,7 @@ fn write_site_report(
         let lon = alignment.origin.lon
             + (smp.position.x as f64)
                 / (111320.0 * alignment.origin.lat.to_radians().cos().max(0.2));
+        let id = format!("{kind}_{lat:.5}_{lon:.5}");
         sites.push(serde_json::json!({
             "id": id, "kind": kind, "name": name, "s": s,
             "x": smp.position.x, "y": smp.position.y, "z": smp.position.z,

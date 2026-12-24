@@ -46,6 +46,22 @@ class ProofHarnessTest(unittest.TestCase):
         self.assertLess(b[1], -3.94)
         self.assertGreater(b[3], -3.93)
 
+    def test_cropped_site_must_match_full_report_site(self):
+        full = {"id": "bridge_56.1_-3.9", "kind": "bridge", "name": "X",
+                "x": 100.0, "y": 20.0, "z": -50.0}
+        good = dict(full, x=100.6)
+        report = {"sites": [dict(full, kind="cutting"), good]}
+        self.assertIs(proof.match_site(full, report), report["sites"][1])
+        bad_pos = dict(full, x=101.2)
+        with self.assertRaises(ValueError):
+            proof.match_site(full, {"sites": [bad_pos]})
+        bad_kind = dict(full, kind="cutting")
+        with self.assertRaises(ValueError):
+            proof.match_site(full, {"sites": [bad_kind]})
+        bad_name = dict(full, id="other", name="Y")
+        with self.assertRaises(ValueError):
+            proof.match_site(full, {"sites": [bad_name]})
+
 
 if __name__ == "__main__":
     unittest.main()
