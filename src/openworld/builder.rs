@@ -538,11 +538,81 @@ fn ground_surface(
     }
     // Fit the ground to every other track: flat under the bed, then a smooth
     // cutting or embankment from the ballast shoulder out to natural ground.
-    // This uses the same bed height as the track emitter, so no siding floats.
-    if let Some((d, bed)) = other_rail_bed_at(alignment, dem, rails, pa) {
-        y = rail_bench_fit(y, bed, d);
-    }
+    // Fits from all nearby tracks are blended, so between two parallel links
+    // the ground joins smoothly and no flat bench stands above the ground.
+    y = other_rail_bench_blend(alignment, dem, rails, pa, y);
     y
+}
+
+/// Blend the ground fit for every other track near `pa`. A track under the
+/// point contributes its flat bed; tracks further out fade smoothly to the
+/// natural ground. Weights are normalised to at most one, so two parallel
+/// tracks share the gap between them and average back to natural ground
+/// instead of leaving a flat raised slab with a sharp edge.
+fn other_rail_bench_blend(
+    alignment: &Alignment,
+    dem: &mut DemCache,
+    rails: &[super::world::OwRail],
+    pa: Vec2,
+    natural: f32,
+) -> f32 {
+    let mut fits: Vec<(f32, f32)> = Vec::with_capacity(rails.len());
+    for r in rails {
+        if r.points.len() < 2 {
+            continue;
+        }
+        let mut best: Option<(f32, Vec2)> = None;
+        for w in r.points.windows(2) {
+            let ab = w[1] - w[0];
+            let l2 = ab.length_squared();
+            if l2 < 1e-10 {
+                continue;
+            }
+            let t = ((pa - w[0]).dot(ab) / l2).clamp(0.0, 1.0);
+            let q = w[0] + ab * t;
+            let d = pa.distance(q);
+            if best.map_or(true, |(bd, _)| d < bd) {
+                best = Some((d, q));
+            }
+        }
+        let Some((d, q)) = best else {
+            continue;
+        };
+        let q_natural = terrain_height(alignment, dem, q);
+        let bed = q_natural + RAIL_TOP_ABOVE_BED_M - BALLAST_DEPTH_M - 0.55;
+        fits.push((d, bed));
+    }
+    blend_rail_benches(natural, &fits)
+}
+
+/// Pure blend used by `other_rail_bench_blend`: takes the natural ground and
+/// each nearby track's (distance, bed height) and returns the ground height.
+fn blend_rail_benches(natural: f32, fits: &[(f32, f32)]) -> f32 {
+    const FLAT: f32 = 3.6;
+    let mut weighted_delta = 0.0f32;
+    let mut weight_sum = 0.0f32;
+    for &(d, bed) in fits {
+        let delta = bed - natural;
+        let width = (delta.abs() * 1.8 + 2.4).max(3.6).min(80.0);
+        let w = if d <= FLAT {
+            1.0
+        } else if d < FLAT + width {
+            let t = (d - FLAT) / width;
+            let smooth = t * t * (3.0 - 2.0 * t);
+            1.0 - smooth
+        } else {
+            0.0
+        };
+        if w > 0.0 {
+            weighted_delta += w * delta;
+            weight_sum += w;
+        }
+    }
+    if weight_sum > 0.0 {
+        natural + weighted_delta / weight_sum.max(1.0)
+    } else {
+        natural
+    }
 }
 
 /// Fit natural ground `y` to a track bed at `bed`: flat under the ballast
@@ -6461,6 +6531,90 @@ mod tests {
             let g = ground_surface(&alignment, &mut dem, &[], &[pad.clone()], &[], *p, shift);
             assert!((g - natural).abs() < 1e-3, "pad must follow sampled ground");
             assert!(natural >= gmin && natural <= gmax);
+        }
+    }
+
+    #[test]
+    fn ground_between_parallel_links_joins_smoothly_without_a_flat_slab() {
+        // Two parallel links 8 m apart on a cross slope. At the midpoint the
+        // natural ground is level with the mean of the two beds; the old
+        // nearest-track fit picked one flat bed and left a raised slab.
+        let natural = 10.0f32;
+        let slope = 0.10f32; // 10 % across the gap
+        let half_gap = 4.0f32;
+        let fits = [
+            (half_gap, natural - slope * half_gap),
+            (half_gap, natural + slope * half_gap),
+        ];
+        let g = blend_rail_benches(natural, &fits);
+        assert!(
+            (g - natural).abs() < 0.02,
+            "no flat slab above the ground between parallel links: {g} vs {natural}"
+        );
+        // Across the gap the blended surface is smooth, with no sharp step,
+        // and never rises as a flat plateau above the natural cross slope.
+        let eval = |t: f32| {
+            let n = natural + slope * t;
+            blend_rail_benches(
+                n,
+                &[
+                    (half_gap + t, natural - slope * half_gap),
+                    (half_gap - t, natural + slope * half_gap),
+                ],
+            )
+        };
+        let mut prev = eval(-half_gap);
+        for step in 1..=80 {
+            let t = -half_gap + 0.1 * step as f32;
+            let n = natural + slope * t;
+            let cur = eval(t);
+            assert!((cur - prev).abs() < 0.15, "ground step between links");
+            assert!(
+                cur <= n + 0.1,
+                "flat slab above the ground between links: {cur} vs {n}"
+            );
+            prev = cur;
+        }
+    }
+
+    #[test]
+    fn dead_end_rail_end_cap_has_no_vertical_ballast_face() {
+        let (alignment, track, mut dem, mut features) = sample_alignment();
+        features.rails.push(super::super::world::OwRail {
+            points: vec![Vec2::new(30.0, 35.0), Vec2::new(30.0, 95.0)],
+            s: 65.0,
+            radius: 35.0,
+            connector: false,
+        });
+        let chunk = build_photo_chunk(
+            &alignment,
+            &features,
+            &mut dem,
+            &track,
+            0.0,
+            120.0,
+            Quality::Low,
+        );
+        let ballast = chunk
+            .solid
+            .iter()
+            .find(|(s, _)| *s == Surface::Ballast)
+            .map(|(_, m)| m)
+            .expect("ballast");
+        for tri in ballast.indices.chunks(3) {
+            let ps: Vec<[f32; 3]> = tri.iter().map(|&i| ballast.positions[i as usize]).collect();
+            let yspan = ps.iter().map(|p| p[1]).fold(f32::NEG_INFINITY, f32::max)
+                - ps.iter().map(|p| p[1]).fold(f32::INFINITY, f32::min);
+            let xspan = ps.iter().map(|p| p[0]).fold(f32::NEG_INFINITY, f32::max)
+                - ps.iter().map(|p| p[0]).fold(f32::INFINITY, f32::min);
+            let zspan = ps.iter().map(|p| p[2]).fold(f32::NEG_INFINITY, f32::max)
+                - ps.iter().map(|p| p[2]).fold(f32::INFINITY, f32::min);
+            if xspan > 0.5 {
+                assert!(
+                    zspan > 0.05 || yspan < 0.1,
+                    "vertical ballast cliff at a link end: zspan {zspan}, yspan {yspan}"
+                );
+            }
         }
     }
 

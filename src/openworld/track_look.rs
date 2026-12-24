@@ -32,6 +32,10 @@ pub const BALLAST_BED_EDGE_M: f32 = BALLAST_HALF_W + BALLAST_SHOULDER_M;
 pub const BALLAST_SHOULDER_DROP_M: f32 = 0.5;
 /// Drop of a dead-end ballast end cap below the ballast top.
 pub const BALLAST_END_DROP_M: f32 = 0.6;
+/// Length of the tapered ballast ramp at a dead end: the foot of the cap
+/// lies this far beyond the end of the ballast top, so no vertical cut face
+/// is ever drawn.
+pub const BALLAST_END_TAPER_M: f32 = 1.2;
 /// Two track centres closer than this have overlapping ballast beds and are
 /// drawn as one joined bed with a small gap between them.
 pub const BED_JOIN_MAX_M: f32 = BALLAST_HALF_W * 2.0 + BED_GAP_HALF_M * 2.0;
@@ -332,8 +336,10 @@ pub fn emit_track_bed(chunk: &mut PhotoChunk, samples: &[TrackBedSample]) {
     }
 }
 
-/// Emit the ballast end cap of a dead-end siding or line. The cap uses the
-/// same ballast material, colour and texture scale as the plain line.
+/// Emit the ballast end cap of a dead-end siding or line. The cap is a
+/// tapered ramp that runs out beyond the bed end and down to the ground, so
+/// a dead end never shows a vertical cut face. The cap uses the same ballast
+/// material, colour and texture scale as the plain line.
 pub fn emit_track_end_cap(chunk: &mut PhotoChunk, s: TrackBedSample, dir: Vec3, front: bool) {
     if super::builder::proof_hidden("ballast") {
         return;
@@ -350,8 +356,9 @@ pub fn emit_track_end_cap(chunk: &mut PhotoChunk, s: TrackBedSample, dir: Vec3, 
     let a0 = q + s.right * -s.edge_l;
     let a1 = q + s.right * s.edge_r;
     let low = Vec3::new(0.0, -BALLAST_END_DROP_M, 0.0);
-    let b0 = a1 + low;
-    let b1 = a0 + low;
+    let foot = nrm * BALLAST_END_TAPER_M;
+    let b0 = a1 + foot + low;
+    let b1 = a0 + foot + low;
     let tile = BALLAST_UV_TILE_M;
     let uv = |v: Vec3| track_uv(v.x, v.z, tile);
     chunk.solid(look.ballast).quad_n(
@@ -517,6 +524,44 @@ mod tests {
                     let max_u = BALLAST_BED_EDGE_M / tile;
                     assert!(m.uvs.iter().any(|uv| (uv[0].abs() - max_u).abs() < 1e-3));
                     assert!(m.uvs.iter().all(|uv| uv[0].abs() <= max_u + 1e-3));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn end_cap_is_a_tapered_ramp_with_no_vertical_face() {
+        let mut chunk = PhotoChunk::default();
+        let s = TrackBedSample::plain(Vec3::new(0.0, 10.0, 5.0), Vec3::X, 5.0);
+        emit_track_end_cap(&mut chunk, s, Vec3::Z, true);
+        let ballast = mesh(&chunk, Surface::Ballast);
+        let top_y = 10.0 - BALLAST_DEPTH_M;
+        let foot_y = top_y - BALLAST_END_DROP_M;
+        let top_z = ballast
+            .positions
+            .iter()
+            .filter(|p| (p[1] - top_y).abs() < 1e-3)
+            .map(|p| p[2])
+            .fold(f32::NEG_INFINITY, f32::max);
+        let foot_z = ballast
+            .positions
+            .iter()
+            .filter(|p| (p[1] - foot_y).abs() < 1e-3)
+            .map(|p| p[2])
+            .fold(f32::NEG_INFINITY, f32::max);
+        assert!(
+            foot_z >= top_z + BALLAST_END_TAPER_M - 1e-3,
+            "cap is tapered, not vertical: top z {top_z}, foot z {foot_z}"
+        );
+        // No triangle has two vertices at the same horizontal position with a
+        // large height gap, which would be a vertical wall.
+        for tri in ballast.indices.chunks(3) {
+            let vs: Vec<[f32; 3]> = tri.iter().map(|&i| ballast.positions[i as usize]).collect();
+            for a in 0..3 {
+                for b in a + 1..3 {
+                    let dxz = (vs[a][0] - vs[b][0]).abs() + (vs[a][2] - vs[b][2]).abs();
+                    let dy = (vs[a][1] - vs[b][1]).abs();
+                    assert!(dxz > 1e-3 || dy < 1e-3, "vertical face edge in end cap");
                 }
             }
         }

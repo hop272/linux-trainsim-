@@ -597,12 +597,13 @@ impl NwrTrackModel {
     }
 }
 
-/// A way counts as beside NWR track when at least a quarter of its sampled
-/// points lie within 25 m of an NWR link. Those are duplicate or ghost OSM
-/// centre lines; a branch that only starts at an NWR node stays for its far
-/// length and is not dropped.
-const NWR_SIDE_CLEAR_M: f64 = 25.0;
-const NWR_SIDE_SAMPLE_M: f64 = 10.0;
+/// A way counts as beside NWR track when any part of it lies within 30 m of
+/// any NWR link in the corridor, whether it overlaps the link or runs beside
+/// it. When NWR track is in use it is the only rail source anywhere in the
+/// corridor, so those OSM and OS ways are ghost duplicates and are dropped
+/// whole. A far way with no NWR link near it stays.
+const NWR_SIDE_CLEAR_M: f64 = 30.0;
+const NWR_SIDE_SAMPLE_M: f64 = 5.0;
 
 fn way_runs_near_links(pts: &[LatLon], links: &[Vec<LatLon>]) -> bool {
     if pts.is_empty() || links.is_empty() {
@@ -636,15 +637,11 @@ fn way_runs_near_links(pts: &[LatLon], links: &[Vec<LatLon>]) -> bool {
             samples.push(*last);
         }
     }
-    let near = samples
-        .iter()
-        .filter(|p| {
-            links.iter().any(|line| {
-                line.len() >= 2 && distance_to_polyline_m(**p, line) <= NWR_SIDE_CLEAR_M
-            })
-        })
-        .count();
-    near as f64 >= samples.len() as f64 * 0.25
+    samples.iter().any(|p| {
+        links
+            .iter()
+            .any(|line| line.len() >= 2 && distance_to_polyline_m(*p, line) <= NWR_SIDE_CLEAR_M)
+    })
 }
 
 // --- Shapefile reading ------------------------------------------------------
@@ -1758,6 +1755,107 @@ mod tests {
         assert_eq!(corridor.nwr_diamonds.len(), 1);
         assert!(NWR_CREDIT.contains("Network Rail"));
         assert!(NWR_CREDIT.contains("Open Government Licence"));
+    }
+
+    #[test]
+    fn nwr_is_the_only_rail_source_near_any_link_and_drops_osm_and_os_ways() {
+        let link = |id: i64, pts: Vec<LatLon>| NwrLink {
+            id,
+            points: pts,
+            name: String::new(),
+            from_node: None,
+            to_node: None,
+        };
+        // A main line and three yard links in the same corridor box.
+        let model = NwrTrackModel {
+            links: vec![
+                link(1, vec![ll(-200.0, 0.0), ll(200.0, 0.0)]),
+                link(2, vec![ll(-100.0, 40.0), ll(100.0, 40.0)]),
+                link(3, vec![ll(-100.0, 80.0), ll(100.0, 80.0)]),
+                link(4, vec![ll(-100.0, 120.0), ll(100.0, 120.0)]),
+            ],
+            ..Default::default()
+        };
+        let tags = |id: i64| RailTags {
+            railway: "rail".to_string(),
+            gauge_mm: Some(1435.0),
+            way_id: id,
+            ..Default::default()
+        };
+        let way = |id: i64, y: f64| RailWay {
+            tags: tags(id),
+            points: vec![ll(-100.0, y), ll(100.0, y)],
+        };
+        let mut corridor = CorridorData::default();
+        // OSM rail ways 2.5 m, 10 m and 25 m from the yard links, plus one
+        // 200 m away. The one at 10 m carries speed/tunnel tags to pass on.
+        let mut near_speed = way(12, 90.0);
+        near_speed.tags.maxspeed_kmh = Some(88.0);
+        let mut near_slow = way(13, 145.0);
+        near_slow.tags.usage = "freight".to_string();
+        near_slow.tags.tunnel = true;
+        let mut near_bridge = way(15, 52.5);
+        near_bridge.tags.bridge = true;
+        near_bridge.tags.layer = 1;
+        let far = way(14, 320.0);
+        let os_near = way(-501, 50.0); // OS rail line 10 m from a yard link
+        let os_far = way(-502, 520.0); // OS rail line with no NWR link near
+        corridor.rail.ways.extend([
+            way(11, 42.5),
+            near_speed.clone(),
+            near_slow.clone(),
+            near_bridge.clone(),
+            far.clone(),
+            os_near,
+            os_far.clone(),
+        ]);
+        // Live OSM ways keep their tags for NWR links and for structures.
+        corridor.osm_live_ways.push(near_speed);
+        corridor.osm_live_ways.push(near_slow);
+        corridor.osm_live_ways.push(near_bridge);
+
+        let summary = model.apply_to_corridor(&mut corridor);
+        assert!(summary.contains("4 NWR link(s)"), "{summary}");
+        let has = |id: i64| corridor.rail.ways.iter().any(|w| w.tags.way_id == id);
+        // Only NWR track near the links: every OSM and OS way near any NWR
+        // link is dropped, whether it overlaps or runs beside that link.
+        for id in [11, 12, 13, 15, -501] {
+            assert!(!has(id), "rail way {id} near an NWR link must be dropped");
+        }
+        // Far OSM and OS lines with no NWR link near stay.
+        assert!(has(14), "far OSM way stays");
+        assert!(has(-502), "far OS way stays");
+        assert!(has(-(2_000_000 + 2)), "NWR yard link built");
+        // Tags still pass through to the NWR geometry and bridge/tunnel tags
+        // stay on the live OSM ways kept for structure handling.
+        let tagged = corridor
+            .rail
+            .ways
+            .iter()
+            .find(|w| w.tags.way_id == -(2_000_000 + 2))
+            .expect("NWR link at y = 80");
+        assert_eq!(tagged.tags.maxspeed_kmh, Some(88.0));
+        let freight = corridor
+            .rail
+            .ways
+            .iter()
+            .find(|w| w.tags.way_id == -(2_000_000 + 3))
+            .expect("NWR link at y = 120");
+        assert_eq!(freight.tags.usage, "freight");
+        assert!(
+            corridor
+                .osm_live_ways
+                .iter()
+                .any(|w| w.tags.way_id == 15 && w.tags.is_bridge()),
+            "bridge tags stay for structure handling"
+        );
+        assert!(
+            corridor
+                .osm_live_ways
+                .iter()
+                .any(|w| w.tags.way_id == 13 && w.tags.tunnel),
+            "tunnel tags stay for structure handling"
+        );
     }
 
     fn plain_zip(path: &Path, entries: &[(&str, &[u8])]) {
