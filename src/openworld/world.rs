@@ -14,6 +14,7 @@
 use bevy::light::NotShadowCaster;
 use bevy::prelude::*;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
@@ -483,6 +484,8 @@ pub struct OwPrepared {
     pub corridor_chunks: Vec<CorridorChunkSpec>,
     pub corridor_next_chunk: usize,
     pub os_chunks: Vec<CorridorChunkSpec>,
+    pub nwr_chunks: Vec<CorridorChunkSpec>,
+    pub nwr_path: Option<PathBuf>,
     /// End distance of the chunks fetched before driving starts.
     pub corridor_ready_until_s: f32,
 }
@@ -667,9 +670,12 @@ pub struct OwFeatures {
     pub trees: Vec<OwTree>,
     /// Hedgerows as local polylines (planted as dense bush rows).
     pub hedges: Vec<Vec<Vec2>>,
+    hedge_ranges: Vec<(f32, f32)>,
     pub platforms: Vec<OwPlatform>,
     pub masts: Vec<Vec2>,
+    mast_s: Vec<f32>,
     pub signals: Vec<Vec2>,
+    signal_s: Vec<f32>,
     /// Every other railway line near the route (screened, sidings, loops,
     /// branches and other main lines).
     pub rails: Vec<OwRail>,
@@ -748,15 +754,25 @@ impl OwFeatures {
                 self.platforms.push(p);
             }
         }
-        for r in other.rails {
-            if !self
-                .rails
-                .iter()
-                .any(|x| x.s == r.s && x.radius == r.radius)
-            {
-                self.rails.push(r);
-            }
-        }
+        let mut rails: Vec<OwRail> = self.rails.drain(..).chain(other.rails).collect();
+        rails.sort_by(|a, b| {
+            feature_rail_priority(a.source)
+                .cmp(&feature_rail_priority(b.source))
+                .then_with(|| {
+                    local_polyline_length(&b.points).total_cmp(&local_polyline_length(&a.points))
+                })
+        });
+        let mut accepted = LocalSegmentIndex::default();
+        self.rails = rails
+            .into_iter()
+            .filter_map(|rail| {
+                if local_covered_by(&rail.points, &accepted) {
+                    return None;
+                }
+                accepted.insert_polyline(&rail.points);
+                Some(rail)
+            })
+            .collect();
         for t in other.turnouts {
             if !self.turnouts.iter().any(|x| x.node.distance(t.node) < 0.5) {
                 self.turnouts.push(t);
@@ -799,26 +815,124 @@ impl OwFeatures {
                 self.traffic_signals.push(s);
             }
         }
-        for h in other.hedges {
+        for (index, h) in other.hedges.into_iter().enumerate() {
             if !self
                 .hedges
                 .iter()
                 .any(|x| x.len() == h.len() && x.first() == h.first())
             {
                 self.hedges.push(h);
+                self.hedge_ranges
+                    .push(other.hedge_ranges.get(index).copied().unwrap_or((0.0, 0.0)));
             }
         }
-        for m in other.masts {
+        for (index, m) in other.masts.into_iter().enumerate() {
             if !self.masts.iter().any(|x| x.distance(m) < 0.2) {
                 self.masts.push(m);
+                self.mast_s
+                    .push(other.mast_s.get(index).copied().unwrap_or(0.0));
             }
         }
-        for s in other.signals {
+        for (index, s) in other.signals.into_iter().enumerate() {
             if !self.signals.iter().any(|x| x.distance(s) < 0.2) {
                 self.signals.push(s);
+                self.signal_s
+                    .push(other.signal_s.get(index).copied().unwrap_or(0.0));
             }
         }
     }
+
+    fn retain_s_window(&mut self, lo: f32, hi: f32) -> bool {
+        let before = self.feature_count();
+        self.buildings
+            .retain(|feature| s_in_window(feature.s, feature.radius, lo, hi));
+        self.roads
+            .retain(|feature| s_in_window(feature.s, feature.radius, lo, hi));
+        self.water_lines
+            .retain(|feature| s_in_window(feature.s, feature.radius, lo, hi));
+        self.water_areas
+            .retain(|feature| s_in_window(feature.s, feature.radius, lo, hi));
+        self.areas
+            .retain(|feature| s_in_window(feature.s, feature.radius, lo, hi));
+        self.trees
+            .retain(|feature| s_in_window(feature.s, 0.0, lo, hi));
+        self.platforms
+            .retain(|feature| s_in_window(feature.s, feature.radius, lo, hi));
+        self.rails
+            .retain(|feature| s_in_window(feature.s, feature.radius, lo, hi));
+        self.turnouts
+            .retain(|feature| s_in_window(feature.s, feature.radius, lo, hi));
+        self.barriers
+            .retain(|feature| s_in_window(feature.s, feature.radius, lo, hi));
+        self.furniture
+            .retain(|feature| s_in_window(feature.s, 0.0, lo, hi));
+        self.lamps
+            .retain(|feature| s_in_window(feature.s, 0.0, lo, hi));
+        self.traffic_signals
+            .retain(|feature| s_in_window(feature.s, 0.0, lo, hi));
+        self.gantries
+            .retain(|feature| s_in_window(feature.s, feature.radius, lo, hi));
+        retain_s_parallel(&mut self.masts, &mut self.mast_s, lo, hi);
+        retain_s_parallel(&mut self.signals, &mut self.signal_s, lo, hi);
+        retain_hedges(&mut self.hedges, &mut self.hedge_ranges, lo, hi);
+        before != self.feature_count()
+    }
+
+    fn feature_count(&self) -> usize {
+        self.buildings.len()
+            + self.roads.len()
+            + self.water_lines.len()
+            + self.water_areas.len()
+            + self.areas.len()
+            + self.trees.len()
+            + self.hedges.len()
+            + self.platforms.len()
+            + self.masts.len()
+            + self.signals.len()
+            + self.rails.len()
+            + self.turnouts.len()
+            + self.barriers.len()
+            + self.furniture.len()
+            + self.lamps.len()
+            + self.traffic_signals.len()
+            + self.gantries.len()
+    }
+}
+
+fn s_in_window(s: f32, radius: f32, lo: f32, hi: f32) -> bool {
+    s + radius >= lo && s - radius <= hi
+}
+
+fn feature_rail_priority(source: &str) -> u8 {
+    match source {
+        "NWR" => 0,
+        "OS" => 1,
+        _ => 2,
+    }
+}
+
+fn retain_s_parallel<T>(items: &mut Vec<T>, distances: &mut Vec<f32>, lo: f32, hi: f32) {
+    let mut index = 0;
+    items.retain(|_| {
+        let keep = distances
+            .get(index)
+            .is_some_and(|s| s_in_window(*s, 0.0, lo, hi));
+        index += 1;
+        keep
+    });
+    distances.retain(|s| s_in_window(*s, 0.0, lo, hi));
+}
+
+fn retain_hedges(lines: &mut Vec<Vec<Vec2>>, ranges: &mut Vec<(f32, f32)>, lo: f32, hi: f32) {
+    let mut index = 0;
+    lines.retain(|_| {
+        let keep = ranges
+            .get(index)
+            .is_some_and(|(s, radius)| s_in_window(*s, *radius, lo, hi));
+        index += 1;
+        keep
+    });
+    ranges.retain(|(s, radius)| s_in_window(*s, *radius, lo, hi));
 }
 
 /// Session state of the Open World world: prepared route, features and the
@@ -829,6 +943,11 @@ pub struct OwData {
     pub corridor_fetch: Option<CorridorFetcher>,
     corridor_specs: Vec<CorridorChunkSpec>,
     corridor_fetched: HashSet<i32>,
+    nwr_specs: Vec<CorridorChunkSpec>,
+    nwr_fetched: HashSet<i32>,
+    nwr_path: Option<PathBuf>,
+    nwr_routed_way_ids: Vec<i64>,
+    nwr_fetcher: Option<NwrFetcher>,
     os_fetcher: Option<OsFetcher>,
     os_specs: Vec<CorridorChunkSpec>,
     os_fetched: HashSet<i32>,
@@ -878,6 +997,11 @@ impl Default for OwData {
             corridor_fetch: None,
             corridor_specs: Vec::new(),
             corridor_fetched: HashSet::new(),
+            nwr_specs: Vec::new(),
+            nwr_fetched: HashSet::new(),
+            nwr_path: None,
+            nwr_routed_way_ids: Vec::new(),
+            nwr_fetcher: None,
             os_fetcher: None,
             os_specs: Vec::new(),
             os_fetched: HashSet::new(),
@@ -920,11 +1044,109 @@ struct OsFetchOutcome {
     cached: bool,
 }
 
+struct NwrFetchOutcome {
+    specs: Vec<CorridorChunkSpec>,
+    data: CorridorData,
+}
+
+struct NwrFetcher {
+    rx: Mutex<Receiver<Result<NwrFetchOutcome, (Vec<i32>, String)>>>,
+    join: Option<JoinHandle<()>>,
+    remaining: usize,
+}
+
 struct OsFetcher {
     rx: Mutex<Receiver<Result<OsFetchOutcome, (i32, String)>>>,
     join: Option<JoinHandle<()>>,
     remaining: usize,
     indices: Vec<i32>,
+}
+
+impl Drop for NwrFetcher {
+    fn drop(&mut self) {
+        if let Some(join) = self.join.take() {
+            let _ = join.join();
+        }
+    }
+}
+
+impl NwrFetcher {
+    fn spawn(
+        path: PathBuf,
+        chunks: Vec<CorridorChunkSpec>,
+        routed_way_ids: Vec<i64>,
+    ) -> Option<Self> {
+        if chunks.is_empty() {
+            return None;
+        }
+        let indices = chunks.iter().map(|spec| spec.index).collect::<Vec<_>>();
+        let window = CorridorChunkSpec {
+            index: chunks.first()?.index,
+            s0: chunks
+                .iter()
+                .map(|spec| spec.s0)
+                .fold(f32::INFINITY, f32::min),
+            s1: chunks
+                .iter()
+                .map(|spec| spec.s1)
+                .fold(f32::NEG_INFINITY, f32::max),
+            bbox: Bbox::new(
+                chunks
+                    .iter()
+                    .map(|spec| spec.bbox.south)
+                    .fold(f64::INFINITY, f64::min),
+                chunks
+                    .iter()
+                    .map(|spec| spec.bbox.west)
+                    .fold(f64::INFINITY, f64::min),
+                chunks
+                    .iter()
+                    .map(|spec| spec.bbox.north)
+                    .fold(f64::NEG_INFINITY, f64::max),
+                chunks
+                    .iter()
+                    .map(|spec| spec.bbox.east)
+                    .fold(f64::NEG_INFINITY, f64::max),
+            ),
+        };
+        let (tx, rx) = mpsc::channel();
+        let join = std::thread::Builder::new()
+            .name("ow-nwr-read".into())
+            .spawn(move || {
+                let result = super::nwr::read_zip_near(&path, window.bbox);
+                match result {
+                    Ok(model) => {
+                        let mut data = CorridorData::default();
+                        data.bbox = window.bbox;
+                        if !model.links.is_empty() {
+                            model.apply_to_corridor(&mut data);
+                            data.nwr_routed_way_ids = routed_way_ids;
+                        }
+                        let _ = tx.send(Ok(NwrFetchOutcome {
+                            specs: chunks,
+                            data,
+                        }));
+                    }
+                    Err(error) if error == "Track Model zip has no links in the corridor" => {
+                        let mut data = CorridorData::default();
+                        data.bbox = window.bbox;
+                        let _ = tx.send(Ok(NwrFetchOutcome {
+                            specs: chunks,
+                            data,
+                        }));
+                    }
+                    Err(error) => {
+                        let _ = tx.send(Err((indices, error)));
+                    }
+                }
+            })
+            .ok()?;
+        Some(Self {
+            rx: Mutex::new(rx),
+            join: Some(join),
+            remaining: 1,
+        })
+    }
 }
 
 impl Drop for OsFetcher {
@@ -1637,6 +1859,9 @@ fn refresh_corridor_ready_chunks(data: &mut OwData) {
 }
 
 fn corridor_chunk_ready(data: &OwData, idx: i32) -> bool {
+    if data.nwr_specs.iter().any(|spec| spec.index == idx) && !data.nwr_fetched.contains(&idx) {
+        return false;
+    }
     data.corridor_ready_chunks.contains(&idx)
 }
 
@@ -2043,7 +2268,8 @@ fn prepare_openworld(
     // Zoomstack, then OpenStreetMap only for gaps. Read NWR before anything
     // else, straight from disk near the corridor box, read-only.
     set_progress(progress, "Reading Network Rail Track Model...", 0, None);
-    let nwr_model: Option<super::nwr::NwrTrackModel> = match super::nwr::find_nwr_zip() {
+    let nwr_path = super::nwr::find_nwr_zip();
+    let mut nwr_model: Option<super::nwr::NwrTrackModel> = match nwr_path.as_ref() {
         None => {
             crate::content::info(
                 "Open World sources",
@@ -2082,6 +2308,7 @@ fn prepare_openworld(
     corridor.bbox = bbox;
     let mut plan = plan.clone();
     let mut nwr_active = false;
+    let mut nwr_routed_way_ids = Vec::new();
     if let Some(model) = &nwr_model {
         let coverage_started = std::time::Instant::now();
         let has_nwr_coverage = model.has_links_near(&plan.points, 250.0);
@@ -2102,10 +2329,10 @@ fn prepare_openworld(
                         route_started.elapsed().as_secs_f32()
                     );
                     let links_started = std::time::Instant::now();
-                    corridor.nwr_routed_way_ids = model.routed_way_ids(&nwr_plan.points);
+                    nwr_routed_way_ids = model.routed_way_ids(&nwr_plan.points);
                     info!(
                         "Open World NWR routed-link match: {} link(s) in {:.2} s",
-                        corridor.nwr_routed_way_ids.len(),
+                        nwr_routed_way_ids.len(),
                         links_started.elapsed().as_secs_f32()
                     );
                     plan = nwr_plan;
@@ -2139,6 +2366,21 @@ fn prepare_openworld(
         "Open World OS startup area: computed in {:.2} s",
         os_bbox_started.elapsed().as_secs_f32()
     );
+    let mut nwr_local_model = None;
+    let nwr_summary = if nwr_active {
+        let model = nwr_model
+            .take()
+            .ok_or_else(|| "NWR route was selected without a Track Model".to_string())?;
+        let local = model.nearby(os_startup_bbox);
+        drop(model);
+        corridor.nwr_routed_way_ids = nwr_routed_way_ids.clone();
+        let summary = local.apply_to_corridor(&mut corridor);
+        nwr_local_model = Some(local);
+        Some(summary)
+    } else {
+        nwr_model = None;
+        None
+    };
     set_progress(progress, "Opening OS map index...", 0, None);
     let os_index_started = std::time::Instant::now();
     let os_store = super::os::OsStore::open_if_present();
@@ -2219,6 +2461,11 @@ fn prepare_openworld(
     };
     let mut corridor_chunks: Vec<CorridorChunkSpec> = Vec::new();
     let mut os_chunks: Vec<CorridorChunkSpec> = Vec::new();
+    let nwr_chunks = if nwr_active {
+        plan_corridor_chunks(&plan.points, CORRIDOR_CHUNK_LEN_M)
+    } else {
+        Vec::new()
+    };
     let corridor_next_chunk = 0usize;
     let corridor_cached = if !use_osm {
         info!(
@@ -2272,18 +2519,6 @@ fn prepare_openworld(
     if os_corridor.is_some() {
         os_chunks = plan_corridor_chunks(&plan.points, CORRIDOR_CHUNK_LEN_M);
     }
-    let nwr_apply_started = std::time::Instant::now();
-    let nwr_summary = if nwr_active {
-        nwr_model
-            .as_ref()
-            .map(|model| model.apply_to_corridor(&mut corridor))
-    } else {
-        None
-    };
-    info!(
-        "Open World NWR corridor apply: {:.2} s",
-        nwr_apply_started.elapsed().as_secs_f32()
-    );
     // Apply OS data after NWR: OS rail wins over OSM rail, while NWR links
     // stay the top rail source. OSM keeps only the gaps OS does not cover.
     if let Some(os) = &os_corridor {
@@ -2297,11 +2532,12 @@ fn prepare_openworld(
     }
     report_openworld_sources(
         &corridor,
-        nwr_model.as_ref(),
+        nwr_local_model.as_ref(),
         os_corridor.as_ref(),
         use_osm,
         osm_raw,
     );
+    drop(nwr_local_model);
 
     set_progress(
         progress,
@@ -2412,6 +2648,8 @@ fn prepare_openworld(
         corridor_chunks,
         corridor_next_chunk,
         os_chunks,
+        nwr_chunks,
+        nwr_path: if nwr_active { nwr_path } else { None },
         corridor_ready_until_s,
         alignment,
         track: Some(track),
@@ -3571,8 +3809,14 @@ fn project_features_indexed(
             continue;
         }
         match n.kind.as_str() {
-            "catenary_mast" | "pole" => out.masts.push(l),
-            "signal" => out.signals.push(l),
+            "catenary_mast" | "pole" => {
+                out.masts.push(l);
+                out.mast_s.push(nearest_s_index(route_index, l));
+            }
+            "signal" => {
+                out.signals.push(l);
+                out.signal_s.push(nearest_s_index(route_index, l));
+            }
             _ => {}
         }
     }
@@ -4136,9 +4380,16 @@ fn project_features_indexed(
         let mut line: Vec<Vec2> = Vec::new();
         let mut flush = |line: &mut Vec<Vec2>, out: &mut OwFeatures| {
             if line.len() >= 2 {
-                out.hedges.extend(clearance::clip_polyline_outside_tracks(
-                    alignment, &rails, line, 1.2,
-                ));
+                for hedge in clearance::clip_polyline_outside_tracks(alignment, &rails, line, 1.2) {
+                    let centre = centroid(&hedge);
+                    let radius = hedge
+                        .iter()
+                        .map(|point| point.distance(centre))
+                        .fold(0.0, f32::max);
+                    out.hedges.push(hedge);
+                    out.hedge_ranges
+                        .push((nearest_s_index(route_index, centre), radius));
+                }
             }
             line.clear();
         };
@@ -4337,9 +4588,12 @@ pub fn setup_openworld(
         corridor_chunks,
         corridor_next_chunk,
         os_chunks,
+        nwr_chunks,
+        nwr_path,
         corridor_ready_until_s,
         ..
     } = prepared;
+    let nwr_routed_way_ids = corridor.nwr_routed_way_ids.clone();
     let index_started = std::time::Instant::now();
     let route_index = Arc::new(LocalSegmentIndex::from_alignment(&alignment));
     info!(
@@ -4390,6 +4644,17 @@ pub fn setup_openworld(
             .map(|spec| spec.index),
     );
     data.os_fetcher = None;
+    data.nwr_specs = nwr_chunks.clone();
+    data.nwr_fetched.clear();
+    data.nwr_fetched.extend(
+        nwr_chunks
+            .iter()
+            .take(OS_STARTUP_CHUNKS)
+            .map(|spec| spec.index),
+    );
+    data.nwr_path = nwr_path;
+    data.nwr_routed_way_ids = nwr_routed_way_ids;
+    data.nwr_fetcher = None;
     data.corridor_ready_until_s = corridor_ready_until_s;
     data.corridor_data_complete = corridor_data_complete;
     let initial_alignment = Arc::new(alignment.clone());
@@ -4397,7 +4662,7 @@ pub fn setup_openworld(
     data.alignment = Some(alignment);
     data.route_index = Some(route_index);
     data.features = features;
-    data.corridors = Some(corridor);
+    data.corridors = None;
     data.dem = Some(dem);
     data.corridor_ready_chunks.clear();
     refresh_corridor_ready_chunks(&mut data);
@@ -4646,6 +4911,40 @@ fn spawn_chunk(
 /// Merge one fetched corridor chunk into the live world: corridor data,
 /// projected features and any new road crossings. The track profile stays
 /// as built.
+fn apply_nwr_outcome(data: &mut OwData, outcome: NwrFetchOutcome) {
+    data.nwr_fetched
+        .extend(outcome.specs.iter().map(|spec| spec.index));
+    refresh_corridor_ready_chunks(data);
+    if outcome.data.rail.ways.is_empty() {
+        info!(
+            "Open World source fill: NWR window {:.0}-{:.0} m has no track features",
+            outcome.specs.first().map_or(0.0, |spec| spec.s0),
+            outcome.specs.last().map_or(0.0, |spec| spec.s1)
+        );
+        return;
+    }
+    let route_index = data.route_index.clone();
+    let Some(alignment) = data.alignment.as_ref() else {
+        return;
+    };
+    let Some(dem) = data.dem.as_mut() else {
+        return;
+    };
+    let new_features = if let Some(route_index) = route_index {
+        project_features_indexed(alignment, &outcome.data, dem, &route_index)
+    } else {
+        project_features(alignment, &outcome.data, dem)
+    };
+    data.features.merge_from(new_features);
+    data.feature_revision = data.feature_revision.wrapping_add(1);
+    info!(
+        "Open World source fill: NWR window {:.0}-{:.0} m supplied {} link(s)",
+        outcome.specs.first().map_or(0.0, |spec| spec.s0),
+        outcome.specs.last().map_or(0.0, |spec| spec.s1),
+        outcome.data.rail.ways.len()
+    );
+}
+
 fn apply_corridor_outcome(data: &mut OwData, mut outcome: ChunkFetchOutcome) {
     data.corridor_fetched.insert(outcome.spec.index);
     let osm_counts = (
@@ -4863,6 +5162,69 @@ pub fn stream_openworld(
     };
     let stream_started = std::time::Instant::now();
     let mut pieces_added = 0usize;
+    {
+        let mut got = Vec::new();
+        let mut failed = Vec::new();
+        let mut finished = false;
+        let mut received = 0usize;
+        if let Some(fetcher) = data.nwr_fetcher.as_ref() {
+            if let Ok(rx) = fetcher.rx.lock() {
+                loop {
+                    match rx.try_recv() {
+                        Ok(Ok(outcome)) => {
+                            received += 1;
+                            got.push(outcome);
+                        }
+                        Ok(Err(error)) => {
+                            received += 1;
+                            failed.push(error);
+                        }
+                        Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                        Err(std::sync::mpsc::TryRecvError::Disconnected) => break,
+                    }
+                }
+            }
+        }
+        if let Some(fetcher) = data.nwr_fetcher.as_mut() {
+            fetcher.remaining = fetcher.remaining.saturating_sub(received);
+            finished = fetcher.remaining == 0;
+        }
+        for outcome in got {
+            let refresh = outcome
+                .specs
+                .iter()
+                .map(|spec| {
+                    (
+                        (spec.s0 / CHUNK_LEN_M).floor() as i32,
+                        (((spec.s1 - 1e-3) / CHUNK_LEN_M).floor() as i32)
+                            .max((spec.s0 / CHUNK_LEN_M).floor() as i32),
+                    )
+                })
+                .collect::<Vec<_>>();
+            apply_nwr_outcome(&mut data, outcome);
+            for (lo, hi) in refresh {
+                for idx in lo..=hi {
+                    for (entity, chunk) in &chunks {
+                        if chunk.0 == idx {
+                            commands.entity(entity).try_despawn();
+                        }
+                    }
+                    invalidate_chunk(&mut data, idx);
+                }
+            }
+        }
+        let had_failed = !failed.is_empty();
+        for (indices, error) in failed {
+            data.nwr_fetched.extend(indices.iter().copied());
+            warn!("Open World NWR window failed: {error}; using OS and cached rail");
+        }
+        if had_failed {
+            refresh_corridor_ready_chunks(&mut data);
+        }
+        if finished {
+            data.nwr_fetcher = None;
+        }
+    }
     // Pick up any corridor chunks fetched in the background and add their
     // features before new geometry chunks are queued.
     {
@@ -5036,6 +5398,48 @@ pub fn stream_openworld(
     let (ahead_m, behind_m) = range_limits(speed);
     let (lo, hi) = chunk_range_dir(centre, ahead_m, behind_m, dir);
     prune_chunks(&mut commands, &mut data, &chunks, lo, hi);
+    if data.features.retain_s_window(
+        (lo as f32 * CHUNK_LEN_M).max(0.0),
+        (hi + 1) as f32 * CHUNK_LEN_M,
+    ) {
+        data.feature_revision = data.feature_revision.wrapping_add(1);
+    }
+
+    if data.nwr_fetcher.is_none() && !data.nwr_specs.is_empty() {
+        if let Some(path) = data.nwr_path.clone() {
+            let mut requested: Vec<CorridorChunkSpec> = data
+                .nwr_specs
+                .iter()
+                .filter(|spec| {
+                    spec.s1 >= centre - behind_m
+                        && spec.s0 <= centre + ahead_m
+                        && !data.nwr_fetched.contains(&spec.index)
+                })
+                .cloned()
+                .collect();
+            requested.sort_by(|a, b| {
+                let da = ((a.s0 + a.s1) * 0.5 - centre).abs();
+                let db = ((b.s0 + b.s1) * 0.5 - centre).abs();
+                da.total_cmp(&db)
+            });
+            requested.truncate((ahead_m / CORRIDOR_CHUNK_LEN_M).ceil() as usize + 1);
+            if !requested.is_empty() {
+                let requested_ids: Vec<i32> = requested.iter().map(|spec| spec.index).collect();
+                info!(
+                    "Open World NWR: reading {} nearby chunk(s) around {:.0} m",
+                    requested.len(),
+                    centre
+                );
+                data.nwr_fetcher =
+                    NwrFetcher::spawn(path, requested, data.nwr_routed_way_ids.clone());
+                if data.nwr_fetcher.is_none() {
+                    error!("Open World: could not start the nearby NWR read worker");
+                    data.nwr_fetched.extend(requested_ids);
+                    refresh_corridor_ready_chunks(&mut data);
+                }
+            }
+        }
+    }
 
     if data.os_fetcher.is_none() && !data.os_specs.is_empty() {
         let mut requested: Vec<CorridorChunkSpec> = data
@@ -5044,6 +5448,7 @@ pub fn stream_openworld(
             .filter(|spec| {
                 spec.s1 >= centre - behind_m
                     && spec.s0 <= centre + ahead_m
+                    && (data.nwr_specs.is_empty() || data.nwr_fetched.contains(&spec.index))
                     && !data.os_fetched.contains(&spec.index)
             })
             .cloned()
@@ -5076,6 +5481,7 @@ pub fn stream_openworld(
             .filter(|spec| {
                 spec.s1 >= centre - behind_m
                     && spec.s0 <= centre + ahead_m
+                    && (data.nwr_specs.is_empty() || data.nwr_fetched.contains(&spec.index))
                     && (data.os_specs.is_empty() || data.os_fetched.contains(&spec.index))
                     && !data.corridor_fetched.contains(&spec.index)
             })
@@ -5266,6 +5672,11 @@ pub fn cleanup_openworld(mut data: ResMut<OwData>) {
     // Stop and join the chunk worker before the session data goes away.
     data.stream = None;
     data.corridor_fetch = None;
+    data.nwr_fetcher = None;
+    data.nwr_specs.clear();
+    data.nwr_fetched.clear();
+    data.nwr_path = None;
+    data.nwr_routed_way_ids.clear();
     data.os_fetcher = None;
     data.os_specs.clear();
     data.os_fetched.clear();
@@ -5299,6 +5710,53 @@ pub fn sync_eye_blockers(data: Res<OwData>, mut blockers: ResMut<crate::camera::
 #[cfg(test)]
 mod stream_tests {
     use super::*;
+
+    #[test]
+    fn features_behind_the_train_are_dropped() {
+        let mut features = OwFeatures::default();
+        features.trees.extend([
+            OwTree {
+                pos: Vec2::ZERO,
+                kind: TreeKind::Broadleaf,
+                height: 8.0,
+                s: 100.0,
+            },
+            OwTree {
+                pos: Vec2::X,
+                kind: TreeKind::Broadleaf,
+                height: 8.0,
+                s: 1_500.0,
+            },
+        ]);
+        features.masts.extend([Vec2::ZERO, Vec2::X]);
+        features.mast_s.extend([100.0, 1_500.0]);
+
+        assert!(features.retain_s_window(1_000.0, 2_000.0));
+        assert_eq!(features.trees.len(), 1);
+        assert_eq!(features.trees[0].s, 1_500.0);
+        assert_eq!(features.masts.len(), 1);
+        assert_eq!(features.mast_s, [1_500.0]);
+    }
+
+    #[test]
+    fn streamed_rail_merge_keeps_the_highest_priority_source() {
+        let rail = |source| OwRail {
+            points: vec![Vec2::ZERO, Vec2::new(100.0, 0.0)],
+            s: 50.0,
+            radius: 50.0,
+            connector: false,
+            source,
+        };
+        let mut features = OwFeatures::default();
+        features.rails.push(rail("OSM"));
+        features.merge_from(OwFeatures {
+            rails: vec![rail("NWR"), rail("OS")],
+            ..Default::default()
+        });
+
+        assert_eq!(features.rails.len(), 1);
+        assert_eq!(features.rails[0].source, "NWR");
+    }
 
     #[test]
     fn startup_os_query_covers_only_the_initial_route_area() {

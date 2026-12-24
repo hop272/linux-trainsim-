@@ -10,7 +10,7 @@ use bevy::prelude::*;
 use bevy::render::view::window::screenshot::{Screenshot, save_to_disk};
 
 use super::fetch::{self, FetchPurpose, NetClient};
-use super::graph::plan_route;
+use super::graph::{RoutePlan, plan_route};
 use super::map::{OpenWorldUi, PickTarget, PreviewState, map_timing};
 use super::map_data::Bbox;
 use super::world::OwData;
@@ -107,6 +107,7 @@ pub struct AutoShots {
     to: LatLon,
     from_name: String,
     to_name: String,
+    route_plan: Option<std::sync::Mutex<std::sync::mpsc::Receiver<Result<RoutePlan, String>>>>,
     // Frame-time measurement (logged every `TIME_EVERY` frames and at the end).
     last_frame: Option<std::time::Instant>,
     time_sum_ms: f64,
@@ -879,12 +880,91 @@ pub fn auto_start(
     mut next: ResMut<NextState<crate::AppState>>,
     state: Res<State<crate::AppState>>,
 ) {
-    if !auto.active || auto.started || *state.get() != crate::AppState::Menu {
+    if !auto.active || *state.get() != crate::AppState::Menu {
         return;
     }
-    auto.started = true;
+    if !auto.started {
+        auto.started = true;
+        let from = auto.from;
+        let to = auto.to;
+        let from_name = auto.from_name.clone();
+        let to_name = auto.to_name.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        auto.route_plan = Some(std::sync::Mutex::new(rx));
+        let spawned = std::thread::Builder::new()
+            .name("ow-auto-route-plan".into())
+            .spawn(move || {
+                let _ = tx.send(plan_auto_route(from, to, &from_name, &to_name));
+            });
+        if let Err(error) = spawned {
+            auto.route_plan = None;
+            error!("Open World auto: could not start route planning worker: {error}");
+        }
+        return;
+    }
+    let received = {
+        let Some(receiver) = auto.route_plan.as_ref() else {
+            return;
+        };
+        match receiver.lock() {
+            Ok(receiver) => Ok(receiver.try_recv()),
+            Err(error) => Err(error.to_string()),
+        }
+    };
+    let plan = match received {
+        Ok(Ok(Ok(plan))) => plan,
+        Ok(Err(std::sync::mpsc::TryRecvError::Empty)) => return,
+        Ok(Err(std::sync::mpsc::TryRecvError::Disconnected)) => {
+            auto.route_plan = None;
+            error!("Open World auto: route planning worker stopped without a result");
+            return;
+        }
+        Ok(Ok(Err(error))) => {
+            auto.route_plan = None;
+            error!("Open World auto: route planning failed: {error}");
+            return;
+        }
+        Err(error) => {
+            auto.route_plan = None;
+            error!("Open World auto: could not receive route plan: {error}");
+            return;
+        }
+    };
+    auto.route_plan = None;
     let from = auto.from;
     let to = auto.to;
+    let from_name = auto.from_name.clone();
+    let to_name = auto.to_name.clone();
+    info!(
+        "Open World auto: plan {:.2} km, {} station(s), start snap {:.2} m, end snap {:.2} m",
+        plan.length_m / 1000.0,
+        plan.stations.len(),
+        plan.start_snap_m,
+        plan.end_snap_m
+    );
+    ui.start = Some(PlacePoint {
+        picked: from,
+        snapped: plan.start,
+        name: from_name,
+        snap_m: plan.start_snap_m,
+    });
+    ui.end = Some(PlacePoint {
+        picked: to,
+        snapped: plan.end,
+        name: to_name,
+        snap_m: plan.end_snap_m,
+    });
+    ui.preview = PreviewState::Ready(plan);
+    *kind = SessionKind::OpenWorld;
+    next.set(crate::AppState::Loading);
+}
+
+fn plan_auto_route(
+    from: LatLon,
+    to: LatLon,
+    from_name: &str,
+    to_name: &str,
+) -> Result<RoutePlan, String> {
     // Tight corridor box around both end points, with a margin that fits
     // long and short lines in any country (a fixed pad would be far too big
     // for a dense city and too small for a long rural line).
@@ -900,21 +980,19 @@ pub fn auto_start(
     );
     let nwr_plan =
         super::nwr::find_nwr_zip().and_then(|path| match super::nwr::read_zip_near(&path, bbox) {
-            Ok(model) => {
-                match model.plan_route(Vec::new(), from, to, &auto.from_name, &auto.to_name) {
-                    Ok(plan) => {
-                        info!("Open World auto: route planned from local Network Rail Track Model");
-                        Some(plan)
-                    }
-                    Err(error) => {
-                        warn!(
-                            "Open World auto: NWR route plan failed: {}",
-                            error.message(&auto.from_name, &auto.to_name)
-                        );
-                        None
-                    }
+            Ok(model) => match model.plan_route(Vec::new(), from, to, from_name, to_name) {
+                Ok(plan) => {
+                    info!("Open World auto: route planned from local Network Rail Track Model");
+                    Some(plan)
                 }
-            }
+                Err(error) => {
+                    warn!(
+                        "Open World auto: NWR route plan failed: {}",
+                        error.message(from_name, to_name)
+                    );
+                    None
+                }
+            },
             Err(error) => {
                 warn!("Open World auto: NWR data unavailable: {error}");
                 None
@@ -924,50 +1002,15 @@ pub fn auto_start(
         plan
     } else {
         let (rail, cached) = fetch::fetch_rail_for_auto(bbox, FetchPurpose::Preview);
-        let rail = match rail {
-            Ok(rail) => rail,
-            Err(error) => {
-                error!("Open World auto: rail fetch failed: {error}");
-                return;
-            }
-        };
+        let rail = rail.map_err(|error| format!("rail fetch failed: {error}"))?;
         info!(
             "Open World auto: fallback rail data from {}",
             if cached { "cache" } else { "network" }
         );
-        match plan_route(&rail, from, to, &auto.from_name, &auto.to_name) {
-            Ok(plan) => plan,
-            Err(error) => {
-                error!(
-                    "Open World auto: plan failed: {}",
-                    error.message(&auto.from_name, &auto.to_name)
-                );
-                return;
-            }
-        }
+        plan_route(&rail, from, to, from_name, to_name)
+            .map_err(|error| format!("route plan failed: {}", error.message(from_name, to_name)))?
     };
-    info!(
-        "Open World auto: plan {:.2} km, {} station(s), start snap {:.2} m, end snap {:.2} m",
-        plan.length_m / 1000.0,
-        plan.stations.len(),
-        plan.start_snap_m,
-        plan.end_snap_m
-    );
-    ui.start = Some(PlacePoint {
-        picked: from,
-        snapped: plan.start,
-        name: auto.from_name.clone(),
-        snap_m: plan.start_snap_m,
-    });
-    ui.end = Some(PlacePoint {
-        picked: to,
-        snapped: plan.end,
-        name: auto.to_name.clone(),
-        snap_m: plan.end_snap_m,
-    });
-    ui.preview = PreviewState::Ready(plan);
-    *kind = SessionKind::OpenWorld;
-    next.set(crate::AppState::Loading);
+    Ok(plan)
 }
 
 /// Point the free camera from `eye` at `look`. `CameraRig::free_pitch` is

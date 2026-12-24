@@ -18,7 +18,9 @@ GeoPackage spatial index and a local cache. The game reads only the start
 area before driving; it reads later areas in the background ahead of the
 train. OpenStreetMap requests run after the OS read for each area and fill
 gaps. A missing or empty Overpass reply does not prevent the drive from
-starting.
+starting. The full NWR graph is released after route planning. NWR line
+features are then read in nearby windows, and map features and chunks well
+behind the train are dropped.
 
 ## Start a drive
 

@@ -12,7 +12,7 @@
 //! the download can be renamed. When no file is present every helper returns
 //! no data and Open World falls back to OS maps and OpenStreetMap.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{BufReader, Read};
 use std::path::{Path, PathBuf};
@@ -433,6 +433,7 @@ pub struct NwrWaymark {
 #[derive(Debug, Clone, Default)]
 pub struct NwrTrackModel {
     pub links: Vec<NwrLink>,
+    way_ids: Vec<i64>,
     pub nodes: Vec<NwrNode>,
     pub waymarks: Vec<NwrWaymark>,
     /// Link records read from the zip and why some did not enter the model.
@@ -445,6 +446,10 @@ pub struct NwrTrackModel {
 }
 
 const NWR_SPATIAL_INDEX_CELL_M: f64 = 50.0;
+
+fn nwr_way_id(link_id: i64) -> i64 {
+    (-2_000_000_i64).saturating_sub(link_id.saturating_sub(1).max(0))
+}
 
 struct PolylineSpatialIndex {
     origin: LatLon,
@@ -571,6 +576,91 @@ impl NwrTrackModel {
         )
     }
 
+    /// Keep only links intersecting a local map window and their endpoint
+    /// nodes. Link IDs remain stable across reads with different bounds.
+    pub fn nearby(&self, bbox: Bbox) -> Self {
+        let selected: Vec<usize> = self
+            .links
+            .iter()
+            .enumerate()
+            .filter_map(|(index, link)| {
+                let hits = link.points.iter().any(|point| bbox.contains(*point))
+                    || link
+                        .points
+                        .windows(2)
+                        .any(|pair| segment_hits_bbox(pair[0], pair[1], bbox));
+                hits.then_some(index)
+            })
+            .collect();
+        let mut link_map = vec![None; self.links.len()];
+        let mut links = Vec::with_capacity(selected.len());
+        let mut way_ids = Vec::with_capacity(selected.len());
+        let mut node_indices = HashSet::new();
+        for old_index in selected {
+            let link = self.links[old_index].clone();
+            for node in [link.from_node, link.to_node].into_iter().flatten() {
+                node_indices.insert(node);
+            }
+            link_map[old_index] = Some(links.len());
+            links.push(link);
+            way_ids.push(self.way_id(old_index));
+        }
+        let mut node_indices: Vec<usize> = node_indices.into_iter().collect();
+        node_indices.sort_unstable();
+        let mut node_map = vec![None; self.nodes.len()];
+        let mut nodes = Vec::with_capacity(node_indices.len());
+        for old_index in node_indices {
+            if let Some(node) = self.nodes.get(old_index) {
+                node_map[old_index] = Some(nodes.len());
+                let mut node = node.clone();
+                node.links.clear();
+                nodes.push(node);
+            }
+        }
+        for (old_index, link) in self.links.iter().enumerate() {
+            let Some(new_index) = link_map[old_index] else {
+                continue;
+            };
+            let from_node = link
+                .from_node
+                .and_then(|index| node_map.get(index).copied().flatten());
+            let to_node = link
+                .to_node
+                .and_then(|index| node_map.get(index).copied().flatten());
+            links[new_index].from_node = from_node;
+            links[new_index].to_node = to_node;
+            if let Some(index) = from_node {
+                nodes[index].links.push(new_index);
+            }
+            if let Some(index) = to_node.filter(|index| Some(*index) != from_node) {
+                nodes[index].links.push(new_index);
+            }
+        }
+        Self {
+            links,
+            way_ids,
+            nodes,
+            waymarks: self
+                .waymarks
+                .iter()
+                .filter(|waymark| bbox.contains(waymark.pos))
+                .cloned()
+                .collect(),
+            links_scanned: self.links_scanned,
+            links_outside_box: self.links_outside_box,
+            links_invalid: self.links_invalid,
+            prj: self.prj.clone(),
+            source: self.source.clone(),
+        }
+    }
+
+    fn way_id(&self, index: usize) -> i64 {
+        self.way_ids
+            .get(index)
+            .copied()
+            .unwrap_or(-(2_000_000 + index as i64))
+    }
+
     /// True when both route ends have an NWR link within `within_m`.
     pub fn has_links_near(&self, route: &[LatLon], within_m: f64) -> bool {
         let (Some(start), Some(end)) = (route.first(), route.last()) else {
@@ -599,12 +689,12 @@ impl NwrTrackModel {
     }
 
     /// Tags for one NWR link: default rail tags plus nearby live OSM tags.
-    fn link_way_tags(&self, i: usize, link: &NwrLink, osm_ways: &[RailWay]) -> RailTags {
+    fn link_way_tags(&self, index: usize, link: &NwrLink, osm_ways: &[RailWay]) -> RailTags {
         let mut tags = RailTags {
             railway: "rail".to_string(),
             name: link.name.clone(),
             gauge_mm: Some(1435.0),
-            way_id: -(2_000_000 + i as i64),
+            way_id: self.way_id(index),
             ..Default::default()
         };
         let mid = link.points[link.points.len() / 2];
@@ -634,12 +724,12 @@ impl NwrTrackModel {
     /// geometry whose smoothed endpoints could differ and split the graph.
     pub fn raw_rail_ways(&self) -> Vec<RailWay> {
         let mut out = Vec::with_capacity(self.links.len());
-        for (i, link) in self.links.iter().enumerate() {
+        for (index, link) in self.links.iter().enumerate() {
             if link.points.len() < 2 {
                 continue;
             }
             out.push(RailWay {
-                tags: self.link_way_tags(i, link, &[]),
+                tags: self.link_way_tags(index, link, &[]),
                 points: link.points.clone(),
             });
         }
@@ -928,17 +1018,21 @@ impl NwrTrackModel {
     /// are already drawn by the driven alignment and must not be built again
     /// as other rails, even when a link is very short.
     pub fn routed_way_ids(&self, route: &[LatLon]) -> Vec<i64> {
-        let Some(index) = PolylineSpatialIndex::new(route, 1.8) else {
+        let Some(spatial_index) = PolylineSpatialIndex::new(route, 1.8) else {
             return Vec::new();
         };
         let mut out = Vec::new();
-        for (i, link) in self.links.iter().enumerate() {
+        for (index, link) in self.links.iter().enumerate() {
             if link.points.len() < 2 {
                 continue;
             }
-            let near = link.points.iter().filter(|p| index.is_near(**p)).count();
+            let near = link
+                .points
+                .iter()
+                .filter(|p| spatial_index.is_near(**p))
+                .count();
             if near as f32 >= link.points.len() as f32 * 0.8 {
-                out.push(-(2_000_000 + i as i64));
+                out.push(self.way_id(index));
             }
         }
         out
@@ -1639,6 +1733,7 @@ fn read_zip_with_progress(
             } else {
                 raw_id.saturating_mul(100).saturating_add(pi as i64)
             };
+            model.way_ids.push(nwr_way_id(id));
             model.links.push(NwrLink {
                 id,
                 points,
@@ -1808,6 +1903,68 @@ mod tests {
     /// LatLon to British National Grid easting/northing, as the real zip is.
     fn bng(p: LatLon) -> (f64, f64) {
         super::super::os::wgs84_to_osgb36(p.lat, p.lon)
+    }
+
+    #[test]
+    fn full_nwr_plan_projects_only_start_window_features() {
+        let link_count = 100usize;
+        let links: Vec<NwrLink> = (0..link_count)
+            .map(|index| NwrLink {
+                id: index as i64 + 1,
+                points: vec![
+                    ll(index as f64 * 100.0, 0.0),
+                    ll((index + 1) as f64 * 100.0, 0.0),
+                ],
+                name: String::new(),
+                from_node: Some(index),
+                to_node: Some(index + 1),
+            })
+            .collect();
+        let nodes: Vec<NwrNode> = (0..=link_count)
+            .map(|index| {
+                let mut connected = Vec::new();
+                if index > 0 {
+                    connected.push(index - 1);
+                }
+                if index < link_count {
+                    connected.push(index);
+                }
+                NwrNode {
+                    id: index as i64,
+                    pos: ll(index as f64 * 100.0, 0.0),
+                    links: connected,
+                    kind: NwrNodeKind::Plain,
+                }
+            })
+            .collect();
+        let model = NwrTrackModel {
+            links,
+            nodes,
+            ..Default::default()
+        };
+
+        let plan = model
+            .plan_route(Vec::new(), ll(0.0, 0.0), ll(10_000.0, 0.0), "A", "B")
+            .expect("plan from full NWR graph");
+        assert!(plan.length_m > 9_000.0);
+
+        let startup = model.nearby(Bbox::around(ll(0.0, 0.0), ll(800.0, 0.0), 0.001));
+        assert!(startup.links.len() < model.links.len() / 4);
+        let full_ids: HashSet<i64> = model
+            .rail_ways()
+            .iter()
+            .map(|way| way.tags.way_id)
+            .collect();
+        let startup_ids: HashSet<i64> = startup
+            .rail_ways()
+            .iter()
+            .map(|way| way.tags.way_id)
+            .collect();
+        assert!(startup_ids.is_subset(&full_ids));
+
+        let mut corridor = CorridorData::default();
+        startup.apply_to_corridor(&mut corridor);
+        assert!(corridor.rail.ways.len() < model.links.len() / 4);
     }
 
     fn push_be_i32(out: &mut Vec<u8>, v: i32) {
