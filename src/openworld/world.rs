@@ -21,6 +21,11 @@ use std::thread::JoinHandle;
 use super::builder::{Receiver as RtReceiver, build_photo_chunk};
 use super::clearance;
 use super::corridor::{CorridorData, TreeKind};
+use super::corridor_stream::{
+    CORRIDOR_CACHE_VERSION, CORRIDOR_CHUNK_LEN_M, CORRIDOR_SOURCE_OVERPASS, CORRIDOR_STOP_MARGIN_M,
+    ChunkFetchOutcome, CorridorChunkSpec, CorridorStream, fetch_corridor_reply,
+    load_corridor_chunk_cached,
+};
 use super::dem::DemCache;
 use super::graph::RoutePlan;
 use super::map_data::{Bbox, RailWay, distance_to_polyline_m, haversine_m};
@@ -32,7 +37,7 @@ use crate::route::TrackPath;
 use crate::settings::{Quality, SessionEntity, Settings};
 
 /// Length of one streamed chunk in metres along the track.
-pub const CHUNK_LEN_M: f32 = 400.0;
+pub const CHUNK_LEN_M: f32 = CORRIDOR_CHUNK_LEN_M;
 /// How far ahead of the train chunks are kept built.
 pub const AHEAD_M: f32 = 2600.0;
 /// How far behind the train a chunk stays.
@@ -227,6 +232,11 @@ pub struct OwPrepared {
     pub summary: String,
     pub osm_timestamp: String,
     pub corridor_cached: bool,
+    /// Chunk plan for the rest of the corridor, and the first unfetched chunk.
+    pub corridor_chunks: Vec<CorridorChunkSpec>,
+    pub corridor_next_chunk: usize,
+    /// End distance of the chunks fetched before driving starts.
+    pub corridor_ready_until_s: f32,
 }
 
 #[derive(Resource, Default)]
@@ -408,10 +418,141 @@ pub struct OwFeatures {
     pub gantries: Vec<OwGantry>,
 }
 
+impl OwFeatures {
+    /// Add features projected from a newly fetched corridor chunk, keeping
+    /// one copy of objects that the chunk boxes returned twice.
+    pub fn merge_from(&mut self, other: OwFeatures) {
+        let road_ids: HashSet<i64> = self.roads.iter().map(|r| r.id).collect();
+        for r in other.roads {
+            if !road_ids.contains(&r.id) {
+                self.roads.push(r);
+            }
+        }
+        for b in other.buildings {
+            let c = centroid(&b.outline);
+            if !self.buildings.iter().any(|x| {
+                centroid(&x.outline).distance(c) < 0.5 && (x.height - b.height).abs() < 0.2
+            }) {
+                self.buildings.push(b);
+            }
+        }
+        for t in other.trees {
+            if !self.trees.iter().any(|x| x.pos.distance(t.pos) < 0.2) {
+                self.trees.push(t);
+            }
+        }
+        for w in other.water_lines {
+            if !self
+                .water_lines
+                .iter()
+                .any(|x| x.s == w.s && x.radius == w.radius)
+            {
+                self.water_lines.push(w);
+            }
+        }
+        for w in other.water_areas {
+            if !self
+                .water_areas
+                .iter()
+                .any(|x| x.s == w.s && x.radius == w.radius)
+            {
+                self.water_areas.push(w);
+            }
+        }
+        for a in other.areas {
+            if !self
+                .areas
+                .iter()
+                .any(|x| x.bbox == a.bbox && x.kind == a.kind)
+            {
+                self.areas.push(a);
+            }
+        }
+        for p in other.platforms {
+            if !self
+                .platforms
+                .iter()
+                .any(|x| x.s == p.s && x.radius == p.radius)
+            {
+                self.platforms.push(p);
+            }
+        }
+        for r in other.rails {
+            if !self
+                .rails
+                .iter()
+                .any(|x| x.s == r.s && x.radius == r.radius)
+            {
+                self.rails.push(r);
+            }
+        }
+        for b in other.barriers {
+            if !self
+                .barriers
+                .iter()
+                .any(|x| x.s == b.s && x.radius == b.radius)
+            {
+                self.barriers.push(b);
+            }
+        }
+        for g in other.gantries {
+            if !self
+                .gantries
+                .iter()
+                .any(|x| x.s == g.s && x.radius == g.radius)
+            {
+                self.gantries.push(g);
+            }
+        }
+        for f in other.furniture {
+            if !self.furniture.iter().any(|x| x.pos.distance(f.pos) < 0.2) {
+                self.furniture.push(f);
+            }
+        }
+        for l in other.lamps {
+            if !self.lamps.iter().any(|x| x.pos.distance(l.pos) < 0.2) {
+                self.lamps.push(l);
+            }
+        }
+        for s in other.traffic_signals {
+            if !self
+                .traffic_signals
+                .iter()
+                .any(|x| x.pos.distance(s.pos) < 0.2)
+            {
+                self.traffic_signals.push(s);
+            }
+        }
+        for h in other.hedges {
+            if !self
+                .hedges
+                .iter()
+                .any(|x| x.len() == h.len() && x.first() == h.first())
+            {
+                self.hedges.push(h);
+            }
+        }
+        for m in other.masts {
+            if !self.masts.iter().any(|x| x.distance(m) < 0.2) {
+                self.masts.push(m);
+            }
+        }
+        for s in other.signals {
+            if !self.signals.iter().any(|x| x.distance(s) < 0.2) {
+                self.signals.push(s);
+            }
+        }
+    }
+}
+
 /// Session state of the Open World world: prepared route, features and the
 /// chunks that are currently in the scene.
 #[derive(Resource)]
 pub struct OwData {
+    /// Background corridor chunk fetcher for the rest of the route.
+    pub corridor_fetch: Option<CorridorFetcher>,
+    /// End distance of the contiguous corridor chunks ready to build into.
+    pub corridor_ready_until_s: f32,
     /// Prepared session data handed over by `prepare_session`.
     pub prepared: Option<OwPrepared>,
     pub alignment: Option<Alignment>,
@@ -440,6 +581,8 @@ impl Default for OwData {
     fn default() -> Self {
         Self {
             prepared: None,
+            corridor_fetch: None,
+            corridor_ready_until_s: 0.0,
             alignment: None,
             features: OwFeatures::default(),
             corridors: None,
@@ -458,6 +601,75 @@ impl Default for OwData {
     }
 }
 
+/// Background fetcher for the corridor chunks after the initial look-ahead.
+pub struct CorridorFetcher {
+    rx: Mutex<Receiver<Result<ChunkFetchOutcome, String>>>,
+    join: Option<JoinHandle<()>>,
+    remaining: usize,
+}
+
+impl Drop for CorridorFetcher {
+    fn drop(&mut self) {
+        if let Some(join) = self.join.take() {
+            let _ = join.join();
+        }
+    }
+}
+
+impl CorridorFetcher {
+    fn spawn(chunks: Vec<CorridorChunkSpec>, next: usize) -> Option<Self> {
+        let remaining: Vec<CorridorChunkSpec> = chunks.into_iter().skip(next).collect();
+        if remaining.is_empty() {
+            return None;
+        }
+        let count = remaining.len();
+        let (tx, rx) = mpsc::channel();
+        let join = std::thread::Builder::new()
+            .name("ow-corridor-fetch".into())
+            .spawn(move || {
+                for spec in remaining {
+                    let mut attempts = 0usize;
+                    loop {
+                        let (result, cached) = load_corridor_chunk_cached(
+                            &spec,
+                            CORRIDOR_SOURCE_OVERPASS,
+                            CORRIDOR_CACHE_VERSION,
+                            |bbox| fetch_corridor_reply(bbox, &|_, _| {}),
+                        );
+                        match result {
+                            Ok(data) => {
+                                if tx
+                                    .send(Ok(ChunkFetchOutcome { spec, data, cached }))
+                                    .is_err()
+                                {
+                                    return;
+                                }
+                                break;
+                            }
+                            Err(error) => {
+                                attempts += 1;
+                                if attempts >= 3 {
+                                    let _ = tx.send(Err(format!(
+                                        "corridor chunk {} ({:.0}-{:.0} m): {error}",
+                                        spec.index, spec.s0, spec.s1
+                                    )));
+                                    return;
+                                }
+                                std::thread::sleep(std::time::Duration::from_secs(1));
+                            }
+                        }
+                    }
+                }
+            })
+            .ok()?;
+        Some(Self {
+            rx: Mutex::new(rx),
+            join: Some(join),
+            remaining: count,
+        })
+    }
+}
+
 /// Marks every entity that belongs to a built chunk.
 #[derive(Component)]
 pub struct OwChunk(pub i32);
@@ -470,9 +682,10 @@ pub struct OwChunk(pub i32);
 // frame, and only uploads/spawns a chunk that was requested far ahead.
 
 /// Build lookahead in seconds of travel, so fast trains still get chunks early.
-const PREFETCH_SECONDS: f32 = 40.0;
+/// At 140 mph (62.6 m/s) 60 s is about 3.8 km.
+const PREFETCH_SECONDS: f32 = 60.0;
 /// Upper limit on adaptive lookahead, to keep memory bounded.
-const PREFETCH_MAX_M: f32 = 3600.0;
+const PREFETCH_MAX_M: f32 = 4200.0;
 /// Most chunks that may be building or waiting for upload at the same time.
 const MAX_OUTSTANDING_CHUNKS: usize = 3;
 /// Most jobs queued to the single builder thread at once.
@@ -487,14 +700,16 @@ const URGENT_BEHIND_M: f32 = 80.0;
 const URGENT_AHEAD_M: f32 = 180.0;
 
 struct ChunkInputs {
-    alignment: Alignment,
-    features: OwFeatures,
     track: TrackPath,
     quality: Quality,
 }
 
 struct ChunkJob {
     idx: i32,
+    /// Snapshot of the world data when the job is queued, so new corridor
+    /// chunks fetched while driving are used by the chunks built after them.
+    alignment: Arc<Alignment>,
+    features: Arc<OwFeatures>,
 }
 
 enum PieceKind {
@@ -573,7 +788,7 @@ fn build_chunk_worker(
 ) {
     let mut dem = DemCache::new();
     while let Ok(job) = jobs.recv() {
-        let built = build_chunk_off_thread(&inputs, &mut dem, job.idx);
+        let built = build_chunk_off_thread(&inputs, &mut dem, &job);
         if done.send(built).is_err() {
             break;
         }
@@ -581,9 +796,10 @@ fn build_chunk_worker(
 }
 
 /// Build one chunk (geometry and mesh buffers) away from the render thread.
-fn build_chunk_off_thread(inputs: &ChunkInputs, dem: &mut DemCache, idx: i32) -> BuiltChunk {
+fn build_chunk_off_thread(inputs: &ChunkInputs, dem: &mut DemCache, job: &ChunkJob) -> BuiltChunk {
+    let idx = job.idx;
     let s0 = idx as f32 * CHUNK_LEN_M;
-    let s1 = (s0 + CHUNK_LEN_M).min(inputs.alignment.length_m);
+    let s1 = (s0 + CHUNK_LEN_M).min(job.alignment.length_m);
     if s1 <= s0 {
         return BuiltChunk {
             idx,
@@ -595,8 +811,8 @@ fn build_chunk_off_thread(inputs: &ChunkInputs, dem: &mut DemCache, idx: i32) ->
     }
     let started = std::time::Instant::now();
     let mut chunk = build_photo_chunk(
-        &inputs.alignment,
-        &inputs.features,
+        &job.alignment,
+        &job.features,
         dem,
         &inputs.track,
         s0,
@@ -1171,11 +1387,69 @@ fn prepare_openworld(
         0.12,
         "Fetching street, building and railway map data...",
     );
-    let (corridor_result, corridor_cached) =
+    let proof_mode = std::env::var_os("OW_PROOF_CORRIDOR_FILE").is_some()
+        || std::env::var_os("OW_PROOF_MAP_BOX").is_some();
+    let mut corridor_chunks: Vec<CorridorChunkSpec> = Vec::new();
+    let mut corridor_next_chunk = 0usize;
+    let mut corridor_ready_until_s = 0.0f32;
+    let (corridor_result, corridor_cached) = if proof_mode {
         super::corridor::fetch_corridor_with_progress(bbox, &|fraction, message| {
             let overall = 0.12 + 0.33 * fraction.clamp(0.0, 1.0);
             set_progress(progress, overall, message);
-        });
+        })
+    } else {
+        // Cut the route into about 500 m chunks. Fetch only the chunks under
+        // the train and the 60 s look-ahead before driving starts; the rest
+        // stream in from the background fetcher.
+        let mut stream = CorridorStream::new(&plan.points, CORRIDOR_CHUNK_LEN_M);
+        let cache_dir = super::corridor_stream::corridor_chunk_cache_dir();
+        let (outcomes, error) = stream.update(
+            0.0,
+            0.0,
+            100,
+            &cache_dir,
+            CORRIDOR_SOURCE_OVERPASS,
+            CORRIDOR_CACHE_VERSION,
+            |bbox| {
+                fetch_corridor_reply(bbox, &|fraction, message| {
+                    let overall = 0.12 + 0.25 * fraction.clamp(0.0, 1.0);
+                    set_progress(progress, overall, message);
+                })
+            },
+        );
+        let mut merged = CorridorData::default();
+        let mut all_cached = true;
+        let mut got_any = false;
+        for outcome in outcomes {
+            got_any = true;
+            all_cached &= outcome.cached;
+            merged.merge_from(&outcome.data);
+            if merged.bbox.south == 0.0 && merged.bbox.north == 0.0 {
+                merged.bbox = outcome.spec.bbox;
+            }
+        }
+        corridor_chunks = stream.chunks.clone();
+        corridor_next_chunk = stream.cursor;
+        corridor_ready_until_s = stream.contiguous_until_s;
+        info!(
+            "Open World corridor chunks: {} of {} fetched before driving ({:.0} m ready), cache dir {}",
+            stream.fetched.len(),
+            stream.chunks.len(),
+            corridor_ready_until_s,
+            cache_dir.display()
+        );
+        if got_any {
+            if let Some(e) = error {
+                warn!("Open World corridor chunk fetch stopped: {e}");
+            }
+            (Ok(merged), all_cached)
+        } else {
+            (
+                Err(error.unwrap_or_else(|| "no corridor chunks fetched".to_string())),
+                false,
+            )
+        }
+    };
     let mut corridor = corridor_result?;
     // Keep the live OSM ways: they carry the bridge and tunnel tags when OS
     // maps or the Network Rail Track Model supply the track geometry.
@@ -1374,6 +1648,9 @@ fn prepare_openworld(
         summary,
         osm_timestamp: corridor.osm_timestamp.clone(),
         corridor_cached,
+        corridor_chunks,
+        corridor_next_chunk,
+        corridor_ready_until_s,
         alignment,
         track: Some(track),
         corridor,
@@ -2405,6 +2682,9 @@ pub fn setup_openworld(
         osm_timestamp,
         corridor_cached,
         bbox,
+        corridor_chunks,
+        corridor_next_chunk,
+        corridor_ready_until_s,
         ..
     } = prepared;
     info!(
@@ -2429,6 +2709,8 @@ pub fn setup_openworld(
         features.masts.len()
     );
     data.stream = None;
+    data.corridor_fetch = CorridorFetcher::spawn(corridor_chunks, corridor_next_chunk);
+    data.corridor_ready_until_s = corridor_ready_until_s;
     data.alignment = Some(alignment);
     data.features = features;
     data.corridors = Some(corridor);
@@ -2449,12 +2731,7 @@ pub fn setup_openworld(
     );
     // Start the background builder for the chunks that stream in as the
     // train moves. The initial chunks above are already in the scene.
-    let Some(alignment) = data.alignment.as_ref() else {
-        return;
-    };
     let inputs = Arc::new(ChunkInputs {
-        alignment: alignment.clone(),
-        features: data.features.clone(),
         track: track.clone(),
         quality: settings.quality,
     });
@@ -2486,7 +2763,7 @@ fn hash_angle(seed: i32) -> f32 {
 }
 
 /// Distance kept built in front of and behind the train. Normal play scales
-/// the lookahead with speed (40 s of travel, capped so memory stays bounded);
+/// the lookahead with speed (60 s of travel, capped so memory stays bounded);
 /// the proof harness can shorten it with `OW_AUTO_AHEAD`.
 fn range_limits(speed_mps: f32) -> (f32, f32) {
     let near = std::env::var_os("OW_AUTO_DIR").is_some();
@@ -2667,6 +2944,44 @@ fn spawn_chunk(
     }
 }
 
+/// Merge one fetched corridor chunk into the live world: corridor data,
+/// projected features and any new road crossings. The track profile stays
+/// as built.
+fn apply_corridor_outcome(data: &mut OwData, mut outcome: ChunkFetchOutcome) {
+    outcome.data.osm_live_ways = outcome
+        .data
+        .rail
+        .ways
+        .iter()
+        .filter(|w| w.tags.is_live())
+        .cloned()
+        .collect();
+    let Some(alignment) = data.alignment.as_mut() else {
+        return;
+    };
+    let Some(dem) = data.dem.as_mut() else {
+        return;
+    };
+    route_build::extend_road_crossings(alignment, &outcome.data, dem);
+    let new_features = project_features(alignment, &outcome.data, dem);
+    data.features.merge_from(new_features);
+    if let Some(corridor) = data.corridors.as_mut() {
+        corridor.merge_from(&outcome.data);
+    }
+    data.corridor_ready_until_s = data.corridor_ready_until_s.max(outcome.spec.s1);
+    info!(
+        "Open World corridor chunk {:.0}-{:.0} m ready ({}{})",
+        outcome.spec.s0,
+        outcome.spec.s1,
+        if outcome.cached { "cache" } else { "network" },
+        if outcome.cached {
+            ""
+        } else {
+            ", cached on disk"
+        }
+    );
+}
+
 /// Stream chunks as the train moves, and free the chunks behind it.
 #[allow(clippy::too_many_arguments)]
 pub fn stream_openworld(
@@ -2676,7 +2991,7 @@ pub fn stream_openworld(
     mut meshes: ResMut<Assets<Mesh>>,
     mats: Option<Res<OwMaterials>>,
     track: Res<TrackPath>,
-    state: Res<crate::train::TrainState>,
+    mut state: ResMut<crate::train::TrainState>,
     settings: Res<Settings>,
     chunks: Query<(Entity, &OwChunk)>,
 ) {
@@ -2688,6 +3003,54 @@ pub fn stream_openworld(
     };
     let stream_started = std::time::Instant::now();
     let mut pieces_added = 0usize;
+    // Pick up any corridor chunks fetched in the background and add their
+    // features before new geometry chunks are queued.
+    {
+        let mut got: Vec<ChunkFetchOutcome> = Vec::new();
+        let mut failed: Option<String> = None;
+        let mut finished = false;
+        if let Some(fetcher) = data.corridor_fetch.as_ref() {
+            if let Ok(rx) = fetcher.rx.lock() {
+                loop {
+                    match rx.try_recv() {
+                        Ok(Ok(outcome)) => got.push(outcome),
+                        Ok(Err(error)) => {
+                            failed = Some(error);
+                            break;
+                        }
+                        Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                        Err(std::sync::mpsc::TryRecvError::Disconnected) => break,
+                    }
+                }
+            }
+        }
+        if let Some(fetcher) = data.corridor_fetch.as_mut() {
+            fetcher.remaining = fetcher.remaining.saturating_sub(got.len());
+            if fetcher.remaining == 0 && failed.is_none() {
+                finished = true;
+            }
+        }
+        for outcome in got {
+            apply_corridor_outcome(&mut data, outcome);
+        }
+        if let Some(error) = failed {
+            warn!("Open World corridor chunk fetch failed: {error}; will retry on next visit");
+        }
+        if finished {
+            data.corridor_fetch = None;
+        }
+    }
+    // Never let the train reach the end of the built corridor. If a chunk is
+    // late, hold the train before it and keep the unfinished chunk invisible.
+    if data.corridor_fetch.is_some() {
+        let limit = (data.corridor_ready_until_s - CORRIDOR_STOP_MARGIN_M).max(0.0);
+        if state.s_front > limit {
+            state.s_front = limit;
+            if state.speed_mps > 0.0 {
+                state.speed_mps = 0.0;
+            }
+        }
+    }
     let centre = state.s_front;
     let Some(mut stream) = data.stream.take() else {
         // No worker (thread spawn failed): keep the synchronous path.
@@ -2827,6 +3190,8 @@ pub fn stream_openworld(
     let outstanding =
         stream.pending.len() + stream.ready.len() + usize::from(stream.installing.is_some());
     if outstanding < MAX_OUTSTANDING_CHUNKS && stream.tx.is_some() {
+        let alignment_snapshot = data.alignment.as_ref().map(|a| Arc::new(a.clone()));
+        let features_snapshot = Arc::new(data.features.clone());
         let mut missing: Vec<i32> = Vec::new();
         for idx in lo..=hi.min(max_idx) {
             if idx < 0
@@ -2834,6 +3199,8 @@ pub fn stream_openworld(
                 || stream.pending.contains(&idx)
                 || stream.ready.contains_key(&idx)
                 || stream.installing.as_ref().is_some_and(|i| i.idx == idx)
+                || (data.corridor_fetch.is_some()
+                    && idx as f32 * CHUNK_LEN_M > data.corridor_ready_until_s - 1.0)
             {
                 continue;
             }
@@ -2862,10 +3229,20 @@ pub fn stream_openworld(
             if outstanding >= MAX_OUTSTANDING_CHUNKS {
                 break;
             }
+            let Some(alignment_arc) = alignment_snapshot.as_ref() else {
+                break;
+            };
             let sent = stream
                 .tx
                 .as_ref()
-                .map(|tx| tx.send(ChunkJob { idx }).is_ok())
+                .map(|tx| {
+                    tx.send(ChunkJob {
+                        idx,
+                        alignment: alignment_arc.clone(),
+                        features: features_snapshot.clone(),
+                    })
+                    .is_ok()
+                })
                 .unwrap_or(false);
             if sent {
                 stream.pending.insert(idx);
@@ -2902,6 +3279,8 @@ pub fn stream_openworld(
 pub fn cleanup_openworld(mut data: ResMut<OwData>) {
     // Stop and join the chunk worker before the session data goes away.
     data.stream = None;
+    data.corridor_fetch = None;
+    data.corridor_ready_until_s = 0.0;
     data.prepared = None;
     data.alignment = None;
     data.features = OwFeatures::default();
@@ -2930,15 +3309,15 @@ mod stream_tests {
     fn lookahead_points_in_the_travel_direction() {
         // Forward: long range ahead (larger s), short tail behind.
         let (lo, hi) = chunk_range_dir(1000.0, 2600.0, 300.0, 1.0);
-        assert_eq!((lo, hi), (1, 9));
+        assert_eq!((lo, hi), (1, 8));
         // Reverse: long range toward smaller s, short tail toward larger s.
         let (lo, hi) = chunk_range_dir(1000.0, 2600.0, 300.0, -1.0);
-        assert_eq!((lo, hi), (0, 4));
+        assert_eq!((lo, hi), (0, 3));
         // Chunks just outside the kept range are freed.
-        assert!(in_keep(9, 1, 9));
-        assert!(in_keep(11, 1, 9));
-        assert!(!in_keep(12, 1, 9));
-        assert!(!in_keep(-2, 0, 4));
+        assert!(in_keep(8, 1, 8));
+        assert!(in_keep(10, 1, 8));
+        assert!(!in_keep(11, 1, 8));
+        assert!(!in_keep(-2, 0, 3));
     }
 
     #[test]

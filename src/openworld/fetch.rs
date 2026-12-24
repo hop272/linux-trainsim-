@@ -393,6 +393,10 @@ pub(crate) fn files_to_prune(
     remove
 }
 
+pub(crate) fn prune_cache_public() {
+    prune_cache();
+}
+
 fn prune_cache() {
     let root = cache_root();
     let mut files: Vec<(u64, u64, PathBuf)> = Vec::new();

@@ -639,6 +639,33 @@ fn resolve_road_crossings(
     out
 }
 
+/// Add the road crossings from a newly fetched corridor chunk to an
+/// existing alignment. The track profile stays as built; only the crossing
+/// records for the new roads are added.
+#[allow(dead_code)]
+pub(crate) fn extend_road_crossings(
+    alignment: &mut Alignment,
+    corridor: &CorridorData,
+    dem: &mut super::dem::DemCache,
+) {
+    if corridor.roads.is_empty() || alignment.samples.len() < 2 {
+        return;
+    }
+    let raw_g: Vec<f64> = alignment.samples.iter().map(|s| s.elev_m as f64).collect();
+    let base = alignment.base_elev_m;
+    let mut ground = |p: LatLon| -> Result<f32, String> {
+        let h = super::mesh::dem_ground(dem, p.lat, p.lon)
+            .ok_or_else(|| "no DEM ground".to_string())?;
+        Ok(h + base)
+    };
+    let found = resolve_road_crossings(corridor, &alignment.samples, &raw_g, &mut ground);
+    let ids: std::collections::HashSet<i64> = corridor.roads.iter().map(|r| r.id).collect();
+    alignment
+        .road_crossings
+        .retain(|c| !ids.contains(&c.road_id));
+    alignment.road_crossings.extend(found);
+}
+
 fn dist_point_segment(p: Vec2, a: Vec2, b: Vec2) -> f32 {
     let ab = b - a;
     let l2 = ab.length_squared();

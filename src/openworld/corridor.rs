@@ -15,7 +15,6 @@ use serde::Deserialize;
 use serde::de::{DeserializeSeed, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 
 use super::LatLon;
-use super::data_dir;
 use super::fetch::{
     CORRIDOR_OVERPASS_LIMITS, DownloadProgress, is_yes, overpass_attempts, parse_layer, tag,
 };
@@ -104,6 +103,176 @@ pub struct Furniture {
 }
 
 impl CorridorData {
+    /// Add the features of another fetched chunk, keeping one copy of each
+    /// mapped object. Chunk boxes overlap a little, so the same way or node
+    /// can arrive twice.
+    pub fn merge_from(&mut self, other: &CorridorData) {
+        if self.osm_timestamp.is_empty() {
+            self.osm_timestamp = other.osm_timestamp.clone();
+        }
+        self.bbox = Bbox::new(
+            self.bbox.south.min(other.bbox.south),
+            self.bbox.west.min(other.bbox.west),
+            self.bbox.north.max(other.bbox.north),
+            self.bbox.east.max(other.bbox.east),
+        );
+        let rail_ids: HashSet<i64> = self.rail.ways.iter().map(|w| w.tags.way_id).collect();
+        for w in &other.rail.ways {
+            if !rail_ids.contains(&w.tags.way_id) {
+                self.rail.ways.push(w.clone());
+            }
+        }
+        for st in &other.rail.stations {
+            if !self.rail.stations.iter().any(|s| {
+                s.name == st.name
+                    && (s.pos.lat - st.pos.lat).abs() < 1e-6
+                    && (s.pos.lon - st.pos.lon).abs() < 1e-6
+            }) {
+                self.rail.stations.push(st.clone());
+            }
+        }
+        let platform_ids: HashSet<i64> = self.platforms.iter().map(|p| p.id).collect();
+        for p in &other.platforms {
+            if !platform_ids.contains(&p.id) {
+                self.platforms.push(p.clone());
+            }
+        }
+        for n in &other.rail_nodes {
+            if !self.rail_nodes.iter().any(|x| {
+                x.kind == n.kind
+                    && (x.pos.lat - n.pos.lat).abs() < 1e-7
+                    && (x.pos.lon - n.pos.lon).abs() < 1e-7
+            }) {
+                self.rail_nodes.push(n.clone());
+            }
+        }
+        let building_ids: HashSet<i64> = self.buildings.iter().map(|b| b.id).collect();
+        for b in &other.buildings {
+            if !building_ids.contains(&b.id) {
+                self.buildings.push(b.clone());
+            }
+        }
+        let road_ids: HashSet<i64> = self.roads.iter().map(|r| r.id).collect();
+        for r in &other.roads {
+            if !road_ids.contains(&r.id) {
+                self.roads.push(r.clone());
+            }
+        }
+        let water_ids: HashSet<i64> = self.water.iter().map(|w| w.id).collect();
+        for w in &other.water {
+            if !water_ids.contains(&w.id) {
+                self.water.push(w.clone());
+            }
+        }
+        let area_ids: HashSet<i64> = self.areas.iter().map(|a| a.id).collect();
+        for a in &other.areas {
+            if !area_ids.contains(&a.id) {
+                self.areas.push(a.clone());
+            }
+        }
+        for t in &other.trees {
+            if !self.trees.iter().any(|x| {
+                x.kind == t.kind
+                    && (x.pos.lat - t.pos.lat).abs() < 1e-7
+                    && (x.pos.lon - t.pos.lon).abs() < 1e-7
+            }) {
+                self.trees.push(t.clone());
+            }
+        }
+        for row in &other.tree_rows {
+            if !self
+                .tree_rows
+                .iter()
+                .any(|r| r.len() == row.len() && r.first() == row.first())
+            {
+                self.tree_rows.push(row.clone());
+            }
+        }
+        for h in &other.hedges {
+            if !self
+                .hedges
+                .iter()
+                .any(|r| r.len() == h.len() && r.first() == h.first())
+            {
+                self.hedges.push(h.clone());
+            }
+        }
+        for l in &other.lamps {
+            if !self
+                .lamps
+                .iter()
+                .any(|x| (x.lat - l.lat).abs() < 1e-7 && (x.lon - l.lon).abs() < 1e-7)
+            {
+                self.lamps.push(*l);
+            }
+        }
+        for b in &other.barriers {
+            if !self.barriers.iter().any(|x| {
+                x.kind == b.kind
+                    && x.points.len() == b.points.len()
+                    && x.points.first() == b.points.first()
+            }) {
+                self.barriers.push(b.clone());
+            }
+        }
+        for f in &other.furniture {
+            if !self.furniture.iter().any(|x| {
+                x.kind == f.kind
+                    && (x.pos.lat - f.pos.lat).abs() < 1e-7
+                    && (x.pos.lon - f.pos.lon).abs() < 1e-7
+            }) {
+                self.furniture.push(f.clone());
+            }
+        }
+        for g in &other.gantries {
+            if !self
+                .gantries
+                .iter()
+                .any(|x| x.len() == g.len() && x.first() == g.first())
+            {
+                self.gantries.push(g.clone());
+            }
+        }
+        for s in &other.traffic_signals {
+            if !self
+                .traffic_signals
+                .iter()
+                .any(|x| (x.lat - s.lat).abs() < 1e-7 && (x.lon - s.lon).abs() < 1e-7)
+            {
+                self.traffic_signals.push(*s);
+            }
+        }
+        let osm_ids: HashSet<i64> = self.osm_live_ways.iter().map(|w| w.tags.way_id).collect();
+        for w in &other.osm_live_ways {
+            if !osm_ids.contains(&w.tags.way_id) {
+                self.osm_live_ways.push(w.clone());
+            }
+        }
+        for id in &other.nwr_routed_way_ids {
+            if !self.nwr_routed_way_ids.contains(id) {
+                self.nwr_routed_way_ids.push(*id);
+            }
+        }
+        for sw in &other.nwr_switches {
+            if !self
+                .nwr_switches
+                .iter()
+                .any(|x| (x.lat - sw.lat).abs() < 1e-7 && (x.lon - sw.lon).abs() < 1e-7)
+            {
+                self.nwr_switches.push(*sw);
+            }
+        }
+        for d in &other.nwr_diamonds {
+            if !self
+                .nwr_diamonds
+                .iter()
+                .any(|x| (x.lat - d.lat).abs() < 1e-7 && (x.lon - d.lon).abs() < 1e-7)
+            {
+                self.nwr_diamonds.push(*d);
+            }
+        }
+    }
+
     pub fn is_empty(&self) -> bool {
         self.rail.ways.is_empty()
             && self.buildings.is_empty()
@@ -409,7 +578,7 @@ node[\"shop\"]({b});\
 }
 
 fn corridor_cache_dir() -> PathBuf {
-    data_dir().join("map").join("corridor")
+    super::fetch::cache_root().join("corridor")
 }
 
 fn corridor_cache_file(bbox: Bbox) -> PathBuf {

@@ -15,6 +15,7 @@ pub mod builder;
 pub mod clearance;
 pub mod conditions;
 pub mod corridor;
+pub mod corridor_stream;
 pub mod dem;
 pub mod fetch;
 pub mod graph;
