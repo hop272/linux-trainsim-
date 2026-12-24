@@ -154,6 +154,7 @@ pub fn emit_track_bed(chunk: &mut PhotoChunk, samples: &[TrackBedSample]) {
         let bedv = |lateral: f32, arc: f32| track_uv(lateral, arc, BALLAST_UV_TILE_M);
 
         let has_bed = a.bed && b.bed;
+        super::builder::set_proof_tag("ballast");
         if has_bed && !hide_ballast {
             // Outer shoulders only on sides that are not joined to another bed.
             if !(a.join_l && b.join_l) {
@@ -298,6 +299,7 @@ pub fn emit_track_bed(chunk: &mut PhotoChunk, samples: &[TrackBedSample]) {
             }
         }
 
+        super::builder::set_proof_tag("sleeper");
         if has_bed && !hide_sleepers {
             // Sleepers: the same timber block, spacing and shade rule everywhere.
             let seg = s - ps;
@@ -336,6 +338,7 @@ pub fn emit_track_end_cap(chunk: &mut PhotoChunk, s: TrackBedSample, dir: Vec3, 
     if super::builder::proof_hidden("ballast") {
         return;
     }
+    super::builder::set_proof_tag("ballast");
     let look = TRACK_LOOK;
     let drop = Vec3::new(0.0, -BALLAST_DEPTH_M, 0.0);
     let q = s.p + drop;

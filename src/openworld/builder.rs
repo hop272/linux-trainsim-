@@ -62,6 +62,7 @@ pub struct Receiver {
 /// One textured mesh buffer (position, normal, uv, colour, indices).
 #[derive(Default, Clone, Debug)]
 pub struct PhotoMesh {
+    pub tags: Vec<&'static str>,
     pub positions: Vec<[f32; 3]>,
     pub normals: Vec<[f32; 3]>,
     pub uvs: Vec<[f32; 2]>,
@@ -83,6 +84,7 @@ impl PhotoMesh {
     }
 
     pub fn vertex(&mut self, pos: Vec3, normal: Vec3, uv: Vec2, colour: [f32; 4]) -> u32 {
+        self.tags.push(proof_tag());
         let i = self.positions.len() as u32;
         self.positions.push([pos.x, pos.y, pos.z]);
         self.normals.push([normal.x, normal.y, normal.z]);
@@ -280,6 +282,16 @@ impl PhotoChunk {
 }
 
 /// Vegetation density from the quality preset.
+thread_local! {
+    static PROOF_TAG: std::cell::Cell<&'static str> = const { std::cell::Cell::new("unlabelled") };
+}
+pub(crate) fn set_proof_tag(tag: &'static str) {
+    PROOF_TAG.with(|t| t.set(tag));
+}
+fn proof_tag() -> &'static str {
+    PROOF_TAG.with(|t| t.get())
+}
+
 /// Test-only switch: comma list of shape kinds to hide in proof runs.
 pub(crate) fn proof_hidden(kind: &str) -> bool {
     std::env::var("OW_PROOF_HIDE")
@@ -837,6 +849,7 @@ fn build_rail_ground_ribbons(
     if proof_hidden("ground") {
         return;
     }
+    set_proof_tag("ground_strip:build_rail_ground_ribbons");
     let len = alignment.length_m;
     let rows = row_off.len();
     for r in &features.rails {
@@ -4770,16 +4783,19 @@ fn build_structures(
                 let u0 = st.s0.max(s0);
                 let u1 = st.s1.min(s1);
                 if u1 - u0 > 0.05 && !proof_hidden("deck") {
+                    set_proof_tag("bridge_deck:build_bridge_deck");
                     build_bridge_deck(chunk, track, u0, u1);
                 }
                 if !proof_hidden("abutment") {
                     for (e, inward) in [(st.s0, 1.0f32), (st.s1, -1.0f32)] {
                         if owns_s(e, s0, s1, len) {
+                            set_proof_tag("abutment:build_abutment");
                             build_abutment(chunk, alignment, dem, track, e, inward);
                         }
                     }
                 }
                 if !proof_hidden("pier") {
+                    set_proof_tag("pier:build_piers");
                     build_piers(chunk, alignment, dem, track, st, s0, s1);
                 }
             }
@@ -5223,6 +5239,88 @@ fn build_portal(
     }
 }
 
+
+/// Test-only: sample vertical lines at route s and lateral offsets and write
+/// the shape tag that owns each height. Env OW_PROOF_PROBE="s,lat0,lat1" and
+/// OW_PROOF_PROBE_OUT=path.
+fn proof_probe(chunk: &PhotoChunk, alignment: &Alignment, track: &TrackPath) {
+    let Ok(spec) = std::env::var("OW_PROOF_PROBE") else { return };
+    let out = std::env::var("OW_PROOF_PROBE_OUT").unwrap_or_else(|_| "/tmp/ow_probe.txt".into());
+    let v: Vec<f32> = spec.split(',').filter_map(|x| x.trim().parse().ok()).collect();
+    if v.len() < 3 { return; }
+    let (s, lat0, lat1) = (v[0], v[1], v[2]);
+    let smp = track.sample(s.clamp(0.0, alignment.length_m));
+    let a = Vec2::new(smp.position.x, smp.position.z);
+    let right = Vec2::new(-smp.heading.cos(), smp.heading.sin());
+    let lats: Vec<f32> = (0..=20).map(|i| lat0 + (lat1 - lat0) * i as f32 / 20.0).collect();
+    let ys: Vec<f32> = (-30..=60).map(|i| i as f32 * 0.5).collect();
+    let mut best: Vec<Vec<Option<(&'static str, f32)>>> = vec![vec![None; ys.len()]; lats.len()];
+    let mut scan = |mesh: &PhotoMesh| {
+        for tri in mesh.indices.chunks_exact(3) {
+            let p = [mesh.positions[tri[0] as usize], mesh.positions[tri[1] as usize], mesh.positions[tri[2] as usize]];
+            let xmin = p[0][0].min(p[1][0]).min(p[2][0]) - 0.5;
+            let xmax = p[0][0].max(p[1][0]).max(p[2][0]) + 0.5;
+            let zmin = p[0][2].min(p[1][2]).min(p[2][2]) - 0.5;
+            let zmax = p[0][2].max(p[1][2]).max(p[2][2]) + 0.5;
+            let ymin = p[0][1].min(p[1][1]).min(p[2][1]) - 0.5;
+            let ymax = p[0][1].max(p[1][1]).max(p[2][1]) + 0.5;
+            let tag = mesh.tags.get(tri[0] as usize).copied().unwrap_or("unlabelled");
+            let label: &'static str = match tag {
+                "ballast" => "ballast_bed:emit_track_bed",
+                "sleeper" => "sleeper:emit_track_bed",
+                "rail" => "rail:emit_track_bed",
+                _ => tag,
+            };
+            let pv = |i: usize| Vec3::new(p[i][0], p[i][1], p[i][2]);
+            let (p0, p1, p2) = (pv(0), pv(1), pv(2));
+            let n = (p1 - p0).cross(p2 - p0);
+            let nl = n.length_squared();
+            if nl < 1e-12 { continue; }
+            let n = n / nl.sqrt();
+            for (li, lat) in lats.iter().enumerate() {
+                let wp = a + right * *lat;
+                if wp.x < xmin || wp.x > xmax || wp.y < zmin || wp.y > zmax { continue; }
+                for (yi, y) in ys.iter().enumerate() {
+                    if *y < ymin || *y > ymax { continue; }
+                    let q = Vec3::new(wp.x, *y, wp.y);
+                    let proj = q - n * (q - p0).dot(n);
+                    // Inside check in the triangle plane.
+                    let c0 = (p1 - p0).cross(proj - p0).dot(n);
+                    let c1 = (p2 - p1).cross(proj - p1).dot(n);
+                    let c2 = (p0 - p2).cross(proj - p2).dot(n);
+                    let d = if (c0 >= 0.0 && c1 >= 0.0 && c2 >= 0.0) || (c0 <= 0.0 && c1 <= 0.0 && c2 <= 0.0) {
+                        (q - proj).length()
+                    } else {
+                        let edge = |a: Vec3, b: Vec3| {
+                            let ab = b - a; let t = ((q - a).dot(ab) / ab.length_squared().max(1e-9)).clamp(0.0, 1.0);
+                            (q - (a + ab * t)).length()
+                        };
+                        edge(p0, p1).min(edge(p1, p2)).min(edge(p2, p0))
+                    };
+                    if d <= 0.5 && best[li][yi].map(|(_, bd)| d < bd).unwrap_or(true) {
+                        best[li][yi] = Some((label, d));
+                    }
+                }
+            }
+        }
+    };
+    scan(&chunk.ground);
+    for (_, m) in &chunk.solid { scan(m); }
+    let gmin = chunk.ground.positions.iter().fold((f32::INFINITY, f32::INFINITY, f32::INFINITY), |m, p| (m.0.min(p[0]), m.1.min(p[1]), m.2.min(p[2])));
+    let gmax = chunk.ground.positions.iter().fold((f32::NEG_INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY), |m, p| (m.0.max(p[0]), m.1.max(p[1]), m.2.max(p[2])));
+    let mut lines = format!("# probe s={} lat={}..{} at=({:.1},{:.1}) ground={} bbox=({:.1},{:.1},{:.1})..({:.1},{:.1},{:.1})\n", s, lat0, lat1, a.x, a.y, chunk.ground.positions.len(), gmin.0,gmin.1,gmin.2,gmax.0,gmax.1,gmax.2);
+    for (li, lat) in lats.iter().enumerate() {
+        let mut prev = "";
+        for (yi, y) in ys.iter().enumerate() {
+            if let Some((tag, _)) = best[li][yi] {
+                if tag != prev { lines.push_str(&format!("lat={:.2} y={:.2} {}\n", lat, y, tag)); prev = tag; }
+            }
+        }
+    }
+    use std::io::Write;
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(out) { let _ = f.write_all(lines.as_bytes()); }
+}
+
 pub fn build_photo_chunk(
     alignment: &Alignment,
     features: &OwFeatures,
@@ -5356,6 +5454,7 @@ pub fn build_photo_chunk(
         })
         .cloned()
         .collect();
+    set_proof_tag("terrain:build_terrain");
     build_terrain(
         &mut chunk,
         alignment,
@@ -5368,20 +5467,24 @@ pub fn build_photo_chunk(
         &terrain_waters,
     );
     let t1 = std::time::Instant::now();
+    set_proof_tag("track:build_track");
     build_track(&mut chunk, alignment, features, dem, track, s0, s1);
     let t_struct = std::time::Instant::now();
     let tris_before = chunk.triangles();
+    set_proof_tag("structure:build_structures");
     build_structures(&mut chunk, alignment, dem, track, s0, s1);
     let struct_ms = t_struct.elapsed().as_millis();
     let structure_tris = chunk.triangles().saturating_sub(tris_before);
     let has_struct = structure_tris > 0;
     let t2 = std::time::Instant::now();
+    set_proof_tag("other_rail_bed:build_other_rails");
     build_other_rails(&mut chunk, alignment, features, dem, track, s0, s1);
     build_platforms(&mut chunk, alignment, features, track, s0, s1);
     for (b, pad) in chunk_buildings.iter().zip(pads.iter()) {
         add_building(&mut chunk, alignment, dem, track, b, pad.y);
     }
     let t3 = std::time::Instant::now();
+    set_proof_tag("road_or_ramp:build_roads");
     build_roads(
         &mut chunk, alignment, features, dem, track, s0, s1, &pads, &waters,
     );
@@ -5439,6 +5542,7 @@ pub fn build_photo_chunk(
         (t5 - t4).as_millis(),
         (t6 - t5).as_millis()
     );
+    proof_probe(&chunk, alignment, track);
     chunk
 }
 
