@@ -473,6 +473,7 @@ def main(argv=None):
     t_lat = args.to_lat if args.to_lat is not None else t_lat
     t_lon = args.to_lon if args.to_lon is not None else t_lon
     made_up_corridor = None
+    made_up_hill = None
     made_up_lines = None
     if args.made_up_rail:
         mlat, mlon = [float(v) for v in args.made_up_rail.split(",")]
@@ -530,6 +531,27 @@ def main(argv=None):
             elements.append({"type": "way", "id": i, "tags": tags,
                              "geometry": [{"lat": la, "lon": lo} for la, lo in line]})
         made_up_corridor.write_text(json.dumps({"elements": elements}))
+        # Proof-only smooth hill over the tunnel way, falling to flat ground a
+        # short way either side of each portal.
+        mdeg_lat = 111320.0
+        mdeg_lon = 111320.0 * math.cos(math.radians(mlat))
+        half_lat, half_lon = 0.010, 0.032
+        rows, cols = 61, 161
+        heights = []
+        for r in range(rows):
+            la = mlat - half_lat + 2.0 * half_lat * r / (rows - 1)
+            for c in range(cols):
+                lo = mlon - half_lon + 2.0 * half_lon * c / (cols - 1)
+                along = (lo - mlon) * mdeg_lon
+                heights.append(35.0 * math.exp(-((along / 45.0) ** 2)))
+        mhill = cache_dir / "made_up_hill.json"
+        made_up_hill = mhill
+        mhill.write_text(json.dumps({
+            "south": mlat - half_lat, "north": mlat + half_lat,
+            "west": mlon - half_lon, "east": mlon + half_lon,
+            "rows": rows, "cols": cols, "heights": heights,
+        }))
+        print(f"proof: made-up hill over tunnel way at {mlat:.5f},{mlon:.5f} (no live fetch)")
         key = "_".join(f"{v:.4f}" for v in bbox)
         (cache_dir / f"osm_{key}.json").write_text(json.dumps(made_up_lines))
         adlat = abs(t_lat - f_lat); adlon = abs(t_lon - f_lon)
@@ -568,6 +590,8 @@ def main(argv=None):
         })
         if made_up_corridor is not None:
             env["OW_PROOF_CORRIDOR_FILE"] = str(made_up_corridor)
+        if made_up_hill is not None:
+            env["OW_PROOF_GROUND_GRID"] = str(made_up_hill)
         if map_box is not None:
             env["OW_PROOF_MAP_BOX"] = ",".join(f"{v:.6f}" for v in map_box)
         if valley_grid is not None:
