@@ -229,9 +229,11 @@ impl PhotoMesh {
         if self.indices.is_empty() {
             return None;
         }
+        // Chunk geometry is only needed by the renderer after upload; dropping
+        // the CPU copy saves hundreds of MiB on dense city chunks.
         let mut mesh = Mesh::new(
             PrimitiveTopology::TriangleList,
-            RenderAssetUsages::default(),
+            RenderAssetUsages::RENDER_WORLD,
         );
         mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, self.positions);
         mesh.insert_attribute(Mesh::ATTRIBUTE_NORMAL, self.normals);
@@ -259,6 +261,8 @@ pub struct PhotoChunk {
     /// Boxes (min, max, world axis) that a camera eye must stay out of:
     /// buildings, walls, gantries, bridges, lamp posts and tree crowns.
     pub obstacles: Vec<(Vec3, Vec3)>,
+    /// Number of trees placed in this chunk (mapped and woodland scatter).
+    pub tree_count: usize,
 }
 
 impl PhotoChunk {
@@ -5528,6 +5532,7 @@ fn build_vegetation(
                 add_broadleaf(chunk, base, t.height, width, seed, [tint, tint, tint, 1.0]);
             }
         }
+        chunk.tree_count += 1;
         tree_budget -= 1;
     }
 
@@ -5775,6 +5780,7 @@ fn build_vegetation(
         } else {
             add_broadleaf(chunk, base, height, width, jx, [tint, tint, tint, 1.0]);
         }
+        chunk.tree_count += 1;
         tree_budget -= 1;
     }
     let stride = thin(cand_bushes.len(), bush_budget);
@@ -7256,6 +7262,85 @@ mod tests {
                     .collect::<Vec<_>>()
             );
             assert!(c[0] == c[1] && c[1] == c[2] && (0.92..=1.05).contains(&c[0]));
+        }
+    }
+
+    #[test]
+    fn adjacent_chunks_share_a_continuous_track_bed_at_the_seam() {
+        let (alignment, track, mut dem, features) = sample_alignment();
+        let seam_s = 60.0f32;
+        let a = build_photo_chunk(
+            &alignment,
+            &features,
+            &mut dem,
+            &track,
+            0.0,
+            seam_s,
+            Quality::Low,
+        );
+        let b = build_photo_chunk(
+            &alignment,
+            &features,
+            &mut dem,
+            &track,
+            seam_s,
+            120.0,
+            Quality::Low,
+        );
+        let local = alignment.local_at(seam_s).0;
+        let shift = frame_shift(&alignment, &track, seam_s);
+        let (jx, jz) = (local.x + shift.x, local.y + shift.y);
+        let near_seam = |p: &[f32; 3]| (p[2] - jz).abs() < 0.05 && (p[0] - jx).abs() < 3.0;
+        for (name, chunk) in [("before", &a), ("after", &b)] {
+            for surface in [Surface::Ballast, Surface::Sleeper, Surface::RailSteel] {
+                assert!(
+                    chunk
+                        .solid
+                        .iter()
+                        .any(|(s, m)| *s == surface && !m.is_empty()),
+                    "{name} chunk has {surface:?}"
+                );
+            }
+            let ballast = &chunk
+                .solid
+                .iter()
+                .find(|(s, _)| *s == Surface::Ballast)
+                .expect("ballast")
+                .1;
+            let ys: Vec<f32> = ballast
+                .positions
+                .iter()
+                .filter(|p| near_seam(p))
+                .map(|p| p[1])
+                .collect();
+            assert!(!ys.is_empty(), "{name} chunk ballast reaches the seam");
+            let min = ys.iter().cloned().fold(f32::INFINITY, f32::min);
+            let max = ys.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+            assert!(
+                (max - min).abs() < 0.02,
+                "{name} chunk ballast height is flat at the seam: {min}..{max}"
+            );
+            let sleepers = &chunk
+                .solid
+                .iter()
+                .find(|(s, _)| *s == Surface::Sleeper)
+                .expect("sleepers")
+                .1;
+            let near: Vec<((Vec3, Vec3), [f32; 4])> = sleepers
+                .boxes
+                .iter()
+                .zip(sleepers.colors.iter().step_by(24))
+                .filter(|((lo, hi), _)| {
+                    let cz = (lo.z + hi.z) * 0.5;
+                    let cx = (lo.x + hi.x) * 0.5;
+                    (cz - jz).abs() < 1.2 && (cx - jx).abs() < 3.0
+                })
+                .map(|(b, c)| (*b, *c))
+                .collect();
+            assert!(!near.is_empty(), "{name} chunk has sleepers at the seam");
+            for ((lo, hi), _) in &near {
+                assert!((hi.x - lo.x - SLEEPER_LEN_M).abs() < 0.02);
+            }
         }
     }
 

@@ -921,6 +921,315 @@ impl OwFeatures {
             + self.traffic_signals.len()
             + self.gantries.len()
     }
+
+    /// Real allocated bytes of every feature vector and nested outline.
+    pub fn memory_bytes(&self) -> usize {
+        use super::memory::{string_bytes, vec_bytes};
+        let mut bytes = vec_bytes(&self.buildings)
+            + vec_bytes(&self.roads)
+            + vec_bytes(&self.water_lines)
+            + vec_bytes(&self.water_areas)
+            + vec_bytes(&self.areas)
+            + vec_bytes(&self.trees)
+            + vec_bytes(&self.hedges)
+            + vec_bytes(&self.hedge_ranges)
+            + vec_bytes(&self.platforms)
+            + vec_bytes(&self.masts)
+            + vec_bytes(&self.mast_s)
+            + vec_bytes(&self.signals)
+            + vec_bytes(&self.signal_s)
+            + vec_bytes(&self.rails)
+            + vec_bytes(&self.turnouts)
+            + vec_bytes(&self.barriers)
+            + vec_bytes(&self.furniture)
+            + vec_bytes(&self.lamps)
+            + vec_bytes(&self.traffic_signals)
+            + vec_bytes(&self.gantries);
+        for b in &self.buildings {
+            bytes += vec_bytes(&b.outline)
+                + string_bytes(&b.kind)
+                + string_bytes(&b.roof_shape)
+                + string_bytes(&b.name);
+        }
+        for r in &self.roads {
+            bytes += vec_bytes(&r.points) + string_bytes(&r.surface);
+        }
+        for w in &self.water_lines {
+            bytes += vec_bytes(&w.points);
+        }
+        for w in &self.water_areas {
+            bytes += vec_bytes(&w.outline);
+        }
+        for a in &self.areas {
+            bytes += vec_bytes(&a.outline) + string_bytes(&a.leaf_type);
+        }
+        for p in &self.platforms {
+            bytes += vec_bytes(&p.outline);
+        }
+        for h in &self.hedges {
+            bytes += vec_bytes(h);
+        }
+        for r in &self.rails {
+            bytes += vec_bytes(&r.points);
+        }
+        for t in &self.turnouts {
+            bytes += vec_bytes(&t.through) + vec_bytes(&t.diverging) + vec_bytes(&t.links);
+            for line in &t.links {
+                bytes += vec_bytes(line);
+            }
+        }
+        for b in &self.barriers {
+            bytes += vec_bytes(&b.points);
+        }
+        for g in &self.gantries {
+            bytes += vec_bytes(&g.points);
+        }
+        bytes
+    }
+}
+
+impl OwData {
+    fn memory_remaining_plan_bytes(&self) -> usize {
+        self.route_continuation
+            .as_ref()
+            .map(|c| c.remaining_plan.capacity() * std::mem::size_of::<LatLon>())
+            .unwrap_or(0)
+    }
+
+    fn memory_stream_bytes(&self) -> usize {
+        let Some(stream) = self.stream.as_ref() else {
+            return 0;
+        };
+        let mut bytes = 0usize;
+        for chunk in stream.ready.values() {
+            for piece in &chunk.pieces {
+                bytes += super::memory::mesh_bytes(&piece.mesh);
+            }
+        }
+        if let Some(install) = stream.installing.as_ref() {
+            for piece in &install.pieces {
+                bytes += super::memory::mesh_bytes(&piece.mesh);
+            }
+        }
+        bytes
+    }
+}
+
+/// Log a real memory report after Route ready and again after 10 km.
+#[allow(clippy::too_many_arguments)]
+pub fn log_openworld_memory(
+    kind: Res<SessionKind>,
+    data: Res<OwData>,
+    state: Res<crate::train::TrainState>,
+    meshes: Res<Assets<Mesh>>,
+    images: Res<Assets<Image>>,
+    chunks: Query<&Mesh3d, With<OwChunk>>,
+    textures: Option<Res<super::textures::OwTextures>>,
+    scene: Option<Res<super::rt::OwRtScene>>,
+    atlas: Option<Res<super::rt::OwRtAtlas>>,
+    basemap: Option<Res<super::ui::MapBasemap>>,
+    mut log: ResMut<super::memory::OwMemoryLog>,
+) {
+    if *kind != SessionKind::OpenWorld {
+        return;
+    }
+    log.playing_frames = log.playing_frames.saturating_add(1);
+    let label = if !log.ready_logged {
+        if log.playing_frames < 2 {
+            return;
+        }
+        log.ready_logged = true;
+        Some("Route ready".to_string())
+    } else if !log.ten_km_logged {
+        let align_len = data.alignment.as_ref().map(|a| a.length_m).unwrap_or(0.0);
+        let at_route_end =
+            data.route_complete && align_len > 0.0 && state.s_front >= align_len - 400.0;
+        if state.s_front >= 10_000.0 || at_route_end {
+            log.ten_km_logged = true;
+            if state.s_front >= 10_000.0 {
+                Some(format!("10 km (s {:.0} m)", state.s_front))
+            } else {
+                Some(format!("route end (s {:.0} m)", state.s_front))
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let Some(label) = label else {
+        return;
+    };
+    use super::memory::{arc_vec_bytes, format_bytes, image_bytes, mesh_bytes, vec_bytes};
+    let mut rows: Vec<(&'static str, usize, String)> = Vec::new();
+    let last_nwr = super::nwr::last_index_bytes();
+    rows.push((
+        "NWR index and cached windows",
+        0,
+        format!(
+            "0 B held (not kept open; index per window read {} B); window data freed after merge",
+            last_nwr
+        ),
+    ));
+    let tail = data.memory_remaining_plan_bytes();
+    rows.push((
+        "route plan and tail",
+        tail,
+        format!(
+            "{} B plan tail, route_complete={}",
+            tail, data.route_complete
+        ),
+    ));
+    let align = data
+        .alignment
+        .as_ref()
+        .map(|a| a.memory_bytes())
+        .unwrap_or(0);
+    let align_samples = data
+        .alignment
+        .as_ref()
+        .map(|a| a.samples.len())
+        .unwrap_or(0);
+    rows.push((
+        "alignment samples",
+        align,
+        format!("{align_samples} sample(s)"),
+    ));
+    rows.push((
+        "feature vectors (buildings/roads/trees/platforms/areas/masts)",
+        data.features.memory_bytes(),
+        format!(
+            "{} building(s), {} road(s), {} tree(s), {} platform(s), {} area(s), {} mast(s)",
+            data.features.buildings.len(),
+            data.features.roads.len(),
+            data.features.trees.len(),
+            data.features.platforms.len(),
+            data.features.areas.len(),
+            data.features.masts.len()
+        ),
+    ));
+    let dem = data.dem.as_ref().map(|d| d.memory_bytes()).unwrap_or(0);
+    rows.push(("DEM tile cache", dem, String::new()));
+    let mut chunk_mesh = 0usize;
+    for handle in &chunks {
+        if let Some(mesh) = meshes.get(&handle.0) {
+            chunk_mesh += mesh_bytes(mesh);
+        }
+    }
+    let stream_mesh = data.memory_stream_bytes();
+    rows.push((
+        "chunk meshes (ground, solids, plants)",
+        chunk_mesh + stream_mesh,
+        format!(
+            "{} B installed CPU mesh data, {} B build queue",
+            chunk_mesh, stream_mesh
+        ),
+    ));
+    let mut rt_source = 0usize;
+    for tris in data.rt_tris.values() {
+        rt_source += vec_bytes(tris);
+    }
+    let (rt_nodes, rt_tris, rt_chunks) = scene
+        .as_ref()
+        .map(|s| {
+            (
+                arc_vec_bytes(&s.nodes),
+                arc_vec_bytes(&s.tris),
+                s.tri_count as usize,
+            )
+        })
+        .unwrap_or((0, 0, 0));
+    rows.push((
+        "RT BVH triangle and node buffers",
+        rt_source + rt_nodes + rt_tris,
+        format!(
+            "{} B chunk RT triangles, {} B BVH nodes, {} B flat triangles, {} chunk(s)",
+            rt_source, rt_nodes, rt_tris, rt_chunks
+        ),
+    ));
+    let mut tex = 0usize;
+    if let Some(t) = textures.as_ref() {
+        for handle in &t.all {
+            if let Some(img) = images.get(handle) {
+                tex += image_bytes(img);
+            }
+        }
+        if let Some(img) = images.get(&t.water_normal) {
+            tex += image_bytes(img);
+        }
+    }
+    rows.push(("textures", tex, String::new()));
+    let mut water = 0usize;
+    if let Some(a) = atlas.as_ref() {
+        if let Some(img) = images.get(&a.reflection) {
+            water += image_bytes(img);
+        }
+        if let Some(img) = images.get(&a.refraction) {
+            water += image_bytes(img);
+        }
+    }
+    rows.push((
+        "water (ray-traced reflection/refraction atlases)",
+        water,
+        String::new(),
+    ));
+    let base = basemap
+        .as_ref()
+        .and_then(|b| b.0.as_ref())
+        .map(|b| b.memory_bytes())
+        .unwrap_or(0);
+    rows.push(("basemap", base, String::new()));
+    let (rss, hwm) = super::memory::rss_bytes();
+    let total: usize = rows.iter().map(|(_, b, _)| *b).sum();
+    info!(
+        "OW memory [{label}]: RSS {}, peak RSS {}, listed holders {} ({})",
+        format_bytes(rss as usize),
+        format_bytes(hwm as usize),
+        format_bytes(total),
+        total
+    );
+    for (name, bytes, note) in rows {
+        if note.is_empty() {
+            info!(
+                "OW memory [{label}]:   {name}: {bytes} B ({})",
+                format_bytes(bytes)
+            );
+        } else {
+            info!(
+                "OW memory [{label}]:   {name}: {bytes} B ({}) - {note}",
+                format_bytes(bytes)
+            );
+        }
+    }
+}
+
+/// Building, road, tree and platform counts for one chunk span.
+pub fn scenery_counts_for_chunk(
+    features: &OwFeatures,
+    s0: f32,
+    s1: f32,
+) -> (usize, usize, usize, usize) {
+    let buildings = features
+        .buildings
+        .iter()
+        .filter(|b| s_in_window(b.s, b.radius, s0, s1))
+        .count();
+    let roads = features
+        .roads
+        .iter()
+        .filter(|r| s_in_window(r.s, r.radius, s0, s1))
+        .count();
+    let trees = features
+        .trees
+        .iter()
+        .filter(|t| t.s >= s0 && t.s <= s1)
+        .count();
+    let platforms = features
+        .platforms
+        .iter()
+        .filter(|p| s_in_window(p.s, p.radius, s0, s1))
+        .count();
+    (buildings, roads, trees, platforms)
 }
 
 fn s_in_window(s: f32, radius: f32, lo: f32, hi: f32) -> bool {
@@ -996,7 +1305,7 @@ pub struct OwData {
     pub prepared: Option<OwPrepared>,
     pub alignment: Option<Alignment>,
     route_index: Option<Arc<LocalSegmentIndex>>,
-    pub features: OwFeatures,
+    pub features: Arc<OwFeatures>,
     pub corridors: Option<CorridorData>,
     pub dem: Option<DemCache>,
     pub chunks: HashSet<i32>,
@@ -1054,7 +1363,7 @@ impl Default for OwData {
             corridor_ready_chunks: HashSet::new(),
             alignment: None,
             route_index: None,
-            features: OwFeatures::default(),
+            features: Arc::new(OwFeatures::default()),
             corridors: None,
             dem: None,
             chunks: HashSet::new(),
@@ -1520,6 +1829,7 @@ struct BuiltChunk {
     receivers: Vec<RtReceiver>,
     obstacles: Vec<(Vec3, Vec3)>,
     rt_tris: Vec<super::rt::RtTri>,
+    tree_count: usize,
 }
 
 impl BuiltChunk {
@@ -1530,6 +1840,7 @@ impl BuiltChunk {
             receivers: self.receivers,
             obstacles: self.obstacles,
             rt_tris: self.rt_tris,
+            tree_count: self.tree_count,
         }
     }
 }
@@ -1540,6 +1851,7 @@ struct ChunkInstall {
     receivers: Vec<RtReceiver>,
     obstacles: Vec<(Vec3, Vec3)>,
     rt_tris: Vec<super::rt::RtTri>,
+    tree_count: usize,
 }
 
 pub struct ChunkStreamer {
@@ -1704,6 +2016,7 @@ fn build_chunk_off_thread(inputs: &ChunkInputs, dem: &mut DemCache, job: &ChunkJ
             receivers: Vec::new(),
             obstacles: Vec::new(),
             rt_tris: Vec::new(),
+            tree_count: 0,
         };
     }
     let started = std::time::Instant::now();
@@ -1716,8 +2029,28 @@ fn build_chunk_off_thread(inputs: &ChunkInputs, dem: &mut DemCache, job: &ChunkJ
         s1,
         inputs.quality,
     );
+    let tree_count = chunk.tree_count;
     let mut rt_tris = Vec::new();
     super::rt::collect_chunk_tris(&chunk, &mut rt_tris);
+    // A worker only needs the ground around the chunk it is building; release
+    // decoded DEM sub-tiles behind it so the pool does not hold the route.
+    let (mut s_lat, mut w_lon, mut n_lat, mut e_lon) = (
+        f64::INFINITY,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        f64::NEG_INFINITY,
+    );
+    for sm in &job.alignment.samples {
+        if sm.s_m >= s0 - 300.0 && sm.s_m <= s1 + 300.0 {
+            s_lat = s_lat.min(sm.pos.lat);
+            n_lat = n_lat.max(sm.pos.lat);
+            w_lon = w_lon.min(sm.pos.lon);
+            e_lon = e_lon.max(sm.pos.lon);
+        }
+    }
+    if s_lat.is_finite() {
+        dem.retain_bbox(s_lat - 0.01, w_lon - 0.01, n_lat + 0.01, e_lon + 0.01);
+    }
     let receivers = std::mem::take(&mut chunk.receivers);
     let obstacles = std::mem::take(&mut chunk.obstacles);
     let mut pieces = Vec::new();
@@ -1785,6 +2118,7 @@ fn build_chunk_off_thread(inputs: &ChunkInputs, dem: &mut DemCache, job: &ChunkJ
         receivers,
         obstacles,
         rt_tris,
+        tree_count,
     }
 }
 
@@ -1888,7 +2222,10 @@ fn spawn_chunk_piece(
 
 fn commit_install(data: &mut OwData, install: ChunkInstall) {
     if !install.rt_tris.is_empty() {
-        data.rt_tris.insert(install.idx, install.rt_tris);
+        let mut tris = install.rt_tris;
+        tris.truncate(super::rt::MAX_RT_SOURCE_TRIS_PER_CHUNK);
+        tris.shrink_to_fit();
+        data.rt_tris.insert(install.idx, tris);
     }
     if !install.obstacles.is_empty() {
         data.cam_boxes.insert(install.idx, install.obstacles);
@@ -1897,6 +2234,15 @@ fn commit_install(data: &mut OwData, install: ChunkInstall) {
         data.receivers.insert(install.idx, install.receivers);
     }
     data.chunks.insert(install.idx);
+    let (s0, s1) = (
+        install.idx as f32 * CHUNK_LEN_M,
+        (install.idx as f32 + 1.0) * CHUNK_LEN_M,
+    );
+    let (b, r, _, p) = scenery_counts_for_chunk(&data.features, s0, s1);
+    info!(
+        "Open World chunk scenery {} ({:.0}-{:.0} m): {} building(s), {} road(s), {} tree(s), {} platform(s)",
+        install.idx, s0, s1, b, r, install.tree_count, p
+    );
     let initial_done = data.initial_indices.remove(&install.idx);
     if initial_done && data.initial_total > 0 {
         let done = data.initial_total - data.initial_indices.len();
@@ -3114,12 +3460,13 @@ fn report_openworld_sources(
         Some(os) => crate::content::info(
             "Open World sources",
             format!(
-                "OS Open Zoomstack: {} rail line(s) read, {} drawn; {} road(s) read, {} drawn; {} building(s) read, 0 added to corridor; {} station(s)",
+                "OS Open Zoomstack: {} rail line(s) read, {} drawn; {} road(s) read, {} drawn; {} building(s) read, {} added to corridor; {} station(s)",
                 os.rail.len(),
                 os_drawn,
                 os.roads.len(),
                 os_roads_drawn,
                 os.buildings.len(),
+                os.buildings.iter().filter(|b| b.points.len() >= 3).count(),
                 os.stations.len()
             ),
         ),
@@ -5033,7 +5380,8 @@ pub fn setup_openworld(
     data.corridor_ready_chunks.clear();
     super::timing("startup: installing world data and queueing first chunks");
     let initial_alignment = Arc::new(alignment.clone());
-    let initial_features = Arc::new(features.clone());
+    let features = Arc::new(features);
+    let initial_features = features.clone();
     data.alignment = Some(alignment);
     data.route_index = Some(route_index.clone());
     data.features = features;
@@ -5234,6 +5582,8 @@ fn spawn_chunk(
     // Triangles for the ray-tracing BVH (moved, not cloned, later).
     let mut rt_tris = Vec::new();
     super::rt::collect_chunk_tris(&chunk, &mut rt_tris);
+    rt_tris.truncate(super::rt::MAX_RT_SOURCE_TRIS_PER_CHUNK);
+    rt_tris.shrink_to_fit();
     if !rt_tris.is_empty() {
         data.rt_tris.insert(idx, rt_tris);
     }
@@ -5345,7 +5695,7 @@ fn apply_nwr_outcome(data: &mut OwData, outcome: NwrFetchOutcome) {
     }
     let precomputed_used = outcome.features.is_some();
     if let Some(features) = outcome.features {
-        data.features.merge_from(features);
+        Arc::make_mut(&mut data.features).merge_from(features);
     } else {
         let route_index = data.route_index.clone();
         let Some(alignment) = data.alignment.as_ref() else {
@@ -5359,7 +5709,7 @@ fn apply_nwr_outcome(data: &mut OwData, outcome: NwrFetchOutcome) {
         } else {
             project_features(alignment, &outcome.data, dem)
         };
-        data.features.merge_from(new_features);
+        Arc::make_mut(&mut data.features).merge_from(new_features);
     }
     data.feature_revision = data.feature_revision.wrapping_add(1);
     info!(
@@ -5412,7 +5762,7 @@ fn apply_corridor_outcome_full(
             .road_crossings
             .retain(|c| !ids.contains(&c.road_id));
         alignment.road_crossings.extend(crossings);
-        data.features.merge_from(features);
+        Arc::make_mut(&mut data.features).merge_from(features);
     } else {
         let Some(dem) = data.dem.as_mut() else {
             return;
@@ -5423,7 +5773,7 @@ fn apply_corridor_outcome_full(
         } else {
             project_features(alignment, &outcome.data, dem)
         };
-        data.features.merge_from(new_features);
+        Arc::make_mut(&mut data.features).merge_from(new_features);
     }
     if let Some(corridor) = data.corridors.as_mut() {
         corridor.merge_from(&outcome.data);
@@ -5475,6 +5825,12 @@ fn apply_os_outcome(data: &mut OwData, outcome: OsFetchOutcome) {
     for road in &mut local.roads {
         road.id = stable_os_feature_id(&road.points);
     }
+    for building in &mut local.buildings {
+        building.id = stable_os_feature_id(&building.outline);
+    }
+    for area in &mut local.areas {
+        area.id = stable_os_feature_id(&area.outline);
+    }
     for water in &mut local.water {
         water.id = stable_os_feature_id(&water.points);
     }
@@ -5489,7 +5845,7 @@ fn apply_os_outcome(data: &mut OwData, outcome: OsFetchOutcome) {
                 .road_crossings
                 .retain(|c| !ids.contains(&c.road_id));
             alignment.road_crossings.extend(crossings);
-            data.features.merge_from(features);
+            Arc::make_mut(&mut data.features).merge_from(features);
             (summary, true)
         }
         None => {
@@ -5502,7 +5858,7 @@ fn apply_os_outcome(data: &mut OwData, outcome: OsFetchOutcome) {
             } else {
                 project_features(alignment, &local, dem)
             };
-            data.features.merge_from(new_features);
+            Arc::make_mut(&mut data.features).merge_from(new_features);
             (summary, false)
         }
     };
@@ -6223,7 +6579,7 @@ pub fn stream_openworld(
             (
                 data.feature_revision,
                 Arc::new(alignment.clone()),
-                Arc::new(data.features.clone()),
+                data.features.clone(),
             )
         });
     }
@@ -6249,11 +6605,28 @@ pub fn stream_openworld(
     let (ahead_m, behind_m) = range_limits(speed);
     let (lo, hi) = chunk_range_dir(centre, ahead_m, behind_m, dir);
     prune_chunks(&mut commands, &mut data, &chunks, lo, hi);
-    if data.features.retain_s_window(
+    if Arc::make_mut(&mut data.features).retain_s_window(
         (lo as f32 * CHUNK_LEN_M).max(0.0),
         (hi + 1) as f32 * CHUNK_LEN_M,
     ) {
         data.feature_revision = data.feature_revision.wrapping_add(1);
+    }
+    // Ground outside the loaded chunk window is not needed until a chunk
+    // there is built again; release those decoded DEM sub-tiles.
+    let mut dem_box: Option<(f64, f64, f64, f64)> = None;
+    for spec in &data.corridor_specs {
+        if spec.index >= lo - 1 && spec.index <= hi + 1 {
+            let b = &spec.bbox;
+            dem_box = Some(match dem_box {
+                Some((s, w, n, e)) => {
+                    (s.min(b.south), w.min(b.west), n.max(b.north), e.max(b.east))
+                }
+                None => (b.south, b.west, b.north, b.east),
+            });
+        }
+    }
+    if let (Some((s, w, n, e)), Some(dem)) = (dem_box, data.dem.as_mut()) {
+        dem.retain_bbox(s - 0.01, w - 0.01, n + 0.01, e + 0.01);
     }
 
     if data.nwr_fetcher.is_none() && !data.nwr_specs.is_empty() {
@@ -6541,7 +6914,7 @@ pub fn cleanup_openworld(mut data: ResMut<OwData>) {
     data.align_extend = None;
     data.route_complete = false;
     data.route_index = None;
-    data.features = OwFeatures::default();
+    data.features = Arc::new(OwFeatures::default());
     data.corridors = None;
     data.chunks.clear();
     data.chunk_error = None;
@@ -6995,7 +7368,7 @@ mod stream_tests {
         };
         let mut data = OwData::default();
         data.alignment = Some((*alignment).clone());
-        data.features = original_features;
+        data.features = Arc::new(original_features);
         data.corridors = Some(route_corridor);
         data.dem = Some(DemCache::with_root(dem_root.clone()));
         data.corridor_ready_until_s = s0;
@@ -7012,7 +7385,7 @@ mod stream_tests {
         let original_job = ChunkJob {
             idx,
             alignment: alignment.clone(),
-            features: Arc::new(data.features.clone()),
+            features: data.features.clone(),
         };
         let mut worker_dem = DemCache::with_root(dem_root.clone());
         let old_chunk = build_chunk_off_thread(&inputs, &mut worker_dem, &original_job);
@@ -7056,7 +7429,7 @@ mod stream_tests {
         let updated_job = ChunkJob {
             idx,
             alignment,
-            features: Arc::new(data.features.clone()),
+            features: data.features.clone(),
         };
         let rebuilt = build_chunk_off_thread(&inputs, &mut worker_dem, &updated_job);
         assert!(
@@ -7084,6 +7457,334 @@ mod stream_tests {
         );
         commit_install(&mut data, rebuilt.into_install());
         assert!(data.chunks.contains(&idx), "rebuilt chunk is installed");
+        drop(data);
+        let _ = std::fs::remove_dir_all(&dem_root);
+    }
+
+    #[test]
+    fn os_features_land_in_extension_chunk_and_keep_scenery() {
+        use super::super::corridor::{CorridorData, Platform};
+        use super::super::graph::RoutePlan;
+        use super::super::map_data::haversine_m;
+        use super::super::os::{OsCorridor, OsLine};
+        use super::super::route_build::{
+            build_alignment_with_os, from_local, track_from_alignment,
+        };
+        use PieceKind as PK;
+        use Surface as SF;
+
+        let start = LatLon::new(56.0, -4.0);
+        let dx = 3000.0 / (111_320.0 * start.lat.to_radians().cos());
+        let init_end = LatLon::new(start.lat, start.lon + dx * (2000.0 / 3000.0));
+        let full_end = LatLon::new(start.lat, start.lon + dx);
+        let make_plan = |end: LatLon| RoutePlan {
+            start,
+            end,
+            points: vec![start, end],
+            length_m: haversine_m(start, end),
+            stations: Vec::new(),
+            start_snap_m: 0.0,
+            end_snap_m: 0.0,
+            electrified: false,
+            electrified_fraction: 0.0,
+            gauge_assumed: false,
+            maxspeed_kmh: None,
+            tracks_max: 1,
+            warnings: Vec::new(),
+            way_count: 0,
+        };
+        let empty = CorridorData::default();
+        let alignment = build_alignment_with_os(&make_plan(init_end), &empty, None, |_| Ok(30.0))
+            .expect("initial alignment");
+        let mut track = track_from_alignment(&alignment, "Fixture", "test").expect("track path");
+        let old_len = alignment.length_m;
+        let dem_root = std::env::temp_dir().join(format!(
+            "lts-os-extension-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        write_fake_dem_cache(&dem_root);
+        let mut data = OwData::default();
+        data.alignment = Some(alignment.clone());
+        data.route_name_track = "Fixture".into();
+        data.route_name = "Fixture".into();
+        data.route_continuation = Some(RouteContinuation {
+            destination: full_end,
+            nwr_indexed: false,
+            remaining_plan: vec![full_end],
+            total_length_m: 3000.0,
+            complete: false,
+        });
+        data.route_index = Some(Arc::new(LocalSegmentIndex::from_alignment(&alignment)));
+        let mut dem = DemCache::with_root(dem_root.clone());
+        data.features = Arc::new(project_features(&alignment, &empty, &mut dem));
+        data.dem = Some(DemCache::with_root(dem_root.clone()));
+        data.corridors = Some(CorridorData::default());
+        append_alignment_specs(&mut data);
+
+        // Drive the real extension merge with a 4 km-style window fixture.
+        let start_s = (old_len - EXTEND_OVERLAP_M).max(0.0);
+        let overlap: Vec<LatLon> = alignment
+            .samples
+            .iter()
+            .filter(|sm| sm.s_m >= start_s - 0.01)
+            .map(|sm| sm.pos)
+            .collect();
+        let overlap_first = alignment
+            .samples
+            .iter()
+            .find(|sm| sm.s_m >= start_s - 0.01)
+            .map(|sm| sm.s_m)
+            .unwrap_or(old_len);
+        let overlap_len = (old_len - overlap_first).max(0.0);
+        let stretch: Vec<LatLon> = (1..=20)
+            .map(|k| {
+                let f = k as f64 / 20.0;
+                LatLon::new(start.lat, init_end.lon + (full_end.lon - init_end.lon) * f)
+            })
+            .collect();
+        let window = build_alignment_window(&overlap, &stretch, &dem_root).expect("window");
+        let (tx, rx) = mpsc::channel();
+        tx.send(Ok(ExtensionResult {
+            window,
+            overlap_len,
+            way_ids: Vec::new(),
+            reached_end: false,
+        }))
+        .expect("send extension");
+        data.align_extend = Some(Mutex::new(rx));
+        poll_alignment_extension(&mut data, &mut track);
+        let extended = data.alignment.clone().expect("extended alignment");
+        assert!(
+            extended.length_m > old_len + 300.0,
+            "extension grows the alignment: {} -> {}",
+            old_len,
+            extended.length_m
+        );
+        let (s0, s1) = (4.0 * CHUNK_LEN_M, 5.0 * CHUNK_LEN_M);
+        let spec = data
+            .corridor_specs
+            .iter()
+            .find(|spec| spec.index == 4)
+            .expect("extension chunk spec")
+            .clone();
+        assert!(spec.s0 == s0 && spec.s1.min(extended.length_m) > s0);
+        let alignment_arc = Arc::new(extended.clone());
+        let ll = |p: Vec2| from_local(extended.origin, p);
+        let at = |s: f32| {
+            let smp = track.sample(s);
+            let c = Vec2::new(smp.position.x, smp.position.z);
+            let r3 = smp.right();
+            let r = Vec2::new(r3.x, r3.z);
+            (c, r)
+        };
+
+        // Existing OSM scenery in the extension chunk: one platform.
+        let (c, r) = at(2230.0);
+        let a = r.perp();
+        let platform = Platform {
+            id: 77,
+            name: "Fixture Platform".into(),
+            reference: "1".into(),
+            area: true,
+            points: [
+                c + r * 3.0 - a * 15.0,
+                c + r * 7.0 - a * 15.0,
+                c + r * 7.0 + a * 15.0,
+                c + r * 3.0 + a * 15.0,
+            ]
+            .into_iter()
+            .map(ll)
+            .collect(),
+        };
+        let osm = CorridorData {
+            bbox: spec.bbox,
+            platforms: vec![platform],
+            ..Default::default()
+        };
+        apply_corridor_outcome(
+            &mut data,
+            ChunkFetchOutcome {
+                spec: spec.clone(),
+                data: osm,
+                cached: true,
+            },
+        );
+        let before = scenery_counts_for_chunk(&data.features, s0, s1);
+        let inputs = ChunkInputs {
+            track: track.clone(),
+            quality: Quality::Low,
+            dem_root: dem_root.clone(),
+        };
+        let mut worker_dem = DemCache::with_root(dem_root.clone());
+        let pre_job = ChunkJob {
+            idx: 4,
+            alignment: alignment_arc.clone(),
+            features: data.features.clone(),
+        };
+        let before_chunk = build_chunk_off_thread(&inputs, &mut worker_dem, &pre_job);
+        assert!(
+            before_chunk
+                .pieces
+                .iter()
+                .any(|p| matches!(p.kind, PK::Surface(SF::PlatformTop | SF::PlatformEdge))),
+            "platform from earlier corridor data is built"
+        );
+        assert!(
+            !before_chunk.pieces.iter().any(|p| matches!(
+                p.kind,
+                PK::Surface(SF::Asphalt | SF::TileRoof | SF::SlateRoof)
+            )),
+            "no OS building or road before the OS outcome"
+        );
+
+        // OS outcome for the extension chunk: building, road, woodland and a
+        // siding. Woodland produces scattered trees in the rebuilt chunk.
+        let (c, r) = at(2280.0);
+        let a = r.perp();
+        let bcentre = c + r * 30.0;
+        let building = OsLine {
+            points: [
+                bcentre - a * 7.0 - r * 5.0,
+                bcentre + a * 7.0 - r * 5.0,
+                bcentre + a * 7.0 + r * 5.0,
+                bcentre - a * 7.0 + r * 5.0,
+            ]
+            .into_iter()
+            .map(ll)
+            .collect(),
+            name: "OS Building".into(),
+            class: "building".into(),
+        };
+        let (c, r) = at(2240.0);
+        let road = OsLine {
+            points: vec![ll(c - r * 35.0), ll(c + r * 35.0)],
+            name: "OS Road".into(),
+            class: "local street".into(),
+        };
+        let (c, r) = at(2340.0);
+        let a = r.perp();
+        let woodland = OsLine {
+            points: [
+                c + r * 18.0 - a * 40.0,
+                c + r * 60.0 - a * 40.0,
+                c + r * 60.0 + a * 40.0,
+                c + r * 18.0 + a * 40.0,
+            ]
+            .into_iter()
+            .map(ll)
+            .collect(),
+            name: "OS Wood".into(),
+            class: "woodland".into(),
+        };
+        let (c1, r1) = at(2050.0);
+        let (c2, r2) = at(2450.0);
+        let siding = OsLine {
+            points: vec![ll(c1 + r1 * 12.0), ll(c2 + r2 * 12.0)],
+            name: "OS Siding".into(),
+            class: "rail".into(),
+        };
+        let os = OsCorridor {
+            rail: vec![siding],
+            stations: Vec::new(),
+            roads: vec![road],
+            contours: Vec::new(),
+            buildings: vec![building],
+            woodland: vec![woodland],
+            surface_water: Vec::new(),
+        };
+        apply_os_outcome(
+            &mut data,
+            OsFetchOutcome {
+                spec: spec.clone(),
+                data: os,
+                precomputed: None,
+                cached: true,
+            },
+        );
+        let after = scenery_counts_for_chunk(&data.features, s0, s1);
+        println!(
+            "FIXTURE scenery chunk 4 before OS: {} building(s), {} road(s), {} tree(s), {} platform(s); after OS: {} building(s), {} road(s), {} mapped tree(s), {} platform(s)",
+            before.0, before.1, before.2, before.3, after.0, after.1, after.2, after.3
+        );
+        assert_eq!(before.0, 0, "no OS building before the outcome");
+        assert_eq!(before.1, 0, "no OS road before the outcome");
+        assert_eq!(before.2, 0, "no tree before the outcome");
+        assert!(before.3 >= 1, "platform scenery exists before the outcome");
+        assert!(after.0 >= 1, "OS building lands in the extension chunk");
+        assert!(after.1 >= 1, "OS road lands in the extension chunk");
+        assert!(after.3 >= 1, "platform scenery is kept after OS arrives");
+
+        let job = ChunkJob {
+            idx: 4,
+            alignment: alignment_arc.clone(),
+            features: data.features.clone(),
+        };
+        let rebuilt = build_chunk_off_thread(&inputs, &mut worker_dem, &job);
+        let has = |surface: SF| {
+            rebuilt
+                .pieces
+                .iter()
+                .any(|p| matches!(p.kind, PK::Surface(s) if s == surface))
+        };
+        assert!(has(SF::Asphalt), "OS road mesh is in the rebuilt chunk");
+        assert!(
+            has(SF::TileRoof) || has(SF::SlateRoof),
+            "OS building roof mesh is in the rebuilt chunk"
+        );
+        assert!(
+            rebuilt
+                .pieces
+                .iter()
+                .any(|p| matches!(p.kind, PK::Broad | PK::Conifer)),
+            "OS woodland trees are in the rebuilt chunk"
+        );
+        assert!(
+            rebuilt.tree_count > 0,
+            "woodland scatter places trees in the rebuilt chunk"
+        );
+        let pre_tree_count = before_chunk
+            .pieces
+            .iter()
+            .filter(|p| matches!(p.kind, PK::Broad | PK::Conifer))
+            .count();
+        assert!(
+            rebuilt
+                .pieces
+                .iter()
+                .any(|p| matches!(p.kind, PK::Surface(SF::PlatformTop | SF::PlatformEdge))),
+            "platform is kept in the rebuilt chunk"
+        );
+        assert!(has(SF::Ballast), "ballast is present in the rebuilt chunk");
+        assert!(
+            rebuilt
+                .pieces
+                .iter()
+                .any(|p| matches!(p.kind, PK::Surface(SF::Sleeper))),
+            "sleepers are present in the rebuilt chunk"
+        );
+        assert!(
+            rebuilt
+                .pieces
+                .iter()
+                .any(|p| matches!(p.kind, PK::Surface(SF::RailSteel))),
+            "track line is present in the rebuilt chunk"
+        );
+        println!(
+            "FIXTURE rebuilt chunk 4: trees placed {} (before OS {}), pieces {} (tree piece buffers before OS {}), {} platform surface(s)",
+            rebuilt.tree_count,
+            before_chunk.tree_count,
+            rebuilt.pieces.len(),
+            pre_tree_count,
+            rebuilt
+                .pieces
+                .iter()
+                .filter(|p| matches!(p.kind, PK::Surface(SF::PlatformTop | SF::PlatformEdge)))
+                .count()
+        );
         drop(data);
         let _ = std::fs::remove_dir_all(&dem_root);
     }

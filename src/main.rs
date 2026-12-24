@@ -594,6 +594,7 @@ fn main() {
         .init_resource::<openworld::world::OwLoadingTask>()
         .init_resource::<openworld::world::OwPreparedSlot>()
         .init_resource::<openworld::world::OwData>()
+        .init_resource::<openworld::memory::OwMemoryLog>()
         .init_resource::<openworld::os::OsDownload>()
         .insert_resource(openworld::fetch::NetClient::start())
         .insert_resource(openworld::weather::WeatherClient::start())
@@ -662,6 +663,10 @@ fn main() {
         .add_systems(
             Update,
             menu::driving_keys.run_if(in_state(AppState::Playing)),
+        )
+        .add_systems(
+            Update,
+            openworld::world::log_openworld_memory.run_if(in_state(AppState::Playing)),
         )
         .add_observer(menu::on_menu_activate)
         .add_observer(openworld::ui::on_map_activate)

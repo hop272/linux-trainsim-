@@ -181,6 +181,25 @@ pub struct Alignment {
 }
 
 impl Alignment {
+    /// Bytes allocated by the alignment samples and their side lists.
+    pub fn memory_bytes(&self) -> usize {
+        let mut bytes = self.samples.capacity() * std::mem::size_of::<AlignSample>();
+        bytes += self.stations.capacity() * std::mem::size_of::<(String, f32)>();
+        for (name, _) in &self.stations {
+            bytes += name.capacity();
+        }
+        bytes += self.structures.capacity() * std::mem::size_of::<AlignStructure>();
+        for st in &self.structures {
+            bytes += st.name.capacity();
+        }
+        bytes += self.road_crossings.capacity() * std::mem::size_of::<RoadCrossing>();
+        bytes += self.profile_warnings.capacity() * std::mem::size_of::<String>();
+        for warning in &self.profile_warnings {
+            bytes += warning.capacity();
+        }
+        bytes
+    }
+
     /// Distance along the route of the closest alignment sample to a point.
     pub fn nearest_s(&self, p: LatLon) -> f32 {
         let mut best = (f64::INFINITY, 0.0f32);

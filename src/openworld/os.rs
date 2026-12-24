@@ -2163,6 +2163,24 @@ pub fn snap_route_to_rail(plan: &[LatLon], lines: &[OsLine]) -> Option<Vec<LatLo
 /// Apply OS data to a fetched corridor: real OS rail and stations, OS roads
 /// near the track, and OS water/woodland/buildings counted in the report.
 /// General rules only; nothing depends on a place or route id.
+/// Point in a latitude/longitude polygon (even-odd ray cast).
+fn point_in_polygon(p: LatLon, poly: &[LatLon]) -> bool {
+    let mut inside = false;
+    let mut j = poly.len().saturating_sub(1);
+    for i in 0..poly.len() {
+        let a = poly[i];
+        let b = poly[j];
+        if (a.lat > p.lat) != (b.lat > p.lat) {
+            let x = (b.lon - a.lon) * (p.lat - a.lat) / (b.lat - a.lat) + a.lon;
+            if p.lon < x {
+                inside = !inside;
+            }
+        }
+        j = i;
+    }
+    inside
+}
+
 pub fn apply_os_to_corridor(corridor: &mut CorridorData, os: &OsCorridor) -> String {
     if !os.rail.is_empty() {
         let mut ways = os.rail_ways();
@@ -2177,6 +2195,64 @@ pub fn apply_os_to_corridor(corridor: &mut CorridorData, os: &OsCorridor) -> Str
     }
     if !os.stations.is_empty() {
         corridor.rail.stations = os.station_list();
+    }
+    if !os.buildings.is_empty() {
+        // OS building polygons carry no height tags; use a general low-rise
+        // default and drop OSM buildings that sit inside an OS footprint so
+        // the same building is not drawn twice.
+        let os_polys: Vec<&OsLine> = os
+            .buildings
+            .iter()
+            .filter(|b| b.points.len() >= 3)
+            .collect();
+        let inside_os =
+            |p: LatLon| -> bool { os_polys.iter().any(|b| point_in_polygon(p, &b.points)) };
+        corridor
+            .buildings
+            .retain(|b| b.outline.first().is_none_or(|p| !inside_os(*p)));
+        for (i, b) in os_polys.iter().enumerate() {
+            let mut outline = b.points.clone();
+            if outline.len() > 3 && outline.first() == outline.last() {
+                outline.pop();
+            }
+            if outline.len() < 3 {
+                continue;
+            }
+            corridor.buildings.push(super::corridor::Building {
+                id: -(i as i64 + 1),
+                outline,
+                kind: "yes".to_string(),
+                name: b.name.clone(),
+                height_m: None,
+                levels: None,
+                roof_levels: None,
+                roof_shape: "gabled".to_string(),
+                roof_height_m: Some(2.0),
+                min_height_m: None,
+                wall_colour: None,
+                roof_colour: None,
+                shop: false,
+            });
+        }
+    }
+    if !os.woodland.is_empty() {
+        for (i, w) in os.woodland.iter().enumerate() {
+            if w.points.len() < 3 {
+                continue;
+            }
+            let leaf_type = if w.class.to_ascii_lowercase().contains("conifer") {
+                "needleleaved"
+            } else {
+                "mixed"
+            };
+            corridor.areas.push(super::corridor::LandArea {
+                id: -(i as i64 + 1),
+                kind: super::corridor::AreaKind::Wood,
+                outline: w.points.clone(),
+                name: w.name.clone(),
+                leaf_type: leaf_type.to_string(),
+            });
+        }
     }
     if !os.roads.is_empty() {
         let os_roads = os.road_list();

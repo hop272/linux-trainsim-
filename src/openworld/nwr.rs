@@ -2085,6 +2085,11 @@ struct IndexGrid {
 }
 
 impl IndexGrid {
+    fn memory_bytes(&self) -> usize {
+        self.offsets.capacity() * std::mem::size_of::<u32>()
+            + self.ids.capacity() * std::mem::size_of::<u32>()
+    }
+
     fn load(dir: &Path, stem: &str) -> Result<Self, String> {
         let bytes = fs::read(dir.join(format!("{stem}.grid")))
             .map_err(|e| format!("read NWR index {stem}.grid: {e}"))?;
@@ -2408,6 +2413,13 @@ fn decode_waymark(bytes: &[u8]) -> Result<NwrWaymark, String> {
     })
 }
 
+static LAST_INDEX_BYTES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Bytes held by the last opened NWR index, for the memory report.
+pub fn last_index_bytes() -> usize {
+    LAST_INDEX_BYTES.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Open handle on a built NWR index. Only the small record boxes and meta
 /// data stay in memory; geometry is read record by record on demand.
 pub struct NwrIndex {
@@ -2455,7 +2467,7 @@ impl NwrIndex {
                 .map(std::sync::Mutex::new)
                 .map_err(|e| format!("open NWR index {stem}.bin: {e}"))
         };
-        Ok(Self {
+        let index = Self {
             links: load_index_entries(&dir, "links")?,
             links_grid: IndexGrid::load(&dir, "links")?,
             links_bin: open_bin("links")?,
@@ -2470,7 +2482,9 @@ impl NwrIndex {
             prj,
             source,
             dir,
-        })
+        };
+        LAST_INDEX_BYTES.store(index.memory_bytes(), std::sync::atomic::Ordering::Relaxed);
+        Ok(index)
     }
 
     pub fn dir(&self) -> &Path {
@@ -2483,6 +2497,14 @@ impl NwrIndex {
 
     pub fn total_nodes(&self) -> usize {
         self.total_nodes
+    }
+
+    /// Bytes held by the open index: record boxes and their lookup grid.
+    pub fn memory_bytes(&self) -> usize {
+        self.links.capacity() * std::mem::size_of::<IndexEntry>()
+            + self.links_grid.memory_bytes()
+            + self.nodes.capacity() * std::mem::size_of::<IndexEntry>()
+            + self.waymarks.capacity() * std::mem::size_of::<IndexEntry>()
     }
 
     fn link_at(&self, index: usize) -> Result<IndexedLink, String> {

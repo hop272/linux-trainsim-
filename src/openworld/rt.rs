@@ -35,6 +35,7 @@ use bevy::render::renderer::{RenderContext, RenderDevice, RenderQueue};
 use bevy::render::texture::GpuImage;
 use bevy::render::{Extract, ExtractSchedule, Render, RenderApp};
 use bevy::window::PrimaryWindow;
+use std::sync::Arc;
 
 use super::SessionKind;
 use super::builder::{PhotoChunk, PhotoMesh, Receiver};
@@ -51,6 +52,10 @@ pub const REBUILD_DIST_M: f32 = 180.0;
 pub const RECEIVER_RANGE_M: f32 = 450.0;
 /// Upper limit on receivers passed to the shader per frame.
 pub const MAX_RECEIVERS: usize = 320;
+/// Upper limit on triangles in the BVH, nearest chunks to the camera first.
+pub const MAX_RT_TRIS: usize = 800_000;
+/// Upper limit on source triangles kept per installed chunk for the BVH.
+pub const MAX_RT_SOURCE_TRIS_PER_CHUNK: usize = 300_000;
 /// Water receivers are always kept up to this count.
 pub const WATER_CAP: usize = 160;
 /// Glass receivers are kept within this distance of the camera.
@@ -127,10 +132,10 @@ pub struct OwRtAtlas {
 #[derive(Resource, Default)]
 pub struct OwRtScene {
     pub version: u64,
-    /// Flat node array (two vec4 per node).
-    pub nodes: Vec<[f32; 4]>,
-    /// Flat triangle array (three vec4 per triangle).
-    pub tris: Vec<[f32; 4]>,
+    /// Flat node array (two vec4 per node), shared with the render world.
+    pub nodes: Arc<Vec<[f32; 4]>>,
+    /// Flat triangle array (three vec4 per triangle), shared with the render world.
+    pub tris: Arc<Vec<[f32; 4]>>,
     /// Flat receiver array (four vec4 per receiver).
     pub receivers: Vec<[f32; 4]>,
     /// Active flag per atlas tile (1 = trace, 0 = skip).
@@ -158,8 +163,8 @@ pub struct OwRtScene {
 #[derive(Resource, Default)]
 pub struct OwRtFrame {
     pub version: u64,
-    pub nodes: Vec<[f32; 4]>,
-    pub tris: Vec<[f32; 4]>,
+    pub nodes: Arc<Vec<[f32; 4]>>,
+    pub tris: Arc<Vec<[f32; 4]>>,
     pub receivers: Vec<[f32; 4]>,
     pub tiles: Vec<f32>,
     pub active_tiles: u32,
@@ -510,9 +515,8 @@ pub fn update_ow_rt(
         // The GPU storage binding for the triangle array is limited to
         // 128 MB (6 vec4 per triangle, 96 bytes each). A dense junction can
         // hold over a million triangles per chunk, so pick the chunks nearest
-        // the camera first and stop before the binding limit. Without this a
-        // city throat with four active chunks fails validation at startup.
-        const MAX_RT_TRIS: usize = 1_200_000;
+        // the camera first and stop at the cap. Without this a city throat
+        // with four active chunks fails validation at startup.
         let total: usize = data.rt_tris.values().map(|v| v.len()).sum();
         let mut order: Vec<(f32, i32)> = keys
             .iter()
@@ -556,8 +560,8 @@ pub fn update_ow_rt(
         scene.version += 1;
         scene.node_count = (nodes.len() / 2) as u32;
         scene.tri_count = flat.len() as u32 / 3;
-        scene.nodes = nodes;
-        scene.tris = flat;
+        scene.nodes = Arc::new(nodes);
+        scene.tris = Arc::new(flat);
         scene.last_chunks = keys;
         scene.last_pos = cam_pos;
         scene.built = true;
@@ -680,8 +684,8 @@ pub fn extract_ow_rt(
     }
     if frame.version != main_scene.version {
         frame.version = main_scene.version;
-        frame.nodes = main_scene.nodes.clone();
-        frame.tris = main_scene.tris.clone();
+        frame.nodes = Arc::clone(&main_scene.nodes);
+        frame.tris = Arc::clone(&main_scene.tris);
         frame.tri_count = main_scene.tri_count;
         frame.node_count = main_scene.node_count;
     }

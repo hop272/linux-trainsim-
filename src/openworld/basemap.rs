@@ -60,6 +60,32 @@ fn polygon_bounds(poly: &[Ring]) -> [f32; 4] {
 }
 
 impl Basemap {
+    /// Bytes allocated by the loaded basemap rings and bounds.
+    pub fn memory_bytes(&self) -> usize {
+        fn ring_bytes(r: &Ring) -> usize {
+            r.capacity() * std::mem::size_of::<(f32, f32)>()
+        }
+        fn polys_bytes(p: &Vec<Vec<Ring>>) -> usize {
+            let mut bytes = p.capacity() * std::mem::size_of::<Vec<Ring>>();
+            for poly in p {
+                bytes += poly.capacity() * std::mem::size_of::<Ring>();
+                for ring in poly {
+                    bytes += ring_bytes(ring);
+                }
+            }
+            bytes
+        }
+        let mut bytes = polys_bytes(&self.land) + polys_bytes(&self.lakes);
+        bytes += self.borders.capacity() * std::mem::size_of::<Ring>();
+        for ring in &self.borders {
+            bytes += ring_bytes(ring);
+        }
+        bytes += self.land_bounds.capacity() * std::mem::size_of::<[f32; 4]>();
+        bytes += self.lake_bounds.capacity() * std::mem::size_of::<[f32; 4]>();
+        bytes += self.border_bounds.capacity() * std::mem::size_of::<[f32; 4]>();
+        bytes
+    }
+
     /// Bounds of a shape for view culling: visible lon/lat box intersects it.
     pub fn bounds_visible(b: [f32; 4], west: f32, south: f32, east: f32, north: f32) -> bool {
         !(b[2] < west || b[0] > east || b[3] < south || b[1] > north)

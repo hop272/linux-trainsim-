@@ -386,6 +386,26 @@ impl DemTile {
         Ok(self.loaded[index].as_ref().unwrap())
     }
 
+    /// Drop decoded sub-tiles that do not touch a latitude/longitude box.
+    fn clear_outside(&mut self, south: f64, west: f64, north: f64, east: f64) {
+        let h = &self.header;
+        let x_of = |lon: f64| ((lon - h.west) / h.scale_x).clamp(0.0, h.width as f64 - 1.0);
+        let y_of = |lat: f64| ((h.north - lat) / h.scale_y).clamp(0.0, h.height as f64 - 1.0);
+        let xa = x_of(west) as usize / h.tile_w as usize;
+        let xb = x_of(east) as usize / h.tile_w as usize;
+        let ya = y_of(north) as usize / h.tile_h as usize;
+        let yb = y_of(south) as usize / h.tile_h as usize;
+        let txs = h.tiles_x();
+        let (x0, x1) = (xa.min(xb), xa.max(xb));
+        let (y0, y1) = (ya.min(yb), ya.max(yb));
+        for (i, slot) in self.loaded.iter_mut().enumerate() {
+            let (tx, ty) = (i % txs, i / txs);
+            if tx < x0 || tx > x1 || ty < y0 || ty > y1 {
+                *slot = None;
+            }
+        }
+    }
+
     /// Height at one raster column and row of the full tile (0, 0 = north
     /// west corner pixel). Values outside the raster are clamped.
     fn pixel(&mut self, px: i64, py: i64) -> Result<f32, String> {
@@ -412,6 +432,20 @@ pub struct DemCache {
 }
 
 impl DemCache {
+    /// Bytes held by open DEM tiles and their decoded sub-tiles.
+    pub fn memory_bytes(&self) -> usize {
+        let mut bytes = 0usize;
+        for tile in self.tiles.values() {
+            bytes += tile.header.offsets.capacity() * std::mem::size_of::<u64>();
+            bytes += tile.header.counts.capacity() * std::mem::size_of::<u64>();
+            bytes += tile.loaded.capacity() * std::mem::size_of::<Option<Vec<f32>>>();
+            for sub in tile.loaded.iter().flatten() {
+                bytes += sub.capacity() * std::mem::size_of::<f32>();
+            }
+        }
+        bytes
+    }
+
     pub fn new() -> Self {
         Self::with_root(data_dir())
     }
@@ -516,6 +550,30 @@ impl DemCache {
             }
         }
         Ok(count)
+    }
+
+    /// Release DEM tiles and decoded sub-tiles outside a latitude/longitude
+    /// box (south, west, north, east), keeping only the loaded chunks' ground.
+    pub fn retain_bbox(&mut self, south: f64, west: f64, north: f64, east: f64) {
+        let drop_keys: Vec<(i32, i32)> = self
+            .tiles
+            .keys()
+            .copied()
+            .filter(|(tn, tw)| {
+                let tile_north = *tn as f64 + 1.0;
+                let tile_east = *tw as f64 + 1.0;
+                !(tile_north > south
+                    && (*tn as f64) < north
+                    && tile_east > west
+                    && (*tw as f64) < east)
+            })
+            .collect();
+        for key in drop_keys {
+            self.tiles.remove(&key);
+        }
+        for tile in self.tiles.values_mut() {
+            tile.clear_outside(south, west, north, east);
+        }
     }
 
     /// Number of 1 degree tiles open in memory.

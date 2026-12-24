@@ -23,6 +23,7 @@ pub mod junction;
 pub mod map;
 pub mod map_data;
 pub mod materials;
+pub mod memory;
 pub mod mesh;
 pub mod nwr;
 pub mod os;
