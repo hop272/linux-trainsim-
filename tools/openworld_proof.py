@@ -479,7 +479,7 @@ def main(argv=None):
         # Straight north-south rail line: 1.5 km each side, 100 m tunnel.
         def ll(north_m):
             return (mlat + north_m / 111320.0, mlon)
-        made_up_lines = [[ll(y) for y in range(-1500, -50, 25)],
+        made_up_lines = [[ll(y) for y in range(-1500, -49, 25)],
                          [ll(y) for y in range(-50, 51, 25)],
                          [ll(y) for y in range(50, 1501, 25)]]
         f_lat, f_lon = made_up_lines[0][0]
@@ -530,7 +530,14 @@ def main(argv=None):
         made_up_corridor.write_text(json.dumps({"elements": elements}))
         key = "_".join(f"{v:.4f}" for v in bbox)
         (cache_dir / f"osm_{key}.json").write_text(json.dumps(made_up_lines))
-        print(f"proof: made-up rail corridor through {mlat:.5f},{mlon:.5f} (no live fetch)")
+        adlat = abs(t_lat - f_lat); adlon = abs(t_lon - f_lon)
+        apad_lat = max(adlat * 0.25, 0.015); apad_lon = max(adlon * 0.25, 0.020)
+        abox = (min(f_lat, t_lat) - apad_lat, min(f_lon, t_lon) - apad_lon,
+                max(f_lat, t_lat) + apad_lat, max(f_lon, t_lon) + apad_lon)
+        akey = "_".join(f"{v:.4f}" for v in abox)
+        (cache_dir / f"osm_{akey}.json").write_text(json.dumps(made_up_lines))
+        print(f"proof: made-up rail corridor through {mlat:.5f},{mlon:.5f} "
+              f"start {f_lat:.6f},{f_lon:.6f} end {t_lat:.6f},{t_lon:.6f} (no live fetch)")
     else:
         lines = fetch_osm_cached(cache_dir, bbox)
     if not lines:

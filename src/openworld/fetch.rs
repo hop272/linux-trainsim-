@@ -471,6 +471,16 @@ pub fn fetch_rail_for_auto(bbox: Bbox, purpose: FetchPurpose) -> (Result<RailDat
 }
 
 fn fetch_rail(bbox: Bbox, _purpose: FetchPurpose) -> (Result<RailData, String>, bool) {
+    if let Ok(file) = std::env::var("OW_PROOF_CORRIDOR_FILE") {
+        if let Ok(body) = std::fs::read_to_string(&file) {
+            if let Ok(mut data) = parse_overpass_rail(&body, bbox) {
+                if !data.ways.is_empty() {
+                    data.boxes = vec![bbox];
+                    return (Ok(data), true);
+                }
+            }
+        }
+    }
     // Snap the request outward to the tile grid: the same place always gives
     // the same tile and so the same cache file.
     let tile = bbox.snap_out(TILE_DEG);
