@@ -146,9 +146,8 @@ fn foliage_material(
             perceptual_roughness: roughness,
             metallic: 0.0,
             reflectance: 0.12,
-            // A touch of self-light keeps shaded leaf cards from reading as
-            // black, especially when seen from above against the sky.
-            emissive: LinearRgba::rgb(tint[0] * 0.020, tint[1] * 0.032, tint[2] * 0.014),
+            // Light passing through leaves; also turns on the shader path.
+            diffuse_transmission: 0.35,
             alpha_mode: AlphaMode::Mask(0.40),
             double_sided: true,
             cull_mode: None,

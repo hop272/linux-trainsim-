@@ -150,6 +150,10 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
 
     let blend_sel = clamp(far_blend + (fine_m - 0.5) * 0.16, 0.08, 0.78);
 
+    // Per-pixel ambient occlusion from macro noise so crevices and hollows
+    // read as depth instead of flat ground.
+    let ao = 1.0 - clamp((m - 0.30) * 1.6, 0.0, 0.42);
+
     var albedo = vec3<f32>(0.0);
     var nrm = vec3<f32>(0.0);
     var rough = 0.0;
@@ -209,7 +213,7 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
     // Large-scale colour variation: sunlit dry patches and cooler damp hollows.
     let tint = 0.84 + m * 0.30;
     let warm_shift = mix(vec3<f32>(0.94, 1.02, 0.96), vec3<f32>(1.06, 1.01, 0.88), fine_m);
-    albedo *= tint * warm_shift;
+    albedo *= tint * warm_shift * ao;
 
     let n_world = normalize(pbr_input.world_normal);
     let flat_slope = clamp(n_world.y, 0.0, 1.0);

@@ -1704,6 +1704,7 @@ fn spawn_chunk_piece(
             commands.spawn((
                 Mesh3d(mesh),
                 MeshMaterial3d(mats.foliage_broad.clone()),
+                bevy::light::TransmittedShadowReceiver,
                 Transform::IDENTITY,
                 OwChunk(idx),
                 SessionEntity,
@@ -1713,6 +1714,7 @@ fn spawn_chunk_piece(
             commands.spawn((
                 Mesh3d(mesh),
                 MeshMaterial3d(mats.foliage_conifer.clone()),
+                bevy::light::TransmittedShadowReceiver,
                 Transform::IDENTITY,
                 OwChunk(idx),
                 SessionEntity,
@@ -1722,6 +1724,7 @@ fn spawn_chunk_piece(
             commands.spawn((
                 Mesh3d(mesh),
                 MeshMaterial3d(mats.bush.clone()),
+                bevy::light::TransmittedShadowReceiver,
                 Transform::IDENTITY,
                 OwChunk(idx),
                 SessionEntity,
@@ -1731,6 +1734,7 @@ fn spawn_chunk_piece(
             commands.spawn((
                 Mesh3d(mesh),
                 MeshMaterial3d(mats.grass.clone()),
+                bevy::light::TransmittedShadowReceiver,
                 Transform::IDENTITY,
                 NotShadowCaster,
                 OwChunk(idx),
@@ -4902,6 +4906,7 @@ fn spawn_chunk(
         commands.spawn((
             Mesh3d(meshes.add(mesh)),
             MeshMaterial3d(mats.grass.clone()),
+            bevy::light::TransmittedShadowReceiver,
             Transform::IDENTITY,
             NotShadowCaster,
             OwChunk(idx),

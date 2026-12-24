@@ -118,7 +118,7 @@ pub fn mip_image(
 pub fn aniso_for(quality: crate::settings::Quality) -> u16 {
     match quality {
         crate::settings::Quality::Low => 1,
-        crate::settings::Quality::Medium => 4,
-        crate::settings::Quality::High => 8,
+        crate::settings::Quality::Medium => 6,
+        crate::settings::Quality::High => 16,
     }
 }

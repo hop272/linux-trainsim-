@@ -111,8 +111,18 @@ fn fragment(in: VertexOutput) -> FragmentOutput {
     let up = dir.y;
     let t = pow(clamp(up, 0.0, 1.0), 0.48);
     let rayleigh_t = pow(clamp(up, 0.0, 1.0), 0.26);
-    var col = mix(sky.horizon.rgb, sky.zenith.rgb, t);
-    // Subtle horizon atmospheric thickness lift just above the skyline.
+
+    // Wavelength-dependent Rayleigh scattering (blue sky, red sunsets).
+    // Rayleigh optical depth scales as 1 / wavelength^4.
+    let blue   = 0.022 * pow(1.0 / 0.47, 4.0);
+    let green  = 0.022 * pow(1.0 / 0.55, 4.0);
+    let red    = 0.022 * pow(1.0 / 0.65, 4.0);
+    let scat   = vec3<f32>(blue, green, red);
+    let sky_depth = 8.0 * (1.0 - rayleigh_t);
+    let trans   = exp(-sky_depth * scat);
+    var col = sky.zenith.rgb * trans;
+
+    // Horizon glow from multiple scattering along the long low path.
     col = mix(col, sky.horizon.rgb * 1.12, (1.0 - rayleigh_t) * 0.28);
 
     // Direction to the sun on the horizon plane.
