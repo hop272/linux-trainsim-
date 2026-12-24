@@ -1247,6 +1247,14 @@ fn build_track(
         let wire_n = n.max(1);
         for k in 0..=wire_n {
             let s = s0 + (s1 - s0) * k as f32 / wire_n as f32;
+            let in_tunnel = alignment
+                .structure_at(s)
+                .map(|st| st.kind == AlignStructureKind::Tunnel)
+                .unwrap_or(false);
+            if in_tunnel {
+                prev_wire = None;
+                continue;
+            }
             let smp = track.sample(s);
             let contact = smp.position + Vec3::Y * CONTACT_WIRE_HEIGHT_M;
             let messenger = smp.position + Vec3::Y * MESSENGER_WIRE_HEIGHT_M;
@@ -1314,6 +1322,14 @@ fn build_track(
         // Droppers between messenger and contact wire.
         let mut ds = s0;
         while ds < s1 {
+            if alignment
+                .structure_at(ds)
+                .map(|st| st.kind == AlignStructureKind::Tunnel)
+                .unwrap_or(false)
+            {
+                ds += 9.0;
+                continue;
+            }
             let smp = track.sample(ds);
             let m =
                 smp.position + Vec3::Y * ((MESSENGER_WIRE_HEIGHT_M + CONTACT_WIRE_HEIGHT_M) * 0.5);
@@ -5175,7 +5191,7 @@ fn build_portal(
     let inner = bore_outline(BORE_HALF_W, BORE_FLOOR_DROP, BORE_ARCH_C, BORE_ARCH_R, 8);
     // The outer headwall must reach the hill face around the portal. Take
     // the highest ground near the face and keep the arch above it.
-    let mut hill_top = smp.position.y + BORE_ARCH_C + BORE_ARCH_R + 1.2;
+    let mut hill_top = smp.position.y + BORE_ARCH_C + BORE_ARCH_R + 0.35;
     let pshift = frame_shift(alignment, track, face_s);
     for ds in [0.0f32, 1.5, 3.5] {
         let ss = (face_s + inward * ds).clamp(0.0, alignment.length_m);
@@ -5185,10 +5201,13 @@ fn build_portal(
             let px = ps.position.x + pr.x * lat;
             let pz = ps.position.z + pr.z * lat;
             let g = terrain_height(alignment, dem, Vec2::new(px - pshift.x, pz - pshift.y));
-            hill_top = hill_top.max(g + 1.0);
+            hill_top = hill_top.max(g + 0.35);
         }
     }
-    let outer_arch_c = (hill_top - smp.position.y).max(BORE_ARCH_C + 0.5);
+    // Outer arch apex follows the ground at the arch, with a small margin,
+    // and still encloses the inner bore opening.
+    let min_outer_c = BORE_ARCH_C - (PORTAL_OUTER_ARCH_R - BORE_ARCH_R - 0.3);
+    let outer_arch_c = ((hill_top - smp.position.y) - PORTAL_OUTER_ARCH_R).max(min_outer_c);
     let outer = bore_outline(
         PORTAL_OUTER_HALF_W,
         PORTAL_FOOT_DROP,
@@ -5202,47 +5221,61 @@ fn build_portal(
     let soffit = [0.32, 0.31, 0.3, 1.0];
     let thick = PORTAL_THICK_M;
     let mesh = chunk.solid(Surface::StoneGrey);
+    let mut u = 0.0f32;
     for j in 0..inner.len() - 1 {
         let (ix0, iy0) = inner[j];
         let (ix1, iy1) = inner[j + 1];
         let (ox0, oy0) = outer[j];
         let (ox1, oy1) = outer[j + 1];
+        let du = ((ix1 - ix0).powi(2) + (iy1 - iy0).powi(2)).sqrt() / 1.6;
+        let dv = ((oy0 - iy0).abs() + (oy1 - iy1).abs()) * 0.5 / 1.6;
+        let dt = thick / 1.6;
+        let face_uv = [
+            Vec2::new(u, 0.0),
+            Vec2::new(u + du, 0.0),
+            Vec2::new(u + du, dv),
+            Vec2::new(u, dv),
+        ];
         // Headwall face around the opening.
-        q2(
-            mesh,
+        mesh.quad_two_sided(
             [
                 world(ix0, iy0, 0.0),
                 world(ix1, iy1, 0.0),
                 world(ox1, oy1, 0.0),
                 world(ox0, oy0, 0.0),
             ],
-            1.6,
+            face_uv,
             face_col,
         );
+        let band_uv = [
+            Vec2::new(u, 0.0),
+            Vec2::new(u + du, 0.0),
+            Vec2::new(u + du, dt),
+            Vec2::new(u, dt),
+        ];
         // Outer shell band into the hill.
-        q2(
-            mesh,
+        mesh.quad_two_sided(
             [
                 world(ox0, oy0, 0.0),
                 world(ox1, oy1, 0.0),
                 world(ox1, oy1, inward * thick),
                 world(ox0, oy0, inward * thick),
             ],
-            1.6,
+            band_uv,
             dark_face,
         );
         // Reveal of the opening (the dark edge inside the portal).
-        q2(
-            mesh,
+        mesh.quad_two_sided(
             [
                 world(ix0, iy0, 0.0),
                 world(ix1, iy1, 0.0),
                 world(ix1, iy1, inward * thick),
                 world(ix0, iy0, inward * thick),
             ],
-            1.6,
+            band_uv,
             soffit,
         );
+        u += du;
     }
     // Sill under the opening: a stone threshold from the face into the bore.
     let sill_y = -BORE_FLOOR_DROP + 0.35;

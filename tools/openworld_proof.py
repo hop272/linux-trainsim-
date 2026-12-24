@@ -333,7 +333,7 @@ def make_site_views(site, mode="auto"):
         opening_y = y - 0.2
         views = [
             ("portal_outside", pt(8.0, end - 18.0, max(3.0, g + 2.6 - y)), look_at(0.0, end, opening_y)),
-            ("hill_above", pt(32.0, 0.0, max(10.0, g + 13.0 - y)), look_at(0.0, 8.0, y + 0.5)),
+            ("hill_above", pt(60.0, 0.0, 45.0), look_at(0.0, 8.0, y + 6.0)),
             ("track_in", pt(0.0, end - 22.0, 3.4), look_at(0.0, end + 8.0, opening_y)),
             ("inside_out", pt(0.0, ext * 0.15, 2.6), look_at(0.0, ext * 0.5 + 18.0, opening_y)),
         ]

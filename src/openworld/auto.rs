@@ -920,9 +920,11 @@ pub fn auto_start(
         }
     };
     info!(
-        "Open World auto: plan {:.2} km, {} station(s)",
+        "Open World auto: plan {:.2} km, {} station(s), start snap {:.2} m, end snap {:.2} m",
         plan.length_m / 1000.0,
-        plan.stations.len()
+        plan.stations.len(),
+        plan.start_snap_m,
+        plan.end_snap_m
     );
     ui.start = Some(PlacePoint {
         picked: from,

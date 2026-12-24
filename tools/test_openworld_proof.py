@@ -1,4 +1,8 @@
+import json
+import re
 import sqlite3
+import subprocess
+import sys
 import tempfile
 import unittest
 import zipfile
@@ -74,6 +78,38 @@ class ProofHarnessTest(unittest.TestCase):
             edge = 0
             self.assertLess(g["heights"][mid], g["heights"][edge] - 10.0)
             self.assertAlmostEqual(g["heights"][edge], 100.0 + 10.5, places=3)
+
+    def test_made_up_corridor_plans_route_and_reports_one_tunnel_offline(self):
+        binary = Path(__file__).resolve().parent.parent / "target" / "release" / "linux-trainsim"
+        if not binary.exists():
+            self.skipTest("release game binary is not built")
+        with tempfile.TemporaryDirectory() as d:
+            cache = Path(d) / "cache"
+            shots = Path(d) / "shots"
+            r = subprocess.run(
+                [sys.executable, str(Path(__file__).with_name("openworld_proof.py")),
+                 "--route", "stirling", "--made-up-rail", "56.17633,-3.96038",
+                 "--shots", str(shots), "--report-only", "--cache-dir", str(cache),
+                 "--timeout", "120"],
+                capture_output=True, text=True, timeout=180,
+            )
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            log = (shots / "report.log").read_text()
+            m = re.search(r"Open World auto: plan ([0-9.]+) km, .*start snap ([0-9.]+) m", log)
+            self.assertIsNotNone(m, log[-2000:])
+            self.assertGreater(float(m.group(1)), 0.0)
+            self.assertLess(float(m.group(2)), 1.0)
+            report_path = cache / "sites_stirling.json"
+            if not report_path.exists():
+                report_path = shots / "sites.json"
+            report = json.loads(report_path.read_text())
+            tunnels = [s for s in report["sites"] if s["kind"] == "tunnel"]
+            self.assertEqual(len(tunnels), 1, report)
+            t = tunnels[0]
+            self.assertGreater(t["s"], 0.0)
+            self.assertIn("x", t)
+            self.assertIn("z", t)
+            self.assertTrue(50.0 <= t["extent"][0] <= 120.0, t)
 
 
 if __name__ == "__main__":

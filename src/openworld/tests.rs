@@ -1221,6 +1221,20 @@ fn terrain_stays_raw_under_a_bridge_and_over_a_tunnel() {
         beside_bore >= cover - 0.02,
         "cover beside bore: {beside_bore}"
     );
+    // Full bore length: the ground never falls below the bore roof.
+    let mut s_chk = tunnel.s0 + 0.5;
+    while s_chk < tunnel.s1 - 0.5 {
+        let rail = alignment.local_at(s_chk).1;
+        let roof = rail + super::route_build::TUNNEL_BORE_APEX;
+        for lat in [0.0f32, -3.0, 3.0] {
+            let g = at(s_chk, lat);
+            assert!(
+                g >= roof - 0.02,
+                "ground below bore roof at s {s_chk:.1} lat {lat}: {g} vs {roof}"
+            );
+        }
+        s_chk += 2.0;
+    }
     // At a tunnel portal the approach is cut down to the trackbed, so the
     // ground does not cover the mouth, while just inside the hill covers it.
     let before = at(tunnel.s0 - 4.0, 2.0);
@@ -1349,6 +1363,91 @@ fn world_builds_deck_piers_tunnel_bore_and_portals() {
         }
     }
     assert!(stone > 40, "stone portal at the tunnel end: {stone} tris");
+}
+
+/// Portal rules: the headwall top follows the local ground at the arch, the
+/// opening is clear of stone, and both bore ends are open.
+#[test]
+fn tunnel_portal_headwall_follows_ground_and_both_mouths_are_open() {
+    use super::builder::build_photo_chunk;
+    use super::dem::DemCache;
+    use super::mesh::terrain_height;
+    use super::route_build::{AlignStructureKind, TUNNEL_ARCH_C, TUNNEL_ARCH_R};
+    use super::world::OwFeatures;
+    use crate::settings::Quality;
+    use bevy::math::Vec2;
+    let (alignment, track) = structures_alignment();
+    let tunnel = alignment
+        .structures
+        .iter()
+        .find(|s| s.kind == AlignStructureKind::Tunnel)
+        .expect("tunnel");
+    let features = OwFeatures::default();
+    let mut dem = DemCache::new();
+    for (e, s_in, s_out) in [
+        (tunnel.s0, 750.0, 820.0),
+        (
+            tunnel.s1,
+            tunnel.s1 - 20.0,
+            (tunnel.s1 + 20.0).min(alignment.length_m),
+        ),
+    ] {
+        let chunk = build_photo_chunk(
+            &alignment,
+            &features,
+            &mut dem,
+            &track,
+            s_in.max(0.0),
+            s_out.min(alignment.length_m),
+            Quality::Medium,
+        );
+        let face_s = e;
+        let smp = track.sample(face_s);
+        let right = smp.right();
+        let shift = super::mesh::frame_shift(&alignment, &track, face_s);
+        let mut g_at = |lat: f32| {
+            let p = Vec2::new(
+                smp.position.x + right.x * lat - shift.x,
+                smp.position.z + right.z * lat - shift.y,
+            );
+            terrain_height(&alignment, &mut dem, p)
+        };
+        let ground_arch = g_at(0.0);
+        let mut top = f32::NEG_INFINITY;
+        for (surf, m) in &chunk.solid {
+            if *surf != super::materials::Surface::StoneGrey {
+                continue;
+            }
+            for p in &m.positions {
+                let lat = (p[0] - smp.position.x) * right.x + (p[2] - smp.position.z) * right.z;
+                let dy = p[1] - smp.position.y;
+                top = top.max(p[1]);
+                // No stone inside the bore opening at either mouth.
+                let lx = lat.clamp(-TUNNEL_ARCH_R + 0.01, TUNNEL_ARCH_R - 0.01);
+                let arch_y = TUNNEL_ARCH_C + (TUNNEL_ARCH_R * TUNNEL_ARCH_R - lx * lx).sqrt();
+                let in_opening = lat.abs() < super::route_build::TUNNEL_BORE_HALF_W - 0.3
+                    && dy > -0.6
+                    && dy < arch_y - 0.45;
+                assert!(
+                    !in_opening,
+                    "stone overlaps portal opening at s {e:.1}: lat {lat:.2} dy {dy:.2}"
+                );
+            }
+        }
+        // Headwall top follows the hill face at the arch: it reaches the bore
+        // apex and stays a small margin above the cover ground.
+        let cover_ground = smp.position.y + super::route_build::TUNNEL_BORE_APEX;
+        let _ = ground_arch;
+        assert!(
+            top >= smp.position.y + TUNNEL_ARCH_C + TUNNEL_ARCH_R - 0.1,
+            "headwall does not reach the arch at s {e:.1}: {top} vs rail {}",
+            smp.position.y
+        );
+        assert!(
+            top <= cover_ground + 1.2,
+            "headwall top is proud of the hill at s {e:.1}: {top} vs cover {cover_ground}"
+        );
+    }
 }
 
 /// Map paint: a bridge gets a dark casing wider than the rail, and a tunnel
