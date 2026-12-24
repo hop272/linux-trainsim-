@@ -64,6 +64,14 @@ struct Shot {
     frac: f32,
 }
 
+#[derive(Clone, Debug, serde::Deserialize)]
+pub struct SiteView {
+    pub name: String,
+    pub s: f32,
+    pub eye: [f32; 3],
+    pub look: [f32; 3],
+}
+
 #[derive(Clone, Copy, Debug)]
 enum ShotMode {
     /// Driver's eye view just behind the windscreen.
@@ -75,6 +83,8 @@ enum ShotMode {
     TreeLine,
     /// Look at a water receiver near `s`.
     Water,
+    /// Camera placed by the proof harness from the world site report.
+    Site(usize),
 }
 
 #[derive(Resource, Default)]
@@ -84,6 +94,9 @@ pub struct AutoShots {
     playing_frames: u32,
     shots: Vec<Shot>,
     shot: usize,
+    site_views: Vec<SiteView>,
+    report_written: bool,
+    report_sent: bool,
     frames_in_shot: u32,
     requested: bool,
     saved: u32,
@@ -176,6 +189,11 @@ impl AutoShots {
         if dir.trim().is_empty() {
             return Self::default();
         }
+        let site_views: Vec<SiteView> = std::env::var("OW_AUTO_SITE_VIEWS")
+            .ok()
+            .and_then(|p| std::fs::read_to_string(p).ok())
+            .and_then(|t| serde_json::from_str(&t).ok())
+            .unwrap_or_default();
         let from = env_lat_lon("OW_AUTO_FROM", DEFAULT_FROM);
         let to = env_lat_lon("OW_AUTO_TO", DEFAULT_TO);
         let from_name = env_name("OW_AUTO_FROM_NAME", "Start");
@@ -249,6 +267,15 @@ impl AutoShots {
             });
             extra_no += 1;
         }
+        for (i, v) in site_views.iter().enumerate() {
+            shots.push(Shot {
+                name: format!("{:02}_site_{}", extra_no, v.name),
+                mode: ShotMode::Site(i),
+                s: v.s,
+                frac: 0.0,
+            });
+            extra_no += 1;
+        }
         for (i, s) in chase_list.iter().skip(1).enumerate() {
             shots.push(Shot {
                 name: format!("{:02}_chase_{}", extra_no, i + 1),
@@ -297,6 +324,7 @@ impl AutoShots {
         Self {
             active: true,
             shots,
+            site_views,
             from,
             to,
             from_name,
@@ -923,6 +951,102 @@ fn aim_free(rig: &mut CameraRig, eye: Vec3, look: Vec3) {
     rig.free_pitch = -(d.y).atan2(d.x.hypot(d.z));
 }
 
+fn write_site_report(
+    path: &str,
+    alignment: &super::route_build::Alignment,
+    track: &crate::route::TrackPath,
+    data: &OwData,
+) {
+    use super::route_build::AlignStructureKind;
+    let mut sites = Vec::new();
+    let mut add = |id: String, kind: &str, name: &str, s: f32, extent: [f32; 3], ground: f32| {
+        let len = alignment.length_m;
+        let smp = track.sample(s.clamp(0.0, len));
+        let r = smp.right();
+        let fwd = Vec3::new(r.z, 0.0, -r.x);
+        let lat = alignment.origin.lat + (smp.position.z as f64) / 111320.0;
+        let lon = alignment.origin.lon
+            + (smp.position.x as f64)
+                / (111320.0 * alignment.origin.lat.to_radians().cos().max(0.2));
+        sites.push(serde_json::json!({
+            "id": id, "kind": kind, "name": name, "s": s,
+            "x": smp.position.x, "y": smp.position.y, "z": smp.position.z,
+            "lat": lat, "lon": lon,
+            "rx": r.x, "rz": r.z, "fx": fwd.x, "fz": fwd.z,
+            "extent": extent, "ground": ground
+        }));
+    };
+    for (i, st) in alignment.structures.iter().enumerate() {
+        let s = (st.s0 + st.s1) * 0.5;
+        let smp = track.sample(s.clamp(0.0, alignment.length_m));
+        let kind = match st.kind {
+            AlignStructureKind::Bridge => "bridge",
+            AlignStructureKind::Tunnel => "tunnel",
+            AlignStructureKind::Cutting => "cutting",
+            AlignStructureKind::Embankment => "embankment",
+        };
+        let ground = if st.kind == AlignStructureKind::Bridge {
+            smp.position.y - st.height_m
+        } else {
+            smp.position.y
+        };
+        add(
+            format!("{kind}_{i}"),
+            kind,
+            &st.name,
+            s,
+            [st.s1 - st.s0, 8.5, st.height_m],
+            ground,
+        );
+    }
+    for (i, pf) in data.features.platforms.iter().enumerate() {
+        let smp = track.sample(pf.s.clamp(0.0, alignment.length_m));
+        add(
+            format!("platform_{i}"),
+            "platform",
+            "",
+            pf.s,
+            [pf.radius * 2.0, pf.radius * 2.0, 0.0],
+            smp.position.y,
+        );
+    }
+    let mut sw = 0usize;
+    for rail in &data.features.rails {
+        if !rail.connector || rail.points.is_empty() {
+            continue;
+        }
+        let a = rail.points.first().copied().unwrap_or(Vec2::ZERO);
+        let b = rail.points.last().copied().unwrap_or(a);
+        let c = (a + b) * 0.5;
+        let mut best = (f32::INFINITY, 0.0f32);
+        for smp in &alignment.samples {
+            let dv = smp.local - c;
+            let d = dv.dot(dv);
+            if d < best.0 {
+                best = (d, smp.s_m);
+            }
+        }
+        let smp = track.sample(best.1.clamp(0.0, alignment.length_m));
+        add(
+            format!("switch_{sw}"),
+            "switch",
+            "",
+            best.1,
+            [a.distance(b), 4.0, 0.0],
+            smp.position.y,
+        );
+        sw += 1;
+    }
+    let body = serde_json::json!({"route": data.route_name, "sites": sites});
+    if let Some(parent) = std::path::Path::new(path).parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let _ = std::fs::write(
+        path,
+        serde_json::to_string_pretty(&body).unwrap_or_default(),
+    );
+}
+
 fn from_track_length(smp: &crate::route::TrackSample, world: Vec2) -> f32 {
     Vec2::new(smp.position.x, smp.position.z).distance(world)
 }
@@ -1105,12 +1229,28 @@ pub fn auto_shoot(
     if auto.playing_frames % 10 == 1 {
         info!("Open World auto: playing frame {}", auto.playing_frames);
     }
-    if auto.playing_frames < 12 {
-        return;
-    }
     let Some(alignment) = data.alignment.as_ref() else {
         return;
     };
+    if !auto.report_written {
+        if let Ok(path) = std::env::var("OW_AUTO_SITE_REPORT") {
+            auto.report_written = true;
+            write_site_report(&path, alignment, &track, &data);
+            if std::env::var_os("OW_AUTO_REPORT_ONLY").is_some() {
+                if !auto.report_sent {
+                    auto.report_sent = true;
+                    info!("Open World auto: site report written to {path}");
+                    exit.write(AppExit::Success);
+                }
+                return;
+            }
+        } else {
+            auto.report_written = true;
+        }
+    }
+    if auto.playing_frames < 12 {
+        return;
+    }
     let shot = auto.shots[auto.shot].clone();
     let s_max = (alignment.length_m - 5.0).max(1.0);
     let s_raw = if shot.frac > 0.0 {
@@ -1185,6 +1325,17 @@ pub fn auto_shoot(
                 s, side, dist, height, eye, look
             );
             aim_free(&mut rig, eye, look);
+        }
+        ShotMode::Site(i) => {
+            let Some(v) = auto.site_views.get(i).cloned() else {
+                return;
+            };
+            state.s_front = s;
+            aim_free(&mut rig, Vec3::from_array(v.eye), Vec3::from_array(v.look));
+            info!(
+                "Open World auto: site view {} eye {:?} look {:?}",
+                v.name, v.eye, v.look
+            );
         }
         ShotMode::TreeLine => {
             // Move the train so the streamer loads the chunks around the wood.

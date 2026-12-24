@@ -281,6 +281,71 @@ def prepare(work, rail_lines):
     return cache, gpkg, zpath
 
 
+
+def load_report(path):
+    return json.loads(Path(path).read_text())
+
+
+def pick_site(report, selector):
+    sites = report.get("sites", [])
+    sel = selector.strip().lower()
+    for st in sites:
+        if str(st.get("id", "")).lower() == sel:
+            return st
+    for st in sites:
+        hay = f"{st.get('id','')} {st.get('kind','')} {st.get('name','')}".lower()
+        if sel in hay:
+            return st
+    return None
+
+
+def make_site_views(site):
+    """Three candidate cameras for one reported site, from its own data."""
+    x, y, z = site["x"], site["y"], site["z"]
+    rx, rz = site.get("rx", 1.0), site.get("rz", 0.0)
+    fx, fz = site.get("fx", 0.0), site.get("fz", 1.0)
+    ext = max(float(site.get("extent", [20.0])[0]), 4.0)
+    g = min(float(site.get("ground", y)), y)
+    kind = site.get("kind", "")
+    def pt(a, b, dy):
+        return [x + rx * a + fx * b, y + dy, z + rz * a + fz * b]
+    def look_at(a, b, dy_abs):
+        return [x + rx * a + fx * b, dy_abs, z + rz * a + fz * b]
+    if kind == "bridge":
+        views = [
+            ("side_deck", pt(30.0, 0.0, max(4.0, g - y + 6.0)), look_at(0.0, 0.0, y + 0.5)),
+            ("abutment_low", pt(12.0, -ext * 0.5 - 6.0, max(1.2, g + 1.2 - y)), look_at(0.0, -ext * 0.5, y - 1.2)),
+            ("pier_low", pt(-22.0, 0.0, max(1.0, g + 1.0 - y)), look_at(0.0, 0.0, y - 0.8)),
+        ]
+    elif kind == "switch":
+        views = [
+            ("side_close", pt(10.0, 0.0, 3.0), look_at(0.0, 0.0, y + 0.5)),
+            ("along_track", pt(0.0, -18.0, 2.8), look_at(0.0, 12.0, y + 0.4)),
+            ("side_low", pt(-12.0, -4.0, 1.6), look_at(0.0, 2.0, y + 0.3)),
+        ]
+    else:
+        views = [
+            ("edge_along", pt(18.0, 6.0, 4.0), look_at(0.0, 26.0, y + 0.4)),
+            ("along_bed", pt(0.0, -20.0, 3.0), look_at(0.0, 22.0, y + 0.6)),
+            ("other_side", pt(-18.0, -4.0, 4.0), look_at(0.0, -20.0, y + 0.4)),
+        ]
+    out = []
+    for name, eye, look in views:
+        e = list(eye); e[1] = max(e[1], g + 0.8)
+        out.append({"name": name, "s": float(site.get("s", 0.0)), "eye": e, "look": look})
+    return out
+
+
+def fetch_osm_cached(cache_dir, bbox, timeout=60):
+    cache_dir = Path(cache_dir); cache_dir.mkdir(parents=True, exist_ok=True)
+    key = "_".join(f"{v:.4f}" for v in bbox)
+    path = cache_dir / f"osm_{key}.json"
+    if path.exists():
+        return json.loads(path.read_text())
+    lines = fetch_osm_rail(bbox, timeout=timeout)
+    path.write_text(json.dumps(lines))
+    return lines
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--route", choices=sorted(ROUTES), default="stirling")
@@ -296,6 +361,10 @@ def main(argv=None):
     ap.add_argument("--auto-only", default="")
     ap.add_argument("--auto-ahead", default="")
     ap.add_argument("--timeout", type=int, default=280)
+    ap.add_argument("--site", default="", help="site id, kind or name from the report")
+    ap.add_argument("--sites-from-report", nargs="?", const="__auto__", default=None)
+    ap.add_argument("--report-only", action="store_true")
+    ap.add_argument("--cache-dir", default="/tmp/linux-trainsim-proof-cache")
     args = ap.parse_args(argv)
     # On a bare machine there is no DISPLAY. Re-run inside proof_display.sh,
     # which starts Xvfb and software Vulkan and removes its temp root.
@@ -312,15 +381,35 @@ def main(argv=None):
     f_lon = args.from_lon if args.from_lon is not None else f_lon
     t_lat = args.to_lat if args.to_lat is not None else t_lat
     t_lon = args.to_lon if args.to_lon is not None else t_lon
-    bbox = bbox_for(f_lat, f_lon, t_lat, t_lon)
-    lines = fetch_osm_rail(bbox)
-    if not lines:
-        print("no OSM rail ways in the route box", file=sys.stderr)
-        return 2
+    cache_dir = Path(args.cache_dir).expanduser(); cache_dir.mkdir(parents=True, exist_ok=True)
     shots = Path(args.shots).resolve(); shots.mkdir(parents=True, exist_ok=True)
     binary = Path(args.binary).resolve()
     if not binary.exists():
         print(f"game binary not found: {binary}", file=sys.stderr)
+        return 2
+    full_report = cache_dir / f"sites_{args.route}.json"
+    cropped = False
+    want_full_report = args.report_only and not args.site
+    if args.site and not full_report.exists():
+        want_full_report = True
+    # A small route box around one site is used when the full route report is
+    # already cached: the game then only builds around that site.
+    if args.site and full_report.exists() and not args.report_only:
+        orig = pick_site(load_report(full_report), args.site)
+        if orig is None:
+            print(f"site not in report: {args.site}", file=sys.stderr)
+            return 2
+        lat, lon = float(orig["lat"]), float(orig["lon"])
+        fx, fz = float(orig.get("fx", 0.0)), float(orig.get("fz", 1.0))
+        dlat = 420.0 / 111320.0
+        dlon = 420.0 / (111320.0 * max(math.cos(math.radians(lat)), 0.2))
+        f_lat, f_lon = lat - dlat * fz, lon - dlon * fx
+        t_lat, t_lon = lat + dlat * fz, lon + dlon * fx
+        cropped = True
+    bbox = bbox_for(f_lat, f_lon, t_lat, t_lon, 700.0 if cropped else 900.0)
+    lines = fetch_osm_cached(cache_dir, bbox)
+    if not lines:
+        print("no OSM rail ways in the route box", file=sys.stderr)
         return 2
     with proof_workspace() as work:
         cache, gpkg, zpath = prepare(work, lines)
@@ -347,15 +436,58 @@ def main(argv=None):
             env["OW_AUTO_ONLY"] = args.auto_only
         if args.auto_ahead:
             env["OW_AUTO_AHEAD"] = args.auto_ahead
+        def run_game(extra_env, logname="game.log"):
+            e = dict(env); e.update(extra_env)
+            proc = subprocess.run(
+                [str(binary)], cwd=str(work), env=e,
+                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                timeout=args.timeout,
+            )
+            (shots / logname).write_text(proc.stdout)
+            print(proc.stdout[-1500:])
+            return proc.returncode
+        # Report pass: the world writes every site, then exits at once.
+        need_report = want_full_report or args.report_only or (args.site and not args.report_only)
+        report_path = full_report if want_full_report and not args.site else (shots / "sites.json")
+        if need_report:
+            rc = run_game({
+                "OW_AUTO_SITE_REPORT": str(report_path),
+                "OW_AUTO_REPORT_ONLY": "1",
+            }, "report.log")
+            if rc != 0:
+                print("site report pass failed", file=sys.stderr)
+                return rc
+            if want_full_report and not args.site:
+                print(f"site report: {report_path}")
+                return 0
+        report = None
+        if args.site:
+            rp = shots / "sites.json"
+            if args.sites_from_report and args.sites_from_report != "__auto__":
+                rp = Path(args.sites_from_report)
+            if rp.exists():
+                report = load_report(rp)
+                site = pick_site(report, args.site)
+                if cropped:
+                    # Short route report: choose the site nearest the original
+                    # site position, matching by kind and id prefix.
+                    orig = pick_site(load_report(full_report), args.site)
+                    if orig is not None:
+                        cand = [st for st in report.get("sites", []) if st.get("kind") == orig.get("kind")]
+                        if cand:
+                            site = min(cand, key=lambda st: (st["lat"] - orig["lat"]) ** 2 + (st["lon"] - orig["lon"]) ** 2)
+                if site is None:
+                    print(f"site not found in report: {args.site}", file=sys.stderr)
+                    return 2
+                views = make_site_views(site)
+                vpath = shots / "site_views.json"
+                vpath.write_text(json.dumps(views))
+                env["OW_AUTO_SITE_VIEWS"] = str(vpath)
+                if not args.auto_only:
+                    env["OW_AUTO_ONLY"] = "05,06,07"
+                print(f"site {site.get('id')} {site.get('kind')} s={site.get('s'):.0f} -> {[v['name'] for v in views]}")
         # Run from the temp folder so nothing is written into the repository.
-        proc = subprocess.run(
-            [str(binary)], cwd=str(work), env=env,
-            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
-            timeout=args.timeout,
-        )
-        (shots / "game.log").write_text(proc.stdout)
-        print(proc.stdout[-2000:])
-        return proc.returncode
+        return run_game({})
 
 
 if __name__ == "__main__":
