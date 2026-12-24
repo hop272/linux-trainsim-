@@ -704,12 +704,29 @@ fn build_terrain(
         let smp = track.sample(s);
         let right = smp.right();
         let pshift = frame_shift(alignment, track, s);
+        // Over a tunnel the hill must stay above the bore roof for the whole
+        // length, even where the raw DEM dips through the tunnel line.
+        let tunnel_cover = alignment
+            .structures
+            .iter()
+            .filter(|st| st.kind == AlignStructureKind::Tunnel && s >= st.s0 && s <= st.s1)
+            .map(|_| smp.position.y + BORE_ARCH_C + BORE_ARCH_R + 1.2)
+            .fold(f32::NEG_INFINITY, f32::max);
         for r in 0..rows {
             let off = row_off[r];
             let x = smp.position.x + right.x * off;
             let z = smp.position.z + right.z * off;
             let p2 = Vec2::new(x, z);
-            let y = ground_surface(alignment, dem, &features.rails, pads, waters, p2, pshift);
+            let mut y = ground_surface(alignment, dem, &features.rails, pads, waters, p2, pshift);
+            if tunnel_cover.is_finite() {
+                // Inside a tunnel the hill roof stays above the bore.
+                y = y.max(tunnel_cover);
+            } else {
+                // Open track sits in the ground: flat under the bed, then a
+                // smooth cutting or embankment to natural ground.
+                let bed = smp.position.y - RAIL_TOP_ABOVE_BED_M;
+                y = rail_bench_fit(y, bed, off.abs());
+            }
             grid.push(Vec3::new(x, y, z));
             let mut w = land_weights(features, p2 - pshift);
             // Lineside shoulder: trackbed soil and gravel close to the ballast.
@@ -5150,10 +5167,26 @@ fn build_portal(
     let r = smp.right();
     let fwd = Vec3::new(r.z, 0.0, -r.x);
     let inner = bore_outline(BORE_HALF_W, BORE_FLOOR_DROP, BORE_ARCH_C, BORE_ARCH_R, 8);
+    // The outer headwall must reach the hill face around the portal. Take
+    // the highest ground near the face and keep the arch above it.
+    let mut hill_top = smp.position.y + BORE_ARCH_C + BORE_ARCH_R + 1.2;
+    let pshift = frame_shift(alignment, track, face_s);
+    for ds in [0.0f32, 1.5, 3.5] {
+        let ss = (face_s + inward * ds).clamp(0.0, alignment.length_m);
+        let ps = track.sample(ss);
+        let pr = ps.right();
+        for lat in [-12.0f32, -8.0, -5.5, 0.0, 5.5, 8.0, 12.0] {
+            let px = ps.position.x + pr.x * lat;
+            let pz = ps.position.z + pr.z * lat;
+            let g = terrain_height(alignment, dem, Vec2::new(px - pshift.x, pz - pshift.y));
+            hill_top = hill_top.max(g + 1.0);
+        }
+    }
+    let outer_arch_c = (hill_top - smp.position.y).max(BORE_ARCH_C + 0.5);
     let outer = bore_outline(
         PORTAL_OUTER_HALF_W,
         PORTAL_FOOT_DROP,
-        BORE_ARCH_C,
+        outer_arch_c,
         PORTAL_OUTER_ARCH_R,
         8,
     );
@@ -5220,38 +5253,7 @@ fn build_portal(
     );
     let _ = sill_y;
 
-    // Wing walls: from both sides of the headwall out into the cutting. The
-    // wall top follows the cut slope, so the wall stays on the ground.
-    let away = -inward;
-    let seg = 3usize;
-    let run = 5.2f32;
-    for sgn in [-1.0f32, 1.0] {
-        let mut prev: Option<(Vec3, Vec3)> = None;
-        for k in 0..=seg {
-            let t = k as f32 / seg as f32;
-            let s_pt = (face_s + away * (run * t)).clamp(0.0, alignment.length_m);
-            let ps = track.sample(s_pt);
-            let pr = ps.right();
-            let pf = Vec3::new(pr.z, 0.0, -pr.x);
-            let lat = sgn * (PORTAL_OUTER_HALF_W - 0.06 + 3.0 * t);
-            let p = ps.position + pr * lat;
-            let pshift = frame_shift(alignment, track, s_pt);
-            let g = terrain_height(alignment, dem, Vec2::new(p.x - pshift.x, p.z - pshift.y));
-            let wtop = if k == 0 {
-                (g + 0.55).max(-BORE_FLOOR_DROP + 1.0)
-            } else {
-                g + 0.55
-            };
-            let wbot = g - 0.9;
-            let a = Vec3::new(p.x, wtop, p.z);
-            let b = Vec3::new(p.x, wbot, p.z);
-            if let Some((pt, pbo)) = prev {
-                q2(mesh, [pt, a, b, pbo], 1.6, face_col);
-            }
-            prev = Some((a, b));
-            let _ = pf;
-        }
-    }
+    let _ = PORTAL_OUTER_HALF_W;
 }
 
 /// Test-only: sample vertical lines at route s and lateral offsets and write
