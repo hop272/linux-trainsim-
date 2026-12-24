@@ -580,6 +580,11 @@ pub struct OwData {
     pub corridor_fetch: Option<CorridorFetcher>,
     /// End distance of the contiguous corridor chunks ready to build into.
     pub corridor_ready_until_s: f32,
+    /// Whether all planned corridor data has arrived.
+    pub corridor_data_complete: bool,
+    /// Chunks whose full span has corridor data, or for which no more corridor
+    /// data is pending.
+    pub corridor_ready_chunks: HashSet<i32>,
     /// Prepared session data handed over by `prepare_session`.
     pub prepared: Option<OwPrepared>,
     pub alignment: Option<Alignment>,
@@ -616,6 +621,8 @@ impl Default for OwData {
             prepared: None,
             corridor_fetch: None,
             corridor_ready_until_s: 0.0,
+            corridor_data_complete: true,
+            corridor_ready_chunks: HashSet::new(),
             alignment: None,
             features: OwFeatures::default(),
             corridors: None,
@@ -963,6 +970,7 @@ fn drain_chunk_results(data: &mut OwData, stream: &mut ChunkStreamer) -> Vec<Bui
             }
             Err((idx, msg)) => {
                 stream.pending.remove(&idx);
+                stream.stale.remove(&idx);
                 data.initial_indices.remove(&idx);
                 data.chunk_error = Some(format!("chunk {idx} failed: {msg}"));
                 bevy::log::error!("Open World chunk {idx} failed: {msg}");
@@ -1201,6 +1209,7 @@ fn step_install(
         let pick = stream
             .ready
             .keys()
+            .filter(|idx| data.corridor_ready_chunks.contains(idx))
             .min_by(|a, b| {
                 let da = ((**a as f32 + 0.5) * CHUNK_LEN_M - centre).abs();
                 let db = ((**b as f32 + 0.5) * CHUNK_LEN_M - centre).abs();
@@ -1212,6 +1221,13 @@ fn step_install(
                 stream.installing = Some(built.into_install());
             }
         }
+    }
+    if stream
+        .installing
+        .as_ref()
+        .is_some_and(|install| !data.corridor_ready_chunks.contains(&install.idx))
+    {
+        return 0;
     }
     let Some(inst) = stream.installing.as_mut() else {
         return 0;
@@ -1260,6 +1276,44 @@ fn prune_chunks(
     data.receivers.retain(|i, _| keep(i));
     data.rt_tris.retain(|i, _| keep(i));
     data.cam_boxes.retain(|i, _| keep(i));
+}
+
+fn refresh_corridor_ready_chunks(data: &mut OwData) {
+    let Some(alignment) = data.alignment.as_ref() else {
+        return;
+    };
+    let ready_until = if data.corridor_data_complete {
+        alignment.length_m
+    } else {
+        data.corridor_ready_until_s
+    };
+    let count = (alignment.length_m / CHUNK_LEN_M).ceil() as i32;
+    for idx in 0..count {
+        let s1 = ((idx + 1) as f32 * CHUNK_LEN_M).min(alignment.length_m);
+        if s1 <= ready_until + 0.01 {
+            data.corridor_ready_chunks.insert(idx);
+        }
+    }
+}
+
+fn corridor_chunk_ready(data: &OwData, idx: i32) -> bool {
+    data.corridor_ready_chunks.contains(&idx)
+}
+
+fn invalidate_chunk(data: &mut OwData, idx: i32) {
+    data.chunks.remove(&idx);
+    data.rt_tris.remove(&idx);
+    data.cam_boxes.remove(&idx);
+    data.receivers.remove(&idx);
+    if let Some(stream) = data.stream.as_mut() {
+        stream.ready.remove(&idx);
+        if stream.installing.as_ref().is_some_and(|i| i.idx == idx) {
+            stream.installing = None;
+        }
+        if stream.pending.contains(&idx) {
+            stream.stale.insert(idx);
+        }
+    }
 }
 
 /// Build one chunk immediately (render thread). Used only when a chunk is
@@ -3762,19 +3816,25 @@ pub fn setup_openworld(
         features.areas.len(),
         features.masts.len()
     );
+    let corridor_data_complete = corridor_next_chunk >= corridor_chunks.len();
     data.stream = None;
     data.corridor_fetch = CorridorFetcher::spawn(corridor_chunks, corridor_next_chunk);
     data.corridor_ready_until_s = corridor_ready_until_s;
+    data.corridor_data_complete = corridor_data_complete;
     let initial_alignment = Arc::new(alignment.clone());
     let initial_features = Arc::new(features.clone());
     data.alignment = Some(alignment);
     data.features = features;
     data.corridors = Some(corridor);
     data.dem = Some(dem);
+    data.corridor_ready_chunks.clear();
+    refresh_corridor_ready_chunks(&mut data);
     data.route_name = route_name;
     data.summary = summary;
     data.osm_timestamp = osm_timestamp;
     data.chunks.clear();
+    data.rt_tris.clear();
+    data.cam_boxes.clear();
     data.receivers.clear();
     data.initial_indices.clear();
     data.initial_total = 0;
@@ -3796,6 +3856,7 @@ pub fn setup_openworld(
         .filter(|idx| {
             let s0 = *idx as f32 * CHUNK_LEN_M;
             (s0 + CHUNK_LEN_M).min(initial_alignment.length_m) > s0
+                && data.corridor_ready_chunks.contains(idx)
         })
         .collect();
     let mut stream = spawn_chunk_pool(inputs);
@@ -4038,6 +4099,7 @@ fn apply_corridor_outcome(data: &mut OwData, mut outcome: ChunkFetchOutcome) {
         corridor.merge_from(&outcome.data);
     }
     data.corridor_ready_until_s = data.corridor_ready_until_s.max(outcome.spec.s1);
+    refresh_corridor_ready_chunks(data);
     info!(
         "Open World corridor chunk {:.0}-{:.0} m ready ({}{})",
         outcome.spec.s0,
@@ -4103,7 +4165,8 @@ pub fn stream_initial_openworld(
         return;
     };
     for done in drain_chunk_results(&mut data, &mut stream) {
-        if data.initial_indices.contains(&done.idx)
+        if corridor_chunk_ready(&data, done.idx)
+            && data.initial_indices.contains(&done.idx)
             && !data.chunks.contains(&done.idx)
             && !stream.ready.contains_key(&done.idx)
             && !stream
@@ -4188,31 +4251,16 @@ pub fn stream_openworld(
         }
         // New map data adds features to chunks already built or in flight:
         // drop those chunks so they are built again with the full features.
-        // The train is never held for this; track chunks build without
-        // waiting for background map fetches.
+        // Waiting for corridor data holds chunk installation, not the train or
+        // the render thread.
         for (lo, hi) in refreshed {
             for idx in lo..=hi {
-                let mut existed = data.chunks.remove(&idx);
-                data.rt_tris.remove(&idx);
-                data.cam_boxes.remove(&idx);
-                data.receivers.remove(&idx);
                 for (entity, chunk) in &chunks {
                     if chunk.0 == idx {
                         commands.entity(entity).try_despawn();
-                        existed = true;
                     }
                 }
-                if let Some(stream) = data.stream.as_mut() {
-                    stream.ready.remove(&idx);
-                    if stream.installing.as_ref().is_some_and(|i| i.idx == idx) {
-                        stream.installing = None;
-                        existed = true;
-                    }
-                    if stream.pending.contains(&idx) {
-                        stream.stale.insert(idx);
-                    }
-                }
-                let _ = existed;
+                invalidate_chunk(&mut data, idx);
             }
         }
         if let Some(error) = failed {
@@ -4220,6 +4268,8 @@ pub fn stream_openworld(
         }
         if finished {
             data.corridor_fetch = None;
+            data.corridor_data_complete = true;
+            refresh_corridor_ready_chunks(&mut data);
         }
     }
     let centre = state.s_front;
@@ -4257,6 +4307,7 @@ pub fn stream_openworld(
     for done in drain_chunk_results(&mut data, &mut stream) {
         if !in_keep(done.idx, lo, hi)
             || data.chunks.contains(&done.idx)
+            || !corridor_chunk_ready(&data, done.idx)
             || stream.ready.contains_key(&done.idx)
             || stream
                 .installing
@@ -4288,7 +4339,7 @@ pub fn stream_openworld(
     let urgent_lo = ((centre - URGENT_BEHIND_M).max(0.0) / CHUNK_LEN_M).floor() as i32;
     let urgent_hi = ((centre + URGENT_AHEAD_M) / CHUNK_LEN_M).ceil() as i32;
     for idx in urgent_lo..=urgent_hi.min(max_idx) {
-        if idx < 0 || data.chunks.contains(&idx) {
+        if idx < 0 || data.chunks.contains(&idx) || !corridor_chunk_ready(&data, idx) {
             continue;
         }
         if stream.installing.as_ref().is_some_and(|i| i.idx == idx) {
@@ -4358,6 +4409,7 @@ pub fn stream_openworld(
         for idx in lo..=hi.min(max_idx) {
             if idx < 0
                 || data.chunks.contains(&idx)
+                || !corridor_chunk_ready(&data, idx)
                 || stream.pending.contains(&idx)
                 || stream.ready.contains_key(&idx)
                 || stream.installing.as_ref().is_some_and(|i| i.idx == idx)
@@ -4420,6 +4472,8 @@ pub fn cleanup_openworld(mut data: ResMut<OwData>) {
     data.stream = None;
     data.corridor_fetch = None;
     data.corridor_ready_until_s = 0.0;
+    data.corridor_data_complete = true;
+    data.corridor_ready_chunks.clear();
     data.prepared = None;
     data.alignment = None;
     data.features = OwFeatures::default();
@@ -4458,6 +4512,245 @@ mod stream_tests {
         assert!(in_keep(10, 1, 8));
         assert!(!in_keep(11, 1, 8));
         assert!(!in_keep(-2, 0, 3));
+    }
+
+    #[test]
+    fn late_corridor_data_rebuilds_a_chunk_with_scenery() {
+        use super::super::corridor::{Building, CorridorData, Road, RoadKind, Sidewalk, Tree};
+        use super::super::map_data::Bbox;
+        use super::super::nwr::read_zip_near;
+        use super::super::route_build::{
+            build_alignment_with_os, from_local, track_from_alignment,
+        };
+
+        let zip = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("localdata/nwr/NWR_TrackModel20261221.zip");
+        if !zip.exists() {
+            eprintln!("SKIP: committed NWR Track Model zip is not present");
+            return;
+        }
+        let stirling = LatLon::new(56.11965, -3.93430);
+        let dunblane = LatLon::new(56.18584, -3.96571);
+        let bbox = Bbox::around(stirling, dunblane, 0.04);
+        let model = read_zip_near(&zip, bbox).expect("read committed NWR zip");
+        let nearest = |target: LatLon| -> LatLon {
+            let mut best = (f64::INFINITY, target);
+            for link in &model.links {
+                for p in &link.points {
+                    let d = haversine_m(*p, target);
+                    if d < best.0 {
+                        best = (d, *p);
+                    }
+                }
+            }
+            best.1
+        };
+        let start = nearest(stirling);
+        let end = nearest(dunblane);
+        let plan = model
+            .plan_route(Vec::new(), start, end, "Stirling", "Dunblane")
+            .expect("NWR route plan");
+        let mut route_corridor = CorridorData::default();
+        route_corridor.bbox = bbox;
+        model.apply_to_corridor(&mut route_corridor);
+        route_corridor.nwr_routed_way_ids = model.routed_way_ids(&plan.points);
+        let alignment = build_alignment_with_os(&plan, &route_corridor, None, |_| Ok(30.0))
+            .expect("build NWR alignment");
+        let track =
+            track_from_alignment(&alignment, "Stirling to Dunblane", "test").expect("track path");
+        let idx = 1;
+        let s0 = idx as f32 * CHUNK_LEN_M;
+        let s1 = (s0 + CHUNK_LEN_M).min(alignment.length_m);
+        assert!(
+            s1 >= 1000.0,
+            "test chunk must cover its whole corridor span"
+        );
+        let feature_s = (s0 + s1) * 0.5;
+        let sample = track.sample(feature_s);
+        let centre = Vec2::new(sample.position.x, sample.position.z);
+        let right3 = sample.right();
+        let right = Vec2::new(right3.x, right3.z);
+        let to_latlon = |p: Vec2| from_local(alignment.origin, p);
+
+        let building_centre = centre + right * 40.0;
+        let building = Building {
+            id: 1,
+            outline: [
+                Vec2::new(-6.0, -6.0),
+                Vec2::new(6.0, -6.0),
+                Vec2::new(6.0, 6.0),
+                Vec2::new(-6.0, 6.0),
+            ]
+            .into_iter()
+            .map(|p| to_latlon(building_centre + p))
+            .collect(),
+            kind: "house".into(),
+            name: String::new(),
+            height_m: Some(8.0),
+            levels: Some(2),
+            roof_levels: None,
+            roof_shape: "gabled".into(),
+            roof_height_m: Some(2.5),
+            min_height_m: None,
+            wall_colour: None,
+            roof_colour: None,
+            shop: false,
+        };
+        let road = Road {
+            id: 2,
+            points: vec![
+                to_latlon(centre - right * 35.0),
+                to_latlon(centre + right * 35.0),
+            ],
+            kind: RoadKind::Residential,
+            name: "Test Road".into(),
+            bridge: false,
+            tunnel: false,
+            layer: 0,
+            height_m: None,
+            width_m: Some(6.0),
+            lanes: Some(2),
+            oneway: false,
+            oneway_reverse: false,
+            maxspeed_kmh: None,
+            sidewalk: Sidewalk::None,
+            surface: "asphalt".into(),
+        };
+        let trees = (0..20)
+            .map(|i| {
+                let s = feature_s - 45.0 + i as f32 * 5.0;
+                let sample = track.sample(s);
+                let right = sample.right();
+                Tree {
+                    pos: to_latlon(
+                        Vec2::new(sample.position.x, sample.position.z)
+                            + Vec2::new(right.x, right.z) * 18.0,
+                    ),
+                    kind: super::super::corridor::TreeKind::Broadleaf,
+                    height_m: Some(12.0),
+                }
+            })
+            .collect();
+        let corridor_data = CorridorData {
+            bbox,
+            buildings: vec![building],
+            roads: vec![road],
+            trees,
+            ..Default::default()
+        };
+
+        let dem_root = std::env::temp_dir().join(format!(
+            "lts-late-corridor-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        write_fake_dem_cache(&dem_root);
+        let inputs = ChunkInputs {
+            track: track.clone(),
+            quality: Quality::Low,
+            dem_root: dem_root.clone(),
+        };
+        let alignment = Arc::new(alignment);
+        let original_features = {
+            let mut dem = DemCache::with_root(dem_root.clone());
+            project_features(&alignment, &route_corridor, &mut dem)
+        };
+        let mut data = OwData::default();
+        data.alignment = Some((*alignment).clone());
+        data.features = original_features;
+        data.corridors = Some(route_corridor);
+        data.dem = Some(DemCache::with_root(dem_root.clone()));
+        data.corridor_ready_until_s = s0;
+        data.corridor_data_complete = false;
+        let (_tx, rx) = mpsc::channel();
+        data.corridor_fetch = Some(CorridorFetcher {
+            rx: Mutex::new(rx),
+            join: None,
+            remaining: 1,
+        });
+        refresh_corridor_ready_chunks(&mut data);
+        assert!(!corridor_chunk_ready(&data, idx));
+
+        let original_job = ChunkJob {
+            idx,
+            alignment: alignment.clone(),
+            features: Arc::new(data.features.clone()),
+        };
+        let mut worker_dem = DemCache::with_root(dem_root.clone());
+        let old_chunk = build_chunk_off_thread(&inputs, &mut worker_dem, &original_job);
+        assert!(
+            !old_chunk.pieces.iter().any(|p| {
+                matches!(
+                    p.kind,
+                    PieceKind::Surface(Surface::Asphalt | Surface::TileRoof | Surface::SlateRoof)
+                        | PieceKind::Broad
+                        | PieceKind::Conifer
+                )
+            }),
+            "chunk built before corridor data must not contain the late scenery"
+        );
+        commit_install(&mut data, old_chunk.into_install());
+        assert!(data.chunks.contains(&idx));
+
+        apply_corridor_outcome(
+            &mut data,
+            ChunkFetchOutcome {
+                spec: CorridorChunkSpec {
+                    index: idx,
+                    s0,
+                    s1,
+                    bbox,
+                },
+                data: corridor_data,
+                cached: true,
+            },
+        );
+        assert!(corridor_chunk_ready(&data, idx));
+        data.rt_tris.insert(idx, Vec::new());
+        data.cam_boxes.insert(idx, Vec::new());
+        data.receivers.insert(idx, Vec::new());
+        invalidate_chunk(&mut data, idx);
+        assert!(!data.chunks.contains(&idx));
+        assert!(!data.rt_tris.contains_key(&idx));
+        assert!(!data.cam_boxes.contains_key(&idx));
+        assert!(!data.receivers.contains_key(&idx));
+
+        let updated_job = ChunkJob {
+            idx,
+            alignment,
+            features: Arc::new(data.features.clone()),
+        };
+        let rebuilt = build_chunk_off_thread(&inputs, &mut worker_dem, &updated_job);
+        assert!(
+            rebuilt
+                .pieces
+                .iter()
+                .any(|p| matches!(p.kind, PieceKind::Surface(Surface::Asphalt))),
+            "rebuilt chunk must contain the road"
+        );
+        assert!(
+            rebuilt.pieces.iter().any(|p| {
+                matches!(
+                    p.kind,
+                    PieceKind::Surface(Surface::TileRoof | Surface::SlateRoof)
+                )
+            }),
+            "rebuilt chunk must contain the building"
+        );
+        assert!(
+            rebuilt
+                .pieces
+                .iter()
+                .any(|p| matches!(p.kind, PieceKind::Broad | PieceKind::Conifer)),
+            "rebuilt chunk must contain trees"
+        );
+        commit_install(&mut data, rebuilt.into_install());
+        assert!(data.chunks.contains(&idx), "rebuilt chunk is installed");
+        drop(data);
+        let _ = std::fs::remove_dir_all(&dem_root);
     }
 
     fn write_fake_dem_cache(root: &std::path::Path) {

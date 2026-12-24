@@ -12,6 +12,14 @@
 #   the temp root copy of libvulkan_lvp.so.
 set -euo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+if ! command -v apt-get >/dev/null 2>&1 || ! command -v dpkg-deb >/dev/null 2>&1; then
+    if [[ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ]]; then
+        printf 'proof display: using the active desktop; apt-get/dpkg-deb are unavailable\n' >&2
+        exec "$@"
+    fi
+    printf 'proof display: apt-get/dpkg-deb or an active desktop is required\n' >&2
+    exit 127
+fi
 ROOT="$(mktemp -d /tmp/linux-trainsim-display-XXXXXX)"
 XVFB_PID=""
 cleanup() {
