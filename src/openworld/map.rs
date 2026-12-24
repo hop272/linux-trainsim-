@@ -12,6 +12,85 @@ use crate::openworld::graph::RoutePlan;
 use crate::openworld::map_data::{Bbox, RailData, SearchResult};
 use crate::openworld::{LatLon, PlacePoint};
 
+pub type PreviewKey = (i64, i64, i64, i64, i64);
+
+pub struct PreviewJob {
+    pub key: PreviewKey,
+    pub from: LatLon,
+    pub to: LatLon,
+    pub start_name: String,
+    pub end_name: String,
+    pub rail: RailData,
+}
+
+pub struct PreviewResult {
+    pub key: PreviewKey,
+    pub result: Result<RoutePlan, String>,
+    pub elapsed_ms: f32,
+    pub ways: usize,
+}
+
+/// Menu route preview planner. Planning runs on a worker thread so the map
+/// and menu stay responsive while a long route is worked out.
+#[derive(Resource)]
+pub struct PreviewPlanner {
+    tx: std::sync::mpsc::Sender<PreviewJob>,
+    rx: std::sync::Mutex<std::sync::mpsc::Receiver<PreviewResult>>,
+}
+
+impl FromWorld for PreviewPlanner {
+    fn from_world(_world: &mut World) -> Self {
+        let (tx, job_rx) = std::sync::mpsc::channel::<PreviewJob>();
+        let (result_tx, result_rx) = std::sync::mpsc::channel::<PreviewResult>();
+        let _ = std::thread::Builder::new()
+            .name("ow-preview-plan".to_string())
+            .spawn(move || {
+                for job in job_rx {
+                    let started = std::time::Instant::now();
+                    let ways = job.rail.ways.len();
+                    let result = crate::openworld::graph::plan_route(
+                        &job.rail,
+                        job.from,
+                        job.to,
+                        &job.start_name,
+                        &job.end_name,
+                    )
+                    .map_err(|error| error.message(&job.start_name, &job.end_name));
+                    let out = PreviewResult {
+                        key: job.key,
+                        result,
+                        elapsed_ms: started.elapsed().as_secs_f32() * 1000.0,
+                        ways,
+                    };
+                    if result_tx.send(out).is_err() {
+                        break;
+                    }
+                }
+            });
+        Self {
+            tx,
+            rx: std::sync::Mutex::new(result_rx),
+        }
+    }
+}
+
+impl PreviewPlanner {
+    pub fn submit(&self, job: PreviewJob) {
+        let _ = self.tx.send(job);
+    }
+
+    pub fn poll(&self) -> Vec<PreviewResult> {
+        let Ok(rx) = self.rx.lock() else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        while let Ok(result) = rx.try_recv() {
+            out.push(result);
+        }
+        out
+    }
+}
+
 pub const MAP_W: usize = 1024;
 pub const MAP_H: usize = 640;
 pub const MIN_ZOOM: f64 = 0.0;

@@ -9,7 +9,7 @@ use crate::openworld::LatLon;
 use crate::openworld::map_data::{
     RailData, RailWay, distance_to_polyline_m, haversine_m, nearest_point_on_polyline_m,
 };
-use std::collections::{BinaryHeap, HashMap};
+use std::collections::{BinaryHeap, HashMap, HashSet};
 
 /// Hard snap limit when Start Driving is pressed: the true distance from
 /// the click to the nearest standard gauge track.
@@ -180,15 +180,15 @@ impl Graph {
                 *count.entry(vertex_key(*p)).or_insert(0) += 1;
             }
         }
-        let mut junctions: Vec<VertexKey> = extra_junctions.to_vec();
+        let mut junctions: HashSet<VertexKey> = extra_junctions.iter().copied().collect();
         for (key, n) in &count {
             if *n > 1 {
-                junctions.push(*key);
+                junctions.insert(*key);
             }
         }
         for way in &drivable {
-            junctions.push(vertex_key(way.points[0]));
-            junctions.push(vertex_key(*way.points.last().unwrap()));
+            junctions.insert(vertex_key(way.points[0]));
+            junctions.insert(vertex_key(*way.points.last().unwrap()));
         }
         let mut edges = Vec::new();
         for (wi, way) in drivable.iter().enumerate() {

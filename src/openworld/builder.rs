@@ -455,9 +455,23 @@ fn nearest_s_continuous(alignment: &Alignment, p: Vec2) -> f32 {
     if n == 1 {
         return alignment.samples[0].s_m;
     }
+    let step = (n / 64).max(1);
+    let mut near_i = 0usize;
+    let mut near_d2 = f32::INFINITY;
+    let mut i = 0usize;
+    while i < n {
+        let d = alignment.samples[i].local.distance_squared(p);
+        if d < near_d2 {
+            near_d2 = d;
+            near_i = i;
+        }
+        i += step;
+    }
+    let lo = near_i.saturating_sub(step + 1);
+    let hi = (near_i + step).min(n - 2);
     let mut best_d2 = f32::INFINITY;
     let mut best_s = 0.0f32;
-    for w in alignment.samples.windows(2) {
+    for w in alignment.samples[lo..=hi].windows(2) {
         let a = w[0];
         let b = w[1];
         let ab = b.local - a.local;
@@ -479,8 +493,29 @@ fn nearest_s_continuous(alignment: &Alignment, p: Vec2) -> f32 {
 
 /// Lateral distance from a point to the rail alignment.
 fn dist_to_alignment(alignment: &Alignment, p: Vec2) -> f32 {
+    let n = alignment.samples.len();
+    if n < 2 {
+        return n
+            .checked_sub(1)
+            .map(|i| p.distance(alignment.samples[i].local))
+            .unwrap_or(f32::INFINITY);
+    }
+    let step = (n / 64).max(1);
+    let mut near_i = 0usize;
+    let mut near_d2 = f32::INFINITY;
+    let mut i = 0usize;
+    while i < n {
+        let d = alignment.samples[i].local.distance_squared(p);
+        if d < near_d2 {
+            near_d2 = d;
+            near_i = i;
+        }
+        i += step;
+    }
+    let lo = near_i.saturating_sub(step + 1);
+    let hi = (near_i + step).min(n - 2);
     let mut best = f32::INFINITY;
-    for w in alignment.samples.windows(2) {
+    for w in alignment.samples[lo..=hi].windows(2) {
         best = best.min(dist_to_segment(p, w[0].local, w[1].local));
     }
     best
@@ -580,6 +615,102 @@ fn ground_surface(
     y
 }
 
+thread_local! {
+    static RAIL_BOUNDS_CACHE: std::cell::RefCell<Option<RailCache>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+struct RailCache {
+    rails_ptr: usize,
+    rails_len: usize,
+    align_ptr: usize,
+    sig: f32,
+    bounds: Vec<[f32; 4]>,
+    /// Natural ground height at every track point, so ground queries between
+    /// tracks interpolate a bed instead of looking up the DEM for every
+    /// nearby track at every terrain point.
+    beds: Vec<Vec<f32>>,
+}
+
+/// Cached axis-aligned bounds and natural bed heights per track, keyed by the
+/// slice address and a cheap content signature. Ground queries call this
+/// hundreds of thousands of times per chunk; walking every point of every
+/// track each time dominated dense junctions such as a city terminus throat.
+fn with_rail_bounds<R>(
+    alignment: &Alignment,
+    dem: &mut DemCache,
+    rails: &[super::world::OwRail],
+    f: impl FnOnce(&[[f32; 4]], &[Vec<f32>]) -> R,
+) -> R {
+    RAIL_BOUNDS_CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        let sig = rails.first().map_or(0.0, |r| {
+            r.points.first().map_or(0.0, |p| p.x + p.y * 0.37) + r.points.len() as f32 * 1.3
+        }) + alignment.length_m * 0.11
+            + alignment.origin.lat as f32
+            + alignment.origin.lon as f32 * 0.5;
+        let rebuild = match cache.as_ref() {
+            Some(c) => {
+                c.rails_ptr != rails.as_ptr() as usize
+                    || c.rails_len != rails.len()
+                    || c.align_ptr != alignment as *const Alignment as usize
+                    || c.sig != sig
+            }
+            None => true,
+        };
+        if rebuild {
+            let mut bounds = Vec::with_capacity(rails.len());
+            let mut beds = Vec::with_capacity(rails.len());
+            for r in rails {
+                let (mut x0, mut y0, mut x1, mut y1) = (
+                    f32::INFINITY,
+                    f32::INFINITY,
+                    f32::NEG_INFINITY,
+                    f32::NEG_INFINITY,
+                );
+                let mut b = Vec::with_capacity(r.points.len());
+                for p in &r.points {
+                    x0 = x0.min(p.x);
+                    y0 = y0.min(p.y);
+                    x1 = x1.max(p.x);
+                    y1 = y1.max(p.y);
+                    b.push(terrain_height(alignment, dem, *p));
+                }
+                bounds.push([x0, y0, x1, y1]);
+                beds.push(b);
+            }
+            *cache = Some(RailCache {
+                rails_ptr: rails.as_ptr() as usize,
+                rails_len: rails.len(),
+                align_ptr: alignment as *const Alignment as usize,
+                sig,
+                bounds,
+                beds,
+            });
+        }
+        let c = cache.as_ref().unwrap();
+        f(&c.bounds, &c.beds)
+    })
+}
+
+fn box_distance(p: Vec2, b: [f32; 4]) -> f32 {
+    let dx = if p.x < b[0] {
+        b[0] - p.x
+    } else if p.x > b[2] {
+        p.x - b[2]
+    } else {
+        0.0
+    };
+    let dy = if p.y < b[1] {
+        b[1] - p.y
+    } else if p.y > b[3] {
+        p.y - b[3]
+    } else {
+        0.0
+    };
+    (dx * dx + dy * dy).sqrt()
+}
+
 /// Blend the ground fit for every other track near `pa`. A track under the
 /// point contributes its flat bed; tracks further out fade smoothly to the
 /// natural ground. Weights are normalised to at most one, so two parallel
@@ -597,50 +728,41 @@ fn other_rail_bench_blend(
     // A rail farther away cannot change this point, so skip its height
     // lookup (the expensive part) and its segments.
     const REACH: f32 = 84.0;
-    for r in rails {
-        if r.points.len() < 2 {
-            continue;
-        }
-        let (mut x0, mut y0, mut x1, mut y1) = (
-            f32::INFINITY,
-            f32::INFINITY,
-            f32::NEG_INFINITY,
-            f32::NEG_INFINITY,
-        );
-        for p in &r.points {
-            x0 = x0.min(p.x);
-            y0 = y0.min(p.y);
-            x1 = x1.max(p.x);
-            y1 = y1.max(p.y);
-        }
-        if pa.x < x0 - REACH || pa.x > x1 + REACH || pa.y < y0 - REACH || pa.y > y1 + REACH {
-            continue;
-        }
-        let mut best: Option<(f32, Vec2)> = None;
-        for w in r.points.windows(2) {
-            let ab = w[1] - w[0];
-            let l2 = ab.length_squared();
-            if l2 < 1e-10 {
+    with_rail_bounds(alignment, dem, rails, |bounds, beds| {
+        for (i, r) in rails.iter().enumerate() {
+            if r.points.len() < 2 {
                 continue;
             }
-            let t = ((pa - w[0]).dot(ab) / l2).clamp(0.0, 1.0);
-            let q = w[0] + ab * t;
-            let d = pa.distance(q);
-            if best.map_or(true, |(bd, _)| d < bd) {
-                best = Some((d, q));
+            if box_distance(pa, bounds[i]) > REACH {
+                continue;
             }
+            let mut best: Option<(f32, f32)> = None;
+            for (k, w) in r.points.windows(2).enumerate() {
+                let ab = w[1] - w[0];
+                let l2 = ab.length_squared();
+                if l2 < 1e-10 {
+                    continue;
+                }
+                let t = ((pa - w[0]).dot(ab) / l2).clamp(0.0, 1.0);
+                let q = w[0] + ab * t;
+                let d = pa.distance(q);
+                if best.map_or(true, |(bd, _)| d < bd) {
+                    let b0 = beds[i].get(k).copied().unwrap_or(natural);
+                    let b1 = beds[i].get(k + 1).copied().unwrap_or(b0);
+                    best = Some((d, b0 + (b1 - b0) * t));
+                }
+            }
+            let Some((d, q_natural)) = best else {
+                continue;
+            };
+            if d > REACH {
+                continue;
+            }
+            let bed = q_natural + RAIL_TOP_ABOVE_BED_M
+                - (BALLAST_DEPTH_M + super::track_look::BALLAST_SHOULDER_DROP_M);
+            fits.push((d, bed));
         }
-        let Some((d, q)) = best else {
-            continue;
-        };
-        if d > REACH {
-            continue;
-        }
-        let q_natural = terrain_height(alignment, dem, q);
-        let bed = q_natural + RAIL_TOP_ABOVE_BED_M
-            - (BALLAST_DEPTH_M + super::track_look::BALLAST_SHOULDER_DROP_M);
-        fits.push((d, bed));
-    }
+    });
     blend_rail_benches(natural, &fits)
 }
 
@@ -700,27 +822,35 @@ fn other_rail_bed_at(
     rails: &[super::world::OwRail],
     pa: Vec2,
 ) -> Option<(f32, f32)> {
-    let mut best: Option<(f32, Vec2)> = None;
-    for r in rails {
-        if r.points.len() < 2 {
-            continue;
-        }
-        for w in r.points.windows(2) {
-            let ab = w[1] - w[0];
-            let l2 = ab.length_squared();
-            if l2 < 1e-10 {
+    let mut best: Option<(f32, f32)> = None;
+    with_rail_bounds(alignment, dem, rails, |bounds, beds| {
+        for (i, r) in rails.iter().enumerate() {
+            if r.points.len() < 2 {
                 continue;
             }
-            let t = ((pa - w[0]).dot(ab) / l2).clamp(0.0, 1.0);
-            let q = w[0] + ab * t;
-            let d = pa.distance(q);
-            if best.map_or(true, |(bd, _)| d < bd) {
-                best = Some((d, q));
+            if let Some((bd, _)) = best {
+                if box_distance(pa, bounds[i]) > bd {
+                    continue;
+                }
+            }
+            for (k, w) in r.points.windows(2).enumerate() {
+                let ab = w[1] - w[0];
+                let l2 = ab.length_squared();
+                if l2 < 1e-10 {
+                    continue;
+                }
+                let t = ((pa - w[0]).dot(ab) / l2).clamp(0.0, 1.0);
+                let q = w[0] + ab * t;
+                let d = pa.distance(q);
+                if best.map_or(true, |(bd, _)| d < bd) {
+                    let b0 = beds[i].get(k).copied().unwrap_or(0.0);
+                    let b1 = beds[i].get(k + 1).copied().unwrap_or(b0);
+                    best = Some((d, b0 + (b1 - b0) * t));
+                }
             }
         }
-    }
-    let (d, q) = best?;
-    let natural = terrain_height(alignment, dem, q);
+    });
+    let (d, natural) = best?;
     let bed = natural + RAIL_TOP_ABOVE_BED_M
         - (BALLAST_DEPTH_M + super::track_look::BALLAST_SHOULDER_DROP_M);
     Some((d, bed))

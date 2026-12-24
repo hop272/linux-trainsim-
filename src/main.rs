@@ -587,6 +587,7 @@ fn main() {
         .init_resource::<LoadingTask>()
         .init_resource::<openworld::SessionKind>()
         .init_resource::<openworld::map::OpenWorldUi>()
+        .init_resource::<openworld::map::PreviewPlanner>()
         .init_resource::<openworld::ui::MapBasemap>()
         .init_resource::<openworld::ui::MapBasemapLoading>()
         .init_resource::<openworld::ui::MapPainter>()
@@ -1148,6 +1149,7 @@ fn finish_preparing(
     } else {
         message_line.show("Route ready", 8.0);
     }
+    openworld::timing("Route ready: first frame built, entering driving session");
     info!("Route ready: first frame built, entering driving session");
     next.set(AppState::Playing);
 }

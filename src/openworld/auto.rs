@@ -978,26 +978,33 @@ fn plan_auto_route(
         from.lat.max(to.lat) + pad_lat,
         from.lon.max(to.lon) + pad_lon,
     );
-    let nwr_plan =
-        super::nwr::find_nwr_zip().and_then(|path| match super::nwr::read_zip_near(&path, bbox) {
-            Ok(model) => match model.plan_route(Vec::new(), from, to, from_name, to_name) {
-                Ok(plan) => {
-                    info!("Open World auto: route planned from local Network Rail Track Model");
-                    Some(plan)
-                }
-                Err(error) => {
-                    warn!(
-                        "Open World auto: NWR route plan failed: {}",
-                        error.message(from_name, to_name)
-                    );
-                    None
-                }
-            },
+    let nwr_plan = super::nwr::find_nwr_zip().and_then(|path| {
+        let started = std::time::Instant::now();
+        match super::nwr::plan_route_indexed(
+            &path,
+            from,
+            to,
+            from_name,
+            to_name,
+            Vec::new(),
+            None,
+        ) {
+            Ok(indexed) => {
+                info!(
+                    "Open World auto: route planned from NWR index in {:.2} s, read {} of {} links, {:.2} km",
+                    started.elapsed().as_secs_f32(),
+                    indexed.links_loaded,
+                    indexed.links_total,
+                    indexed.total_length_m / 1000.0
+                );
+                Some(indexed.plan)
+            }
             Err(error) => {
-                warn!("Open World auto: NWR data unavailable: {error}");
+                warn!("Open World auto: NWR route plan failed: {error}");
                 None
             }
-        });
+        }
+    });
     let plan = if let Some(plan) = nwr_plan {
         plan
     } else {

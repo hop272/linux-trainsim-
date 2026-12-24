@@ -24,13 +24,13 @@ use super::clearance;
 use super::corridor::{CorridorData, TreeKind};
 use super::corridor_stream::{
     CORRIDOR_CACHE_VERSION, CORRIDOR_CHUNK_LEN_M, CORRIDOR_SOURCE_OVERPASS, ChunkFetchOutcome,
-    CorridorChunkSpec, fetch_corridor_reply, load_corridor_chunk_cached, plan_corridor_chunks,
+    CorridorChunkSpec, fetch_corridor_reply, load_corridor_chunk_cached,
 };
 use super::dem::DemCache;
 use super::graph::RoutePlan;
-use super::map_data::{Bbox, RailWay, distance_to_polyline_m, haversine_m};
+use super::map_data::{Bbox, RailWay, haversine_m};
 use super::materials::{OwMaterials, Surface};
-use super::route_build::{self, Alignment, dem_height, from_local, to_local};
+use super::route_build::{self, Alignment, from_local, to_local};
 use super::route_build::{AlignStructureKind, RoadCrossing};
 use super::{LatLon, SessionKind};
 use crate::route::TrackPath;
@@ -38,6 +38,18 @@ use crate::settings::{Quality, SessionEntity, Settings};
 
 /// Length of one streamed chunk in metres along the track.
 pub const CHUNK_LEN_M: f32 = CORRIDOR_CHUNK_LEN_M;
+/// Length of the route alignment built before driving starts, metres.
+/// Later stretches are built in the background as the train moves.
+const START_ALIGN_M: f32 = 4500.0;
+/// How much of the route is added by one background extension, metres.
+const EXTEND_M: f32 = 4000.0;
+/// Overlap with the built alignment kept when building a new stretch, metres.
+const EXTEND_OVERLAP_M: f32 = 300.0;
+/// Start building the next stretch when this much built track is left, metres.
+const EXTEND_TRIGGER_M: f32 = 2200.0;
+/// Install budget while the loading screen is up (larger batches).
+const LOADING_INSTALL_MAX_PIECES: usize = 48;
+const LOADING_INSTALL_BUDGET_MS: u64 = 12;
 /// How far ahead of the train chunks are kept built.
 pub const AHEAD_M: f32 = 2600.0;
 /// How far behind the train a chunk stays.
@@ -469,6 +481,20 @@ pub fn dedupe_rail_ways(ways: &mut Vec<RailWay>) {
 
 // --- Prepared session data --------------------------------------------------
 
+/// How the rest of the route plan is produced as the train moves.
+pub struct RouteContinuation {
+    /// Final destination click point.
+    pub destination: LatLon,
+    /// True when the next stretch is planned from the NWR index.
+    pub nwr_indexed: bool,
+    /// Remaining plan points for a non-NWR route (trimmed as it is used).
+    pub remaining_plan: Vec<LatLon>,
+    /// Full route length from the route plan, metres.
+    pub total_length_m: f64,
+    /// True when the initial alignment already reaches the route end.
+    pub complete: bool,
+}
+
 /// Everything the loading thread prepared for an Open World session.
 pub struct OwPrepared {
     pub route_name: String,
@@ -480,14 +506,12 @@ pub struct OwPrepared {
     pub summary: String,
     pub osm_timestamp: String,
     pub corridor_cached: bool,
-    /// Chunk plan for the rest of the corridor, and the first unfetched chunk.
-    pub corridor_chunks: Vec<CorridorChunkSpec>,
-    pub corridor_next_chunk: usize,
-    pub os_chunks: Vec<CorridorChunkSpec>,
-    pub nwr_chunks: Vec<CorridorChunkSpec>,
     pub nwr_path: Option<PathBuf>,
     /// End distance of the chunks fetched before driving starts.
     pub corridor_ready_until_s: f32,
+    pub continuation: RouteContinuation,
+    pub has_nwr: bool,
+    pub has_os: bool,
 }
 
 #[derive(Resource, Default)]
@@ -949,8 +973,18 @@ pub struct OwData {
     nwr_routed_way_ids: Vec<i64>,
     nwr_fetcher: Option<NwrFetcher>,
     os_fetcher: Option<OsFetcher>,
+    projection: Option<ProjectionContext>,
     os_specs: Vec<CorridorChunkSpec>,
     os_fetched: HashSet<i32>,
+    has_nwr: bool,
+    has_os: bool,
+    use_osm: bool,
+    corridor_spec_next_idx: i32,
+    route_continuation: Option<RouteContinuation>,
+    route_complete: bool,
+    align_extend: Option<Mutex<std::sync::mpsc::Receiver<Result<ExtensionResult, String>>>>,
+    alignment_extension_started: Option<std::time::Instant>,
+    route_name_track: String,
     /// End distance of the contiguous corridor chunks ready to build into.
     pub corridor_ready_until_s: f32,
     /// Whether all planned corridor data has arrived.
@@ -1003,8 +1037,18 @@ impl Default for OwData {
             nwr_routed_way_ids: Vec::new(),
             nwr_fetcher: None,
             os_fetcher: None,
+            projection: None,
             os_specs: Vec::new(),
             os_fetched: HashSet::new(),
+            has_nwr: false,
+            has_os: false,
+            use_osm: true,
+            corridor_spec_next_idx: 0,
+            route_continuation: None,
+            route_complete: false,
+            align_extend: None,
+            alignment_extension_started: None,
+            route_name_track: String::new(),
             corridor_ready_until_s: 0.0,
             corridor_data_complete: true,
             corridor_ready_chunks: HashSet::new(),
@@ -1033,20 +1077,60 @@ impl Default for OwData {
 
 /// Background fetcher for the corridor chunks after the initial look-ahead.
 pub struct CorridorFetcher {
-    rx: Mutex<Receiver<Result<ChunkFetchOutcome, (i32, String)>>>,
+    rx: Mutex<Receiver<Result<CorridorFetchOutcome, (i32, String)>>>,
     join: Option<JoinHandle<()>>,
     remaining: usize,
+}
+
+/// Snapshot needed by a fetch worker to project features into the local
+/// track frame and find road crossings without using the render thread.
+#[derive(Clone)]
+struct ProjectionContext {
+    alignment: Arc<Alignment>,
+    route_index: Arc<LocalSegmentIndex>,
+    dem_root: PathBuf,
+}
+
+impl ProjectionContext {
+    fn project(
+        &self,
+        corridor: &CorridorData,
+        with_crossings: bool,
+    ) -> (OwFeatures, Vec<RoadCrossing>) {
+        let mut dem = DemCache::with_root(self.dem_root.clone());
+        let features =
+            project_features_indexed(&self.alignment, corridor, &mut dem, &self.route_index);
+        let mut crossings = Vec::new();
+        if with_crossings {
+            let mut align = (*self.alignment).clone();
+            route_build::extend_road_crossings(&mut align, corridor, &mut dem);
+            let ids: HashSet<i64> = corridor.roads.iter().map(|r| r.id).collect();
+            crossings = align
+                .road_crossings
+                .into_iter()
+                .filter(|c| ids.contains(&c.road_id))
+                .collect();
+        }
+        (features, crossings)
+    }
+}
+
+struct CorridorFetchOutcome {
+    outcome: ChunkFetchOutcome,
+    precomputed: Option<(OwFeatures, Vec<RoadCrossing>)>,
 }
 
 struct OsFetchOutcome {
     spec: CorridorChunkSpec,
     data: super::os::OsCorridor,
     cached: bool,
+    precomputed: Option<(OwFeatures, Vec<RoadCrossing>, String)>,
 }
 
 struct NwrFetchOutcome {
     specs: Vec<CorridorChunkSpec>,
     data: CorridorData,
+    features: Option<OwFeatures>,
 }
 
 struct NwrFetcher {
@@ -1075,6 +1159,7 @@ impl NwrFetcher {
         path: PathBuf,
         chunks: Vec<CorridorChunkSpec>,
         routed_way_ids: Vec<i64>,
+        projection: Option<ProjectionContext>,
     ) -> Option<Self> {
         if chunks.is_empty() {
             return None;
@@ -1113,7 +1198,9 @@ impl NwrFetcher {
         let join = std::thread::Builder::new()
             .name("ow-nwr-read".into())
             .spawn(move || {
+                let read_started = std::time::Instant::now();
                 let result = super::nwr::read_zip_near(&path, window.bbox);
+                let read_s = read_started.elapsed().as_secs_f32();
                 match result {
                     Ok(model) => {
                         let mut data = CorridorData::default();
@@ -1122,17 +1209,25 @@ impl NwrFetcher {
                             model.apply_to_corridor(&mut data);
                             data.nwr_routed_way_ids = routed_way_ids;
                         }
+                        let features = projection.as_ref().map(|p| p.project(&data, false).0);
+                        info!(
+                            "Open World NWR window {:.0}-{:.0} m: zip index read {:.2} s, {} link(s)",
+                            window.s0, window.s1, read_s, model.links.len()
+                        );
                         let _ = tx.send(Ok(NwrFetchOutcome {
                             specs: chunks,
                             data,
+                            features,
                         }));
                     }
                     Err(error) if error == "Track Model zip has no links in the corridor" => {
                         let mut data = CorridorData::default();
                         data.bbox = window.bbox;
+                        let features = projection.as_ref().map(|p| p.project(&data, false).0);
                         let _ = tx.send(Ok(NwrFetchOutcome {
                             specs: chunks,
                             data,
+                            features,
                         }));
                     }
                     Err(error) => {
@@ -1158,7 +1253,10 @@ impl Drop for OsFetcher {
 }
 
 impl OsFetcher {
-    fn spawn(chunks: Vec<CorridorChunkSpec>) -> Option<Self> {
+    fn spawn(
+        chunks: Vec<CorridorChunkSpec>,
+        projection: Option<ProjectionContext>,
+    ) -> Option<Self> {
         if chunks.is_empty() {
             return None;
         }
@@ -1185,9 +1283,40 @@ impl OsFetcher {
                     }
                 };
                 for spec in chunks {
+                    let started = std::time::Instant::now();
                     match store.read_corridor_cached(spec.bbox, |_, _, _| {}) {
                         Ok((data, cached)) => {
-                            if tx.send(Ok(OsFetchOutcome { spec, data, cached })).is_err() {
+                            let precomputed = projection.as_ref().map(|ctx| {
+                                let mut local = CorridorData::default();
+                                local.bbox = spec.bbox;
+                                let summary = super::os::apply_os_to_corridor(&mut local, &data);
+                                for way in &mut local.rail.ways {
+                                    way.tags.way_id = stable_os_feature_id(&way.points);
+                                }
+                                for road in &mut local.roads {
+                                    road.id = stable_os_feature_id(&road.points);
+                                }
+                                for water in &mut local.water {
+                                    water.id = stable_os_feature_id(&water.points);
+                                }
+                                let (features, crossings) = ctx.project(&local, true);
+                                (features, crossings, summary)
+                            });
+                            info!(
+                                "Open World OS chunk {}: read {:.2} s ({}), projection off render thread",
+                                spec.index,
+                                started.elapsed().as_secs_f32(),
+                                if cached { "cache" } else { "spatial read" }
+                            );
+                            if tx
+                                .send(Ok(OsFetchOutcome {
+                                    spec,
+                                    data,
+                                    cached,
+                                    precomputed,
+                                }))
+                                .is_err()
+                            {
                                 return;
                             }
                         }
@@ -1218,7 +1347,10 @@ impl Drop for CorridorFetcher {
 }
 
 impl CorridorFetcher {
-    fn spawn(remaining: Vec<CorridorChunkSpec>) -> Option<Self> {
+    fn spawn(
+        remaining: Vec<CorridorChunkSpec>,
+        projection: Option<ProjectionContext>,
+    ) -> Option<Self> {
         if remaining.is_empty() {
             return None;
         }
@@ -1237,9 +1369,27 @@ impl CorridorFetcher {
                             |bbox| fetch_corridor_reply(bbox, &|_, _| {}),
                         );
                         match result {
-                            Ok(data) => {
+                            Ok(mut data) => {
+                                let precomputed = projection.as_ref().map(|ctx| {
+                                    let mut local = data.clone();
+                                    let _ = super::track_align::fit_corridor_osm_rail(&mut local);
+                                    local.osm_live_ways = local
+                                        .rail
+                                        .ways
+                                        .iter()
+                                        .filter(|w| w.tags.is_live())
+                                        .cloned()
+                                        .collect();
+                                    let (features, crossings) = ctx.project(&local, true);
+                                    local.bbox = data.bbox;
+                                    (features, crossings)
+                                });
+                                let _ = &mut data;
                                 if tx
-                                    .send(Ok(ChunkFetchOutcome { spec, data, cached }))
+                                    .send(Ok(CorridorFetchOutcome {
+                                        outcome: ChunkFetchOutcome { spec, data, cached },
+                                        precomputed,
+                                    }))
                                     .is_err()
                                 {
                                     return;
@@ -1747,12 +1897,17 @@ fn commit_install(data: &mut OwData, install: ChunkInstall) {
         data.receivers.insert(install.idx, install.receivers);
     }
     data.chunks.insert(install.idx);
-    if data.initial_indices.remove(&install.idx) && data.initial_total > 0 {
+    let initial_done = data.initial_indices.remove(&install.idx);
+    if initial_done && data.initial_total > 0 {
         let done = data.initial_total - data.initial_indices.len();
         info!(
             "Open World initial chunks: {done} of {} ready",
             data.initial_total
         );
+        super::timing(&format!(
+            "install: chunk {} committed ({done}/{})",
+            install.idx, data.initial_total
+        ));
     }
 }
 
@@ -1840,6 +1995,95 @@ fn prune_chunks(
     data.cam_boxes.retain(|i, _| keep(i));
 }
 
+/// Bounding box of the alignment samples covering [s0, s1], plus a 380 m
+/// margin on each side for features beside the track.
+fn alignment_span_bbox(alignment: &Alignment, s0: f32, s1: f32) -> Bbox {
+    let (mut south, mut north, mut west, mut east) = (
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+    );
+    let mut any = false;
+    for sm in &alignment.samples {
+        if sm.s_m >= s0 - 2.0 && sm.s_m <= s1 + 2.0 {
+            south = south.min(sm.pos.lat);
+            north = north.max(sm.pos.lat);
+            west = west.min(sm.pos.lon);
+            east = east.max(sm.pos.lon);
+            any = true;
+        }
+    }
+    if !any {
+        south = alignment.origin.lat;
+        north = alignment.origin.lat;
+        west = alignment.origin.lon;
+        east = alignment.origin.lon;
+    }
+    let mid_lat = (south + north) * 0.5;
+    let margin_lat = 380.0 / 110_574.0;
+    let margin_lon = 380.0 / (111_320.0 * mid_lat.to_radians().cos().abs().max(0.01));
+    Bbox::new(
+        south - margin_lat,
+        west - margin_lon,
+        north + margin_lat,
+        east + margin_lon,
+    )
+}
+
+/// Append chunk specs for any part of the alignment that does not have one
+/// yet, and update which chunks have map data ready.
+fn append_alignment_specs(data: &mut OwData) {
+    let Some(alignment) = data.alignment.as_ref() else {
+        return;
+    };
+    let len = alignment.length_m;
+    let complete = data.route_complete || data.route_continuation.is_none();
+    let chunk_count = if complete {
+        (len / CHUNK_LEN_M).ceil() as i32
+    } else {
+        (len / CHUNK_LEN_M).floor() as i32
+    };
+    let start = data.corridor_spec_next_idx.max(0);
+    for idx in start..chunk_count {
+        let s0 = idx as f32 * CHUNK_LEN_M;
+        let s1 = if complete {
+            (s0 + CHUNK_LEN_M).min(len)
+        } else {
+            s0 + CHUNK_LEN_M
+        };
+        if s1 <= s0 + 0.5 {
+            continue;
+        }
+        let spec = CorridorChunkSpec {
+            index: idx,
+            s0,
+            s1,
+            bbox: alignment_span_bbox(alignment, s0, s1),
+        };
+        if data.use_osm {
+            data.corridor_specs.push(spec.clone());
+        }
+        if data.has_nwr {
+            data.nwr_specs.push(spec.clone());
+        }
+        if data.has_os {
+            data.os_specs.push(spec);
+        }
+    }
+    if chunk_count > data.corridor_spec_next_idx {
+        data.corridor_spec_next_idx = chunk_count;
+    }
+    let authoritative = data.has_nwr || data.has_os || !data.use_osm;
+    if authoritative || complete {
+        data.corridor_data_complete = true;
+        data.corridor_ready_until_s = data.corridor_ready_until_s.max(len);
+    } else {
+        data.corridor_data_complete = false;
+    }
+    refresh_corridor_ready_chunks(data);
+}
+
 fn refresh_corridor_ready_chunks(data: &mut OwData) {
     let Some(alignment) = data.alignment.as_ref() else {
         return;
@@ -1858,8 +2102,35 @@ fn refresh_corridor_ready_chunks(data: &mut OwData) {
     }
 }
 
+fn in_fetch_window(spec: &CorridorChunkSpec, centre: f32, behind: f32, ahead: f32) -> bool {
+    spec.s1 >= centre - behind && spec.s0 <= centre + ahead
+}
+
+fn can_request_nwr_chunk(data: &OwData, spec: &CorridorChunkSpec) -> bool {
+    !data.nwr_fetched.contains(&spec.index)
+}
+
+/// OS windows are fetched at the same time as NWR windows, not after them.
+fn can_request_os_chunk(data: &OwData, spec: &CorridorChunkSpec) -> bool {
+    !data.os_fetched.contains(&spec.index)
+}
+
+/// OSM gap data waits until both NWR and OS windows for the chunk are in.
+fn can_request_osm_chunk(data: &OwData, spec: &CorridorChunkSpec) -> bool {
+    (data.nwr_specs.is_empty() || data.nwr_fetched.contains(&spec.index))
+        && (data.os_specs.is_empty() || data.os_fetched.contains(&spec.index))
+        && !data.corridor_fetched.contains(&spec.index)
+}
+
 fn corridor_chunk_ready(data: &OwData, idx: i32) -> bool {
     if data.nwr_specs.iter().any(|spec| spec.index == idx) && !data.nwr_fetched.contains(&idx) {
+        return false;
+    }
+    if data.os_specs.iter().any(|spec| spec.index == idx) && !data.os_fetched.contains(&idx) {
+        return false;
+    }
+    let authoritative = !data.nwr_specs.is_empty() || !data.os_specs.is_empty();
+    if !authoritative && !data.corridor_specs.is_empty() && !data.corridor_fetched.contains(&idx) {
         return false;
     }
     data.corridor_ready_chunks.contains(&idx)
@@ -2162,7 +2433,8 @@ const OS_STARTUP_CHUNKS: usize = 8;
 
 fn startup_os_bbox(points: &[LatLon]) -> Option<Bbox> {
     let first = *points.first()?;
-    let target = f64::from(CORRIDOR_CHUNK_LEN_M) * OS_STARTUP_CHUNKS as f64;
+    let target = (f64::from(CORRIDOR_CHUNK_LEN_M) * OS_STARTUP_CHUNKS as f64)
+        .max(f64::from(START_ALIGN_M) + 100.0);
     let mut path = vec![first];
     let mut distance = 0.0;
     for pair in points.windows(2) {
@@ -2265,11 +2537,27 @@ fn prepare_openworld(
     );
 
     // Source order for Britain: Network Rail Track Model first, then OS Open
-    // Zoomstack, then OpenStreetMap only for gaps. Read NWR before anything
-    // else, straight from disk near the corridor box, read-only.
-    set_progress(progress, "Reading Network Rail Track Model...", 0, None);
+    // Zoomstack, then OpenStreetMap only for gaps. The route is planned from
+    // the cached NWR spatial index, reading links in pieces as they are
+    // needed instead of loading the whole graph.
+    let nwr_read_started = std::time::Instant::now();
+    super::timing("startup: route plan + NWR index start");
+    set_progress(
+        progress,
+        "Reading Network Rail Track Model index...",
+        0,
+        None,
+    );
     let nwr_path = super::nwr::find_nwr_zip();
-    let mut nwr_model: Option<super::nwr::NwrTrackModel> = match nwr_path.as_ref() {
+    let mut corridor = CorridorData::default();
+    corridor.bbox = bbox;
+    let mut plan = plan.clone();
+    let mut nwr_active = false;
+    let mut nwr_routed_way_ids = Vec::new();
+    let mut nwr_destination: Option<LatLon> = None;
+    let mut nwr_reached_end = false;
+    let mut nwr_total_override: Option<f64> = None;
+    match nwr_path.as_ref() {
         None => {
             crate::content::info(
                 "Open World sources",
@@ -2278,195 +2566,208 @@ fn prepare_openworld(
                     super::nwr::nwr_data_dir().display()
                 ),
             );
-            None
         }
         Some(path) => {
-            let started = std::time::Instant::now();
-            match super::nwr::read_zip_near_with_progress(&path, full_bbox, |done, total| {
-                set_progress(progress, "Reading Network Rail link records", done, total);
-            }) {
-                Ok(model) => {
+            let index_started = std::time::Instant::now();
+            match super::nwr::NwrIndex::open(path) {
+                Ok(index) => {
                     info!(
-                        "Network Rail Track Model: read {} in {:.2} s: {}",
-                        path.display(),
-                        started.elapsed().as_secs_f32(),
-                        model.summary()
+                        "OW timing: NWR index open {:.2} s",
+                        index_started.elapsed().as_secs_f32()
                     );
-                    Some(model)
+                    let total_links = index.total_links();
+                    let coverage_started = std::time::Instant::now();
+                    let has_nwr_coverage = index.has_links_near(&plan.points, 250.0);
+                    info!(
+                        "Open World NWR coverage check: {:.2} s",
+                        coverage_started.elapsed().as_secs_f32()
+                    );
+                    drop(index);
+                    if has_nwr_coverage {
+                        let start = plan.points[0];
+                        let end = *plan.points.last().unwrap_or(&start);
+                        let route_started = std::time::Instant::now();
+                        // Plan only the start stretch now. The next stretches are
+                        // planned from the same index as the train moves, so the
+                        // full NWR route is never held in memory at startup.
+                        match super::nwr::plan_route_stretch_indexed(
+                            path,
+                            start,
+                            end,
+                            route_name,
+                            route_name,
+                            f64::from(START_ALIGN_M + 500.0),
+                        ) {
+                            Ok(indexed) => {
+                                info!(
+                                    "Open World route start stretch follows {} NWR link(s), {:.0} m (planned in {:.2} s, read {} of {} links, reached end: {})",
+                                    indexed.way_ids.len(),
+                                    indexed.plan.length_m,
+                                    route_started.elapsed().as_secs_f32(),
+                                    indexed.links_loaded,
+                                    indexed.links_total,
+                                    indexed.reached_end
+                                );
+                                nwr_routed_way_ids = indexed.way_ids.clone();
+                                nwr_destination = Some(indexed.end_snap);
+                                nwr_reached_end = indexed.reached_end;
+                                nwr_total_override = Some(if indexed.reached_end {
+                                    indexed.total_length_m
+                                } else {
+                                    full_plan.length_m
+                                });
+                                plan = indexed.plan;
+                                nwr_active = true;
+                            }
+                            Err(error) => {
+                                let message = format!(
+                                    "NWR route plan failed ({}); NWR data is present for this corridor, so OS/OpenStreetMap rail is NOT used",
+                                    error
+                                );
+                                crate::content::problem("Network Rail", &message);
+                                return Err(message);
+                            }
+                        }
+                    } else {
+                        crate::content::info(
+                            "Open World sources",
+                            format!(
+                                "NWR: no NWR link lies near this route ({total_links} links in index); using {} rail",
+                                if use_osm { "OS/OpenStreetMap" } else { "OS" }
+                            ),
+                        );
+                    }
                 }
                 Err(error) => {
                     crate::content::problem(
                         "Network Rail",
                         format!("{error}; no valid NWR data, using OS/OpenStreetMap rail"),
                     );
-                    None
                 }
             }
-        }
-    };
-    let mut corridor = CorridorData::default();
-    corridor.bbox = bbox;
-    let mut plan = plan.clone();
-    let mut nwr_active = false;
-    let mut nwr_routed_way_ids = Vec::new();
-    if let Some(model) = &nwr_model {
-        let coverage_started = std::time::Instant::now();
-        let has_nwr_coverage = model.has_links_near(&plan.points, 250.0);
-        info!(
-            "Open World NWR coverage check: {:.2} s",
-            coverage_started.elapsed().as_secs_f32()
-        );
-        if has_nwr_coverage {
-            let start = plan.points[0];
-            let end = *plan.points.last().unwrap_or(&start);
-            let route_started = std::time::Instant::now();
-            match model.plan_route(Vec::new(), start, end, route_name, route_name) {
-                Ok(nwr_plan) => {
-                    info!(
-                        "Open World route follows {} NWR link(s), {:.0} m (planned in {:.2} s)",
-                        nwr_plan.way_count,
-                        nwr_plan.length_m,
-                        route_started.elapsed().as_secs_f32()
-                    );
-                    let links_started = std::time::Instant::now();
-                    nwr_routed_way_ids = model.routed_way_ids(&nwr_plan.points);
-                    info!(
-                        "Open World NWR routed-link match: {} link(s) in {:.2} s",
-                        nwr_routed_way_ids.len(),
-                        links_started.elapsed().as_secs_f32()
-                    );
-                    plan = nwr_plan;
-                    nwr_active = true;
-                }
-                Err(error) => {
-                    let message = format!(
-                        "NWR route plan failed ({}); NWR data is present for this corridor, so OS/OpenStreetMap rail is NOT used",
-                        error.message(route_name, route_name)
-                    );
-                    crate::content::problem("Network Rail", &message);
-                    return Err(message);
-                }
-            }
-        } else {
-            crate::content::info(
-                "Open World sources",
-                format!(
-                    "NWR: no NWR link lies near this route ({} loaded in corridor); using {} rail",
-                    model.links.len(),
-                    if use_osm { "OS/OpenStreetMap" } else { "OS" }
-                ),
-            );
         }
     }
+    info!(
+        "OW timing: NWR read and route plan {:.2} s",
+        nwr_read_started.elapsed().as_secs_f32()
+    );
+    super::timing("startup: route plan done");
+    // Build only the start stretch of the alignment now. The rest follows in
+    // the background as the train moves; the full NWR graph is never loaded.
+    let start_plan = clip_plan_prefix(&plan, START_ALIGN_M);
     // Read only the OS area needed to start driving. Later chunks use the
     // same spatial index and cache as the train moves along the route.
     let os_bbox_started = std::time::Instant::now();
-    let os_startup_bbox = startup_os_bbox(&plan.points).unwrap_or(bbox);
+    let os_startup_bbox = startup_os_bbox(&start_plan.points).unwrap_or(bbox);
     info!(
         "Open World OS startup area: computed in {:.2} s",
         os_bbox_started.elapsed().as_secs_f32()
     );
-    let mut nwr_local_model = None;
-    let nwr_summary = if nwr_active {
-        let model = nwr_model
-            .take()
-            .ok_or_else(|| "NWR route was selected without a Track Model".to_string())?;
-        let local = model.nearby(os_startup_bbox);
-        drop(model);
-        corridor.nwr_routed_way_ids = nwr_routed_way_ids.clone();
-        let summary = local.apply_to_corridor(&mut corridor);
-        nwr_local_model = Some(local);
-        Some(summary)
-    } else {
-        nwr_model = None;
-        None
-    };
-    set_progress(progress, "Opening OS map index...", 0, None);
-    let os_index_started = std::time::Instant::now();
-    let os_store = super::os::OsStore::open_if_present();
-    info!(
-        "Open World OS map index: lookup and open in {:.2} s",
-        os_index_started.elapsed().as_secs_f32()
+    // Fetch the NWR start window and the OS start window at the same time;
+    // apply NWR first, then OS, so NWR stays the top rail source.
+    let nwr_startup_started = std::time::Instant::now();
+    let os_startup_started = std::time::Instant::now();
+    set_progress(
+        progress,
+        "Reading NWR and OS windows near the start...",
+        0,
+        None,
     );
-    let os_corridor: Option<super::os::OsCorridor> = match os_store {
-        None => {
-            info!(
-                "OS maps data: no OS GeoPackage was found in {}; {}",
-                super::os::os_data_dir().display(),
-                if use_osm {
-                    "using OpenStreetMap only"
-                } else {
-                    "OSM is off, so only NWR and DEM will draw the world"
+    let nwr_path_for_thread = if nwr_active { nwr_path.clone() } else { None };
+    let nwr_thread = std::thread::Builder::new()
+        .name("ow-nwr-start".to_string())
+        .spawn(
+            move || -> Result<Option<super::nwr::NwrTrackModel>, String> {
+                let Some(path) = nwr_path_for_thread else {
+                    return Ok(None);
+                };
+                super::nwr::read_zip_near(&path, os_startup_bbox).map(Some)
+            },
+        );
+    let os_thread = std::thread::Builder::new()
+        .name("ow-os-start".to_string())
+        .spawn(move || -> Option<(super::os::OsCorridor, bool, String)> {
+            let store = match super::os::OsStore::open_if_present() {
+                None => {
+                    info!(
+                        "OS maps data: no OS GeoPackage was found in {}",
+                        super::os::os_data_dir().display()
+                    );
+                    return None;
                 }
-            );
-            None
-        }
-        Some(Err(error)) => {
-            crate::content::problem(
-                "OS maps",
-                format!(
-                    "{error}; {}",
-                    if use_osm {
-                        "using OpenStreetMap only"
-                    } else {
-                        "OSM is off, so only NWR and DEM will draw the world"
-                    }
-                ),
-            );
-            None
-        }
-        Some(Ok(store)) => {
-            set_progress(progress, "Reading OS maps near the start...", 0, None);
+                Some(Err(error)) => {
+                    crate::content::problem("OS maps", format!("{error}"));
+                    return None;
+                }
+                Some(Ok(store)) => store,
+            };
             let started = std::time::Instant::now();
-            match store.read_corridor_cached(os_startup_bbox, |done, total, layer| {
-                set_progress(
-                    progress,
-                    &format!("OS maps: {layer} layer"),
-                    done,
-                    Some(total),
-                );
-            }) {
+            match store.read_corridor_cached(os_startup_bbox, |_d, _t, _l| {}) {
                 Ok((os, cached)) => {
                     info!(
-                        "Open World OS maps: {} in {:.2} s ({}): {}",
+                        "Open World OS maps: {} in {:.2} s: {}",
                         if cached { "cache hit" } else { "spatial read" },
                         started.elapsed().as_secs_f32(),
-                        format!(
-                            "startup area {:.4},{:.4} to {:.4},{:.4}",
-                            os_startup_bbox.south,
-                            os_startup_bbox.west,
-                            os_startup_bbox.north,
-                            os_startup_bbox.east
-                        ),
                         os.summary()
                     );
-                    Some(os)
+                    Some((os, cached, String::new()))
                 }
                 Err(error) => {
-                    crate::content::problem(
-                        "OS maps",
-                        format!(
-                            "{error}; {}",
-                            if use_osm {
-                                "using OpenStreetMap only"
-                            } else {
-                                "OSM is off; no OSM features used"
-                            }
-                        ),
-                    );
+                    crate::content::problem("OS maps", format!("{error}"));
                     None
                 }
             }
+        });
+    let nwr_local_result = match nwr_thread {
+        Ok(handle) => match handle.join() {
+            Ok(result) => result,
+            Err(_) => Err("NWR startup read thread panicked".to_string()),
+        },
+        Err(e) => Err(format!("could not start NWR startup read thread: {e}")),
+    };
+    info!(
+        "OW timing: NWR start window read {:.2} s",
+        nwr_startup_started.elapsed().as_secs_f32()
+    );
+    super::timing("startup: NWR read done");
+    let mut nwr_local_model = None;
+    let nwr_summary = match nwr_local_result {
+        Ok(Some(model)) => {
+            corridor.nwr_routed_way_ids = nwr_routed_way_ids.clone();
+            let summary = model.apply_to_corridor(&mut corridor);
+            nwr_local_model = Some(model);
+            Some(summary)
+        }
+        Ok(None) => None,
+        Err(error) => {
+            crate::content::problem(
+                "Network Rail",
+                format!("{error}; continuing without local NWR window"),
+            );
+            None
         }
     };
-    let mut corridor_chunks: Vec<CorridorChunkSpec> = Vec::new();
-    let mut os_chunks: Vec<CorridorChunkSpec> = Vec::new();
-    let nwr_chunks = if nwr_active {
-        plan_corridor_chunks(&plan.points, CORRIDOR_CHUNK_LEN_M)
-    } else {
-        Vec::new()
+    let os_corridor: Option<super::os::OsCorridor> = match os_thread {
+        Ok(handle) => match handle.join() {
+            Ok(result) => result.map(|(os, _cached, _)| os),
+            Err(_) => {
+                crate::content::problem("OS maps", "OS startup read thread panicked");
+                None
+            }
+        },
+        Err(e) => {
+            crate::content::problem(
+                "OS maps",
+                format!("could not start OS startup read thread: {e}"),
+            );
+            None
+        }
     };
-    let corridor_next_chunk = 0usize;
+    info!(
+        "OW timing: OS start window read {:.2} s",
+        os_startup_started.elapsed().as_secs_f32()
+    );
+    super::timing("startup: OS read done");
     let corridor_cached = if !use_osm {
         info!(
             "Open World mode: Use OSM in Open World = Off; using NWR, OS Open Zoomstack and DEM only, with zero OpenStreetMap features"
@@ -2513,12 +2814,8 @@ fn prepare_openworld(
         Vec::new()
     };
 
-    if use_osm {
-        corridor_chunks = plan_corridor_chunks(&plan.points, CORRIDOR_CHUNK_LEN_M);
-    }
-    if os_corridor.is_some() {
-        os_chunks = plan_corridor_chunks(&plan.points, CORRIDOR_CHUNK_LEN_M);
-    }
+    // Chunk specs are added from the alignment as it grows, so only the
+    // area around the train and the next stretch are ever fetched.
     // Apply OS data after NWR: OS rail wins over OSM rail, while NWR links
     // stay the top rail source. OSM keeps only the gaps OS does not cover.
     if let Some(os) = &os_corridor {
@@ -2564,7 +2861,7 @@ fn prepare_openworld(
     };
     let profile_started = std::time::Instant::now();
     let alignment = route_build::build_alignment_with_os_progress(
-        &plan,
+        &start_plan,
         &corridor,
         os_snap,
         |p| {
@@ -2629,26 +2926,48 @@ fn prepare_openworld(
     }
     let track = route_build::track_from_alignment(&alignment, route_name, &description)?;
     let corridor_ready_until_s = alignment.length_m;
+    // Remaining non-NWR plan points for the background stretch builder. For
+    // NWR routes the next stretch is planned from the index on demand, so no
+    // route plan tail is kept.
+    let remaining_plan = if nwr_active {
+        Vec::new()
+    } else {
+        plan_tail_after(&plan.points, alignment.length_m)
+    };
+    let total_length_m = if nwr_active {
+        nwr_total_override.unwrap_or(f64::from(alignment.length_m))
+    } else {
+        f64::from(alignment.length_m) + plan_tail_length(&remaining_plan)
+    };
+    let complete = if nwr_active {
+        nwr_reached_end
+    } else {
+        f64::from(alignment.length_m) + 1.0 >= total_length_m
+    };
     set_progress(progress, "World data ready.", 0, None);
     info!(
-        "Open World build: {:.2} s, route {:.2} km, {} plan points, bbox {:.4},{:.4},{:.4},{:.4}",
+        "OW timing: alignment and profile {:.2} s, start stretch {:.0} m of {:.0} m route",
+        profile_started.elapsed().as_secs_f32(),
+        alignment.length_m,
+        total_length_m
+    );
+    super::timing("startup: alignment/profile done");
+    info!(
+        "Open World build: {:.2} s, start stretch {:.2} km, route {:.2} km, bbox {:.4},{:.4},{:.4},{:.4}",
         build_t0.elapsed().as_secs_f32(),
         alignment.length_m / 1000.0,
-        plan.points.len(),
+        total_length_m / 1000.0,
         bbox.south,
         bbox.west,
         bbox.north,
         bbox.east
     );
+    let has_os = os_corridor.is_some();
     Ok(OwPrepared {
         route_name: route_name.to_string(),
         summary,
         osm_timestamp: corridor.osm_timestamp.clone(),
         corridor_cached,
-        corridor_chunks,
-        corridor_next_chunk,
-        os_chunks,
-        nwr_chunks,
         nwr_path: if nwr_active { nwr_path } else { None },
         corridor_ready_until_s,
         alignment,
@@ -2656,7 +2975,75 @@ fn prepare_openworld(
         corridor,
         dem,
         bbox,
+        continuation: RouteContinuation {
+            destination: nwr_destination
+                .unwrap_or_else(|| plan.points.last().copied().unwrap_or(plan.end)),
+            nwr_indexed: nwr_active,
+            remaining_plan,
+            total_length_m,
+            complete,
+        },
+        has_nwr: nwr_active,
+        has_os,
     })
+}
+
+/// First part of a route plan up to `limit_m` along the polyline.
+fn clip_plan_prefix(plan: &RoutePlan, limit_m: f32) -> RoutePlan {
+    let limit = f64::from(limit_m.max(10.0));
+    if plan.length_m <= limit || plan.points.len() < 2 {
+        return plan.clone();
+    }
+    let mut points = vec![plan.points[0]];
+    let mut acc = 0.0;
+    for pair in plan.points.windows(2) {
+        let seg = haversine_m(pair[0], pair[1]);
+        if acc + seg >= limit {
+            let t = ((limit - acc) / seg.max(1e-9)).clamp(0.0, 1.0);
+            points.push(LatLon::new(
+                pair[0].lat + (pair[1].lat - pair[0].lat) * t,
+                pair[0].lon + (pair[1].lon - pair[0].lon) * t,
+            ));
+            break;
+        }
+        points.push(pair[1]);
+        acc += seg;
+    }
+    let length_m = points.windows(2).map(|w| haversine_m(w[0], w[1])).sum();
+    let mut out = plan.clone();
+    out.start = points[0];
+    out.end = *points.last().unwrap_or(&points[0]);
+    out.length_m = length_m;
+    out.points = points;
+    out
+}
+
+/// Plan points after `distance_m` along the polyline (first point is the cut).
+fn plan_tail_after(points: &[LatLon], distance_m: f32) -> Vec<LatLon> {
+    if points.len() < 2 {
+        return Vec::new();
+    }
+    let target = f64::from(distance_m);
+    let mut acc = 0.0;
+    for (i, pair) in points.windows(2).enumerate() {
+        let seg = haversine_m(pair[0], pair[1]);
+        if acc + seg >= target {
+            let t = ((target - acc) / seg.max(1e-9)).clamp(0.0, 1.0);
+            let cut = LatLon::new(
+                pair[0].lat + (pair[1].lat - pair[0].lat) * t,
+                pair[0].lon + (pair[1].lon - pair[0].lon) * t,
+            );
+            let mut out = vec![cut];
+            out.extend_from_slice(&points[i + 1..]);
+            return out;
+        }
+        acc += seg;
+    }
+    Vec::new()
+}
+
+fn plan_tail_length(points: &[LatLon]) -> f64 {
+    points.windows(2).map(|w| haversine_m(w[0], w[1])).sum()
 }
 
 /// Log and record in the F10 report exactly what each source gave and what
@@ -4585,12 +4972,10 @@ pub fn setup_openworld(
         osm_timestamp,
         corridor_cached,
         bbox,
-        corridor_chunks,
-        corridor_next_chunk,
-        os_chunks,
-        nwr_chunks,
         nwr_path,
-        corridor_ready_until_s,
+        continuation,
+        has_nwr,
+        has_os,
         ..
     } = prepared;
     let nwr_routed_way_ids = corridor.nwr_routed_way_ids.clone();
@@ -4622,53 +5007,86 @@ pub fn setup_openworld(
         features.areas.len(),
         features.masts.len()
     );
-    let corridor_data_complete = corridor_next_chunk >= corridor_chunks.len();
     data.stream = None;
-    data.corridor_specs = corridor_chunks.clone();
+    data.corridor_specs.clear();
     data.corridor_fetched.clear();
-    let startup_corridor_chunks = corridor_chunks
+    data.corridor_fetch = None;
+    data.corridor_spec_next_idx = 0;
+    data.os_specs.clear();
+    data.os_fetched.clear();
+    data.os_fetcher = None;
+    data.nwr_specs.clear();
+    data.nwr_fetched.clear();
+    data.nwr_path = nwr_path;
+    data.nwr_routed_way_ids = nwr_routed_way_ids;
+    data.nwr_fetcher = None;
+    data.has_nwr = has_nwr;
+    data.has_os = has_os;
+    data.use_osm = settings.use_osm_openworld;
+    data.route_complete = continuation.complete;
+    data.route_continuation = Some(continuation);
+    data.align_extend = None;
+    data.alignment_extension_started = None;
+    data.route_name_track = route_name.clone();
+    data.corridor_ready_until_s = 0.0;
+    data.corridor_data_complete = false;
+    data.corridor_ready_chunks.clear();
+    super::timing("startup: installing world data and queueing first chunks");
+    let initial_alignment = Arc::new(alignment.clone());
+    let initial_features = Arc::new(features.clone());
+    data.alignment = Some(alignment);
+    data.route_index = Some(route_index.clone());
+    data.features = features;
+    data.corridors = None;
+    data.dem = Some(dem);
+    data.route_name = route_name;
+    data.summary = summary;
+    data.osm_timestamp = osm_timestamp;
+    // Add chunk specs for the start stretch only. New specs are appended
+    // when the alignment extends ahead of the train.
+    append_alignment_specs(&mut data);
+    let startup_indices: Vec<i32> = data
+        .nwr_specs
+        .iter()
+        .chain(data.os_specs.iter())
+        .map(|spec| spec.index)
+        .collect::<HashSet<_>>()
+        .into_iter()
+        .collect();
+    if data.has_nwr {
+        let ids: Vec<i32> = data
+            .nwr_specs
+            .iter()
+            .filter(|spec| startup_indices.contains(&spec.index))
+            .map(|spec| spec.index)
+            .collect();
+        data.nwr_fetched.extend(ids);
+    }
+    if data.has_os {
+        let ids: Vec<i32> = data
+            .os_specs
+            .iter()
+            .filter(|spec| startup_indices.contains(&spec.index))
+            .map(|spec| spec.index)
+            .collect();
+        data.os_fetched.extend(ids);
+    }
+    refresh_corridor_ready_chunks(&mut data);
+    let projection = ProjectionContext {
+        alignment: initial_alignment.clone(),
+        route_index: route_index.clone(),
+        dem_root: super::data_dir(),
+    };
+    let startup_corridor_chunks: Vec<CorridorChunkSpec> = data
+        .corridor_specs
         .iter()
         .filter(|spec| spec.s0 < AHEAD_M)
         .cloned()
         .collect();
-    data.corridor_fetch = CorridorFetcher::spawn(startup_corridor_chunks);
+    data.corridor_fetch = CorridorFetcher::spawn(startup_corridor_chunks, Some(projection.clone()));
     if !data.corridor_specs.is_empty() && data.corridor_fetch.is_none() {
         warn!("Open World: could not start the nearby OSM fetch worker");
     }
-    data.os_specs = os_chunks.clone();
-    data.os_fetched.clear();
-    data.os_fetched.extend(
-        os_chunks
-            .iter()
-            .take(OS_STARTUP_CHUNKS)
-            .map(|spec| spec.index),
-    );
-    data.os_fetcher = None;
-    data.nwr_specs = nwr_chunks.clone();
-    data.nwr_fetched.clear();
-    data.nwr_fetched.extend(
-        nwr_chunks
-            .iter()
-            .take(OS_STARTUP_CHUNKS)
-            .map(|spec| spec.index),
-    );
-    data.nwr_path = nwr_path;
-    data.nwr_routed_way_ids = nwr_routed_way_ids;
-    data.nwr_fetcher = None;
-    data.corridor_ready_until_s = corridor_ready_until_s;
-    data.corridor_data_complete = corridor_data_complete;
-    let initial_alignment = Arc::new(alignment.clone());
-    let initial_features = Arc::new(features.clone());
-    data.alignment = Some(alignment);
-    data.route_index = Some(route_index);
-    data.features = features;
-    data.corridors = None;
-    data.dem = Some(dem);
-    data.corridor_ready_chunks.clear();
-    refresh_corridor_ready_chunks(&mut data);
-    data.route_name = route_name;
-    data.summary = summary;
-    data.osm_timestamp = osm_timestamp;
     data.chunks.clear();
     data.rt_tris.clear();
     data.cam_boxes.clear();
@@ -4679,6 +5097,7 @@ pub fn setup_openworld(
 
     // Start a small worker pool and queue the initial chunks behind the
     // loading screen. The same pool code runs in the full-load test.
+    data.projection = Some(projection);
     let inputs = Arc::new(ChunkInputs {
         track: track.clone(),
         quality: settings.quality,
@@ -4716,6 +5135,7 @@ pub fn setup_openworld(
             stream.pending.len(),
             data.initial_total
         );
+        super::timing(&format!("first chunks queued: {} initial", initial.len()));
     }
     data.stream = Some(stream);
     data.chunk_error = None;
@@ -4923,29 +5343,47 @@ fn apply_nwr_outcome(data: &mut OwData, outcome: NwrFetchOutcome) {
         );
         return;
     }
-    let route_index = data.route_index.clone();
-    let Some(alignment) = data.alignment.as_ref() else {
-        return;
-    };
-    let Some(dem) = data.dem.as_mut() else {
-        return;
-    };
-    let new_features = if let Some(route_index) = route_index {
-        project_features_indexed(alignment, &outcome.data, dem, &route_index)
+    let precomputed_used = outcome.features.is_some();
+    if let Some(features) = outcome.features {
+        data.features.merge_from(features);
     } else {
-        project_features(alignment, &outcome.data, dem)
-    };
-    data.features.merge_from(new_features);
+        let route_index = data.route_index.clone();
+        let Some(alignment) = data.alignment.as_ref() else {
+            return;
+        };
+        let Some(dem) = data.dem.as_mut() else {
+            return;
+        };
+        let new_features = if let Some(route_index) = route_index {
+            project_features_indexed(alignment, &outcome.data, dem, &route_index)
+        } else {
+            project_features(alignment, &outcome.data, dem)
+        };
+        data.features.merge_from(new_features);
+    }
     data.feature_revision = data.feature_revision.wrapping_add(1);
     info!(
-        "Open World source fill: NWR window {:.0}-{:.0} m supplied {} link(s)",
+        "Open World source fill: NWR window {:.0}-{:.0} m supplied {} link(s) ({} features applied)",
         outcome.specs.first().map_or(0.0, |spec| spec.s0),
         outcome.specs.last().map_or(0.0, |spec| spec.s1),
-        outcome.data.rail.ways.len()
+        outcome.data.rail.ways.len(),
+        if precomputed_used {
+            "precomputed"
+        } else {
+            "render"
+        }
     );
 }
 
-fn apply_corridor_outcome(data: &mut OwData, mut outcome: ChunkFetchOutcome) {
+fn apply_corridor_outcome(data: &mut OwData, outcome: ChunkFetchOutcome) {
+    apply_corridor_outcome_full(data, outcome, None);
+}
+
+fn apply_corridor_outcome_full(
+    data: &mut OwData,
+    mut outcome: ChunkFetchOutcome,
+    precomputed: Option<(OwFeatures, Vec<RoadCrossing>)>,
+) {
     data.corridor_fetched.insert(outcome.spec.index);
     let osm_counts = (
         outcome.data.rail.ways.len(),
@@ -4968,16 +5406,25 @@ fn apply_corridor_outcome(data: &mut OwData, mut outcome: ChunkFetchOutcome) {
     let Some(alignment) = data.alignment.as_mut() else {
         return;
     };
-    let Some(dem) = data.dem.as_mut() else {
-        return;
-    };
-    route_build::extend_road_crossings(alignment, &outcome.data, dem);
-    let new_features = if let Some(route_index) = route_index {
-        project_features_indexed(alignment, &outcome.data, dem, &route_index)
+    if let Some((features, crossings)) = precomputed {
+        let ids: HashSet<i64> = outcome.data.roads.iter().map(|r| r.id).collect();
+        alignment
+            .road_crossings
+            .retain(|c| !ids.contains(&c.road_id));
+        alignment.road_crossings.extend(crossings);
+        data.features.merge_from(features);
     } else {
-        project_features(alignment, &outcome.data, dem)
-    };
-    data.features.merge_from(new_features);
+        let Some(dem) = data.dem.as_mut() else {
+            return;
+        };
+        route_build::extend_road_crossings(alignment, &outcome.data, dem);
+        let new_features = if let Some(route_index) = route_index {
+            project_features_indexed(alignment, &outcome.data, dem, &route_index)
+        } else {
+            project_features(alignment, &outcome.data, dem)
+        };
+        data.features.merge_from(new_features);
+    }
     if let Some(corridor) = data.corridors.as_mut() {
         corridor.merge_from(&outcome.data);
     }
@@ -5035,30 +5482,49 @@ fn apply_os_outcome(data: &mut OwData, outcome: OsFetchOutcome) {
     let Some(alignment) = data.alignment.as_mut() else {
         return;
     };
-    let Some(dem) = data.dem.as_mut() else {
-        return;
+    let (summary_text, precomputed_used) = match outcome.precomputed {
+        Some((features, crossings, summary)) => {
+            let ids: HashSet<i64> = local.roads.iter().map(|r| r.id).collect();
+            alignment
+                .road_crossings
+                .retain(|c| !ids.contains(&c.road_id));
+            alignment.road_crossings.extend(crossings);
+            data.features.merge_from(features);
+            (summary, true)
+        }
+        None => {
+            let Some(dem) = data.dem.as_mut() else {
+                return;
+            };
+            route_build::extend_road_crossings(alignment, &local, dem);
+            let new_features = if let Some(route_index) = route_index {
+                project_features_indexed(alignment, &local, dem, &route_index)
+            } else {
+                project_features(alignment, &local, dem)
+            };
+            data.features.merge_from(new_features);
+            (summary, false)
+        }
     };
-    route_build::extend_road_crossings(alignment, &local, dem);
-    let new_features = if let Some(route_index) = route_index {
-        project_features_indexed(alignment, &local, dem, &route_index)
-    } else {
-        project_features(alignment, &local, dem)
-    };
-    data.features.merge_from(new_features);
     if let Some(corridor) = data.corridors.as_mut() {
         corridor.merge_from(&local);
     }
     data.os_fetched.insert(outcome.spec.index);
     data.feature_revision = data.feature_revision.wrapping_add(1);
     info!(
-        "Open World source fill: OS chunk {} ({}) {}",
+        "Open World source fill: OS chunk {} ({}) {} ({})",
         outcome.spec.index,
         if outcome.cached {
             "cache"
         } else {
             "spatial read"
         },
-        summary
+        summary_text,
+        if precomputed_used {
+            "projection precomputed"
+        } else {
+            "render projection"
+        }
     );
 }
 
@@ -5092,6 +5558,387 @@ fn queue_chunk(
     queue.cv.notify_one();
     stream.pending.insert(idx);
     true
+}
+
+/// Build one alignment window from the overlap points of the built alignment
+/// and the next stretch of plan points. Runs on the background thread.
+fn build_alignment_window(
+    overlap_points: &[LatLon],
+    stretch_points: &[LatLon],
+    dem_root: &std::path::Path,
+) -> Result<Alignment, String> {
+    let mut combined = overlap_points.to_vec();
+    for p in stretch_points {
+        if combined
+            .last()
+            .map(|last| haversine_m(*last, *p) > 0.05)
+            .unwrap_or(true)
+        {
+            combined.push(*p);
+        }
+    }
+    if combined.len() < 2 {
+        return Err("route extension has no new points".to_string());
+    }
+    let length_m = combined.windows(2).map(|w| haversine_m(w[0], w[1])).sum();
+    let sub = RoutePlan {
+        start: combined[0],
+        end: *combined.last().unwrap(),
+        length_m,
+        points: combined.clone(),
+        stations: Vec::new(),
+        start_snap_m: 0.0,
+        end_snap_m: 0.0,
+        electrified: false,
+        electrified_fraction: 0.0,
+        gauge_assumed: false,
+        maxspeed_kmh: None,
+        tracks_max: 1,
+        warnings: Vec::new(),
+        way_count: 0,
+    };
+    let (mut south, mut north, mut west, mut east) = (
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+    );
+    for p in &combined {
+        south = south.min(p.lat);
+        north = north.max(p.lat);
+        west = west.min(p.lon);
+        east = east.max(p.lon);
+    }
+    let mut corridor = CorridorData::default();
+    corridor.bbox = Bbox::new(south - 0.01, west - 0.01, north + 0.01, east + 0.01);
+    // Use the smoothing path for the window: NWR routes smooth their link
+    // geometry, non-NWR routes have no corridor data for the new stretch yet.
+    corridor.nwr_routed_way_ids = vec![-2_000_000];
+    let mut dem = DemCache::with_root(dem_root.to_path_buf());
+    route_build::build_alignment_with_os_progress(
+        &sub,
+        &corridor,
+        None,
+        |p| {
+            super::mesh::dem_ground(&mut dem, p.lat, p.lon)
+                .ok_or_else(|| format!("DEM height at {:.5}, {:.5}", p.lat, p.lon))
+        },
+        |_, _| {},
+    )
+}
+
+enum ExtendSource {
+    Nwr {
+        path: PathBuf,
+        from: LatLon,
+        destination: LatLon,
+        route_name: String,
+    },
+    Plan {
+        points: Vec<LatLon>,
+        reached_end: bool,
+    },
+}
+
+struct ExtendJob {
+    overlap_points: Vec<LatLon>,
+    overlap_len: f32,
+    source: ExtendSource,
+    dem_root: PathBuf,
+}
+
+struct ExtensionResult {
+    window: Alignment,
+    overlap_len: f32,
+    way_ids: Vec<i64>,
+    reached_end: bool,
+}
+
+fn run_extension(job: ExtendJob) -> Result<ExtensionResult, String> {
+    let (stretch_points, way_ids, reached_end) = match job.source {
+        ExtendSource::Nwr {
+            path,
+            from,
+            destination,
+            route_name,
+        } => {
+            let indexed = super::nwr::plan_route_stretch_indexed(
+                &path,
+                from,
+                destination,
+                &route_name,
+                &route_name,
+                f64::from(EXTEND_M),
+            )?;
+            (indexed.plan.points, indexed.way_ids, indexed.reached_end)
+        }
+        ExtendSource::Plan {
+            points,
+            reached_end,
+        } => (points, Vec::new(), reached_end),
+    };
+    let window = build_alignment_window(&job.overlap_points, &stretch_points, &job.dem_root)?;
+    Ok(ExtensionResult {
+        window,
+        overlap_len: job.overlap_len,
+        way_ids,
+        reached_end,
+    })
+}
+
+/// Start building the next stretch when the train is getting close to the
+/// end of the built alignment.
+fn maybe_spawn_extension(data: &mut OwData, centre_s: f32) {
+    if data.align_extend.is_some() || data.route_complete {
+        return;
+    }
+    let Some(alignment) = data.alignment.as_ref() else {
+        return;
+    };
+    let old_len = alignment.length_m;
+    if old_len - centre_s > EXTEND_TRIGGER_M {
+        return;
+    }
+    let Some(cont) = data.route_continuation.as_mut() else {
+        data.route_complete = true;
+        return;
+    };
+    if cont.complete {
+        data.route_complete = true;
+        return;
+    }
+    let start_s = (old_len - EXTEND_OVERLAP_M).max(0.0);
+    let overlap_points: Vec<LatLon> = alignment
+        .samples
+        .iter()
+        .filter(|sm| sm.s_m >= start_s - 0.01)
+        .map(|sm| sm.pos)
+        .collect();
+    let overlap_first = alignment
+        .samples
+        .iter()
+        .find(|sm| sm.s_m >= start_s - 0.01)
+        .map(|sm| sm.s_m)
+        .unwrap_or(old_len);
+    let overlap_len = (old_len - overlap_first).max(0.0);
+    let Some(&from) = overlap_points.last() else {
+        return;
+    };
+    let nwr_indexed = cont.nwr_indexed;
+    let destination = cont.destination;
+    let source = if nwr_indexed {
+        let Some(path) = data.nwr_path.clone() else {
+            data.route_complete = true;
+            cont.complete = true;
+            return;
+        };
+        ExtendSource::Nwr {
+            path,
+            from,
+            destination,
+            route_name: data.route_name_track.clone(),
+        }
+    } else {
+        let mut remaining = std::mem::take(&mut cont.remaining_plan);
+        if remaining.len() < 2 {
+            data.route_complete = true;
+            cont.complete = true;
+            return;
+        }
+        let mut stretch = vec![remaining[0]];
+        let mut acc = 0.0f64;
+        let mut idx = 1usize;
+        while idx < remaining.len() {
+            acc += haversine_m(remaining[idx - 1], remaining[idx]);
+            stretch.push(remaining[idx]);
+            idx += 1;
+            if acc >= f64::from(EXTEND_M) {
+                break;
+            }
+        }
+        let reached = idx >= remaining.len() || plan_tail_length(&remaining[idx - 1..]) < 2.0;
+        // Drop plan points behind the new end; keep only the next stretch.
+        cont.remaining_plan = if reached {
+            Vec::new()
+        } else {
+            remaining[idx - 1..].to_vec()
+        };
+        remaining.clear();
+        if reached {
+            cont.complete = true;
+        }
+        ExtendSource::Plan {
+            points: stretch,
+            reached_end: reached,
+        }
+    };
+    let job = ExtendJob {
+        overlap_points,
+        overlap_len,
+        source,
+        dem_root: super::data_dir(),
+    };
+    let (tx, rx) = mpsc::channel();
+    let spawned = std::thread::Builder::new()
+        .name("ow-route-extend".to_string())
+        .spawn(move || {
+            let result = run_extension(job);
+            let _ = tx.send(result);
+        });
+    if spawned.is_ok() {
+        info!(
+            "Open World route extension: building next {:.0} m from {:.0} m ({})",
+            EXTEND_M,
+            old_len,
+            if nwr_indexed {
+                "NWR index"
+            } else {
+                "plan tail"
+            }
+        );
+        data.align_extend = Some(Mutex::new(rx));
+        data.alignment_extension_started = Some(std::time::Instant::now());
+    } else {
+        error!("Open World: could not start route extension worker");
+        data.route_complete = true;
+    }
+}
+
+/// Merge a finished extension window into the built alignment, rebuild the
+/// route index and game track, and add chunk specs for the new stretch.
+fn poll_alignment_extension(data: &mut OwData, track: &mut TrackPath) {
+    let result = match data.align_extend.as_ref() {
+        None => return,
+        Some(rx) => {
+            let Ok(rx) = rx.lock() else {
+                return;
+            };
+            match rx.try_recv() {
+                Ok(result) => result,
+                Err(std::sync::mpsc::TryRecvError::Empty) => return,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    Err("route extension worker stopped".to_string())
+                }
+            }
+        }
+    };
+    data.align_extend = None;
+    let elapsed = data
+        .alignment_extension_started
+        .take()
+        .map(|t| t.elapsed().as_secs_f32())
+        .unwrap_or(0.0);
+    let ext = match result {
+        Ok(ext) => ext,
+        Err(error) => {
+            error!("Open World route extension failed: {error}; keeping built alignment");
+            data.route_complete = true;
+            if let Some(cont) = data.route_continuation.as_mut() {
+                cont.complete = true;
+            }
+            return;
+        }
+    };
+    let Some(mut alignment) = data.alignment.take() else {
+        return;
+    };
+    let old_len = alignment.length_m;
+    let window_start_s = (old_len - ext.overlap_len).max(0.0);
+    let l0 = alignment.local_at(window_start_s).0;
+    let first_new = ext
+        .window
+        .samples
+        .iter()
+        .position(|sm| sm.s_m > ext.overlap_len + 0.5)
+        .unwrap_or(ext.window.samples.len());
+    let delta = if first_new < ext.window.samples.len() {
+        let sm = &ext.window.samples[first_new];
+        let at_s = (window_start_s + sm.s_m).min(old_len.max(0.1));
+        let (_, old_elev) = alignment.local_at(at_s);
+        let old_elev_abs = old_elev + alignment.base_elev_m;
+        old_elev_abs - sm.elev_m
+    } else {
+        0.0
+    };
+    let blend = 40usize;
+    let mut added = 0usize;
+    for (k, sm) in ext.window.samples.iter().enumerate().skip(first_new) {
+        let mut c = *sm;
+        c.s_m = window_start_s + sm.s_m;
+        c.local += l0;
+        let w = (1.0 - k as f32 / blend as f32).clamp(0.0, 1.0);
+        c.elev_m += delta * w;
+        alignment.samples.push(c);
+        added += 1;
+    }
+    if added == 0 {
+        data.alignment = Some(alignment);
+        return;
+    }
+    alignment.length_m = alignment.samples.last().map(|s| s.s_m).unwrap_or(old_len);
+    for mut st in ext.window.structures {
+        st.s0 += window_start_s;
+        st.s1 += window_start_s;
+        if st.s1 > old_len + 0.5 {
+            alignment.structures.push(st);
+        }
+    }
+    for (name, s) in ext.window.stations {
+        let ns = s + window_start_s;
+        if ns > old_len + 0.5 && !alignment.stations.iter().any(|(n, _)| n == &name) {
+            alignment.stations.push((name, ns));
+        }
+    }
+    for mut c in ext.window.road_crossings {
+        if c.s > ext.overlap_len + 0.1 {
+            c.s += window_start_s;
+            c.pos += l0;
+            alignment.road_crossings.push(c);
+        }
+    }
+    alignment.electrified = alignment.electrified || ext.window.electrified;
+    alignment.maxspeed_kmh = alignment.maxspeed_kmh.or(ext.window.maxspeed_kmh);
+    for id in ext.way_ids {
+        if !data.nwr_routed_way_ids.contains(&id) {
+            data.nwr_routed_way_ids.push(id);
+        }
+    }
+    let new_len = alignment.length_m;
+    if ext.reached_end {
+        data.route_complete = true;
+        if let Some(cont) = data.route_continuation.as_mut() {
+            cont.complete = true;
+            cont.remaining_plan.clear();
+        }
+    }
+    let new_index = Arc::new(LocalSegmentIndex::from_alignment(&alignment));
+    let new_alignment_arc = Arc::new(alignment.clone());
+    let total_m = data
+        .route_continuation
+        .as_ref()
+        .map(|c| c.total_length_m)
+        .unwrap_or(new_len as f64);
+    let description = format!(
+        "Open World corridor, {:.2} km, streamed in stretches",
+        total_m / 1000.0
+    );
+    match route_build::track_from_alignment(&alignment, &data.route_name_track, &description) {
+        Ok(new_track) => *track = new_track,
+        Err(error) => error!("Open World: could not rebuild track after extension: {error}"),
+    }
+    data.alignment = Some(alignment);
+    data.route_index = Some(new_index.clone());
+    data.projection = Some(ProjectionContext {
+        alignment: new_alignment_arc,
+        route_index: new_index,
+        dem_root: super::data_dir(),
+    });
+    data.feature_revision = data.feature_revision.wrapping_add(1);
+    append_alignment_specs(data);
+    info!(
+        "Open World route extension: alignment now {:.0} m of {:.0} m (built in {:.2} s, reached end: {})",
+        new_len, total_m, elapsed, ext.reached_end
+    );
 }
 
 /// Install the first chunks behind the loading screen. This runs in the
@@ -5134,8 +5981,8 @@ pub fn stream_initial_openworld(
         &mats,
         0.0,
         Some((
-            INSTALL_MAX_PIECES,
-            std::time::Duration::from_millis(INSTALL_BUDGET_MS),
+            LOADING_INSTALL_MAX_PIECES,
+            std::time::Duration::from_millis(LOADING_INSTALL_BUDGET_MS),
         )),
     );
     data.stream = Some(stream);
@@ -5149,7 +5996,7 @@ pub fn stream_openworld(
     mut data: ResMut<OwData>,
     mut meshes: ResMut<Assets<Mesh>>,
     mats: Option<Res<OwMaterials>>,
-    track: Res<TrackPath>,
+    mut track: ResMut<TrackPath>,
     mut state: ResMut<crate::train::TrainState>,
     settings: Res<Settings>,
     chunks: Query<(Entity, &OwChunk)>,
@@ -5162,6 +6009,10 @@ pub fn stream_openworld(
     };
     let stream_started = std::time::Instant::now();
     let mut pieces_added = 0usize;
+    // Apply any finished route extension and start the next one before the
+    // chunk/fetch passes use the alignment.
+    poll_alignment_extension(&mut data, &mut track);
+    maybe_spawn_extension(&mut data, state.s_front);
     {
         let mut got = Vec::new();
         let mut failed = Vec::new();
@@ -5228,7 +6079,7 @@ pub fn stream_openworld(
     // Pick up any corridor chunks fetched in the background and add their
     // features before new geometry chunks are queued.
     {
-        let mut got: Vec<ChunkFetchOutcome> = Vec::new();
+        let mut got: Vec<CorridorFetchOutcome> = Vec::new();
         let mut failed: Vec<(i32, String)> = Vec::new();
         let mut finished = false;
         let mut received = 0usize;
@@ -5256,9 +6107,9 @@ pub fn stream_openworld(
         }
         let mut refreshed: Vec<(i32, i32)> = Vec::new();
         for outcome in got {
-            let s0 = outcome.spec.s0;
-            let s1 = outcome.spec.s1;
-            apply_corridor_outcome(&mut data, outcome);
+            let s0 = outcome.outcome.spec.s0;
+            let s1 = outcome.outcome.spec.s1;
+            apply_corridor_outcome_full(&mut data, outcome.outcome, outcome.precomputed);
             let lo = (s0 / CHUNK_LEN_M).floor() as i32;
             let hi = (((s1 - 1e-3) / CHUNK_LEN_M).floor() as i32).max(lo);
             refreshed.push((lo, hi));
@@ -5411,9 +6262,8 @@ pub fn stream_openworld(
                 .nwr_specs
                 .iter()
                 .filter(|spec| {
-                    spec.s1 >= centre - behind_m
-                        && spec.s0 <= centre + ahead_m
-                        && !data.nwr_fetched.contains(&spec.index)
+                    in_fetch_window(spec, centre, behind_m, ahead_m)
+                        && can_request_nwr_chunk(&data, spec)
                 })
                 .cloned()
                 .collect();
@@ -5430,8 +6280,12 @@ pub fn stream_openworld(
                     requested.len(),
                     centre
                 );
-                data.nwr_fetcher =
-                    NwrFetcher::spawn(path, requested, data.nwr_routed_way_ids.clone());
+                data.nwr_fetcher = NwrFetcher::spawn(
+                    path,
+                    requested,
+                    data.nwr_routed_way_ids.clone(),
+                    data.projection.clone(),
+                );
                 if data.nwr_fetcher.is_none() {
                     error!("Open World: could not start the nearby NWR read worker");
                     data.nwr_fetched.extend(requested_ids);
@@ -5446,10 +6300,8 @@ pub fn stream_openworld(
             .os_specs
             .iter()
             .filter(|spec| {
-                spec.s1 >= centre - behind_m
-                    && spec.s0 <= centre + ahead_m
-                    && (data.nwr_specs.is_empty() || data.nwr_fetched.contains(&spec.index))
-                    && !data.os_fetched.contains(&spec.index)
+                in_fetch_window(spec, centre, behind_m, ahead_m)
+                    && can_request_os_chunk(&data, spec)
             })
             .cloned()
             .collect();
@@ -5466,7 +6318,7 @@ pub fn stream_openworld(
                 centre
             );
             let requested_ids: Vec<i32> = requested.iter().map(|spec| spec.index).collect();
-            data.os_fetcher = OsFetcher::spawn(requested);
+            data.os_fetcher = OsFetcher::spawn(requested, data.projection.clone());
             if data.os_fetcher.is_none() {
                 error!("Open World: could not start the nearby OS read worker");
                 data.os_fetched.extend(requested_ids);
@@ -5479,11 +6331,8 @@ pub fn stream_openworld(
             .corridor_specs
             .iter()
             .filter(|spec| {
-                spec.s1 >= centre - behind_m
-                    && spec.s0 <= centre + ahead_m
-                    && (data.nwr_specs.is_empty() || data.nwr_fetched.contains(&spec.index))
-                    && (data.os_specs.is_empty() || data.os_fetched.contains(&spec.index))
-                    && !data.corridor_fetched.contains(&spec.index)
+                in_fetch_window(spec, centre, behind_m, ahead_m)
+                    && can_request_osm_chunk(&data, spec)
             })
             .cloned()
             .collect();
@@ -5500,7 +6349,7 @@ pub fn stream_openworld(
                 requested.len(),
                 centre
             );
-            data.corridor_fetch = CorridorFetcher::spawn(requested);
+            data.corridor_fetch = CorridorFetcher::spawn(requested, data.projection.clone());
             if data.corridor_fetch.is_none() {
                 warn!("Open World: could not start the nearby OSM fetch worker");
                 data.corridor_fetched.extend(requested_ids);
@@ -5687,6 +6536,10 @@ pub fn cleanup_openworld(mut data: ResMut<OwData>) {
     data.corridor_ready_chunks.clear();
     data.prepared = None;
     data.alignment = None;
+    data.projection = None;
+    data.route_continuation = None;
+    data.align_extend = None;
+    data.route_complete = false;
     data.route_index = None;
     data.features = OwFeatures::default();
     data.corridors = None;
@@ -5912,6 +6765,78 @@ mod stream_tests {
         assert!(in_keep(10, 1, 8));
         assert!(!in_keep(11, 1, 8));
         assert!(!in_keep(-2, 0, 3));
+    }
+
+    #[test]
+    fn concurrent_nwr_os_fetch_order_keeps_osm_after_both() {
+        let mut data = OwData::default();
+        let spec = CorridorChunkSpec {
+            index: 2,
+            s0: 1000.0,
+            s1: 1500.0,
+            bbox: super::super::map_data::Bbox::new(0.0, 0.0, 1.0, 1.0),
+        };
+        data.nwr_specs = vec![spec.clone()];
+        data.os_specs = vec![spec.clone()];
+        data.corridor_specs = vec![spec.clone()];
+        // NWR and OS are requested in the same window, at the same time.
+        assert!(in_fetch_window(&spec, 900.0, 20.0, 1100.0));
+        assert!(can_request_nwr_chunk(&data, &spec));
+        assert!(
+            can_request_os_chunk(&data, &spec),
+            "OS must not wait for NWR to be fetched"
+        );
+        // OSM still waits for both.
+        assert!(!can_request_osm_chunk(&data, &spec));
+        data.nwr_fetched.insert(2);
+        assert!(!can_request_osm_chunk(&data, &spec));
+        assert!(!corridor_chunk_ready(&data, 2));
+        data.os_fetched.insert(2);
+        assert!(can_request_osm_chunk(&data, &spec));
+        assert!(!corridor_chunk_ready(&data, 2));
+        data.corridor_ready_chunks.insert(2);
+        assert!(corridor_chunk_ready(&data, 2));
+        // If OS arrives first, OSM stays locked and the chunk is not ready.
+        data.nwr_fetched.remove(&2);
+        data.os_fetched.insert(2);
+        assert!(!can_request_osm_chunk(&data, &spec));
+        assert!(!corridor_chunk_ready(&data, 2));
+        // OSM outcomes never make a chunk ready ahead of NWR/OS data.
+        data.corridor_fetched.insert(2);
+        data.corridor_ready_chunks.insert(2);
+        assert!(!corridor_chunk_ready(&data, 2));
+    }
+
+    #[test]
+    fn start_plan_keeps_only_the_start_stretch_and_plan_tail() {
+        let start = LatLon::new(56.0, -3.0);
+        let dx = 1000.0 / (111_320.0 * start.lat.to_radians().cos());
+        let points: Vec<LatLon> = (0..20)
+            .map(|i| LatLon::new(start.lat, start.lon + dx * i as f64))
+            .collect();
+        let full_len = plan_tail_length(&points);
+        let plan = RoutePlan {
+            start: points[0],
+            end: *points.last().unwrap(),
+            length_m: full_len,
+            points: points.clone(),
+            stations: Vec::new(),
+            start_snap_m: 0.0,
+            end_snap_m: 0.0,
+            electrified: false,
+            electrified_fraction: 0.0,
+            gauge_assumed: false,
+            maxspeed_kmh: None,
+            tracks_max: 1,
+            warnings: Vec::new(),
+            way_count: 0,
+        };
+        let start_plan = clip_plan_prefix(&plan, 4500.0);
+        assert!((start_plan.length_m - 4500.0).abs() < 2.0);
+        assert!(start_plan.points.len() < plan.points.len() / 2);
+        let tail = plan_tail_after(&plan.points, start_plan.length_m as f32);
+        assert!((plan_tail_length(&tail) - (full_len - start_plan.length_m)).abs() < 1.0);
+        assert!(tail.len() < plan.points.len());
     }
 
     #[test]

@@ -70,8 +70,25 @@ pub fn nearest_lateral(alignment: &Alignment, p: Vec2) -> (f32, f32, f32) {
             sm.elev_m - alignment.base_elev_m,
         );
     }
+    // Coarse scan over samples, then project on the nearby segments only.
+    // Feature and ground ribbon builders call this hundreds of thousands of
+    // times; a full walk of every sample each time is quadratic.
+    let step = (n / 64).max(1);
+    let mut near_i = 0usize;
+    let mut near_d2 = f32::INFINITY;
+    let mut i = 0usize;
+    while i < n {
+        let d = alignment.samples[i].local.distance_squared(p);
+        if d < near_d2 {
+            near_d2 = d;
+            near_i = i;
+        }
+        i += step;
+    }
+    let lo = near_i.saturating_sub(step + 1);
+    let hi = (near_i + step).min(n.saturating_sub(2));
     let mut best = (f32::INFINITY, 0.0f32, 0.0f32, 0.0f32);
-    for w in alignment.samples.windows(2) {
+    for w in alignment.samples[lo..=hi].windows(2) {
         let (a, b) = (&w[0], &w[1]);
         let ab = b.local - a.local;
         let l2 = ab.length_squared();

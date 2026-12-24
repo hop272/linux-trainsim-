@@ -507,12 +507,50 @@ pub fn update_ow_rt(
     let chunks_changed = keys != scene.last_chunks;
     let moved = cam_pos.distance(scene.last_pos) > REBUILD_DIST_M;
     if !scene.built || chunks_changed || moved {
+        // The GPU storage binding for the triangle array is limited to
+        // 128 MB (6 vec4 per triangle, 96 bytes each). A dense junction can
+        // hold over a million triangles per chunk, so pick the chunks nearest
+        // the camera first and stop before the binding limit. Without this a
+        // city throat with four active chunks fails validation at startup.
+        const MAX_RT_TRIS: usize = 1_200_000;
         let total: usize = data.rt_tris.values().map(|v| v.len()).sum();
-        let mut all: Vec<RtTri> = Vec::with_capacity(total);
-        for k in &keys {
-            if let Some(v) = data.rt_tris.get(k) {
-                all.extend_from_slice(v);
+        let mut order: Vec<(f32, i32)> = keys
+            .iter()
+            .filter_map(|k| {
+                let tris = data.rt_tris.get(k)?;
+                if tris.is_empty() {
+                    return None;
+                }
+                let mut c = Vec3::ZERO;
+                let n = tris.len().min(4096);
+                for t in tris.iter().step_by((tris.len() / n).max(1)) {
+                    c += (t.a + t.b + t.c) / 3.0;
+                }
+                let c = c / (n as f32).max(1.0);
+                Some((c.distance(cam_pos), *k))
+            })
+            .collect();
+        order.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let mut all: Vec<RtTri> = Vec::with_capacity(total.min(MAX_RT_TRIS));
+        let mut used_chunks = 0usize;
+        for (_, k) in &order {
+            if all.len() >= MAX_RT_TRIS {
+                break;
             }
+            if let Some(v) = data.rt_tris.get(k) {
+                let take = v.len().min(MAX_RT_TRIS - all.len());
+                all.extend_from_slice(&v[..take]);
+                used_chunks += 1;
+            }
+        }
+        if all.len() < total {
+            info!(
+                "Open World RT BVH: capped at {} of {} triangles ({} of {} chunk(s))",
+                all.len(),
+                total,
+                used_chunks,
+                keys.len()
+            );
         }
         let (nodes, flat) = build_bvh(&all);
         scene.version += 1;
