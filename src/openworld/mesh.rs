@@ -253,19 +253,48 @@ pub(crate) fn nearest_s(alignment: &Alignment, p: Vec2) -> f32 {
 /// the streets in a city. Nine samples on a 100 m ring plus the centre are
 /// taken and the second lowest is used, so roofs and canopy are dropped
 /// while hills, valleys and cuttings stay.
+/// Precomputed unit-circle offsets scaled to the 100 m ring radius.
+const RING_OFFSETS: [(f64, f64); 16] = [
+    (100.0, 0.0),
+    (92.387_953_251_128_68, 38.268_343_236_508_98),
+    (70.710_678_118_654_76, 70.710_678_118_654_76),
+    (38.268_343_236_508_98, 92.387_953_251_128_68),
+    (0.0, 100.0),
+    (-38.268_343_236_508_98, 92.387_953_251_128_68),
+    (-70.710_678_118_654_76, 70.710_678_118_654_76),
+    (-92.387_953_251_128_68, 38.268_343_236_508_98),
+    (-100.0, 0.0),
+    (-92.387_953_251_128_68, -38.268_343_236_508_98),
+    (-70.710_678_118_654_76, -70.710_678_118_654_76),
+    (-38.268_343_236_508_98, -92.387_953_251_128_68),
+    (0.0, -100.0),
+    (38.268_343_236_508_98, -92.387_953_251_128_68),
+    (70.710_678_118_654_76, -70.710_678_118_654_76),
+    (92.387_953_251_128_68, -38.268_343_236_508_98),
+];
+
 fn ring_ground(dem: &mut DemCache, lat: f64, lon: f64) -> Option<f32> {
+    // Quantize to ~5.5 m cells (smaller than the 6.25 m terrain grid step) so
+    // adjacent vertices and overlapping 70 m smoothing offsets reuse the ring.
+    let key = (
+        (lat * 20_000.0).round() as i32,
+        (lon * 12_500.0).round() as i32,
+    );
+    if let Some(cached) = dem.cached_ring(key) {
+        return Some(cached);
+    }
     let c = dem.height(lat, lon).ok()?;
     let (mx, mz) = super::route_build::metres_per_deg(lat);
-    let r = 100.0f64;
+    let inv_mz = 1.0 / mz.max(1.0);
+    let inv_mx = 1.0 / mx.max(1.0);
     // Sixteen samples on the ring: a denser ring finds a street or a clearing
     // between the trees and roofs more often than eight samples do.
     let mut v = [0.0f32; 17];
     v[0] = c;
     let mut k = 1usize;
-    for j in 0..16 {
-        let a = j as f64 * std::f64::consts::TAU / 16.0;
-        let la = lat + a.cos() * r / mz.max(1.0);
-        let lo = lon + a.sin() * r / mx.max(1.0);
+    for &(dy, dx) in &RING_OFFSETS {
+        let la = lat + dy * inv_mz;
+        let lo = lon + dx * inv_mx;
         if let Ok(h) = dem.height(la, lo) {
             v[k] = h;
             k += 1;
@@ -274,7 +303,9 @@ fn ring_ground(dem: &mut DemCache, lat: f64, lon: f64) -> Option<f32> {
     v[..k].sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
     // The second lowest sample: a street between tall buildings stands a
     // third to half of a ring below the roofs around it.
-    Some(v[1.min(k - 1)])
+    let result = v[1.min(k - 1)];
+    dem.store_ring(key, result);
+    Some(result)
 }
 
 /// Ground height from the DEM, smoothed. The ring filter above is noisy:

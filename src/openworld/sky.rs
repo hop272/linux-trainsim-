@@ -255,11 +255,24 @@ pub fn sky_look(pos: SolarPos) -> SkyLook {
     }
 }
 
-/// CPU copy of the sky gradient for the environment cubemap.
-fn sky_colour(dir: Vec3, zenith: Vec3, horizon: Vec3, ground: Vec3) -> Vec3 {
+/// CPU copy of the sky gradient for the environment cubemap, with an optional
+/// sun lobe so metallic rails, trains, masts and glass catch warm highlights.
+fn sky_colour_with_sun(
+    dir: Vec3,
+    zenith: Vec3,
+    horizon: Vec3,
+    ground: Vec3,
+    sun_dir: Vec3,
+    sun_colour: Vec3,
+) -> Vec3 {
     let up = dir.y.clamp(-1.0, 1.0);
-    let t = up.clamp(0.0, 1.0).powf(0.42);
-    let col = horizon.lerp(zenith, t);
+    let t = up.clamp(0.0, 1.0).powf(0.45);
+    let mut col = horizon.lerp(zenith, t);
+    if up > -0.05 && sun_dir.y > 0.0 {
+        let sd = dir.normalize_or_zero().dot(sun_dir.normalize_or_zero()).max(0.0);
+        let glow = sd.powf(24.0) * 0.45 + sd.powf(4.0) * 0.08;
+        col += sun_colour * glow * (1.0 - t * 0.4);
+    }
     let g = ((-up) / 0.06).clamp(0.0, 1.0);
     col.lerp(ground, g)
 }
@@ -267,6 +280,18 @@ fn sky_colour(dir: Vec3, zenith: Vec3, horizon: Vec3, ground: Vec3) -> Vec3 {
 /// Cube map (6 faces, mip chain) built from the sky gradient for Bevy's
 /// `EnvironmentMapLight`. `Rgba8Unorm`, linear values scaled by `scale`.
 pub fn make_sky_cubemap(zenith: Vec3, horizon: Vec3, ground: Vec3, scale: f32) -> Image {
+    make_sky_cubemap_with_sun(zenith, horizon, ground, Vec3::Y, Vec3::ZERO, scale)
+}
+
+/// Cube map with a directional sun glow lobe for crisp specular reflections.
+pub fn make_sky_cubemap_with_sun(
+    zenith: Vec3,
+    horizon: Vec3,
+    ground: Vec3,
+    sun_dir: Vec3,
+    sun_colour: Vec3,
+    scale: f32,
+) -> Image {
     let size = 64u32;
     let levels = 7u32;
     let mut data = Vec::with_capacity((size * size * 4 * 6 * 2) as usize);
@@ -288,7 +313,14 @@ pub fn make_sky_cubemap(zenith: Vec3, horizon: Vec3, ground: Vec3, scale: f32) -
                 for x in 0..n {
                     let u = (x as f32 + 0.5) / n as f32 * 2.0 - 1.0;
                     let v = (y as f32 + 0.5) / n as f32 * 2.0 - 1.0;
-                    let c = sky_colour(face_dir(face, u, v), zenith, horizon, ground) * scale;
+                    let c = sky_colour_with_sun(
+                        face_dir(face, u, v),
+                        zenith,
+                        horizon,
+                        ground,
+                        sun_dir,
+                        sun_colour,
+                    ) * scale;
                     data.extend_from_slice(&[
                         (c.x.clamp(0.0, 1.0) * 255.0) as u8,
                         (c.y.clamp(0.0, 1.0) * 255.0) as u8,
@@ -417,11 +449,13 @@ pub fn setup_ow_sky(
         time_from_env: from_env,
         time_label: super::conditions::time_label(&settings, from_env, resolved),
     });
-    // Image based sky light.
-    let cube = images.add(make_sky_cubemap(
+    // Image based sky light with directional sun lobe for metallic reflections.
+    let cube = images.add(make_sky_cubemap_with_sun(
         look.zenith,
         look.horizon,
         look.ground,
+        look.sun_to,
+        look.sun_colour * look.day,
         1.0,
     ));
     for (camera, mut fog) in &mut cameras {
@@ -432,7 +466,7 @@ pub fn setup_ow_sky(
             Tonemapping::TonyMcMapface,
             ColorGrading {
                 global: ColorGradingGlobal {
-                    post_saturation: 1.08,
+                    post_saturation: 1.10,
                     ..default()
                 },
                 ..default()
@@ -440,7 +474,7 @@ pub fn setup_ow_sky(
             EnvironmentMapLight {
                 diffuse_map: cube.clone(),
                 specular_map: cube.clone(),
-                intensity: 130.0,
+                intensity: 175.0,
                 ..default()
             },
         ));
@@ -679,5 +713,26 @@ mod tests {
         );
         let v = img.texture_view_descriptor.as_ref().unwrap();
         assert_eq!(v.dimension, Some(TextureViewDimension::Cube));
+    }
+
+    #[test]
+    fn sun_cubemap_brightens_sun_facing_direction() {
+        let with_sun = make_sky_cubemap_with_sun(
+            Vec3::new(0.1, 0.3, 0.6),
+            Vec3::new(0.5, 0.6, 0.8),
+            Vec3::new(0.2, 0.2, 0.2),
+            Vec3::new(0.0, 0.5, 1.0).normalize(),
+            Vec3::new(1.0, 0.9, 0.7),
+            1.0,
+        );
+        let plain = make_sky_cubemap(
+            Vec3::new(0.1, 0.3, 0.6),
+            Vec3::new(0.5, 0.6, 0.8),
+            Vec3::new(0.2, 0.2, 0.2),
+            1.0,
+        );
+        let sum_a: u64 = with_sun.data.as_ref().unwrap().iter().map(|&b| b as u64).sum();
+        let sum_b: u64 = plain.data.as_ref().unwrap().iter().map(|&b| b as u64).sum();
+        assert!(sum_a > sum_b, "sun lobe should brighten the sky cubemap");
     }
 }

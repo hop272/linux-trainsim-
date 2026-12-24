@@ -215,8 +215,25 @@ pub(super) fn body_loft(
     }
     let n = body_section(1.0, 0.0, 1.0, 0.1, 0.0).len();
     let mut positions: Vec<[f32; 3]> = Vec::with_capacity(stations.len() * n + 2);
+    let mut uvs: Vec<[f32; 2]> = Vec::with_capacity(stations.len() * n + 2);
+    let start_z = stations[0].0;
+    let length = (stations.last().unwrap().0 - start_z).abs().max(0.001);
     for &(z, w, y0, y1, shoulder, arch) in stations {
-        for (x, y) in body_section(w, y0, y1, shoulder, arch) {
+        let section = body_section(w, y0, y1, shoulder, arch);
+        let perimeter: f32 = section
+            .iter()
+            .zip(section.iter().cycle().skip(1))
+            .take(n)
+            .map(|(&(x1, y1), &(x2, y2))| (x2 - x1).hypot(y2 - y1))
+            .sum::<f32>()
+            .max(0.001);
+        let mut around = 0.0;
+        for i in 0..n {
+            uvs.push([around / perimeter, (z - start_z) / length]);
+            let (x1, y1) = section[i];
+            let (x2, y2) = section[(i + 1) % n];
+            around += (x2 - x1).hypot(y2 - y1);
+            let (x, y) = section[i];
             positions.push([x, y, z]);
         }
     }
@@ -236,6 +253,7 @@ pub(super) fn body_loft(
     let (fz, fw, fy0, fy1, _, _) = *stations.last().unwrap();
     let f_centre = positions.len() as u32;
     positions.push([0.0, (fy0 + fy1) * 0.5, fz]);
+    uvs.push([0.5, 1.0]);
     for i in 0..n {
         let j = (i + 1) % n;
         indices.extend_from_slice(&[f_centre, (front_base + j) as u32, (front_base + i) as u32]);
@@ -243,6 +261,7 @@ pub(super) fn body_loft(
     let (rz, rw, ry0, ry1, _, _) = stations[0];
     let r_centre = positions.len() as u32;
     positions.push([0.0, (ry0 + ry1) * 0.5, rz]);
+    uvs.push([0.5, 0.0]);
     for i in 0..n {
         let j = (i + 1) % n;
         indices.extend_from_slice(&[r_centre, i as u32, j as u32]);
@@ -253,6 +272,7 @@ pub(super) fn body_loft(
         RenderAssetUsages::RENDER_WORLD | RenderAssetUsages::MAIN_WORLD,
     );
     mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, positions);
+    mesh.insert_attribute(Mesh::ATTRIBUTE_UV_0, uvs);
     mesh.insert_indices(Indices::U32(indices));
     mesh.compute_normals();
     p.spawn((

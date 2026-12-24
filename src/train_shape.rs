@@ -82,6 +82,7 @@ pub fn spawn_train(
     // by every vehicle that uses the same shape.
     let mut shape_cache: HashMap<String, Result<Vec<ShapeMeshPart>, String>> = HashMap::new();
     let mut color_cache: Vec<(crate::trains::Livery, VehicleColors)> = Vec::new();
+    let mut shared_textures: Option<mesh::SharedTrainTextures> = None;
     for (index, vehicle) in spec.vehicles.iter().enumerate() {
         let center_offset = spec.vehicle_center_offset(index);
         let sample = track.sample(state.s_front - center_offset);
@@ -199,7 +200,9 @@ pub fn spawn_train(
         {
             colors.clone()
         } else {
-            let colors = VehicleColors::new(&mut materials, &mut images, vehicle.livery);
+            let shared = shared_textures
+                .get_or_insert_with(|| mesh::SharedTrainTextures::new(&mut images));
+            let colors = VehicleColors::new(&mut materials, shared, vehicle.livery);
             color_cache.push((vehicle.livery, colors.clone()));
             colors
         };

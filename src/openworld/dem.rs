@@ -408,7 +408,13 @@ impl DemTile {
 /// were really needed.
 pub struct DemCache {
     root: PathBuf,
-    tiles: HashMap<(i32, i32), DemTile>,
+    /// Open 1-degree tiles. A corridor touches only a handful of tiles, so a
+    /// linear scan hits slot 0 on almost every lookup with zero hashing.
+    tiles: Vec<((i32, i32), DemTile)>,
+    /// Quantized ring-filtered ground height cache (~5 m cells) to avoid
+    /// recomputing 17-sample rings for adjacent terrain vertices.
+    ring_cache: HashMap<(i32, i32), f32>,
+    max_ring_cache: usize,
 }
 
 impl DemCache {
@@ -419,8 +425,25 @@ impl DemCache {
     pub fn with_root(root: PathBuf) -> Self {
         Self {
             root,
-            tiles: HashMap::new(),
+            tiles: Vec::new(),
+            ring_cache: HashMap::new(),
+            max_ring_cache: 131_072,
         }
+    }
+
+    /// Look up a cached ring-filtered ground height near `(lat, lon)`.
+    #[inline]
+    pub fn cached_ring(&self, key: (i32, i32)) -> Option<f32> {
+        self.ring_cache.get(&key).copied()
+    }
+
+    /// Store a ring-filtered ground height, bounding memory on long drives.
+    #[inline]
+    pub fn store_ring(&mut self, key: (i32, i32), height: f32) {
+        if self.ring_cache.len() >= self.max_ring_cache {
+            self.ring_cache.clear();
+        }
+        self.ring_cache.insert(key, height);
     }
 
     /// 1 degree tile key for a position: (south edge, west edge), which are
@@ -430,24 +453,31 @@ impl DemCache {
     }
 
     fn tile_mut(&mut self, north: i32, west: i32) -> Result<&mut DemTile, String> {
-        if !self.tiles.contains_key(&(north, west)) {
-            let tile = DemTile::open(&self.root, north, west)?;
-            self.tiles.insert((north, west), tile);
+        let key = (north, west);
+        if let Some(pos) = self.tiles.iter().position(|(k, _)| *k == key) {
+            if pos != 0 {
+                self.tiles.swap(0, pos);
+            }
+            return Ok(&mut self.tiles[0].1);
         }
-        Ok(self.tiles.get_mut(&(north, west)).unwrap())
+        let tile = DemTile::open(&self.root, north, west)?;
+        self.tiles.insert(0, (key, tile));
+        Ok(&mut self.tiles[0].1)
     }
 
-    /// One tile lookup without the header clone: `height` is called tens of
-    /// thousands of times per chunk, and cloning the header (two vectors)
-    /// cost more than the height lookup itself.
+    /// Fast tile lookup without header clone or HashMap hashing.
+    #[inline]
     fn tile_for_height(&mut self, north: i32, west: i32) -> Result<&mut DemTile, String> {
-        if self.tiles.contains_key(&(north, west)) {
-            Ok(self.tiles.get_mut(&(north, west)).unwrap())
-        } else {
-            let tile = DemTile::open(&self.root, north, west)?;
-            self.tiles.insert((north, west), tile);
-            Ok(self.tiles.get_mut(&(north, west)).unwrap())
+        let key = (north, west);
+        if let Some(pos) = self.tiles.iter().position(|(k, _)| *k == key) {
+            if pos != 0 {
+                self.tiles.swap(0, pos);
+            }
+            return Ok(&mut self.tiles[0].1);
         }
+        let tile = DemTile::open(&self.root, north, west)?;
+        self.tiles.insert(0, (key, tile));
+        Ok(&mut self.tiles[0].1)
     }
 
     /// Bilinear ground height in metres at a latitude and longitude.
@@ -468,6 +498,35 @@ impl DemCache {
         let ty = (fy - y0) as f32;
         let x0 = x0 as i64;
         let y0 = y0 as i64;
+        // Fast path when all four bilinear taps sit inside the same sub-tile.
+        let width = tile.header.width as i64;
+        let height = tile.header.height as i64;
+        let cx0 = x0.clamp(0, width - 1) as usize;
+        let cx1 = (x0 + 1).clamp(0, width - 1) as usize;
+        let cy0 = y0.clamp(0, height - 1) as usize;
+        let cy1 = (y0 + 1).clamp(0, height - 1) as usize;
+        let tw = tile.header.tile_w as usize;
+        let th = tile.header.tile_h as usize;
+        let tx0 = cx0 / tw;
+        let tx1 = cx1 / tw;
+        let ty0 = cy0 / th;
+        let ty1 = cy1 / th;
+        if tx0 == tx1 && ty0 == ty1 {
+            let txs = tile.header.tiles_x();
+            let index = ty0 * txs + tx0;
+            let values = tile.ensure_subtile(index)?;
+            let lx0 = cx0 % tw;
+            let lx1 = cx1 % tw;
+            let ly0 = (cy0 % th) * tw;
+            let ly1 = (cy1 % th) * tw;
+            let h00 = values[ly0 + lx0];
+            let h10 = values[ly0 + lx1];
+            let h01 = values[ly1 + lx0];
+            let h11 = values[ly1 + lx1];
+            let top = h00 + (h10 - h00) * tx;
+            let bottom = h01 + (h11 - h01) * tx;
+            return Ok(top + (bottom - top) * ty);
+        }
         let h00 = tile.pixel(x0, y0)?;
         let h10 = tile.pixel(x0 + 1, y0)?;
         let h01 = tile.pixel(x0, y0 + 1)?;
@@ -521,6 +580,25 @@ impl DemCache {
     /// Number of 1 degree tiles open in memory.
     pub fn open_tiles(&self) -> usize {
         self.tiles.len()
+    }
+}
+
+#[cfg(test)]
+mod cache_tests {
+    use super::*;
+
+    #[test]
+    fn ring_cache_stores_and_clears_at_limit() {
+        let mut cache = DemCache::with_root(PathBuf::from("/tmp/nonexistent-dem-test"));
+        cache.max_ring_cache = 2;
+        cache.store_ring((1, 2), 42.5);
+        assert_eq!(cache.cached_ring((1, 2)), Some(42.5));
+        cache.store_ring((3, 4), 17.0);
+        assert_eq!(cache.cached_ring((1, 2)), Some(42.5));
+        assert_eq!(cache.cached_ring((3, 4)), Some(17.0));
+        cache.store_ring((5, 6), 99.0);
+        assert_eq!(cache.cached_ring((1, 2)), None);
+        assert_eq!(cache.cached_ring((5, 6)), Some(99.0));
     }
 }
 

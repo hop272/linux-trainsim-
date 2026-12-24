@@ -383,6 +383,8 @@ impl BuildingPad {
 pub(crate) struct WaterBed {
     outline: Vec<Vec2>,
     bbox: (f32, f32, f32, f32),
+    center: Vec2,
+    radius: f32,
     level: f32,
     flowing: bool,
 }
@@ -456,11 +458,28 @@ fn nearest_s_continuous(alignment: &Alignment, p: Vec2) -> f32 {
     if n == 1 {
         return alignment.samples[0].s_m;
     }
+    // Coarse scan to locate the nearest alignment sample, then exact segment
+    // projection in the surrounding window. Avoids scanning the entire route
+    // on every resampled rail vertex.
+    let step = (n / 128).max(1);
+    let mut best_i = 0usize;
+    let mut best_sample_d2 = f32::INFINITY;
+    let mut i = 0usize;
+    while i < n {
+        let d2 = alignment.samples[i].local.distance_squared(p);
+        if d2 < best_sample_d2 {
+            best_sample_d2 = d2;
+            best_i = i;
+        }
+        i += step;
+    }
+    let lo = best_i.saturating_sub(step + 1);
+    let hi = (best_i + step + 1).min(n - 1);
     let mut best_d2 = f32::INFINITY;
     let mut best_s = 0.0f32;
-    for w in alignment.samples.windows(2) {
-        let a = w[0];
-        let b = w[1];
+    for k in lo..hi {
+        let a = alignment.samples[k];
+        let b = alignment.samples[k + 1];
         let ab = b.local - a.local;
         let l2 = ab.length_squared();
         let t = if l2 > 1e-12 {
@@ -568,13 +587,8 @@ fn ground_surface_with_s(
         // cannot slip between its outline points. A long lake is carved by
         // its own outline: the bed follows the real shore, and no circular
         // bowl (with its straight rim) spreads over the land beside it.
-        let c = Vec2::new((w.bbox.0 + w.bbox.2) * 0.5, (w.bbox.1 + w.bbox.3) * 0.5);
-        let r = w
-            .outline
-            .iter()
-            .map(|p| p.distance(c))
-            .fold(0.0f32, f32::max)
-            .max(4.0);
+        let c = w.center;
+        let r = w.radius;
         const APRON: f32 = 40.0;
         const LIP: f32 = 6.5;
         let dc = p2.distance(c);
@@ -626,7 +640,7 @@ fn other_rail_bench_blend(
     pa: Vec2,
     natural: f32,
 ) -> f32 {
-    let mut fits: Vec<(f32, f32)> = Vec::with_capacity(rails.len());
+    let mut fits: Vec<(f32, f32)> = Vec::new();
     // The widest ballast-to-ground blend is 80 m beyond the 3.6 m flat bed.
     // A rail farther away cannot change this point, so skip its height
     // lookup (the expensive part) and its segments.
@@ -1192,6 +1206,15 @@ fn nearest_parallel_on_line(
     let mut best: Option<(f32, f32)> = None;
     for w in pts.windows(2) {
         let (a, b) = (w[0], w[1]);
+        // Fast AABB reject before dot/sqrt.
+        let pad = BED_JOIN_MAX_M;
+        if a.x.max(b.x) < p.x - pad
+            || a.x.min(b.x) > p.x + pad
+            || a.y.max(b.y) < p.y - pad
+            || a.y.min(b.y) > p.y + pad
+        {
+            continue;
+        }
         let ab = b - a;
         let l2 = ab.length_squared();
         if l2 < 1e-10 {
@@ -1206,8 +1229,10 @@ fn nearest_parallel_on_line(
         }
         let q = a + ab * t_raw;
         let d = q - p;
-        let dist = d.length();
-        if dist < MIN_TRACK_SPACING_M || dist > BED_JOIN_MAX_M {
+        let dist2 = d.length_squared();
+        if dist2 < MIN_TRACK_SPACING_M * MIN_TRACK_SPACING_M
+            || dist2 > BED_JOIN_MAX_M * BED_JOIN_MAX_M
+        {
             continue;
         }
         let dir = ab / l2.sqrt();
@@ -1217,6 +1242,55 @@ fn nearest_parallel_on_line(
         if (q - p).dot(tangent).abs() > 1.5 {
             continue;
         }
+        let dist = dist2.sqrt();
+        let side = if d.dot(right) >= 0.0 { 1.0 } else { -1.0 };
+        if best.map_or(true, |(bd, _)| dist < bd) {
+            best = Some((dist, side));
+        }
+    }
+    best
+}
+
+fn nearest_parallel_on_alignment(
+    p: Vec2,
+    right: Vec2,
+    tangent: Vec2,
+    samples: &[super::route_build::AlignSample],
+) -> Option<(f32, f32)> {
+    let mut best: Option<(f32, f32)> = None;
+    let pad = BED_JOIN_MAX_M;
+    let min_d2 = MIN_TRACK_SPACING_M * MIN_TRACK_SPACING_M;
+    let max_d2 = BED_JOIN_MAX_M * BED_JOIN_MAX_M;
+    for w in samples.windows(2) {
+        let a = w[0].local;
+        let b = w[1].local;
+        if a.x.max(b.x) < p.x - pad
+            || a.x.min(b.x) > p.x + pad
+            || a.y.max(b.y) < p.y - pad
+            || a.y.min(b.y) > p.y + pad
+        {
+            continue;
+        }
+        let ab = b - a;
+        let l2 = ab.length_squared();
+        if l2 < 1e-10 {
+            continue;
+        }
+        let t_raw = (p - a).dot(ab) / l2;
+        if t_raw <= 0.0 || t_raw >= 1.0 {
+            continue;
+        }
+        let q = a + ab * t_raw;
+        let d = q - p;
+        let dist2 = d.length_squared();
+        if dist2 < min_d2 || dist2 > max_d2 {
+            continue;
+        }
+        let dir = ab / l2.sqrt();
+        if dir.dot(tangent).abs() < 0.5 || d.dot(tangent).abs() > 1.5 {
+            continue;
+        }
+        let dist = dist2.sqrt();
         let side = if d.dot(right) >= 0.0 { 1.0 } else { -1.0 };
         if best.map_or(true, |(bd, _)| dist < bd) {
             best = Some((dist, side));
@@ -1239,24 +1313,27 @@ fn bed_neighbor_dists(
 ) -> (f32, f32) {
     let mut right_d = f32::INFINITY;
     let mut left_d = f32::INFINITY;
-    let mut take = |cand: &[Vec2]| {
-        if let Some((d, side)) = nearest_parallel_on_line(p, right, tangent, cand) {
+    if include_main {
+        if let Some((d, side)) = nearest_parallel_on_alignment(p, right, tangent, &alignment.samples)
+        {
             if side > 0.0 {
                 right_d = right_d.min(d);
             } else {
                 left_d = left_d.min(d);
             }
         }
-    };
-    if include_main {
-        let main_pts: Vec<Vec2> = alignment.samples.iter().map(|s| s.local).collect();
-        take(&main_pts);
     }
     for (i, r) in features.rails.iter().enumerate() {
         if Some(i) == self_idx || r.connector {
             continue;
         }
-        take(&r.points);
+        if let Some((d, side)) = nearest_parallel_on_line(p, right, tangent, &r.points) {
+            if side > 0.0 {
+                right_d = right_d.min(d);
+            } else {
+                left_d = left_d.min(d);
+            }
+        }
     }
     (right_d, left_d)
 }
@@ -2477,14 +2554,18 @@ fn build_other_rails(
         }
         // Quick reject only on the actual route projection range of this
         // link, not on the stored centroid/radius estimate (which can miss a
-        // long line's far chunk).
+        // long line's far chunk). Reuse the computed `cs` values below.
         let mut cs_lo = f32::INFINITY;
         let mut cs_hi = f32::NEG_INFINITY;
-        for (p, _, _) in &raw {
-            let cs = nearest_s_continuous(alignment, *p);
-            cs_lo = cs_lo.min(cs);
-            cs_hi = cs_hi.max(cs);
-        }
+        let raw_cs: Vec<f32> = raw
+            .iter()
+            .map(|(p, _, _)| {
+                let cs = nearest_s_continuous(alignment, *p);
+                cs_lo = cs_lo.min(cs);
+                cs_hi = cs_hi.max(cs);
+                cs
+            })
+            .collect();
         if cs_hi < s0 - 0.5 || cs_lo > s1 + 0.5 {
             continue;
         }
@@ -2534,11 +2615,15 @@ fn build_other_rails(
         let total = raw.last().map(|(_, _, a)| *a).unwrap_or(0.0);
         let samples: Vec<RailBedPoint> = raw
             .iter()
-            .map(|(p, right, arc)| {
-                let cs = nearest_s_continuous(alignment, *p);
+            .zip(raw_cs.iter())
+            .map(|((p, right, arc), &cs)| {
                 let tangent = Vec2::new(right.y, -right.x);
-                let (dr, dl) =
-                    bed_neighbor_dists(*p, *right, tangent, features, alignment, Some(ri), true);
+                // Only compute neighbour ballast joins for points inside this chunk.
+                let (dr, dl) = if cs >= s0 - 6.0 && cs <= s1 + 6.0 {
+                    bed_neighbor_dists(*p, *right, tangent, features, alignment, Some(ri), true)
+                } else {
+                    (f32::INFINITY, f32::INFINITY)
+                };
                 let (edge_r, join_r) = bed_edge(dr);
                 let (edge_l, join_l) = bed_edge(dl);
                 RailBedPoint {
@@ -6514,9 +6599,17 @@ pub fn build_photo_chunk(
                 x1 = x1.max(p.x);
                 z1 = z1.max(p.y);
             }
+            let center = Vec2::new((x0 + x1) * 0.5, (z0 + z1) * 0.5);
+            let radius = outline
+                .iter()
+                .map(|p| p.distance(center))
+                .fold(0.0f32, f32::max)
+                .max(4.0);
             Some(WaterBed {
                 outline,
                 bbox: (x0, z0, x1, z1),
+                center,
+                radius,
                 level: w.level,
                 flowing: water_flows(w.kind),
             })
@@ -6560,16 +6653,11 @@ pub fn build_photo_chunk(
             if w.flowing {
                 return true;
             }
-            let c = Vec2::new((w.bbox.0 + w.bbox.2) * 0.5, (w.bbox.1 + w.bbox.3) * 0.5);
-            let r = w
-                .outline
-                .iter()
-                .map(|p| p.distance(c))
-                .fold(0.0f32, f32::max)
-                .max(4.0);
-            // Carve reach: circle bed, lip and the 40 m apron.
-            let reach = r + 6.5 + 40.0;
-            c.x + reach >= cx0 && c.x - reach <= cx1 && c.y + reach >= cz0 && c.y - reach <= cz1
+            let reach = w.radius + 6.5 + 40.0;
+            w.center.x + reach >= cx0
+                && w.center.x - reach <= cx1
+                && w.center.y + reach >= cz0
+                && w.center.y - reach <= cz1
         })
         .cloned()
         .collect();
@@ -6678,6 +6766,30 @@ pub fn build_photo_chunk(
         }
     }
     let t6 = std::time::Instant::now();
+    if std::env::var_os("OW_PROFILE_CHUNKS").is_some() {
+        let solid_tris: usize = chunk.solid.iter().map(|(_, m)| m.tri_count()).sum();
+        let top_solids: Vec<String> = chunk
+            .solid
+            .iter()
+            .filter(|(_, m)| m.tri_count() > 10_000)
+            .map(|(s, m)| format!("{s:?}:{}", m.tri_count()))
+            .collect();
+        eprintln!(
+            "CHUNK {:.0}-{:.0}: rails={} turnouts={} terrain {}ms (ground {} tris), track+struct {}ms, other_rail+turnout+bld {}ms (solid {} tris {:?}), plants {}ms, total {}ms",
+            s0,
+            s1,
+            features.rails.len(),
+            features.turnouts.len(),
+            (t1 - t0).as_millis(),
+            chunk.ground.tri_count(),
+            (t2 - t1).as_millis(),
+            (t3 - t2).as_millis(),
+            solid_tris,
+            top_solids,
+            (t6 - t5).as_millis(),
+            (t6 - t0).as_millis(),
+        );
+    }
     if has_struct {
         bevy::log::info!(
             "Open World chunk {:.0}-{:.0}: structures {} ms, {} tris added ({} of {} in chunk)",

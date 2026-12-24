@@ -1,12 +1,12 @@
-// Open World foliage fragment stage. It is the standard PBR fragment path
-// with one change: the mirror sheen of the PBR material is removed.
-// Real leaves scatter light and have almost no specular reflection, but a
-// thin alpha card seen edge-on sits at a grazing angle to the eye. There the
-// PBR Fresnel term reflects the whole sky and a conifer in shade reads as a
-// white-grey cut-out. With zero reflectance, full roughness and no specular
-// occlusion term the card keeps its leaf colour, lit by sun and sky only.
+// Open World foliage fragment stage. Uses real PBR sun/moon/shadow lighting
+// with soft two-sided leaf scattering, height-based crown ambient occlusion,
+// organic world-space colour variation and view-dependent backlit translucency.
+// Mirror sheen stays off on dry leaves so thin alpha cards never flash grey at
+// grazing angles; rain adds a gentle wet darkening and slight sheen, and snow
+// settles preferentially on upward-facing tips.
 import bevy_pbr::render::{
     forward_io::{VertexOutput, FragmentOutput},
+    mesh_view_bindings::lights,
     pbr_fragment::pbr_input_from_standard_material,
     pbr_functions::{alpha_discard, apply_pbr_lighting, main_pass_post_lighting_processing},
 };
@@ -14,14 +14,28 @@ import bevy_pbr::render::{
 // Live weather: x = settled snow cover, y = rain wetness.
 @group(3) @binding(102) var<uniform> ow_weather: vec4<f32>;
 
+fn hash21(p: vec2<f32>) -> f32 {
+    var q = fract(p * vec2<f32>(123.34, 456.21));
+    q += dot(q, q + 45.32);
+    return fract(q.x * q.y);
+}
+
+fn leaf_variation(world_xz: vec2<f32>) -> f32 {
+    let i = floor(world_xz * 0.065);
+    let f = fract(world_xz * 0.065);
+    let u = f * f * (3.0 - 2.0 * f);
+    let a = hash21(i);
+    let b = hash21(i + vec2<f32>(1.0, 0.0));
+    let c = hash21(i + vec2<f32>(0.0, 1.0));
+    let d = hash21(i + vec2<f32>(1.0, 1.0));
+    return mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
+}
+
 @fragment
 fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> FragmentOutput {
     var pbr_input = pbr_input_from_standard_material(in, is_front);
-    // A leaf card is a thin two-sided sheet. The PBR path flips the normal
-    // on the back face, so a card whose back faces the eye gets a downward
-    // normal: no sun, and the lower half of the sky environment (pale blue)
-    // instead of leaf colour. Leaves scatter light through the sheet, so
-    // both faces keep the same upward-leaning normal.
+    // Thin two-sided leaf cards keep an upward-leaning normal on both faces so
+    // back faces are lit softly by the sky instead of turning black or blue.
     if (!is_front) {
         pbr_input.world_normal = -pbr_input.world_normal;
         pbr_input.N = -pbr_input.N;
@@ -31,20 +45,57 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
         pbr_input.material.alpha_cutoff,
         pbr_input.material.base_color,
     );
-    pbr_input.material.reflectance = vec3<f32>(0.0);
-    pbr_input.material.perceptual_roughness = 1.0;
-    pbr_input.specular_occlusion = 0.0;
-    // Leaves are translucent: a shaded card must stay green, not take the
-    // pale colour of the sky light. Keep a strong share of the leaf colour
-    // and a smaller share of the full PBR result (sun, shadows, fog stay).
+
+    let world = pbr_input.world_position.xyz;
+    let wet = clamp(ow_weather.y, 0.0, 1.0);
+    let snow = clamp(ow_weather.x, 0.0, 1.0);
+
+    // Subtle organic hue/brightness breakup so woods never look stamped.
+    let v = leaf_variation(world.xz);
     var leaf = pbr_input.material.base_color.rgb;
-    // Rain darkens leaves a little; settled snow dusts the tops of the cards.
-    leaf *= 1.0 - 0.22 * clamp(ow_weather.y, 0.0, 1.0);
-    let snow = clamp(ow_weather.x * 0.95, 0.0, 1.0);
-    leaf = mix(leaf, vec3<f32>(0.88, 0.91, 0.96), snow * 0.72);
+    leaf *= mix(vec3<f32>(0.86, 0.90, 0.80), vec3<f32>(1.14, 1.10, 0.92), v);
+
+    // Height/tip gradient encoded in vertex colour alpha (0.5 root -> 1.0 tip):
+    // inner/lower foliage sits in deeper shade; outer tips catch more light.
+    let crown_h = clamp((in.color.a - 0.5) * 2.0, 0.0, 1.0);
+    let ao = mix(0.68, 1.10, crown_h);
+    leaf *= ao;
+
+    // Rain deepens leaf colour; snow settles mostly on upper-facing clusters.
+    leaf *= mix(1.0, 0.72, wet);
+    let up_facing = clamp(pbr_input.world_normal.y * 0.75 + 0.35, 0.0, 1.0);
+    let snow_mask = clamp(snow * (0.45 + 0.85 * up_facing) * (0.65 + 0.45 * crown_h), 0.0, 0.92);
+    leaf = mix(leaf, vec3<f32>(0.88, 0.92, 0.97), snow_mask);
+
+    pbr_input.material.base_color = vec4<f32>(leaf, 1.0);
+    // Zero mirror sheen on dry leaves prevents grazing-angle grey cut-outs;
+    // rain adds a subtle damp gloss.
+    pbr_input.material.reflectance = vec3<f32>(0.08 * wet * (1.0 - snow_mask));
+    pbr_input.material.perceptual_roughness = mix(0.95, 0.52, wet * (1.0 - snow_mask));
+    pbr_input.specular_occlusion = mix(0.0, 0.55, wet * (1.0 - snow_mask));
+
+    // Real sun/moon/shadow PBR lighting.
     let lit = apply_pbr_lighting(pbr_input);
+
+    // Soft wrap-around sky/bounce fill scaled strictly by the real ambient
+    // light so shaded foliage stays lush and green by day and dark at night.
+    let bounce = lights.ambient_color.rgb * leaf * (0.38 + 0.25 * crown_h);
+
+    // Backlit subsurface translucency when looking toward the sun through leaves.
+    var sss = vec3<f32>(0.0);
+    if (lights.n_directional_lights > 0u) {
+        let dir_light = lights.directional_lights[0];
+        let sun_d = normalize(dir_light.direction_to_light);
+        let view_d = normalize(pbr_input.V);
+        let back = pow(clamp(dot(-view_d, sun_d), 0.0, 1.0), 3.0);
+        let wrap = clamp((dot(pbr_input.N, sun_d) + 0.65) / 1.65, 0.0, 1.0);
+        let sss_tint = mix(leaf * vec3<f32>(1.15, 1.25, 0.72), vec3<f32>(0.85, 0.90, 0.98), snow_mask * 0.7);
+        // Scale by a modest fraction of directional light (in linear lux-scaled units).
+        sss = sss_tint * dir_light.color.rgb * (back * 0.08 + wrap * 0.025) * (0.5 + 0.5 * crown_h) * (1.0 - 0.5 * snow_mask);
+    }
+
     var out: FragmentOutput;
-    out.color = vec4<f32>(lit.rgb * 0.35 + leaf * 2.0, lit.a);
+    out.color = vec4<f32>(lit.rgb + bounce + sss, lit.a);
     out.color = main_pass_post_lighting_processing(pbr_input, out.color);
     return out;
 }

@@ -515,7 +515,13 @@ pub fn create_materials(
             // Grayscale roughness map: Bevy reads roughness from green and
             // metallic from blue, so both channels hold the roughness value.
             material.metallic_roughness_texture = Some(s.rough);
-            material.metallic = 0.0;
+            // Preserve metallic response on bare/clad metal sets; keep matte
+            // surfaces (ballast, concrete, brick, stone, bark) non-metallic.
+            material.metallic = if matches!(surface, Surface::MastSteel | Surface::MetalClad) {
+                metallic
+            } else {
+                0.0
+            };
         }
         if surface == Surface::Glass {
             material.cull_mode = None;

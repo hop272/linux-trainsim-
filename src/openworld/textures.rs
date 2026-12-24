@@ -144,18 +144,63 @@ pub fn downsample_rgba(src: &[u8], w: u32, h: u32) -> (Vec<u8>, u32, u32) {
     let nw = (w / 2).max(1);
     let nh = (h / 2).max(1);
     let mut out = vec![0u8; (nw * nh * 4) as usize];
+    let sw = w as usize;
+    let sh = h as usize;
+    let row_bytes = sw * 4;
+    if w >= 2 && h >= 2 && w % 2 == 0 && h % 2 == 0 {
+        for y in 0..nh as usize {
+            let r0 = (y * 2) * row_bytes;
+            let r1 = r0 + row_bytes;
+            let dst_row = y * nw as usize * 4;
+            for x in 0..nw as usize {
+                let c0 = x * 8;
+                let c1 = c0 + 4;
+                let p00 = r0 + c0;
+                let p10 = r0 + c1;
+                let p01 = r1 + c0;
+                let p11 = r1 + c1;
+                let dst = dst_row + x * 4;
+                out[dst] = ((src[p00] as u32
+                    + src[p10] as u32
+                    + src[p01] as u32
+                    + src[p11] as u32
+                    + 2)
+                    >> 2) as u8;
+                out[dst + 1] = ((src[p00 + 1] as u32
+                    + src[p10 + 1] as u32
+                    + src[p01 + 1] as u32
+                    + src[p11 + 1] as u32
+                    + 2)
+                    >> 2) as u8;
+                out[dst + 2] = ((src[p00 + 2] as u32
+                    + src[p10 + 2] as u32
+                    + src[p01 + 2] as u32
+                    + src[p11 + 2] as u32
+                    + 2)
+                    >> 2) as u8;
+                out[dst + 3] = ((src[p00 + 3] as u32
+                    + src[p10 + 3] as u32
+                    + src[p01 + 3] as u32
+                    + src[p11 + 3] as u32
+                    + 2)
+                    >> 2) as u8;
+            }
+        }
+        return (out, nw, nh);
+    }
     let at = |x: u32, y: u32, c: usize| -> u32 {
-        let x = x.min(w - 1);
-        let y = y.min(h - 1);
-        src[((y * w + x) * 4) as usize + c] as u32
+        let x = x.min(sw as u32 - 1) as usize;
+        let y = y.min(sh as u32 - 1) as usize;
+        src[(y * sw + x) * 4 + c] as u32
     };
     for y in 0..nh {
         for x in 0..nw {
             let (x0, y0) = (x * 2, y * 2);
+            let dst = ((y * nw + x) * 4) as usize;
             for c in 0..4 {
                 let sum =
                     at(x0, y0, c) + at(x0 + 1, y0, c) + at(x0, y0 + 1, c) + at(x0 + 1, y0 + 1, c);
-                out[((y * nw + x) * 4) as usize + c] = ((sum + 2) / 4) as u8;
+                out[dst + c] = ((sum + 2) >> 2) as u8;
             }
         }
     }
@@ -164,14 +209,18 @@ pub fn downsample_rgba(src: &[u8], w: u32, h: u32) -> (Vec<u8>, u32, u32) {
 
 /// Append a full mip chain to RGBA8 pixel data.
 pub fn build_mip_chain(top: &[u8], w: u32, h: u32) -> (Vec<u8>, u32) {
-    let mut data = top.to_vec();
+    // Upper bound for full square/rectangular mip chain is ~4/3 of level 0.
+    let mut data = Vec::with_capacity(top.len() + top.len() / 2 + 16);
+    data.extend_from_slice(top);
     let (mut cw, mut ch) = (w, h);
     let mut levels = 1;
-    let mut level = top.to_vec();
+    let mut prev_start = 0usize;
+    let mut prev_len = top.len();
     while cw > 1 || ch > 1 {
-        let (next, nw, nh) = downsample_rgba(&level, cw, ch);
+        let (next, nw, nh) = downsample_rgba(&data[prev_start..prev_start + prev_len], cw, ch);
+        prev_start = data.len();
+        prev_len = next.len();
         data.extend_from_slice(&next);
-        level = next;
         cw = nw;
         ch = nh;
         levels += 1;
@@ -194,9 +243,10 @@ pub fn bleed_transparent_rgb(data: &mut [u8], w: u32, h: u32, passes: usize) {
     let mut count = 0u64;
     for i in 0..n {
         if filled[i] {
-            for c in 0..3 {
-                sum[c] += data[i * 4 + c] as u64;
-            }
+            let p = i * 4;
+            sum[0] += data[p] as u64;
+            sum[1] += data[p + 1] as u64;
+            sum[2] += data[p + 2] as u64;
             count += 1;
         }
     }
@@ -205,90 +255,126 @@ pub fn bleed_transparent_rgb(data: &mut [u8], w: u32, h: u32, passes: usize) {
         (sum[1] / count.max(1)) as u8,
         (sum[2] / count.max(1)) as u8,
     ];
+    let wi = w as i32;
+    let hi = h as i32;
+    // Reuse ping-pong buffers across passes instead of cloning each pass.
+    let mut prev = data.to_vec();
+    let mut next_filled = filled.clone();
     for _ in 0..passes {
-        let prev = data.to_vec();
-        let prev_filled = filled.clone();
-        let mut next = prev_filled.clone();
-        for y in 0..h {
-            for x in 0..w {
-                let i = (y * w + x) as usize;
-                if prev_filled[i] {
+        prev.copy_from_slice(data);
+        next_filled.copy_from_slice(&filled);
+        let mut changed = false;
+        for y in 0..hi {
+            for x in 0..wi {
+                let i = (y * wi + x) as usize;
+                if filled[i] {
                     continue;
                 }
                 let (mut r, mut g, mut b, mut c) = (0u32, 0u32, 0u32, 0u32);
-                for (dx, dy) in [(-1i32, 0i32), (1, 0), (0, -1), (0, 1)] {
-                    let nx = x as i32 + dx;
-                    let ny = y as i32 + dy;
-                    if nx < 0 || ny < 0 || nx >= w as i32 || ny >= h as i32 {
+                for (dx, dy) in [(-1, 0), (1, 0), (0, -1), (0, 1)] {
+                    let nx = x + dx;
+                    let ny = y + dy;
+                    if nx < 0 || ny < 0 || nx >= wi || ny >= hi {
                         continue;
                     }
-                    let j = (ny as u32 * w + nx as u32) as usize;
-                    if prev_filled[j] {
-                        r += prev[j * 4] as u32;
-                        g += prev[j * 4 + 1] as u32;
-                        b += prev[j * 4 + 2] as u32;
+                    let j = (ny * wi + nx) as usize;
+                    if filled[j] {
+                        let p = j * 4;
+                        r += prev[p] as u32;
+                        g += prev[p + 1] as u32;
+                        b += prev[p + 2] as u32;
                         c += 1;
                     }
                 }
                 if c > 0 {
-                    data[i * 4] = (r / c) as u8;
-                    data[i * 4 + 1] = (g / c) as u8;
-                    data[i * 4 + 2] = (b / c) as u8;
-                    next[i] = true;
+                    let p = i * 4;
+                    data[p] = (r / c) as u8;
+                    data[p + 1] = (g / c) as u8;
+                    data[p + 2] = (b / c) as u8;
+                    next_filled[i] = true;
+                    changed = true;
                 }
             }
         }
-        filled = next;
+        std::mem::swap(&mut filled, &mut next_filled);
+        if !changed {
+            break;
+        }
     }
     for i in 0..n {
-        if data[i * 4 + 3] < 32 && !filled[i] {
-            data[i * 4] = mean[0];
-            data[i * 4 + 1] = mean[1];
-            data[i * 4 + 2] = mean[2];
+        let p = i * 4;
+        if data[p + 3] < 32 && !filled[i] {
+            data[p] = mean[0];
+            data[p + 1] = mean[1];
+            data[p + 2] = mean[2];
         }
     }
 }
 
-/// Build the mip chain in place for every Open World texture once its JPEG or
-/// PNG has loaded. Bevy re-uploads the asset when it changes.
+/// Finish mip chains for textures that do not already have mips built by
+/// their loader (the three PNG foliage cards) and bleed transparent edges
+/// once. JPEG textures already build their mip chains on Bevy's background
+/// asset-loader threads in `JpegLoader`, avoiding a main-thread hitch.
 pub fn finish_ow_texture_mips(
     textures: Res<OwTextures>,
     mut images: ResMut<Assets<Image>>,
-    mut bled: Local<bool>,
+    mut cards_done: Local<u8>,
+    mut all_done: Local<bool>,
 ) {
-    // Leaf and grass cards always get their colour bled once, with or
-    // without mips. The flag stops a second pass in later frames: touching
-    // the image again would mark it changed and re-upload it every frame.
-    if !*bled {
-        let cards = [
-            &textures.foliage_broad,
-            &textures.foliage_conifer,
-            &textures.grass_card,
-        ];
-        let mut ready = 0;
-        for handle in cards {
-            if let Some(mut image) = images.get_mut(handle) {
+    if *all_done {
+        return;
+    }
+    let build_mips = std::env::var_os("OW_NO_MIPS").is_none();
+    let cards = [
+        &textures.foliage_broad,
+        &textures.foliage_conifer,
+        &textures.grass_card,
+    ];
+    // Bleed and mip at most one PNG card per frame so startup never stalls.
+    if *cards_done != 0b111 {
+        for (bit, handle) in cards.iter().enumerate() {
+            let mask = 1u8 << bit;
+            if (*cards_done & mask) != 0 {
+                continue;
+            }
+            if let Some(mut image) = images.get_mut(*handle) {
                 let (w, h) = (image.width(), image.height());
-                if let Some(data) = image.data.as_deref_mut() {
-                    if data.len() == (w * h * 4) as usize {
+                let needs_mip = build_mips && image.texture_descriptor.mip_level_count == 1 && w >= 2 && h >= 2;
+                let ready = image
+                    .data
+                    .as_deref()
+                    .is_some_and(|d| d.len() == (w * h * 4) as usize);
+                if ready {
+                    if let Some(data) = image.data.as_deref_mut() {
                         bleed_transparent_rgb(data, w, h, 4);
-                        ready += 1;
                     }
+                    if needs_mip {
+                        if let Some(data) = image.data.as_deref() {
+                            let (chain, levels) = build_mip_chain(data, w, h);
+                            image.data = Some(chain);
+                            image.texture_descriptor.mip_level_count = levels;
+                            if let ImageSampler::Descriptor(d) = &mut image.sampler {
+                                d.mipmap_filter = ImageFilterMode::Linear;
+                            }
+                        }
+                    }
+                    *cards_done |= mask;
+                    return;
                 }
             }
         }
-        if ready == 3 {
-            *bled = true;
-        }
-    }
-    if std::env::var_os("OW_NO_MIPS").is_some() {
         return;
     }
-    if !*bled {
+    if !build_mips {
+        *all_done = true;
         return;
     }
+    // Check whether any non-card texture still needs mips (e.g. if a loader
+    // skipped them). Normally all 57 JPEGs already arrive with full mips.
+    let mut pending = false;
     for handle in &textures.all {
-        let Some(mut image) = images.get_mut(handle) else {
+        let Some(image) = images.get(handle) else {
+            pending = true;
             continue;
         };
         if image.texture_descriptor.mip_level_count != 1 {
@@ -298,19 +384,21 @@ pub fn finish_ow_texture_mips(
         if w < 2 || h < 2 {
             continue;
         }
-        let Some(data) = image.data.as_deref() else {
-            continue;
-        };
-        if data.len() != (w * h * 4) as usize {
-            continue;
+        if let Some(mut image) = images.get_mut(handle) {
+            if let Some(data) = image.data.as_deref() {
+                if data.len() == (w * h * 4) as usize {
+                    let (chain, levels) = build_mip_chain(data, w, h);
+                    image.data = Some(chain);
+                    image.texture_descriptor.mip_level_count = levels;
+                    if let ImageSampler::Descriptor(d) = &mut image.sampler {
+                        d.mipmap_filter = ImageFilterMode::Linear;
+                    }
+                }
+            }
         }
-        let (chain, levels) = build_mip_chain(data, w, h);
-        image.data = Some(chain);
-        image.texture_descriptor.mip_level_count = levels;
-        if let ImageSampler::Descriptor(d) = &mut image.sampler {
-            d.mipmap_filter = ImageFilterMode::Linear;
-            d.anisotropy_clamp = 16;
-        }
+    }
+    if !pending {
+        *all_done = true;
     }
 }
 
@@ -399,11 +487,13 @@ impl AssetLoader for JpegLoader {
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()))?;
         let rgba = decoded.to_rgba8();
         let (w, h) = rgba.dimensions();
+        let raw = rgba.into_raw();
         let format = if settings.is_srgb {
             TextureFormat::Rgba8UnormSrgb
         } else {
             TextureFormat::Rgba8Unorm
         };
+        let build_mips = std::env::var_os("OW_NO_MIPS").is_none() && w >= 2 && h >= 2;
         let mut image = Image::new(
             Extent3d {
                 width: w,
@@ -411,10 +501,17 @@ impl AssetLoader for JpegLoader {
                 depth_or_array_layers: 1,
             },
             TextureDimension::D2,
-            rgba.into_raw(),
+            raw,
             format,
             settings.asset_usage,
         );
+        if build_mips {
+            if let Some(top) = image.data.as_deref() {
+                let (chain, levels) = build_mip_chain(top, w, h);
+                image.data = Some(chain);
+                image.texture_descriptor.mip_level_count = levels;
+            }
+        }
         image.sampler = settings.sampler.clone();
         Ok(image)
     }

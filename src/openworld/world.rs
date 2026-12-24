@@ -1293,10 +1293,14 @@ const PREFETCH_MAX_M: f32 = 4200.0;
 const MAX_OUTSTANDING_CHUNKS: usize = 6;
 /// Most jobs queued to the builder pool at once.
 const MAX_PENDING_JOBS: usize = 6;
-/// Mesh buffers admitted to the scene per frame (the work is spread over frames).
+/// Mesh buffers admitted to the scene per frame during active driving.
 const INSTALL_MAX_PIECES: usize = 2;
-/// Time budget for admitting mesh buffers per frame.
+/// Time budget for admitting mesh buffers per frame during active driving.
 const INSTALL_BUDGET_MS: u64 = 2;
+/// Larger install batch behind the initial loading screen so finished chunks
+/// upload quickly without stalling the spinner animation.
+const INITIAL_INSTALL_MAX_PIECES: usize = 24;
+const INITIAL_INSTALL_BUDGET_MS: u64 = 12;
 /// A missing chunk this close to the train is needed now: build it on the
 /// render thread rather than draw a hole. Normal play prefetches long before.
 const URGENT_BEHIND_M: f32 = 80.0;
@@ -1479,7 +1483,7 @@ fn spawn_chunk_pool(inputs: Arc<ChunkInputs>) -> ChunkStreamer {
     let worker_count = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(2)
-        .clamp(2, 4);
+        .clamp(2, 6);
     let mut workers = Vec::new();
     for w in 0..worker_count {
         let inputs = inputs.clone();
@@ -1621,6 +1625,16 @@ fn build_chunk_off_thread(inputs: &ChunkInputs, dem: &mut DemCache, job: &ChunkJ
             mesh,
             shadow: false,
         });
+    }
+    if std::env::var_os("OW_PROFILE_CHUNKS").is_some() {
+        eprintln!(
+            "OFF_THREAD {:.0}-{:.0}: total {}ms ({} pieces, {} rt_tris)",
+            s0,
+            s1,
+            started.elapsed().as_millis(),
+            pieces.len(),
+            rt_tris.len()
+        );
     }
     info!(
         "Open World async chunk {:.0}-{:.0}: built in {} ms on worker ({} mesh buffer(s))",
@@ -4685,7 +4699,7 @@ pub fn setup_openworld(
     let worker_count = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(2)
-        .clamp(2, 4);
+        .clamp(2, 6);
     let (lo, hi) = chunk_range(state.s_front);
     let max_idx = (initial_alignment.length_m / CHUNK_LEN_M).ceil() as i32;
     let initial: Vec<i32> = (lo.max(0)..=hi.min(max_idx))
@@ -5132,8 +5146,8 @@ pub fn stream_initial_openworld(
         &mats,
         0.0,
         Some((
-            INSTALL_MAX_PIECES,
-            std::time::Duration::from_millis(INSTALL_BUDGET_MS),
+            INITIAL_INSTALL_MAX_PIECES,
+            std::time::Duration::from_millis(INITIAL_INSTALL_BUDGET_MS),
         )),
     );
     data.stream = Some(stream);
@@ -5532,8 +5546,8 @@ pub fn stream_openworld(
         &mats,
         centre,
         Some((
-            INSTALL_MAX_PIECES,
-            std::time::Duration::from_millis(INSTALL_BUDGET_MS),
+            INITIAL_INSTALL_MAX_PIECES,
+            std::time::Duration::from_millis(INITIAL_INSTALL_BUDGET_MS),
         )),
     );
 
