@@ -1503,6 +1503,7 @@ fn build_track(
             join_l,
             join_r,
             bed: true,
+            look: 0,
         }
     };
     for pair in cuts.windows(2) {
@@ -2360,6 +2361,7 @@ fn emit_turnout(
             join_l: false,
             join_r: false,
             bed: true,
+            look: 0,
         });
     }
     // emit_track_bed emits ballast + through rails; no short sleepers here.
@@ -2385,6 +2387,7 @@ fn emit_turnout(
             join_l: false,
             join_r: false,
             bed: false,
+            look: 0,
         });
     }
     if div_samples.len() >= 2 {
@@ -2711,6 +2714,7 @@ fn build_other_rails(
                 join_l: sa.join_l,
                 join_r: sa.join_r,
                 bed: sa.bed,
+                look: r.look,
             };
             let mb = TrackBedSample {
                 p: Vec3::new(qb.x, rail_b, qb.y),
@@ -2723,6 +2727,7 @@ fn build_other_rails(
                 join_l: sb.join_l,
                 join_r: sb.join_r,
                 bed: sb.bed,
+                look: r.look,
             };
             emit_track_bed_ends(chunk, &[ma, mb], sa.arc <= 1e-3, sb.arc >= total - 1e-3);
             // Proper end caps: a siding or line stops at its real end.
@@ -7083,6 +7088,8 @@ mod tests {
             s: 30.0,
             radius: 40.0,
             connector: false,
+
+            look: 0,
         });
         let p_align = alignment.local_at(30.0).0;
         let (dr, dl) =
@@ -7161,6 +7168,8 @@ mod tests {
             s: 45.0,
             radius: 18.0,
             connector: false,
+
+            look: 0,
         });
         features.rails.push(super::super::world::OwRail {
             source: "OSM",
@@ -7168,6 +7177,8 @@ mod tests {
             s: 75.0,
             radius: 18.0,
             connector: false,
+
+            look: 0,
         });
         let chunk = build_photo_chunk(
             &alignment,
@@ -7342,6 +7353,86 @@ mod tests {
                 assert!((hi.x - lo.x - SLEEPER_LEN_M).abs() < 0.02);
             }
         }
+        // Ballast width and height across the seam: both chunks carry the
+        // full bed from one shoulder foot to the other, with the same top
+        // and shoulder heights as the plain line.
+        let smp = track.sample(seam_s);
+        let seam_w = Vec2::new(smp.position.x, smp.position.z);
+        let r3 = smp.right();
+        let right2 = Vec2::new(r3.x, r3.z).normalize();
+        let tangent2 = Vec2::new(smp.heading.sin(), smp.heading.cos());
+        let rail_y = smp.position.y;
+        let top_y = rail_y - BALLAST_DEPTH_M;
+        let low_y = top_y - super::super::track_look::BALLAST_SHOULDER_DROP_M;
+        let edge = super::super::track_look::BALLAST_BED_EDGE_M;
+        for (name, chunk) in [("before", &a), ("after", &b)] {
+            let ballast = &chunk
+                .solid
+                .iter()
+                .find(|(s, _)| *s == Surface::Ballast)
+                .expect("ballast")
+                .1;
+            let mut lats: Vec<f32> = Vec::new();
+            let mut tops = 0usize;
+            let mut lows = 0usize;
+            for p in &ballast.positions {
+                let rel = Vec2::new(p[0], p[2]) - seam_w;
+                if rel.dot(tangent2).abs() < 0.05 {
+                    lats.push(rel.dot(right2));
+                    if (p[1] - top_y).abs() < 0.02 {
+                        tops += 1;
+                    }
+                    if (p[1] - low_y).abs() < 0.02 {
+                        lows += 1;
+                    }
+                }
+            }
+            let min = lats.iter().cloned().fold(f32::INFINITY, f32::min);
+            let max = lats.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+            assert!(
+                (min + edge).abs() < 0.03 && (max - edge).abs() < 0.03,
+                "{name} chunk ballast width at the seam is {}..{} m, expected {}..{}",
+                min,
+                max,
+                -edge,
+                edge
+            );
+            assert!(tops >= 2, "{name} chunk ballast top missing at the seam");
+            assert!(
+                lows >= 2,
+                "{name} chunk ballast shoulder foot missing at the seam"
+            );
+        }
+        // Sleeper spacing is one unchanged grid across the seam.
+        let mut centres: Vec<f32> = Vec::new();
+        for chunk in [&a, &b] {
+            let sleepers = &chunk
+                .solid
+                .iter()
+                .find(|(s, _)| *s == Surface::Sleeper)
+                .expect("sleepers")
+                .1;
+            for (lo, hi) in &sleepers.boxes {
+                let c = (*lo + *hi) * 0.5;
+                let rel = Vec2::new(c.x, c.z) - seam_w;
+                centres.push(rel.dot(tangent2));
+            }
+        }
+        centres.sort_by(f32::total_cmp);
+        assert!(
+            centres.windows(2).any(|w| w[0] < 0.0 && w[1] > 0.0)
+                || centres.iter().any(|c| c.abs() < SLEEPER_SPACING_M),
+            "sleepers must span the seam"
+        );
+        for w in centres.windows(2) {
+            assert!(
+                ((w[1] - w[0]) - SLEEPER_SPACING_M).abs() < 0.02,
+                "sleeper spacing across the seam is {} m at {} -> {}",
+                w[1] - w[0],
+                w[0],
+                w[1]
+            );
+        }
     }
 
     #[test]
@@ -7355,6 +7446,8 @@ mod tests {
                 s: 60.0,
                 radius: 35.0,
                 connector,
+
+                look: 0,
             });
             let mut dem = DemCache::new();
             build_photo_chunk(
@@ -7585,6 +7678,8 @@ mod tests {
             s: 50.0,
             radius: 60.0,
             connector: false,
+
+            look: 0,
         };
         features.rails.push(rail);
         let shift = frame_shift(&alignment, &track, 50.0);
@@ -7623,6 +7718,8 @@ mod tests {
             s: 65.0,
             radius: 35.0,
             connector: false,
+
+            look: 0,
         });
         let with_rail = build_photo_chunk(
             &alignment,
@@ -7655,6 +7752,8 @@ mod tests {
                 s: 60.0,
                 radius: 45.0,
                 connector: false,
+
+                look: 0,
             });
             if with_connector {
                 features.rails.push(super::super::world::OwRail {
@@ -7663,6 +7762,8 @@ mod tests {
                     s: 60.0,
                     radius: 45.0,
                     connector: true,
+
+                    look: 0,
                 });
             }
             let mut dem = DemCache::new();
@@ -7772,6 +7873,8 @@ mod tests {
             s: 65.0,
             radius: 35.0,
             connector: false,
+
+            look: 0,
         });
         let chunk = build_photo_chunk(
             &alignment,
@@ -7884,6 +7987,8 @@ mod tests {
                 s: alignment.length_m * 0.5,
                 radius: alignment.length_m,
                 connector: false,
+
+                look: 0,
             });
         }
         let mut chunk = PhotoChunk::default();
@@ -8100,6 +8205,8 @@ mod tests {
                 s: 300.0,
                 radius: 200.0,
                 connector: false,
+
+                look: 0,
             });
         }
         features.turnouts.push(turnout.clone());
@@ -8347,6 +8454,8 @@ mod tests {
             s: 300.0,
             radius: 120.0,
             connector: false,
+
+            look: 0,
         });
         // Plain line: no switch node.
         let chunk = build_photo_chunk(
@@ -8383,6 +8492,8 @@ mod tests {
             s: 260.0,
             radius: 100.0,
             connector: false,
+
+            look: 0,
         });
         plain.rails.push(super::super::world::OwRail {
             source: "OSM",
@@ -8390,6 +8501,8 @@ mod tests {
             s: 340.0,
             radius: 100.0,
             connector: false,
+
+            look: 0,
         });
         let chunk2 = build_photo_chunk(
             &alignment,
@@ -8658,6 +8771,8 @@ mod tests {
                 s: alignment.length_m * 0.5,
                 radius: alignment.length_m,
                 connector: false,
+
+                look: 0,
             });
         }
         for (s0, s1) in [(0.0f32, 260.0f32), (260.0, 520.0)] {
@@ -8864,6 +8979,7 @@ mod tests {
                 join_l: false,
                 join_r: false,
                 bed: true,
+                look: 0,
             })
             .collect();
         let mut chunk = PhotoChunk::default();

@@ -33,6 +33,8 @@ use crate::openworld::turnout::{self, Turnout, choose_turnout_spec};
 pub struct WorldCurve {
     /// Local metres (x east, y north), in the alignment frame.
     pub points: Vec<Vec2>,
+    /// Use class for colour tint: 0 main, 1 siding/yard, 2 disused.
+    pub look: u8,
 }
 
 /// A stretch of a raw OSM way replaced by a turnout curve.
@@ -452,6 +454,7 @@ fn plan_junction(
 
     for (branch_idx, t) in &matched {
         let arm = &junction.branches[*branch_idx];
+        let look = tags_of(arm.way_id).map(look_for).unwrap_or(0);
         let route_uses = route_on
             && usage
                 .map(|(inc, out)| *branch_idx == inc || *branch_idx == out)
@@ -460,7 +463,7 @@ fn plan_junction(
         if end >= 1 && !route_uses {
             let points = t.branch_line[..=end].to_vec();
             if polyline_length(&points) > 0.5 {
-                plan.curves.push(WorldCurve { points });
+                plan.curves.push(WorldCurve { points, look });
             }
         }
         plan.branch_turnouts += 1;
@@ -501,7 +504,13 @@ fn plan_junction(
             let main_line = &matched[0].1.main_line;
             if let Some(points) = slice_between(main_line, start, end) {
                 if polyline_length(&points) > 0.5 {
-                    plan.curves.push(WorldCurve { points });
+                    let main_look = tags_of(junction.branches[start_arm].way_id)
+                        .map(look_for)
+                        .unwrap_or(0);
+                    plan.curves.push(WorldCurve {
+                        points,
+                        look: main_look,
+                    });
                     plan.missing_main += 1;
                 }
             }

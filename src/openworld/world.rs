@@ -512,6 +512,8 @@ pub struct OwPrepared {
     pub continuation: RouteContinuation,
     pub has_nwr: bool,
     pub has_os: bool,
+    /// True when the startup OS read was applied to the prepared corridor.
+    pub startup_os_applied: bool,
 }
 
 #[derive(Resource, Default)]
@@ -632,6 +634,8 @@ pub struct OwRail {
     pub connector: bool,
     /// Track data source that drew this line: NWR, OS or OSM.
     pub source: &'static str,
+    /// Use class for colour tint: 0 main, 1 siding/yard, 2 disused.
+    pub look: u8,
 }
 
 /// Wall, fence or guard-rail polyline near the route.
@@ -1287,6 +1291,12 @@ pub struct OwData {
     os_fetched: HashSet<i32>,
     has_nwr: bool,
     has_os: bool,
+    /// True while the first window waits for per-chunk OS data to arrive.
+    startup_os_pending: bool,
+    /// True once the initial chunks have been queued on the worker pool.
+    initial_queued: bool,
+    /// Scenery totals of the first installed window.
+    initial_scenery: (usize, usize, usize, usize),
     use_osm: bool,
     corridor_spec_next_idx: i32,
     route_continuation: Option<RouteContinuation>,
@@ -1326,6 +1336,11 @@ pub struct OwData {
     /// Clear text from a failed or panicking chunk worker, shown instead of
     /// hanging the loading screen.
     pub chunk_error: Option<String>,
+    /// Old chunk entities kept on screen until their rebuilt replacement is
+    /// installed, so a map update never blanks a visible chunk.
+    stale_chunks: std::collections::HashMap<i32, Vec<Entity>>,
+    /// Old chunk entities ready to despawn after their replacement commits.
+    pending_despawns: Vec<Entity>,
     /// Render-thread chunk streaming cost of the last frame (for timing logs).
     pub stream_ms: f32,
     /// Mesh buffers added to the scene in the last frame.
@@ -1351,6 +1366,9 @@ impl Default for OwData {
             os_fetched: HashSet::new(),
             has_nwr: false,
             has_os: false,
+            startup_os_pending: false,
+            initial_queued: false,
+            initial_scenery: (0, 0, 0, 0),
             use_osm: true,
             corridor_spec_next_idx: 0,
             route_continuation: None,
@@ -1373,6 +1391,8 @@ impl Default for OwData {
             receivers: BTreeMap::new(),
             rt_tris: BTreeMap::new(),
             cam_boxes: BTreeMap::new(),
+            stale_chunks: std::collections::HashMap::new(),
+            pending_despawns: Vec::new(),
             stream: None,
             initial_indices: HashSet::new(),
             initial_total: 0,
@@ -2221,6 +2241,11 @@ fn spawn_chunk_piece(
 }
 
 fn commit_install(data: &mut OwData, install: ChunkInstall) {
+    // The replacement is fully spawned in this same command buffer, so the
+    // old chunk entities can go without ever leaving a blank frame.
+    if let Some(old) = data.stale_chunks.remove(&install.idx) {
+        data.pending_despawns.extend(old);
+    }
     if !install.rt_tris.is_empty() {
         let mut tris = install.rt_tris;
         tris.truncate(super::rt::MAX_RT_SOURCE_TRIS_PER_CHUNK);
@@ -2243,6 +2268,13 @@ fn commit_install(data: &mut OwData, install: ChunkInstall) {
         "Open World chunk scenery {} ({:.0}-{:.0} m): {} building(s), {} road(s), {} tree(s), {} platform(s)",
         install.idx, s0, s1, b, r, install.tree_count, p
     );
+    let in_first_window = data.initial_indices.contains(&install.idx);
+    if in_first_window {
+        data.initial_scenery.0 += b;
+        data.initial_scenery.1 += r;
+        data.initial_scenery.2 += install.tree_count;
+        data.initial_scenery.3 += p;
+    }
     let initial_done = data.initial_indices.remove(&install.idx);
     if initial_done && data.initial_total > 0 {
         let done = data.initial_total - data.initial_indices.len();
@@ -2250,6 +2282,13 @@ fn commit_install(data: &mut OwData, install: ChunkInstall) {
             "Open World initial chunks: {done} of {} ready",
             data.initial_total
         );
+        if data.initial_indices.is_empty() {
+            let (b, r, t, p) = data.initial_scenery;
+            info!(
+                "Open World first installed window: {} building(s), {} road(s), {} tree(s) placed, {} platform(s)",
+                b, r, t, p
+            );
+        }
         super::timing(&format!(
             "install: chunk {} committed ({done}/{})",
             install.idx, data.initial_total
@@ -2310,6 +2349,9 @@ fn step_install(
     if finished {
         if let Some(install) = stream.installing.take() {
             commit_install(data, install);
+            for entity in data.pending_despawns.drain(..) {
+                commands.entity(entity).try_despawn();
+            }
         }
     }
     added
@@ -2335,6 +2377,19 @@ fn prune_chunks(
         }
     }
     let keep = |i: &i32| in_keep(*i, lo, hi);
+    let gone: Vec<i32> = data
+        .stale_chunks
+        .keys()
+        .copied()
+        .filter(|i| !keep(i))
+        .collect();
+    for idx in gone {
+        if let Some(old) = data.stale_chunks.remove(&idx) {
+            for entity in old {
+                commands.entity(entity).try_despawn();
+            }
+        }
+    }
     data.chunks.retain(keep);
     data.receivers.retain(|i, _| keep(i));
     data.rt_tris.retain(|i, _| keep(i));
@@ -3308,7 +3363,10 @@ fn prepare_openworld(
         bbox.north,
         bbox.east
     );
-    let has_os = os_corridor.is_some();
+    let startup_os_applied = os_corridor.is_some();
+    // A broken or slow startup OS read must not switch OS data off for the
+    // rest of the session: per-chunk OS reads can still fill the corridor.
+    let has_os = startup_os_applied || super::os::os_data_present();
     Ok(OwPrepared {
         route_name: route_name.to_string(),
         summary,
@@ -3331,6 +3389,7 @@ fn prepare_openworld(
         },
         has_nwr: nwr_active,
         has_os,
+        startup_os_applied,
     })
 }
 
@@ -3663,7 +3722,7 @@ fn add_companion_runs(
         }
         if i - start >= 2 {
             let pts = offset_polyline_right(&base[start..i], DEFAULT_TRACK_CENTRE_M);
-            add_rail_feature(out, route_index, pts, false, way_id, source);
+            add_rail_feature(out, route_index, pts, false, way_id, source, 0);
         }
     }
 }
@@ -4431,6 +4490,7 @@ fn add_rail_feature(
     keep_far: bool,
     way_id: i64,
     source: &'static str,
+    look: u8,
 ) -> bool {
     if points.len() < 2 {
         return false;
@@ -4475,6 +4535,7 @@ fn add_rail_feature(
         radius,
         connector: false,
         source,
+        look,
     });
     true
 }
@@ -4649,7 +4710,7 @@ fn project_features_indexed(
         for c in &nwr_companions {
             let n = nwr_companion_points(alignment, c.s0, c.s1, c.spacing);
             let id = c.way_ids.first().copied().unwrap_or(-2_000_000);
-            add_rail_feature(&mut out, route_index, n, false, id, "NWR");
+            add_rail_feature(&mut out, route_index, n, false, id, "NWR", 0);
         }
     }
     // NWR links already carry exact switch nodes and junctions. Do not run
@@ -4688,6 +4749,10 @@ fn project_features_indexed(
         let connector = w.tags.service == "crossover";
         raw_rails.push((w.tags.way_id, pts, false, connector));
     }
+    let look_by_way: std::collections::HashMap<i64, u8> = live_ways
+        .iter()
+        .map(|w| (w.tags.way_id, super::turnout_world::look_for(&w.tags)))
+        .collect();
     // Continuous NWR runs: smooth across ordinary link joins as one path.
     let chain_merge_started = std::time::Instant::now();
     let raw_rails = if nwr_present {
@@ -4726,6 +4791,7 @@ fn project_features_indexed(
             continue;
         }
         let (way_id, pts, connector) = (*way_id, pts.clone(), *connector);
+        let look = look_by_way.get(&way_id).copied().unwrap_or(0);
         let keep_far = way_id <= -2_000_000;
         let nwr_link = way_id <= -2_000_000;
         let draw_pieces: Vec<Vec<Vec2>> = if nwr_present && nwr_link && !connector {
@@ -4747,11 +4813,11 @@ fn project_features_indexed(
         let source = track_source_label(way_id);
         if trims.is_empty() {
             for piece in draw_pieces {
-                add_rail_feature(&mut out, route_index, piece, keep_far, way_id, source);
+                add_rail_feature(&mut out, route_index, piece, keep_far, way_id, source, look);
             }
         } else {
             for piece in super::turnout_world::apply_trims(&pts, &trims) {
-                add_rail_feature(&mut out, route_index, piece, keep_far, way_id, source);
+                add_rail_feature(&mut out, route_index, piece, keep_far, way_id, source, look);
             }
         }
         if connector {
@@ -4777,7 +4843,15 @@ fn project_features_indexed(
         } else {
             "OSM"
         };
-        add_rail_feature(&mut out, route_index, curve.points, false, 0, curve_source);
+        add_rail_feature(
+            &mut out,
+            route_index,
+            curve.points,
+            false,
+            0,
+            curve_source,
+            curve.look,
+        );
         for r in &mut out.rails[before..] {
             r.connector = true;
         }
@@ -5323,6 +5397,7 @@ pub fn setup_openworld(
         continuation,
         has_nwr,
         has_os,
+        startup_os_applied,
         ..
     } = prepared;
     let nwr_routed_way_ids = corridor.nwr_routed_way_ids.clone();
@@ -5410,7 +5485,9 @@ pub fn setup_openworld(
             .collect();
         data.nwr_fetched.extend(ids);
     }
-    if data.has_os {
+    if data.has_os && startup_os_applied {
+        // The startup OS read already applied every OS feature beside the
+        // start stretch, so these chunks need no second OS read.
         let ids: Vec<i32> = data
             .os_specs
             .iter()
@@ -5441,11 +5518,16 @@ pub fn setup_openworld(
     data.receivers.clear();
     data.initial_indices.clear();
     data.initial_total = 0;
+    data.startup_os_pending = false;
+    data.initial_queued = false;
+    data.initial_scenery = (0, 0, 0, 0);
+    data.stale_chunks.clear();
+    data.pending_despawns.clear();
     data.feature_revision = data.feature_revision.wrapping_add(1);
 
     // Start a small worker pool and queue the initial chunks behind the
     // loading screen. The same pool code runs in the full-load test.
-    data.projection = Some(projection);
+    data.projection = Some(projection.clone());
     let inputs = Arc::new(ChunkInputs {
         track: track.clone(),
         quality: settings.quality,
@@ -5470,20 +5552,37 @@ pub fn setup_openworld(
     } else {
         data.initial_indices = initial.iter().copied().collect();
         data.initial_total = initial.len();
-        for &idx in &initial {
-            if !queue_chunk(&mut stream, idx, &initial_alignment, &initial_features) {
-                warn!("Open World: chunk worker stopped while queueing initial chunks");
-                break;
+        // If OS maps are installed but the startup OS read did not run, read
+        // each first-window OS chunk before building the first frame. The
+        // loading screen waits for the OS features so buildings, roads and
+        // woodland are in the first frame, not added seconds later.
+        if data.has_os && !startup_os_applied && !initial.is_empty() {
+            let specs: Vec<CorridorChunkSpec> = data
+                .os_specs
+                .iter()
+                .filter(|spec| initial.contains(&spec.index))
+                .cloned()
+                .collect();
+            data.os_fetcher = OsFetcher::spawn(specs, Some(projection.clone()));
+            if data.os_fetcher.is_some() {
+                data.startup_os_pending = true;
+                info!(
+                    "Open World OS: waiting for {} first-window OS chunk(s) before queueing initial chunks",
+                    initial.len()
+                );
+            } else {
+                data.os_fetched.extend(initial.iter().copied());
             }
         }
-        info!(
-            "Open World initial chunks: {} queued on {} worker thread(s), {} of {} range",
-            initial.len(),
-            stream.workers.len(),
-            stream.pending.len(),
-            data.initial_total
-        );
-        super::timing(&format!("first chunks queued: {} initial", initial.len()));
+        if !data.startup_os_pending {
+            queue_initial_chunks(
+                &mut data,
+                &mut stream,
+                &initial_alignment,
+                &initial_features,
+                &initial,
+            );
+        }
     }
     data.stream = Some(stream);
     data.chunk_error = None;
@@ -5882,6 +5981,95 @@ fn apply_os_outcome(data: &mut OwData, outcome: OsFetchOutcome) {
             "render projection"
         }
     );
+}
+
+/// Queue the first-window chunks now that their data is ready.
+fn queue_initial_chunks(
+    data: &mut OwData,
+    stream: &mut ChunkStreamer,
+    alignment: &Arc<Alignment>,
+    features: &Arc<OwFeatures>,
+    initial: &[i32],
+) {
+    if data.initial_queued {
+        return;
+    }
+    for &idx in initial {
+        if !queue_chunk(stream, idx, alignment, features) {
+            warn!("Open World: chunk worker stopped while queueing initial chunks");
+            break;
+        }
+    }
+    data.initial_queued = true;
+    info!(
+        "Open World initial chunks: {} queued on {} worker thread(s), {} of {} range",
+        initial.len(),
+        stream.workers.len(),
+        stream.pending.len(),
+        data.initial_total
+    );
+    super::timing(&format!("first chunks queued: {} initial", initial.len()));
+}
+
+/// Drain finished OS reads, apply them and return true when the fetcher is
+/// done. Shared by the first-window wait and the driving loop.
+fn poll_os_fetcher(data: &mut OwData) -> (bool, bool) {
+    let mut got = Vec::new();
+    let mut failed = Vec::new();
+    let mut finished = false;
+    if let Some(fetcher) = data.os_fetcher.as_ref() {
+        if let Ok(rx) = fetcher.rx.lock() {
+            loop {
+                match rx.try_recv() {
+                    Ok(Ok(outcome)) => got.push(outcome),
+                    Ok(Err(error)) => failed.push(error),
+                    Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => break,
+                }
+            }
+        }
+    }
+    if got.is_empty() && failed.is_empty() && data.os_fetcher.is_none() {
+        return (false, true);
+    }
+    if let Some(fetcher) = data.os_fetcher.as_mut() {
+        fetcher.remaining = fetcher
+            .remaining
+            .saturating_sub(got.len().saturating_add(failed.len()));
+        finished = fetcher.remaining == 0;
+    }
+    let mut applied = false;
+    for outcome in got {
+        let index = outcome.spec.index;
+        let start = outcome.spec.s0;
+        let end = outcome.spec.s1;
+        let has_features = !outcome.data.rail.is_empty()
+            || !outcome.data.stations.is_empty()
+            || !outcome.data.roads.is_empty()
+            || !outcome.data.contours.is_empty()
+            || !outcome.data.buildings.is_empty()
+            || !outcome.data.woodland.is_empty()
+            || !outcome.data.surface_water.is_empty();
+        if has_features {
+            apply_os_outcome(data, outcome);
+            info!(
+                "Open World source fill: first-window OS chunk {} applied ({:.0}-{:.0} m)",
+                index, start, end
+            );
+            applied = true;
+        } else {
+            data.os_fetched.insert(index);
+            info!("Open World source fill: OS chunk {index} contains no mapped features");
+        }
+    }
+    for (index, error) in failed {
+        data.os_fetched.insert(index);
+        warn!("Open World OS chunk {index} read failed: {error}; using NWR and cached data");
+    }
+    if finished {
+        data.os_fetcher = None;
+    }
+    (applied, finished)
 }
 
 /// Queue one chunk on the worker pool, unless it is already pending.
@@ -6316,6 +6504,21 @@ pub fn stream_initial_openworld(
     let Some(mut stream) = data.stream.take() else {
         return;
     };
+    if data.startup_os_pending {
+        // Hold the first chunks until their OS data is applied, so buildings,
+        // roads, woodland and stations are in the first frame the player sees.
+        let (_applied, finished) = poll_os_fetcher(&mut data);
+        if finished {
+            data.startup_os_pending = false;
+            let initial: Vec<i32> = data.initial_indices.iter().copied().collect();
+            if let Some(alignment) = data.alignment.as_ref().map(|a| Arc::new(a.clone())) {
+                let features = data.features.clone();
+                queue_initial_chunks(&mut data, &mut stream, &alignment, &features, &initial);
+            }
+        }
+        data.stream = Some(stream);
+        return;
+    }
     for done in drain_chunk_results(&mut data, &mut stream) {
         if corridor_chunk_ready(&data, done.idx)
             && data.initial_indices.contains(&done.idx)
@@ -6413,7 +6616,7 @@ pub fn stream_openworld(
                 for idx in lo..=hi {
                     for (entity, chunk) in &chunks {
                         if chunk.0 == idx {
-                            commands.entity(entity).try_despawn();
+                            data.stale_chunks.entry(idx).or_default().push(entity);
                         }
                     }
                     invalidate_chunk(&mut data, idx);
@@ -6478,7 +6681,7 @@ pub fn stream_openworld(
             for idx in lo..=hi {
                 for (entity, chunk) in &chunks {
                     if chunk.0 == idx {
-                        commands.entity(entity).try_despawn();
+                        data.stale_chunks.entry(idx).or_default().push(entity);
                     }
                 }
                 invalidate_chunk(&mut data, idx);
@@ -6548,7 +6751,7 @@ pub fn stream_openworld(
             for idx in lo..=hi {
                 for (entity, chunk) in &chunks {
                     if chunk.0 == idx {
-                        commands.entity(entity).try_despawn();
+                        data.stale_chunks.entry(idx).or_default().push(entity);
                     }
                 }
                 invalidate_chunk(&mut data, idx);
@@ -6972,6 +7175,7 @@ mod stream_tests {
             radius: 50.0,
             connector: false,
             source,
+            look: 0,
         };
         let mut features = OwFeatures::default();
         features.rails.push(rail("OSM"));
@@ -7210,6 +7414,94 @@ mod stream_tests {
         let tail = plan_tail_after(&plan.points, start_plan.length_m as f32);
         assert!((plan_tail_length(&tail) - (full_len - start_plan.length_m)).abs() < 1.0);
         assert!(tail.len() < plan.points.len());
+    }
+
+    #[test]
+    fn first_window_waits_for_os_before_any_chunk_can_build() {
+        use super::super::corridor::CorridorData;
+        use super::super::graph::RoutePlan;
+        use super::super::os::{OsCorridor, OsLine};
+        use super::super::route_build::{build_alignment_with_os, from_local};
+        let origin = LatLon::new(56.0, -3.0);
+        let end = from_local(origin, Vec2::new(0.0, 500.0));
+        let plan = RoutePlan {
+            start: origin,
+            end,
+            points: vec![origin, end],
+            length_m: haversine_m(origin, end),
+            stations: Vec::new(),
+            start_snap_m: 0.0,
+            end_snap_m: 0.0,
+            electrified: false,
+            electrified_fraction: 0.0,
+            gauge_assumed: false,
+            maxspeed_kmh: None,
+            tracks_max: 1,
+            warnings: Vec::new(),
+            way_count: 0,
+        };
+        let alignment =
+            build_alignment_with_os(&plan, &CorridorData::default(), None, |_| Ok(30.0))
+                .expect("alignment");
+        let spec = CorridorChunkSpec {
+            index: 0,
+            s0: 0.0,
+            s1: 500.0,
+            bbox: super::super::map_data::Bbox::around(origin, end, 0.02),
+        };
+        let mut data = OwData::default();
+        data.alignment = Some(alignment.clone());
+        data.dem = Some(DemCache::new());
+        data.has_os = true;
+        data.os_specs = vec![spec.clone()];
+        data.corridor_specs = vec![spec.clone()];
+        data.corridor_ready_chunks.insert(0);
+        data.initial_indices.insert(0);
+        data.initial_total = 1;
+        data.startup_os_pending = true;
+        data.initial_queued = false;
+        assert!(
+            !corridor_chunk_ready(&data, 0),
+            "the first window must wait for its OS data before a chunk can build"
+        );
+        assert!(!data.initial_queued);
+        // Synthetic OS outcome: one building 30 m from the track.
+        let ll = |p: Vec2| from_local(origin, p);
+        let centre = Vec2::new(28.0, 250.0);
+        let building = OsLine {
+            points: [
+                centre + Vec2::new(-5.0, -4.0),
+                centre + Vec2::new(5.0, -4.0),
+                centre + Vec2::new(5.0, 4.0),
+                centre + Vec2::new(-5.0, 4.0),
+            ]
+            .into_iter()
+            .map(ll)
+            .collect(),
+            name: "First Frame Building".into(),
+            class: "building".into(),
+        };
+        apply_os_outcome(
+            &mut data,
+            OsFetchOutcome {
+                spec: spec.clone(),
+                data: OsCorridor {
+                    buildings: vec![building],
+                    ..Default::default()
+                },
+                cached: false,
+                precomputed: None,
+            },
+        );
+        assert!(
+            corridor_chunk_ready(&data, 0),
+            "OS applied makes the first-window chunk ready"
+        );
+        let (buildings, _, _, _) = scenery_counts_for_chunk(&data.features, 0.0, 500.0);
+        assert!(
+            buildings >= 1,
+            "the OS building is in the first-window features before any chunk is built"
+        );
     }
 
     #[test]

@@ -76,7 +76,8 @@ pub struct TrackLook {
     pub rail_web_colour: [f32; 4],
 }
 
-/// The only track look in Open World.
+/// Clean main-line look. Every track uses the same surfaces, section, sizes
+/// and spacing; only the colour tint varies with use.
 pub const TRACK_LOOK: TrackLook = TrackLook {
     ballast: Surface::Ballast,
     sleeper: Surface::Sleeper,
@@ -87,6 +88,29 @@ pub const TRACK_LOOK: TrackLook = TrackLook {
     rail_head_colour: WHITE,
     rail_web_colour: [0.30, 0.28, 0.27, 1.0],
 };
+
+/// Track look by use class: 0 = clean main line, 1 = rusty little-used
+/// siding or yard, 2 = disused and overgrown. All classes keep the same
+/// complete ballast, sleeper and rail section; only tint changes.
+pub const fn look_for_class(class: u8) -> TrackLook {
+    match class {
+        1 => TrackLook {
+            ballast_colour: [0.72, 0.65, 0.56, 1.0],
+            sleeper_colour: [0.68, 0.58, 0.46, 1.0],
+            rail_head_colour: [0.56, 0.40, 0.32, 1.0],
+            rail_web_colour: [0.42, 0.31, 0.27, 1.0],
+            ..TRACK_LOOK
+        },
+        2 => TrackLook {
+            ballast_colour: [0.62, 0.64, 0.50, 1.0],
+            sleeper_colour: [0.52, 0.45, 0.36, 1.0],
+            rail_head_colour: [0.48, 0.34, 0.27, 1.0],
+            rail_web_colour: [0.35, 0.28, 0.24, 1.0],
+            ..TRACK_LOOK
+        },
+        _ => TRACK_LOOK,
+    }
+}
 
 /// One cross-section of a track bed: rail top centre, right vector and the
 /// arc length along the track path. `edge_l`/`edge_r` are the ballast top
@@ -108,6 +132,8 @@ pub struct TrackBedSample {
     /// False where this path lies inside an existing track bed: rails are
     /// drawn, but ballast and sleepers are not, so no double layer shows.
     pub bed: bool,
+    /// Use class for the colour tint: 0 main, 1 siding, 2 disused.
+    pub look: u8,
 }
 
 impl TrackBedSample {
@@ -124,6 +150,7 @@ impl TrackBedSample {
             join_l: false,
             join_r: false,
             bed: true,
+            look: 0,
         }
     }
 }
@@ -175,11 +202,11 @@ fn emit_track_bed_inner(
     let hide_ballast = super::builder::proof_hidden("ballast");
     let hide_sleepers = !with_sleepers || super::builder::proof_hidden("sleepers");
     let hide_rails = super::builder::proof_hidden("rails");
-    let look = TRACK_LOOK;
     let drop = Vec3::new(0.0, -BALLAST_DEPTH_M, 0.0);
     for pair in samples.windows(2) {
         let a = pair[0];
         let b = pair[1];
+        let look = look_for_class(a.look);
         let (pp, pr, ps) = (a.p, a.right, a.arc);
         let (p, right, s) = (b.p, b.right, b.arc);
         if (p - pp).length() < 0.01 && (s - ps).abs() < 1e-4 {
@@ -552,7 +579,7 @@ pub fn emit_track_end_cap(chunk: &mut PhotoChunk, s: TrackBedSample, dir: Vec3, 
         return;
     }
     super::builder::set_proof_tag("ballast");
-    let look = TRACK_LOOK;
+    let look = look_for_class(s.look);
     let drop = Vec3::new(0.0, -BALLAST_DEPTH_M, 0.0);
     let q = s.p + drop;
     let d = Vec3::new(dir.x, 0.0, dir.z).normalize_or_zero();
@@ -601,6 +628,45 @@ mod tests {
             .find(|(s, _)| *s == surface)
             .unwrap_or_else(|| panic!("missing surface {surface:?}"))
             .1
+    }
+
+    #[test]
+    fn siding_and_disused_keep_same_bed_with_rusty_tint() {
+        let mut main = PhotoChunk::default();
+        emit_track_bed(&mut main, &straight());
+        for class in [1u8, 2] {
+            let mut bed = straight();
+            for sample in &mut bed {
+                sample.look = class;
+            }
+            let mut other = PhotoChunk::default();
+            emit_track_bed(&mut other, &bed);
+            for surface in [
+                Surface::Ballast,
+                Surface::Sleeper,
+                Surface::RailSteel,
+                Surface::MastSteel,
+            ] {
+                let a = mesh(&main, surface);
+                let b = mesh(&other, surface);
+                // Same complete bed, same section and same sizes as the main line.
+                assert_eq!(
+                    a.positions, b.positions,
+                    "class {class} {surface:?} geometry"
+                );
+                assert_eq!(a.indices, b.indices, "class {class} {surface:?} indices");
+                assert!(
+                    a.colors
+                        .iter()
+                        .zip(&b.colors)
+                        .all(|(x, y)| (x[0] - y[0]).abs() > 1e-4),
+                    "class {class} {surface:?} must be tinted rustier than the clean main line"
+                );
+            }
+            let surfaces: Vec<Surface> = other.solid.iter().map(|(s, _)| *s).collect();
+            assert!(!surfaces.contains(&Surface::Gravel));
+            assert!(!surfaces.contains(&Surface::RustClad));
+        }
     }
 
     #[test]

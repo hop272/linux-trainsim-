@@ -2486,6 +2486,7 @@ fn parallel_track_shares_the_clearance_zone() {
         s: 300.0,
         radius: 120.0,
         connector: false,
+        look: 0,
     };
     let rails = vec![other];
     // Low object between the two tracks is inside the zone of the second one.
