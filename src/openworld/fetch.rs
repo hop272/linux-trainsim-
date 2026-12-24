@@ -35,7 +35,6 @@ pub const OVERPASS_ENDPOINTS: &[&str] = &[
     "https://overpass-api.de/api/interpreter",
     "https://overpass.openstreetmap.fr/api/interpreter",
     "https://overpass.atownsend.org.uk/api/interpreter",
-
     // Dresel regional instances
     "https://ovp.dresel.systems/api-sa/interpreter",
     "https://ovp.dresel.systems/api-ca/interpreter",
@@ -44,14 +43,11 @@ pub const OVERPASS_ENDPOINTS: &[&str] = &[
     "https://ovp.dresel.systems/api-na/interpreter",
     "https://ovp.dresel.systems/api/interpreter",
     "https://ovp.dresel.systems/api-as/interpreter",
-
     // Europe
     "https://overpass-ber.bbbike.org/v1.0/osm-001/api/interpreter",
     "https://ethiopia.overpass.openplaceguide.org/api/interpreter",
-
     // Slow
     "https://overpass.maprva.org/api/interpreter",
-
     // Down on 24 Dec, kept as last hope
     "https://overpass.private.coffee/api/interpreter",
     "https://maps.vk.com/osm/tools/overpass/api/interpreter",
@@ -60,8 +56,7 @@ pub const OVERPASS_ENDPOINTS: &[&str] = &[
     "https://overpass.osm.ch/api/interpreter",
 ];
 
-pub const NOMINATIM_URL: &str =
-    "https://nominatim.openstreetmap.org/search";
+pub const NOMINATIM_URL: &str = "https://nominatim.openstreetmap.org/search";
 
 /// Limits for one Overpass request. Small rail tiles stay fast; the full
 /// corridor download gets its own long timeout that matches `[timeout:90]`
