@@ -1485,6 +1485,17 @@ fn rail_near_other(features: &OwFeatures, self_idx: usize, p: Vec2, margin: f32)
     false
 }
 
+/// Rail top for an other rail: in the main track corridor it follows the
+/// track path height (bridge deck or ground); outside it follows the ground.
+fn other_rail_rail_y(ground_y: f32, path_y: f32, lateral: f32) -> f32 {
+    let corridor = DECK_HALF_W + PARAPET_T_M + super::track_look::BALLAST_BED_EDGE_M;
+    if lateral <= corridor {
+        path_y + RAIL_TOP_ABOVE_BED_M
+    } else {
+        ground_y + RAIL_TOP_ABOVE_BED_M
+    }
+}
+
 fn build_other_rails(
     chunk: &mut PhotoChunk,
     alignment: &Alignment,
@@ -1543,8 +1554,12 @@ fn build_other_rails(
             }
             let ground_a = terrain_height(alignment, dem, sa.p);
             let ground_b = terrain_height(alignment, dem, sb.p);
-            let rail_a = ground_a + RAIL_TOP_ABOVE_BED_M;
-            let rail_b = ground_b + RAIL_TOP_ABOVE_BED_M;
+            let path_a = track.sample(sa.cs.clamp(0.0, len)).position.y;
+            let path_b = track.sample(sb.cs.clamp(0.0, len)).position.y;
+            let lat_a = clearance::lateral_distance(alignment, sa.p);
+            let lat_b = clearance::lateral_distance(alignment, sb.p);
+            let rail_a = other_rail_rail_y(ground_a, path_a, lat_a);
+            let rail_b = other_rail_rail_y(ground_b, path_b, lat_b);
             let ra = Vec3::new(sa.right.x, 0.0, sa.right.y);
             let rb = Vec3::new(sb.right.x, 0.0, sb.right.y);
             let ma = TrackBedSample {
@@ -5239,32 +5254,48 @@ fn build_portal(
     }
 }
 
-
 /// Test-only: sample vertical lines at route s and lateral offsets and write
 /// the shape tag that owns each height. Env OW_PROOF_PROBE="s,lat0,lat1" and
 /// OW_PROOF_PROBE_OUT=path.
 fn proof_probe(chunk: &PhotoChunk, alignment: &Alignment, track: &TrackPath) {
-    let Ok(spec) = std::env::var("OW_PROOF_PROBE") else { return };
+    let Ok(spec) = std::env::var("OW_PROOF_PROBE") else {
+        return;
+    };
     let out = std::env::var("OW_PROOF_PROBE_OUT").unwrap_or_else(|_| "/tmp/ow_probe.txt".into());
-    let v: Vec<f32> = spec.split(',').filter_map(|x| x.trim().parse().ok()).collect();
-    if v.len() < 3 { return; }
+    let v: Vec<f32> = spec
+        .split(',')
+        .filter_map(|x| x.trim().parse().ok())
+        .collect();
+    if v.len() < 3 {
+        return;
+    }
     let (s, lat0, lat1) = (v[0], v[1], v[2]);
     let smp = track.sample(s.clamp(0.0, alignment.length_m));
     let a = Vec2::new(smp.position.x, smp.position.z);
     let right = Vec2::new(-smp.heading.cos(), smp.heading.sin());
-    let lats: Vec<f32> = (0..=20).map(|i| lat0 + (lat1 - lat0) * i as f32 / 20.0).collect();
+    let lats: Vec<f32> = (0..=20)
+        .map(|i| lat0 + (lat1 - lat0) * i as f32 / 20.0)
+        .collect();
     let ys: Vec<f32> = (-30..=60).map(|i| i as f32 * 0.5).collect();
     let mut best: Vec<Vec<Option<(&'static str, f32)>>> = vec![vec![None; ys.len()]; lats.len()];
     let mut scan = |mesh: &PhotoMesh| {
         for tri in mesh.indices.chunks_exact(3) {
-            let p = [mesh.positions[tri[0] as usize], mesh.positions[tri[1] as usize], mesh.positions[tri[2] as usize]];
+            let p = [
+                mesh.positions[tri[0] as usize],
+                mesh.positions[tri[1] as usize],
+                mesh.positions[tri[2] as usize],
+            ];
             let xmin = p[0][0].min(p[1][0]).min(p[2][0]) - 0.5;
             let xmax = p[0][0].max(p[1][0]).max(p[2][0]) + 0.5;
             let zmin = p[0][2].min(p[1][2]).min(p[2][2]) - 0.5;
             let zmax = p[0][2].max(p[1][2]).max(p[2][2]) + 0.5;
             let ymin = p[0][1].min(p[1][1]).min(p[2][1]) - 0.5;
             let ymax = p[0][1].max(p[1][1]).max(p[2][1]) + 0.5;
-            let tag = mesh.tags.get(tri[0] as usize).copied().unwrap_or("unlabelled");
+            let tag = mesh
+                .tags
+                .get(tri[0] as usize)
+                .copied()
+                .unwrap_or("unlabelled");
             let label: &'static str = match tag {
                 "ballast" => "ballast_bed:emit_track_bed",
                 "sleeper" => "sleeper:emit_track_bed",
@@ -5275,24 +5306,34 @@ fn proof_probe(chunk: &PhotoChunk, alignment: &Alignment, track: &TrackPath) {
             let (p0, p1, p2) = (pv(0), pv(1), pv(2));
             let n = (p1 - p0).cross(p2 - p0);
             let nl = n.length_squared();
-            if nl < 1e-12 { continue; }
+            if nl < 1e-12 {
+                continue;
+            }
             let n = n / nl.sqrt();
             for (li, lat) in lats.iter().enumerate() {
                 let wp = a + right * *lat;
-                if wp.x < xmin || wp.x > xmax || wp.y < zmin || wp.y > zmax { continue; }
+                if wp.x < xmin || wp.x > xmax || wp.y < zmin || wp.y > zmax {
+                    continue;
+                }
                 for (yi, y) in ys.iter().enumerate() {
-                    if *y < ymin || *y > ymax { continue; }
+                    if *y < ymin || *y > ymax {
+                        continue;
+                    }
                     let q = Vec3::new(wp.x, *y, wp.y);
                     let proj = q - n * (q - p0).dot(n);
                     // Inside check in the triangle plane.
                     let c0 = (p1 - p0).cross(proj - p0).dot(n);
                     let c1 = (p2 - p1).cross(proj - p1).dot(n);
                     let c2 = (p0 - p2).cross(proj - p2).dot(n);
-                    let d = if (c0 >= 0.0 && c1 >= 0.0 && c2 >= 0.0) || (c0 <= 0.0 && c1 <= 0.0 && c2 <= 0.0) {
+                    let d = if (c0 >= 0.0 && c1 >= 0.0 && c2 >= 0.0)
+                        || (c0 <= 0.0 && c1 <= 0.0 && c2 <= 0.0)
+                    {
                         (q - proj).length()
                     } else {
                         let edge = |a: Vec3, b: Vec3| {
-                            let ab = b - a; let t = ((q - a).dot(ab) / ab.length_squared().max(1e-9)).clamp(0.0, 1.0);
+                            let ab = b - a;
+                            let t =
+                                ((q - a).dot(ab) / ab.length_squared().max(1e-9)).clamp(0.0, 1.0);
                             (q - (a + ab * t)).length()
                         };
                         edge(p0, p1).min(edge(p1, p2)).min(edge(p2, p0))
@@ -5305,20 +5346,54 @@ fn proof_probe(chunk: &PhotoChunk, alignment: &Alignment, track: &TrackPath) {
         }
     };
     scan(&chunk.ground);
-    for (_, m) in &chunk.solid { scan(m); }
-    let gmin = chunk.ground.positions.iter().fold((f32::INFINITY, f32::INFINITY, f32::INFINITY), |m, p| (m.0.min(p[0]), m.1.min(p[1]), m.2.min(p[2])));
-    let gmax = chunk.ground.positions.iter().fold((f32::NEG_INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY), |m, p| (m.0.max(p[0]), m.1.max(p[1]), m.2.max(p[2])));
-    let mut lines = format!("# probe s={} lat={}..{} at=({:.1},{:.1}) ground={} bbox=({:.1},{:.1},{:.1})..({:.1},{:.1},{:.1})\n", s, lat0, lat1, a.x, a.y, chunk.ground.positions.len(), gmin.0,gmin.1,gmin.2,gmax.0,gmax.1,gmax.2);
+    for (_, m) in &chunk.solid {
+        scan(m);
+    }
+    let gmin = chunk
+        .ground
+        .positions
+        .iter()
+        .fold((f32::INFINITY, f32::INFINITY, f32::INFINITY), |m, p| {
+            (m.0.min(p[0]), m.1.min(p[1]), m.2.min(p[2]))
+        });
+    let gmax = chunk.ground.positions.iter().fold(
+        (f32::NEG_INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY),
+        |m, p| (m.0.max(p[0]), m.1.max(p[1]), m.2.max(p[2])),
+    );
+    let mut lines = format!(
+        "# probe s={} lat={}..{} at=({:.1},{:.1}) ground={} bbox=({:.1},{:.1},{:.1})..({:.1},{:.1},{:.1})\n",
+        s,
+        lat0,
+        lat1,
+        a.x,
+        a.y,
+        chunk.ground.positions.len(),
+        gmin.0,
+        gmin.1,
+        gmin.2,
+        gmax.0,
+        gmax.1,
+        gmax.2
+    );
     for (li, lat) in lats.iter().enumerate() {
         let mut prev = "";
         for (yi, y) in ys.iter().enumerate() {
             if let Some((tag, _)) = best[li][yi] {
-                if tag != prev { lines.push_str(&format!("lat={:.2} y={:.2} {}\n", lat, y, tag)); prev = tag; }
+                if tag != prev {
+                    lines.push_str(&format!("lat={:.2} y={:.2} {}\n", lat, y, tag));
+                    prev = tag;
+                }
             }
         }
     }
     use std::io::Write;
-    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(out) { let _ = f.write_all(lines.as_bytes()); }
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(out)
+    {
+        let _ = f.write_all(lines.as_bytes());
+    }
 }
 
 pub fn build_photo_chunk(
@@ -6025,6 +6100,12 @@ mod tests {
                 .any(|(s, _)| *s == Surface::Gravel || *s == Surface::RustClad),
             "connector uses the one track look"
         );
+    }
+
+    #[test]
+    fn other_rail_in_bridge_corridor_takes_track_path_height() {
+        assert!((other_rail_rail_y(-9.0, -2.5, 0.8) - (-2.5 + RAIL_TOP_ABOVE_BED_M)).abs() < 1e-6);
+        assert!((other_rail_rail_y(-9.0, -2.5, 20.0) - (-9.0 + RAIL_TOP_ABOVE_BED_M)).abs() < 1e-6);
     }
 
     #[test]
