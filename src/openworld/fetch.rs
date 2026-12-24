@@ -161,6 +161,15 @@ impl NetClient {
                             }
                         }
                     }
+                    // OS railway_stations is another station source. Add it
+                    // when the player has installed the OS data.
+                    if let Some(Ok(store)) = crate::openworld::os::OsStore::open_if_present() {
+                        if let Ok(stations) =
+                            store.stations_in(Bbox::new(-90.0, -180.0, 90.0, 180.0))
+                        {
+                            loaded.insert_stations(&stations);
+                        }
+                    }
                     if let Ok(mut idx) = index.lock() {
                         idx.merge_from(loaded);
                     }
@@ -952,11 +961,20 @@ fn stations_cache_key(bbox: Bbox) -> String {
     )
 }
 
+fn append_os_stations(data: &mut RailData, bbox: Bbox) {
+    if let Some(Ok(store)) = crate::openworld::os::OsStore::open_if_present() {
+        if let Ok(stations) = store.stations_in(bbox) {
+            data.stations.extend(stations);
+        }
+    }
+}
+
 fn fetch_stations(bbox: Bbox) -> (Result<RailData, String>, bool) {
     let key = stations_cache_key(bbox);
     if let Some(body) = cache_read("stations", &key) {
         if let Ok(mut data) = parse_overpass_rail(&body, bbox) {
             data.boxes = vec![bbox];
+            append_os_stations(&mut data, bbox);
             return (Ok(data), true);
         }
     }
@@ -968,6 +986,7 @@ fn fetch_stations(bbox: Bbox) -> (Result<RailData, String>, bool) {
     match parse_overpass_rail(&body, bbox) {
         Ok(mut data) => {
             data.boxes = vec![bbox];
+            append_os_stations(&mut data, bbox);
             cache_write("stations", &key, &body);
             (Ok(data), false)
         }
@@ -1070,6 +1089,7 @@ pub fn parse_nominatim(json: &str) -> Result<Vec<SearchResult>, String> {
             display_name,
             pos: LatLon::new(lat, lon),
             kind,
+            distance_m: 0.0,
         });
     }
     Ok(out)

@@ -1565,6 +1565,29 @@ impl OsStore {
         Ok(out)
     }
 
+    /// Read only the OS railway_stations layer inside `bbox`.
+    pub fn stations_in(&self, bbox: Bbox) -> Result<Vec<Station>, String> {
+        let mut out = Vec::new();
+        for table in self.find_tables(OS_LAYER_TABLES[1].1) {
+            for f in self.read_layer(&table, bbox)? {
+                for points in f.lines {
+                    for pos in points {
+                        out.push(Station {
+                            name: if f.name.is_empty() {
+                                "Station".to_string()
+                            } else {
+                                f.name.clone()
+                            },
+                            pos,
+                            kind: "station".to_string(),
+                        });
+                    }
+                }
+            }
+        }
+        Ok(out)
+    }
+
     /// Read every logical layer for a corridor box, using the real table
     /// names in the GeoPackage or the older names. Split tables (all road
     /// tables, both building tables) are read together.
