@@ -3331,16 +3331,15 @@ fn build_road_bridge(
             );
         }
     });
-    // Abutments at both ends of the span, outside the track zone.
+    // Abutments at both ends of the span, outside the track zone. The top
+    // meets the deck underside, and the block always reaches into the ground
+    // (or below the deck end where the ground is higher), so no end hangs.
     let yaw = dir.x.atan2(dir.y);
     for sign in [-1.0f32, 1.0] {
         let ap = center + dir * (sign * cr.half_span_m);
         let g = ground_surface(alignment, dem, &[], pads, waters, ap, shift);
-        let top = deck_top - slab * 0.5;
-        let bottom = g - 0.8;
-        if top - bottom < 0.3 {
-            continue;
-        }
+        let top = deck_top - slab;
+        let bottom = (g - 0.8).min(top - 0.6);
         chunk.solid(Surface::Concrete).box_yaw(
             Vec3::new(ap.x, (top + bottom) * 0.5, ap.y),
             Vec3::new(deck_hw + 0.10, (top - bottom) * 0.5, 0.55),
@@ -5057,10 +5056,7 @@ fn build_abutment(
         }
     }
     let top = smp.position.y - DECK_TOP_DROP;
-    let bottom = g_min - 1.4;
-    if top - bottom < 0.4 {
-        return;
-    }
+    let bottom = (g_min - 1.4).min(top - 0.6);
     let mesh = chunk.solid(Surface::Concrete);
     let c = smp.position + fwd * (inward * centre_s);
     mesh.box_yaw(
