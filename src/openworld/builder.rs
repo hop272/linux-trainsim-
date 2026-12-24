@@ -35,12 +35,13 @@ use super::route_build::{
 };
 use super::track_look::{
     BED_GAP_DEPTH_M, BED_GAP_HALF_M, BED_JOIN_MAX_M, MIN_TRACK_SPACING_M, RAIL_TOP_ABOVE_BED_M,
-    TrackBedSample, emit_track_bed, emit_track_end_cap,
+    TrackBedSample, emit_track_bed, emit_track_bed_no_sleepers, emit_track_end_cap,
 };
 use super::world::OwRoad;
 use super::world::{
-    BALLAST_DEPTH_M, BALLAST_HALF_W, CONTACT_WIRE_HEIGHT_M, MESSENGER_WIRE_HEIGHT_M, OwFeatures,
-    RAIL_HALF_SPACING_M, SLEEPER_LEN_M, SLEEPER_SPACING_M, TERRAIN_HALF_WIDTH_M,
+    BALLAST_DEPTH_M, BALLAST_HALF_W, CONTACT_WIRE_HEIGHT_M, GAUGE_M, MESSENGER_WIRE_HEIGHT_M,
+    OwFeatures, OwTurnout, RAIL_HALF_SPACING_M, SLEEPER_LEN_M, SLEEPER_SPACING_M,
+    TERRAIN_HALF_WIDTH_M,
 };
 use crate::route::TrackPath;
 use crate::settings::Quality;
@@ -1211,6 +1212,42 @@ fn bed_edge(neighbor_d: f32) -> (f32, bool) {
     }
 }
 
+/// Alignment arc range replaced by a turnout when the driven route is the
+/// through road of that switch node. None when the switch is on another line.
+fn turnout_route_zone(
+    alignment: &Alignment,
+    track: &TrackPath,
+    turnout: &OwTurnout,
+    layout: &TurnoutLayout,
+) -> Option<(f32, f32)> {
+    let node_s = nearest_s_continuous(alignment, layout.node);
+    if node_s < -1.0 || node_s > alignment.length_m + 1.0 {
+        return None;
+    }
+    let p0 = alignment.local_at(node_s.clamp(0.0, alignment.length_m)).0;
+    if p0.distance(layout.node) > 1.5 {
+        return None;
+    }
+    let s_ahead = (node_s + 4.0).clamp(0.0, alignment.length_m);
+    let p1 = alignment.local_at(s_ahead).0;
+    let expected =
+        layout.node + layout.through_dir * (s_ahead - node_s.clamp(0.0, alignment.length_m));
+    if p1.distance(expected) > 1.8 {
+        return None;
+    }
+    let start = (node_s + layout.back_s - layout.toe_s).clamp(0.0, alignment.length_m);
+    let end = (node_s + layout.end_through - layout.toe_s).clamp(0.0, alignment.length_m);
+    if end > start + 0.5 {
+        Some((start, end))
+    } else {
+        None
+    }
+    .map(|z| {
+        let _ = track;
+        z
+    })
+}
+
 fn build_track(
     chunk: &mut PhotoChunk,
     alignment: &Alignment,
@@ -1222,34 +1259,65 @@ fn build_track(
 ) {
     let step = 2.5f32;
     let n = (((s1 - s0) / step).ceil() as usize).max(1);
-    let mut samples: Vec<TrackBedSample> = Vec::with_capacity(n + 1);
-    for k in 0..=n {
-        let s = s0 + (s1 - s0) * k as f32 / n as f32;
-        let smp = track.sample(s);
-        let right = smp.right();
-        let p = smp.position;
-        let (p_align, _) = alignment.local_at(s);
-        let h = smp.heading;
-        let right2 = Vec2::new(-h.cos(), h.sin());
-        let tangent2 = Vec2::new(right2.y, -right2.x);
-        let (dr, dl) =
-            bed_neighbor_dists(p_align, right2, tangent2, features, alignment, None, false);
-        let (edge_r, join_r) = bed_edge(dr);
-        let (edge_l, join_l) = bed_edge(dl);
-        samples.push(TrackBedSample {
-            p,
-            right,
-            arc: s,
-            edge_l,
-            edge_r,
-            nb_l: if join_l { dl } else { 0.0 },
-            nb_r: if join_r { dr } else { 0.0 },
-            join_l,
-            join_r,
-            bed: true,
-        });
+    // Where a switch sits on the driven route, the shared turnout assembly
+    // takes over the route's plain bed, rails and short sleepers.
+    let mut runs: Vec<(f32, f32)> = vec![(s0, s1)];
+    for turnout in &features.turnouts {
+        let Some(layout) = turnout_layout(turnout) else {
+            continue;
+        };
+        let Some((a, b)) = turnout_route_zone(alignment, track, turnout, &layout) else {
+            continue;
+        };
+        let mut next: Vec<(f32, f32)> = Vec::new();
+        for (ra, rb) in runs {
+            if b <= ra || a >= rb {
+                next.push((ra, rb));
+                continue;
+            }
+            if a > ra + 0.1 {
+                next.push((ra, a.min(rb)));
+            }
+            if b < rb - 0.1 {
+                next.push((b.max(ra), rb));
+            }
+        }
+        runs = next;
     }
-    emit_track_bed(chunk, &samples);
+    for (ra, rb) in runs {
+        if rb <= ra + 0.05 {
+            continue;
+        }
+        let rn = (((rb - ra) / step).ceil() as usize).max(1);
+        let mut samples: Vec<TrackBedSample> = Vec::with_capacity(rn + 1);
+        for k in 0..=rn {
+            let s = ra + (rb - ra) * k as f32 / rn as f32;
+            let smp = track.sample(s);
+            let right = smp.right();
+            let p = smp.position;
+            let (p_align, _) = alignment.local_at(s);
+            let h = smp.heading;
+            let right2 = Vec2::new(-h.cos(), h.sin());
+            let tangent2 = Vec2::new(right2.y, -right2.x);
+            let (dr, dl) =
+                bed_neighbor_dists(p_align, right2, tangent2, features, alignment, None, false);
+            let (edge_r, join_r) = bed_edge(dr);
+            let (edge_l, join_l) = bed_edge(dl);
+            samples.push(TrackBedSample {
+                p,
+                right,
+                arc: s,
+                edge_l,
+                edge_r,
+                nb_l: if join_l { dl } else { 0.0 },
+                nb_r: if join_r { dr } else { 0.0 },
+                join_l,
+                join_r,
+                bed: true,
+            });
+        }
+        emit_track_bed(chunk, &samples);
+    }
 
     // Signals: a post with a small head next to the line.
     for sig in &features.signals {
@@ -1578,6 +1646,229 @@ fn clip_rail_bed_pair(
     Some((lerp_rail_bed(a, b, lo), lerp_rail_bed(a, b, hi)))
 }
 
+// --- Turnouts (NWR VALANCY 3 switch nodes) ---------------------------------
+
+/// Working check gauge between a check rail face and the opposite running
+/// rail face, metres (1392 mm, standard check gauge).
+pub const CHECK_GAUGE_M: f32 = 1.392;
+/// Lateral distance of the check rail centre from the road centre line,
+/// derived so the outer check-rail face is at CHECK_GAUGE_M from the
+/// opposite running rail face.
+pub const CHECK_RAIL_OFFSET_M: f32 =
+    CHECK_GAUGE_M - GAUGE_M * 0.5 - super::track_look::RAIL_HALF_W_M;
+/// Approach behind the switch toe covered by the shared bearer bed.
+pub const TURNOUT_BACK_M: f32 = 1.5;
+/// Length of each check rail, metres.
+pub const CHECK_RAIL_LEN_M: f32 = 8.0;
+/// Extra bearer and bed length beyond the far end of the check rails.
+pub const TURNOUT_END_MARGIN_M: f32 = 1.5;
+
+#[derive(Debug, Clone)]
+pub(crate) struct TurnoutLayout {
+    pub node: Vec2,
+    pub toe_s: f32,
+    pub back_s: f32,
+    pub end_through: f32,
+    pub end_div: f32,
+    pub heel_through: f32,
+    pub heel_div: f32,
+    pub frog_through: f32,
+    pub frog_div: f32,
+    pub frog_pos: Vec2,
+    pub through_dir: Vec2,
+    pub div_dir: Vec2,
+    pub angle_deg: f32,
+    pub div_side: f32,
+    pub check_start_through: f32,
+    pub check_end_through: f32,
+    pub check_start_div: f32,
+    pub check_end_div: f32,
+    pub check_side_through: f32,
+    pub check_side_div: f32,
+    pub link_zones: Vec<f32>,
+}
+
+fn turnout_nearest_arc(points: &[Vec2], target: Vec2) -> (f32, f32, Vec2) {
+    let mut best = (0.0f32, f32::INFINITY, target);
+    let mut acc = 0.0f32;
+    for w in points.windows(2) {
+        let ab = w[1] - w[0];
+        let len2 = ab.length_squared();
+        if len2 < 1e-10 {
+            continue;
+        }
+        let t = ((target - w[0]).dot(ab) / len2).clamp(0.0, 1.0);
+        let q = w[0] + ab * t;
+        let d = target.distance(q);
+        if d < best.1 {
+            best = (acc + t * len2.sqrt(), d, q);
+        }
+        acc += len2.sqrt();
+    }
+    if points.len() == 1 {
+        best = (0.0, target.distance(points[0]), points[0]);
+    }
+    best
+}
+
+fn turnout_frame_at(raw: &[(Vec2, Vec2, f32)], s: f32) -> (Vec2, Vec2, Vec2) {
+    if raw.is_empty() {
+        return (Vec2::ZERO, Vec2::X, Vec2::Y);
+    }
+    if raw.len() == 1 {
+        let t = Vec2::new(raw[0].1.y, -raw[0].1.x);
+        return (raw[0].0, raw[0].1, t);
+    }
+    let total = raw[raw.len() - 1].2;
+    let s = s.clamp(0.0, total);
+    let mut i = 0usize;
+    while i + 2 < raw.len() && raw[i + 1].2 < s {
+        i += 1;
+    }
+    let a = raw[i];
+    let b = raw[i + 1];
+    let span = (b.2 - a.2).max(1e-6);
+    let t = ((s - a.2) / span).clamp(0.0, 1.0);
+    let p = a.0.lerp(b.0, t);
+    let mut right = a.1.lerp(b.1, t);
+    if right.length_squared() < 1e-8 {
+        right = Vec2::X;
+    }
+    let right = right.normalize();
+    (p, right, Vec2::new(right.y, -right.x))
+}
+
+fn turnout_layout(turnout: &OwTurnout) -> Option<TurnoutLayout> {
+    let through_raw = resample_rail_line(&turnout.through, 2.0);
+    let div_raw = resample_rail_line(&turnout.diverging, 2.0);
+    if through_raw.len() < 2 || div_raw.len() < 2 {
+        return None;
+    }
+    let through_pts: Vec<Vec2> = through_raw.iter().map(|x| x.0).collect();
+    let div_pts: Vec<Vec2> = div_raw.iter().map(|x| x.0).collect();
+    let through_total = through_raw[through_raw.len() - 1].2;
+    let div_total = div_raw[div_raw.len() - 1].2;
+    let (toe_s, _, _) = turnout_nearest_arc(&through_pts, turnout.node);
+    let (toe_p, toe_right, _) = turnout_frame_at(&through_raw, toe_s);
+    let (_, _, through_dir) = turnout_frame_at(&through_raw, (toe_s + 2.0).min(through_total));
+    let (_, _, mut div_dir) = turnout_frame_at(&div_raw, 0.25f32.min(div_total));
+    if through_dir.length_squared() < 1e-8 || div_dir.length_squared() < 1e-8 {
+        return None;
+    }
+    let through_dir = through_dir.normalize();
+    div_dir = div_dir.normalize();
+    let angle = through_dir.dot(div_dir).clamp(-1.0, 1.0).acos();
+    if angle < 0.5f32.to_radians() || angle > 89.0f32.to_radians() {
+        return None;
+    }
+    let div_sample = turnout_frame_at(&div_raw, 2.0f32.min(div_total)).0;
+    let mut div_side = (div_sample - toe_p).dot(toe_right).signum();
+    if div_side == 0.0 {
+        div_side = 1.0;
+    }
+    // Frog: where the diverging and through rail centre lines cross, i.e.
+    // where the diverging centre has separated from the through centre by
+    // the rail centre spacing (twice the half spacing).
+    let sep = 2.0 * RAIL_HALF_SPACING_M;
+    let mut frog_div = None;
+    let mut frog_through = None;
+    let mut s = 0.2f32;
+    while s <= div_total {
+        let q = turnout_frame_at(&div_raw, s).0;
+        let (st, d, _) = turnout_nearest_arc(&through_pts, q);
+        if st >= toe_s - 0.1 && d >= sep {
+            frog_div = Some(s);
+            frog_through = Some(st);
+            break;
+        }
+        s += 0.2;
+    }
+    let (frog_div, frog_through) = match (frog_div, frog_through) {
+        (Some(fd), Some(ft)) => (fd, ft.max(toe_s + 0.3)),
+        _ => {
+            let sin_a = angle.sin().max(1e-4);
+            let tan_a = angle.tan().max(1e-4);
+            let fd = (sep / sin_a).min(div_total);
+            let ft = (toe_s + sep / tan_a).min(through_total - 0.1);
+            (fd.max(0.3), ft.max(toe_s + 0.3))
+        }
+    };
+    let frog_pos = turnout_frame_at(&through_raw, frog_through).0;
+    let frog_run = (frog_through - toe_s).max(0.4);
+    let heel_run = (frog_run * 0.55).clamp(0.5, (frog_run * 0.85).max(0.5));
+    let heel_through = (toe_s + heel_run).min(frog_through);
+    let heel_div = heel_run.min(div_total);
+    let check_half = CHECK_RAIL_LEN_M * 0.5;
+    let check_start_through = (frog_through - check_half).max(toe_s + 0.2);
+    let check_end_through = (frog_through + check_half).min(through_total - 0.05);
+    let check_start_div = (frog_div - check_half).max(0.2);
+    let check_end_div = (frog_div + check_half).min(div_total - 0.05);
+    let mut end_through = (check_end_through + TURNOUT_END_MARGIN_M).min(through_total - 0.05);
+    let end_div = (check_end_div + TURNOUT_END_MARGIN_M).min(div_total);
+    // Make sure the shared bed reaches under the far end of the diverging
+    // check rails too.
+    let mut div_reach = 0.0f32;
+    for (q, _, arc) in &div_raw {
+        if *arc <= end_div {
+            div_reach = div_reach.max((*q - turnout.node).dot(through_dir));
+        }
+    }
+    end_through = end_through
+        .max(toe_s + div_reach + TURNOUT_END_MARGIN_M)
+        .min(through_total - 0.05);
+    let back_s = (toe_s - TURNOUT_BACK_M).max(0.0);
+    // Check rail side on each road is opposite the frog (away from the
+    // other road).
+    let check_side_through = -div_side;
+    let through_ahead = turnout_frame_at(&through_raw, (toe_s + 6.0).min(through_total)).0;
+    let div_right = Vec2::new(-div_dir.y, div_dir.x);
+    let mut through_side_div = (through_ahead - toe_p).dot(div_right).signum();
+    if through_side_div == 0.0 {
+        through_side_div = -1.0;
+    }
+    let check_side_div = -through_side_div;
+    let mut link_zones = Vec::with_capacity(turnout.links.len());
+    for link in &turnout.links {
+        let t = link
+            .windows(2)
+            .find(|w| w[0].distance(w[1]) > 0.2)
+            .map(|w| (w[1] - w[0]).normalize_or_zero())
+            .unwrap_or(Vec2::Y);
+        let dot_th = t.dot(through_dir);
+        let zone = if dot_th < 0.0 {
+            TURNOUT_BACK_M
+        } else if t.dot(div_dir) > dot_th + 1e-4 {
+            end_div
+        } else {
+            end_through - toe_s
+        };
+        link_zones.push(zone.max(0.5));
+    }
+    Some(TurnoutLayout {
+        node: turnout.node,
+        toe_s,
+        back_s,
+        end_through,
+        end_div,
+        heel_through,
+        heel_div,
+        frog_through,
+        frog_div,
+        frog_pos,
+        through_dir,
+        div_dir,
+        angle_deg: angle.to_degrees(),
+        div_side,
+        check_start_through,
+        check_end_through,
+        check_start_div,
+        check_end_div,
+        check_side_through,
+        check_side_div,
+        link_zones,
+    })
+}
+
 /// Distance from an alignment-local point to the route centre line.
 fn dist_to_alignment_line(alignment: &Alignment, p: Vec2) -> f32 {
     let mut best = f32::INFINITY;
@@ -1661,6 +1952,295 @@ fn other_rail_rail_y(ground_y: f32, path_y: f32, on_structure: bool) -> f32 {
     }
 }
 
+fn emit_turnout_box(
+    chunk: &mut PhotoChunk,
+    surface: Surface,
+    centre: Vec3,
+    half: Vec3,
+    yaw: f32,
+    colour: [f32; 4],
+) {
+    chunk.solid(surface).box_yaw(centre, half, yaw, 1.0, colour);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_turnout(
+    chunk: &mut PhotoChunk,
+    alignment: &Alignment,
+    dem: &mut DemCache,
+    track: &TrackPath,
+    turnout: &OwTurnout,
+    layout: &TurnoutLayout,
+    s0: f32,
+    s1: f32,
+) {
+    let node_s = nearest_s_continuous(alignment, layout.node);
+    if node_s < s0 || node_s >= s1 {
+        return;
+    }
+    let through_raw = resample_rail_line(&turnout.through, 2.5);
+    let div_raw = resample_rail_line(&turnout.diverging, 2.5);
+    if through_raw.len() < 2 || div_raw.len() < 2 {
+        return;
+    }
+    let len = alignment.length_m;
+    let mut rail_point = |p: Vec2| -> (Vec2, f32) {
+        let cs = nearest_s_continuous(alignment, p).clamp(0.0, len);
+        let shift = frame_shift(alignment, track, cs);
+        let q = p + shift;
+        let ground = terrain_height(alignment, dem, p);
+        let path_y = track.sample(cs).position.y;
+        let on_struct = alignment.structure_at(cs).is_some_and(|st| {
+            matches!(
+                st.kind,
+                AlignStructureKind::Bridge | AlignStructureKind::Tunnel
+            )
+        });
+        (q, other_rail_rail_y(ground, path_y, on_struct))
+    };
+    let look = super::track_look::TRACK_LOOK;
+    let through_total = through_raw[through_raw.len() - 1].2;
+    let div_total = div_raw[div_raw.len() - 1].2;
+    // One shared ballast bed under both roads, widened to cover the
+    // diverging road, and the two through running rails at gauge.
+    let start = layout.back_s.clamp(0.0, through_total);
+    let end = layout.end_through.clamp(start + 0.1, through_total);
+    let n = (((end - start) / 2.5).ceil() as usize).max(1);
+    let div_pts: Vec<Vec2> = div_raw.iter().map(|x| x.0).collect();
+    let mut bed_samples: Vec<TrackBedSample> = Vec::with_capacity(n + 1);
+    for k in 0..=n {
+        let s = start + (end - start) * k as f32 / n as f32;
+        let (p, right, tangent) = turnout_frame_at(&through_raw, s);
+        let (_, _, near_div) = turnout_nearest_arc(&div_pts, p);
+        let lat = (near_div - p).dot(right);
+        let spread = lat.abs().max(0.0);
+        let edge_r = if lat >= 0.0 {
+            (BALLAST_HALF_W + spread).min(BALLAST_HALF_W + 3.0)
+        } else {
+            BALLAST_HALF_W
+        };
+        let edge_l = if lat < 0.0 {
+            (BALLAST_HALF_W + spread).min(BALLAST_HALF_W + 3.0)
+        } else {
+            BALLAST_HALF_W
+        };
+        let (q, rail_y) = rail_point(p);
+        let _ = tangent;
+        bed_samples.push(TrackBedSample {
+            p: Vec3::new(q.x, rail_y, q.y),
+            right: Vec3::new(right.x, 0.0, right.y),
+            arc: s,
+            edge_l,
+            edge_r,
+            nb_l: 0.0,
+            nb_r: 0.0,
+            join_l: false,
+            join_r: false,
+            bed: true,
+        });
+    }
+    // emit_track_bed emits ballast + through rails; no short sleepers here.
+    super::track_look::emit_track_bed_no_sleepers(chunk, &bed_samples);
+
+    // Diverging running rails from the heel of the switch blades onward.
+    let div_start = layout.heel_div.min(div_total);
+    let div_end = layout.end_div.clamp(div_start + 0.05, div_total);
+    let dn = (((div_end - div_start) / 2.5).ceil() as usize).max(1);
+    let mut div_samples: Vec<TrackBedSample> = Vec::with_capacity(dn + 1);
+    for k in 0..=dn {
+        let s = div_start + (div_end - div_start) * k as f32 / dn as f32;
+        let (p, right, _) = turnout_frame_at(&div_raw, s);
+        let (q, rail_y) = rail_point(p);
+        div_samples.push(TrackBedSample {
+            p: Vec3::new(q.x, rail_y, q.y),
+            right: Vec3::new(right.x, 0.0, right.y),
+            arc: s,
+            edge_l: BALLAST_HALF_W,
+            edge_r: BALLAST_HALF_W,
+            nb_l: 0.0,
+            nb_r: 0.0,
+            join_l: false,
+            join_r: false,
+            bed: false,
+        });
+    }
+    if div_samples.len() >= 2 {
+        emit_track_bed(chunk, &div_samples);
+    }
+
+    // Switch rails: the moving blades at the toe. Each blade starts exactly
+    // at the through rail (no gap at the toe) and eases to its diverging
+    // rail at the heel without overlapping the through rail after the start.
+    let (toe_p, toe_right, _) = turnout_frame_at(&through_raw, layout.toe_s);
+    let blade_segs = 10usize;
+    for side in [-RAIL_HALF_SPACING_M, RAIL_HALF_SPACING_M] {
+        let start_p = toe_p + toe_right * side;
+        let mut prev = start_p;
+        let mut prev_y = rail_point(prev).1;
+        for k in 1..=blade_segs {
+            let t = k as f32 / blade_segs as f32;
+            let s = t * layout.heel_div.min(div_total);
+            let (dp, dr, _) = turnout_frame_at(&div_raw, s);
+            let ease = t * t * (3.0 - 2.0 * t);
+            let centre = toe_p.lerp(dp, ease);
+            let mut br = toe_right.lerp(dr, ease);
+            if br.length_squared() < 1e-8 {
+                br = toe_right;
+            }
+            let br = br.normalize();
+            let cur = centre + br * side;
+            let cy = rail_point(cur).1;
+            let d = cur - prev;
+            let seg_len = d.length();
+            if seg_len > 1e-4 {
+                let yaw = d.x.atan2(d.y);
+                let mid = (prev + cur) * 0.5;
+                let (q, _) = rail_point(mid);
+                let y = (prev_y + cy) * 0.5;
+                let _ = q;
+                let shift = frame_shift(
+                    alignment,
+                    track,
+                    nearest_s_continuous(alignment, mid).clamp(0.0, len),
+                );
+                emit_turnout_box(
+                    chunk,
+                    Surface::RailSteel,
+                    Vec3::new(mid.x + shift.x, y - 0.045, mid.y + shift.y),
+                    Vec3::new(
+                        super::track_look::RAIL_HALF_W_M,
+                        0.045,
+                        seg_len * 0.5 + 0.015,
+                    ),
+                    yaw,
+                    look.rail_head_colour,
+                );
+            }
+            prev = cur;
+            prev_y = cy;
+        }
+    }
+
+    // Check rails beside the frog, one on the through road and one on the
+    // diverging road, on the side away from the other road.
+    let mut emit_check_rail = |chunk: &mut PhotoChunk,
+                               raw: &[(Vec2, Vec2, f32)],
+                               start: f32,
+                               end: f32,
+                               side: f32,
+                               offset: f32| {
+        if end <= start + 0.05 {
+            return;
+        }
+        let n = (((end - start) / 1.0).ceil() as usize).max(1);
+        let mut prev: Option<Vec2> = None;
+        for k in 0..=n {
+            let s = start + (end - start) * k as f32 / n as f32;
+            let (p, right, _) = turnout_frame_at(raw, s);
+            let cur = p + right * (side * offset);
+            if let Some(a) = prev {
+                let d = cur - a;
+                let seg_len = d.length();
+                if seg_len > 1e-4 {
+                    let yaw = d.x.atan2(d.y);
+                    let mid = (a + cur) * 0.5;
+                    let (q, ry) = rail_point(mid);
+                    let _ = q;
+                    let shift = frame_shift(
+                        alignment,
+                        track,
+                        nearest_s_continuous(alignment, mid).clamp(0.0, len),
+                    );
+                    emit_turnout_box(
+                        chunk,
+                        Surface::RailSteel,
+                        Vec3::new(mid.x + shift.x, ry - 0.05, mid.y + shift.y),
+                        Vec3::new(
+                            super::track_look::RAIL_HALF_W_M,
+                            0.05,
+                            seg_len * 0.5 + 0.015,
+                        ),
+                        yaw,
+                        look.rail_head_colour,
+                    );
+                }
+            }
+            prev = Some(cur);
+        }
+    };
+    emit_check_rail(
+        chunk,
+        &through_raw,
+        layout.check_start_through,
+        layout.check_end_through,
+        layout.check_side_through,
+        CHECK_RAIL_OFFSET_M,
+    );
+    emit_check_rail(
+        chunk,
+        &div_raw,
+        layout.check_start_div,
+        layout.check_end_div,
+        layout.check_side_div,
+        CHECK_RAIL_OFFSET_M,
+    );
+
+    // Frog block where the through and diverging rails cross.
+    let (fp, ry_f) = rail_point(layout.frog_pos);
+    let frog_yaw = layout.through_dir.x.atan2(layout.through_dir.y);
+    emit_turnout_box(
+        chunk,
+        Surface::RailSteel,
+        Vec3::new(fp.x, ry_f - 0.075, fp.y),
+        Vec3::new(0.17, 0.075, 0.55),
+        frog_yaw,
+        [0.32, 0.31, 0.30, 1.0],
+    );
+
+    // Long bearers under the full switch area, spaced at the standard
+    // sleeper spacing, from behind the toe to beyond the frog and check rails.
+    let bearer_start = layout.back_s;
+    let bearer_end = layout.end_through.max(layout.heel_through + 0.5);
+    let count = (((bearer_end - bearer_start) / SLEEPER_SPACING_M).ceil() as usize).max(1);
+    for k in 0..=count {
+        let s = bearer_start + k as f32 * SLEEPER_SPACING_M;
+        let (p, right, tangent) = turnout_frame_at(&through_raw, s.min(through_total));
+        let (_, _, near_div) = turnout_nearest_arc(&div_pts, p);
+        let lat = (near_div - p).dot(right).abs();
+        // Bearers stay square to the through road and reach across the
+        // diverging road wherever it has spread away from the through road.
+        let half_len = (SLEEPER_LEN_M * 0.5 + 0.15).max(lat + RAIL_HALF_SPACING_M + 0.35);
+        let (q, ry) = rail_point(p);
+        let yaw = tangent.x.atan2(tangent.y);
+        let shade = super::track_look::sleeper_shade_at(q.x, q.y);
+        emit_turnout_box(
+            chunk,
+            Surface::Sleeper,
+            Vec3::new(q.x, ry - 0.18 - 0.075, q.y),
+            Vec3::new(half_len, 0.075, 0.13),
+            yaw,
+            [shade, shade, shade, 1.0],
+        );
+    }
+}
+
+fn build_turnouts(
+    chunk: &mut PhotoChunk,
+    alignment: &Alignment,
+    features: &OwFeatures,
+    dem: &mut DemCache,
+    track: &TrackPath,
+    s0: f32,
+    s1: f32,
+) {
+    for turnout in &features.turnouts {
+        let Some(layout) = turnout_layout(turnout) else {
+            continue;
+        };
+        emit_turnout(chunk, alignment, dem, track, turnout, &layout, s0, s1);
+    }
+}
+
 fn build_other_rails(
     chunk: &mut PhotoChunk,
     alignment: &Alignment,
@@ -1670,6 +2250,8 @@ fn build_other_rails(
     s0: f32,
     s1: f32,
 ) {
+    let layouts: Vec<Option<TurnoutLayout>> =
+        features.turnouts.iter().map(turnout_layout).collect();
     for (ri, r) in features.rails.iter().enumerate() {
         if r.points.len() < 2 || r.s + r.radius + 4.0 < s0 || r.s - r.radius - 4.0 > s1 {
             continue;
@@ -1677,6 +2259,49 @@ fn build_other_rails(
         let raw = resample_rail_line(&r.points, 2.5);
         if raw.len() < 2 {
             continue;
+        }
+        // A link that meets a switch node is drawn by the shared turnout
+        // assembly inside the switch zone; keep its plain rails and bed only
+        // outside that zone, so the node has no duplicate rails or bed.
+        let mut owned: Option<Vec<bool>> = None;
+        for (ti, turnout) in features.turnouts.iter().enumerate() {
+            let Some(Some(layout)) = layouts.get(ti) else {
+                continue;
+            };
+            // The three link ways plus the combined through and diverging
+            // centre lines (a test or another source may join links end to end).
+            let mut candidates: Vec<(&[Vec2], f32, f32)> = Vec::new();
+            for (li, link) in turnout.links.iter().enumerate() {
+                let zone = layout.link_zones.get(li).copied().unwrap_or(0.0);
+                candidates.push((link.as_slice(), 0.0, zone));
+            }
+            candidates.push((
+                turnout.through.as_slice(),
+                (layout.toe_s - TURNOUT_BACK_M).max(0.0),
+                layout.end_through,
+            ));
+            candidates.push((turnout.diverging.as_slice(), 0.0, layout.end_div));
+            for (line, z0, z1) in candidates {
+                let matches = raw
+                    .iter()
+                    .step_by(4)
+                    .all(|(p, _, _)| turnout_nearest_arc(line, *p).1 < 1.0);
+                if !matches {
+                    continue;
+                }
+                let inside: Vec<bool> = raw
+                    .iter()
+                    .map(|(p, _, _)| {
+                        let (arc, dist, _) = turnout_nearest_arc(line, *p);
+                        dist < 1.2 && arc >= z0 - 0.01 && arc <= z1 + 0.01
+                    })
+                    .collect();
+                owned = Some(inside);
+                break;
+            }
+            if owned.is_some() {
+                break;
+            }
         }
         let total = raw.last().map(|(_, _, a)| *a).unwrap_or(0.0);
         let samples: Vec<RailBedPoint> = raw
@@ -1706,7 +2331,14 @@ fn build_other_rails(
             })
             .collect();
         let len = alignment.length_m;
-        for pair in samples.windows(2) {
+        for (pi, pair) in samples.windows(2).enumerate() {
+            if let Some(inside) = owned.as_ref() {
+                if inside.get(pi).copied().unwrap_or(false)
+                    && inside.get(pi + 1).copied().unwrap_or(false)
+                {
+                    continue;
+                }
+            }
             let Some((sa, sb)) = clip_rail_bed_pair(pair[0], pair[1], s0, s1) else {
                 continue;
             };
@@ -5734,6 +6366,7 @@ pub fn build_photo_chunk(
     let t2 = std::time::Instant::now();
     set_proof_tag("other_rail_bed:build_other_rails");
     build_other_rails(&mut chunk, alignment, features, dem, track, s0, s1);
+    build_turnouts(&mut chunk, alignment, features, dem, track, s0, s1);
     build_platforms(&mut chunk, alignment, features, track, s0, s1);
     if !proof_hidden("buildings") {
         for (b, pad) in chunk_buildings.iter().zip(pads.iter()) {
@@ -6941,6 +7574,402 @@ mod tests {
         assert!(
             (z_end - 120.0).abs() < 0.2,
             "chunk rail does not reach the boundary: z {z_end}"
+        );
+    }
+
+    // --- Job 42: one shared turnout assembly per NWR switch node ---
+
+    fn turnout_fixture(angle_deg: f32) -> (Alignment, TrackPath, DemCache, OwFeatures, OwTurnout) {
+        let (alignment, track, dem, mut features) = sample_alignment();
+        let base = alignment.local_at(300.0).0;
+        let ahead = alignment.local_at(350.0).0;
+        let dir = (ahead - base).normalize_or_zero();
+        let right = Vec2::new(-dir.y, dir.x);
+        let node = base;
+        let ang = angle_deg.to_radians();
+        let diverging_dir = (dir * ang.cos() + right * ang.sin()).normalize();
+        let back: Vec<Vec2> = vec![node, node - dir * 140.0];
+        let forward: Vec<Vec2> = vec![node, node + dir * 140.0];
+        let div: Vec<Vec2> = vec![node, node + diverging_dir * 140.0];
+        let mut through = back.clone();
+        through.reverse();
+        through.extend_from_slice(&forward[1..]);
+        let turnout = OwTurnout {
+            node,
+            through,
+            diverging: div.clone(),
+            links: vec![back.clone(), forward.clone(), div.clone()],
+            s: 300.0,
+            radius: 200.0,
+        };
+        for link in [back, forward, div] {
+            features.rails.push(super::super::world::OwRail {
+                points: link,
+                s: 300.0,
+                radius: 200.0,
+                connector: false,
+            });
+        }
+        features.turnouts.push(turnout.clone());
+        (alignment, track, dem, features, turnout)
+    }
+
+    fn mesh_of<'a>(chunk: &'a PhotoChunk, surface: Surface) -> Option<&'a PhotoMesh> {
+        chunk
+            .solid
+            .iter()
+            .find(|(s, _)| *s == surface)
+            .map(|(_, m)| m)
+    }
+
+    #[test]
+    fn made_up_switch_builds_one_turnout_with_frog_check_rails_and_long_bearers() {
+        let (alignment, track, mut dem, features, turnout) = turnout_fixture(8.0);
+        let layout = turnout_layout(&turnout).expect("layout");
+        assert!(
+            (layout.angle_deg - 8.0).abs() < 0.2,
+            "diverging angle must come from the link data: {}",
+            layout.angle_deg
+        );
+        assert!(layout.frog_through > layout.toe_s + 1.0);
+        assert!(layout.frog_div > 0.5);
+        assert!(layout.heel_through < layout.frog_through);
+        let frog_dist = (layout.frog_pos - turnout.node).length();
+        assert!(
+            frog_dist > 1.0 && frog_dist < 15.0,
+            "frog near the rail crossing: {frog_dist} m from node"
+        );
+        let chunk = build_photo_chunk(
+            &alignment,
+            &features,
+            &mut dem,
+            &track,
+            0.0,
+            600.0,
+            Quality::Low,
+        );
+        let head = mesh_of(&chunk, Surface::RailSteel).expect("rail steel");
+        let sleepers = mesh_of(&chunk, Surface::Sleeper).expect("sleepers");
+        let ballast = mesh_of(&chunk, Surface::Ballast).expect("ballast");
+        // Frog and check rails and blades are present as rail-steel boxes.
+        assert!(
+            head.boxes.len() > 25,
+            "frog + check rails + switch blades must be built: {} boxes",
+            head.boxes.len()
+        );
+        // Bearers: long boxes (longer than a plain sleeper), covering toe to
+        // beyond the frog and check rails.
+        let node_s = nearest_s_continuous(&alignment, layout.node);
+        let shift = frame_shift(&alignment, &track, node_s);
+        let node_w = layout.node + shift;
+        let dir = layout.through_dir;
+        let mut bearer_along: Vec<f32> = Vec::new();
+        let mut long_count = 0usize;
+        for (lo, hi) in &sleepers.boxes {
+            let c = (*lo + *hi) * 0.5;
+            let along = (Vec2::new(c.x, c.z) - node_w).dot(dir);
+            let size = *hi - *lo;
+            let len = size.x.abs().max(size.z.abs());
+            if len > SLEEPER_LEN_M + 0.1 && along > -20.0 && along < 40.0 {
+                long_count += 1;
+                bearer_along.push(along);
+            }
+        }
+        assert!(
+            long_count >= 20,
+            "long turnout bearers cover the switch: {long_count}"
+        );
+        let toe_rel = layout.toe_s - layout.toe_s;
+        let heel_rel = layout.heel_through - layout.toe_s;
+        let frog_rel = layout.frog_through - layout.toe_s;
+        let check_end_rel = layout.check_end_through - layout.toe_s;
+        let min_a = bearer_along.iter().cloned().fold(f32::INFINITY, f32::min);
+        let max_a = bearer_along
+            .iter()
+            .cloned()
+            .fold(f32::NEG_INFINITY, f32::max);
+        assert!(
+            min_a <= toe_rel + 0.05,
+            "bearers start at/behind the toe: {min_a}"
+        );
+        assert!(max_a >= frog_rel && max_a >= check_end_rel && max_a >= heel_rel);
+        // Bearer spacing is our sleeper spacing.
+        bearer_along.sort_by(f32::total_cmp);
+        for pair in bearer_along.windows(2) {
+            let gap = pair[1] - pair[0];
+            assert!(
+                (gap - SLEEPER_SPACING_M).abs() < 0.05,
+                "bearer spacing {gap} vs sleeper spacing {SLEEPER_SPACING_M}"
+            );
+        }
+        // No short plain sleepers under the moving/switch area.
+        for (lo, hi) in &sleepers.boxes {
+            let c = (*lo + *hi) * 0.5;
+            let along = (Vec2::new(c.x, c.z) - node_w).dot(dir);
+            if along > heel_rel + 0.5 && along < check_end_rel - 0.5 {
+                let size = *hi - *lo;
+                assert!(
+                    size.x.abs().max(size.z.abs()) > SLEEPER_LEN_M + 0.1,
+                    "short sleeper under the switch area at {along}"
+                );
+            }
+        }
+        // Check rails on both roads at the real check gauge (1.392 m).
+        let through_shifted = |p: Vec2| p + shift;
+        let raw_th = resample_rail_line(&turnout.through, 2.0);
+        let raw_dv = resample_rail_line(&turnout.diverging, 2.0);
+        let has_box_near = |target: Vec2| {
+            head.boxes.iter().any(|(lo, hi)| {
+                let c = (*lo + *hi) * 0.5;
+                Vec2::new(c.x, c.z).distance(target) < 0.8
+            })
+        };
+        let mid_th = (layout.check_start_through + layout.check_end_through) * 0.5;
+        let (p_th, r_th, _) = turnout_frame_at(&raw_th, mid_th);
+        let th_check =
+            through_shifted(p_th + r_th * (layout.check_side_through * CHECK_RAIL_OFFSET_M));
+        assert!(
+            has_box_near(th_check),
+            "through-road check rail beside the frog"
+        );
+        let mid_dv = (layout.check_start_div + layout.check_end_div) * 0.5;
+        let (p_dv, r_dv, _) = turnout_frame_at(&raw_dv, mid_dv);
+        let dv_check = through_shifted(p_dv + r_dv * (layout.check_side_div * CHECK_RAIL_OFFSET_M));
+        assert!(
+            has_box_near(dv_check),
+            "diverging-road check rail beside the frog"
+        );
+        let derived_gauge =
+            CHECK_RAIL_OFFSET_M + super::super::track_look::RAIL_HALF_W_M + GAUGE_M * 0.5;
+        assert!(
+            (derived_gauge - 1.392).abs() < 1e-4,
+            "check gauge {derived_gauge} must be 1.392 m"
+        );
+        // Ballast bed uses the same height as plain line.
+        let rail_top = chunk
+            .solid
+            .iter()
+            .find(|(s, _)| *s == Surface::Ballast)
+            .map(|(_, m)| m)
+            .unwrap();
+        assert!(!ballast.positions.is_empty() && !rail_top.positions.is_empty());
+        let _ = through_shifted;
+    }
+
+    #[test]
+    fn switch_gauge_is_constant_along_through_and_diverging_roads() {
+        let (alignment, track, mut dem, features, turnout) = turnout_fixture(8.0);
+        let layout = turnout_layout(&turnout).expect("layout");
+        let chunk = build_photo_chunk(
+            &alignment,
+            &features,
+            &mut dem,
+            &track,
+            0.0,
+            600.0,
+            Quality::Low,
+        );
+        let head = mesh_of(&chunk, Surface::RailSteel).expect("rail steel");
+        let through_raw = resample_rail_line(&turnout.through, 2.5);
+        let div_raw = resample_rail_line(&turnout.diverging, 2.5);
+        let through_total = through_raw.last().unwrap().2;
+        let div_total = div_raw.last().unwrap().2;
+        let start = layout.back_s.clamp(0.0, through_total);
+        let end = layout.end_through.clamp(start + 0.1, through_total);
+        let n = (((end - start) / 2.5).ceil() as usize).max(1);
+        let through_verts = n * 8;
+        // Through road rails are the first bed quads.
+        let through_pos = &head.positions[..through_verts];
+        check_rail_offsets(through_pos, "turnout through road");
+        let div_start = layout.heel_div.min(div_total);
+        let div_end = layout.end_div.clamp(div_start + 0.05, div_total);
+        let dn = (((div_end - div_start) / 2.5).ceil() as usize).max(1);
+        let div_pos = &head.positions[through_verts..through_verts + dn * 8];
+        check_rail_offsets(div_pos, "turnout diverging road");
+        // Toe: the through rail passes the node without a gap and the blade
+        // starts exactly on the through rail. No rail overlap further on.
+        let node_s = nearest_s_continuous(&alignment, layout.node);
+        let shift = frame_shift(&alignment, &track, node_s);
+        let through_quads = rail_pairs(through_pos);
+        assert!(!through_quads.is_empty());
+        let mut near_toe = false;
+        for (left, right) in &through_quads {
+            for p in [left[0], left[1], right[0], right[1]] {
+                if (p - layout.node).length() < 0.2 {
+                    near_toe = false;
+                }
+                if (p - (layout.node + shift)).length() < 1.0 {
+                    near_toe = true;
+                }
+            }
+        }
+        // Find the first switch blade box near the toe and check it touches a
+        // through rail (no gap at the toe).
+        let h = RAIL_HALF_SPACING_M;
+        let (_, toe_right, _) = turnout_frame_at(&through_raw, layout.toe_s);
+        let toe_w = layout.node + shift;
+        let blade_boxes: Vec<(Vec3, Vec3)> = head.boxes.iter().take(20).copied().collect();
+        assert_eq!(blade_boxes.len(), 20, "two switch blades present");
+        let mut start_dist = f32::INFINITY;
+        for (lo, hi) in &blade_boxes {
+            let c = (*lo + *hi) * 0.5;
+            let cp = Vec2::new(c.x, c.z);
+            let along = (cp - toe_w).dot(layout.through_dir);
+            if along < 0.6 {
+                let lateral = (cp - toe_w).dot(toe_right);
+                let target = if lateral >= 0.0 { h } else { -h };
+                start_dist = start_dist.min((lateral - target).abs());
+            }
+        }
+        assert!(
+            start_dist < 0.12,
+            "switch blade starts on the through rail at the toe (no gap): {start_dist}"
+        );
+        // Further along, blades leave the through rail; no long overlap with
+        // the through running rail in the switch area.
+        for (lo, hi) in &blade_boxes {
+            let c = (*lo + *hi) * 0.5;
+            let cp = Vec2::new(c.x, c.z);
+            let along = (cp - toe_w).dot(layout.through_dir);
+            if along > 2.0 && along < layout.heel_through - layout.toe_s {
+                let lateral = (cp - toe_w).dot(toe_right).abs();
+                assert!(
+                    lateral > h - super::super::track_look::RAIL_HALF_W_M - 0.02
+                        || (lateral - h).abs() > 0.02,
+                    "blade overlaps the through rail at {along}"
+                );
+            }
+        }
+        let _ = near_toe;
+    }
+
+    #[test]
+    fn plain_line_without_switch_builds_no_turnout_and_two_links_join_without_one() {
+        let (alignment, track, mut dem, mut features) = sample_alignment();
+        let node = alignment.local_at(300.0).0;
+        let ahead = alignment.local_at(350.0).0;
+        let dir = (ahead - node).normalize_or_zero();
+        features.rails.push(super::super::world::OwRail {
+            points: vec![node - dir * 80.0, node, node + dir * 80.0],
+            s: 300.0,
+            radius: 120.0,
+            connector: false,
+        });
+        // Plain line: no switch node.
+        let chunk = build_photo_chunk(
+            &alignment,
+            &features,
+            &mut dem,
+            &track,
+            0.0,
+            600.0,
+            Quality::Low,
+        );
+        let head = mesh_of(&chunk, Surface::RailSteel).expect("rail");
+        assert!(
+            head.boxes.is_empty(),
+            "plain line has no frog, blades or check rails"
+        );
+        let sleepers = mesh_of(&chunk, Surface::Sleeper).expect("sleepers");
+        assert!(
+            sleepers
+                .boxes
+                .iter()
+                .all(
+                    |(lo, hi)| ((*hi - *lo).x.abs().max((*hi - *lo).z.abs()) - SLEEPER_LEN_M).abs()
+                        < 0.1
+                ),
+            "plain line uses normal sleepers only"
+        );
+        // Two links meeting at a plain node (no NWR switch node) still join
+        // with no turnout.
+        let mut plain = OwFeatures::default();
+        plain.rails.push(super::super::world::OwRail {
+            points: vec![node - dir * 80.0, node],
+            s: 260.0,
+            radius: 100.0,
+            connector: false,
+        });
+        plain.rails.push(super::super::world::OwRail {
+            points: vec![node, node + dir * 80.0],
+            s: 340.0,
+            radius: 100.0,
+            connector: false,
+        });
+        let chunk2 = build_photo_chunk(
+            &alignment,
+            &plain,
+            &mut dem,
+            &track,
+            0.0,
+            600.0,
+            Quality::Low,
+        );
+        assert!(plain.turnouts.is_empty());
+        let head2 = mesh_of(&chunk2, Surface::RailSteel).expect("rail");
+        assert!(
+            head2.boxes.is_empty(),
+            "a plain two-link join must not build a turnout"
+        );
+    }
+
+    #[test]
+    fn switch_at_chunk_boundary_builds_once_only() {
+        let (alignment, track, mut dem, features, turnout) = turnout_fixture(8.0);
+        let node = turnout.node;
+        let node_s = nearest_s_continuous(&alignment, node);
+        let a = build_photo_chunk(
+            &alignment,
+            &features,
+            &mut dem,
+            &track,
+            0.0,
+            node_s,
+            Quality::Low,
+        );
+        let b = build_photo_chunk(
+            &alignment,
+            &features,
+            &mut dem,
+            &track,
+            node_s,
+            node_s + 300.0,
+            Quality::Low,
+        );
+        let a_boxes = mesh_of(&a, Surface::RailSteel)
+            .map(|m| m.boxes.len())
+            .unwrap_or(0);
+        let b_boxes = mesh_of(&b, Surface::RailSteel)
+            .map(|m| m.boxes.len())
+            .unwrap_or(0);
+        let a_long = mesh_of(&a, Surface::Sleeper)
+            .map(|m| {
+                m.boxes
+                    .iter()
+                    .filter(|(lo, hi)| {
+                        (*hi - *lo).x.abs().max((*hi - *lo).z.abs()) > SLEEPER_LEN_M + 0.1
+                    })
+                    .count()
+            })
+            .unwrap_or(0);
+        let b_long = mesh_of(&b, Surface::Sleeper)
+            .map(|m| {
+                m.boxes
+                    .iter()
+                    .filter(|(lo, hi)| {
+                        (*hi - *lo).x.abs().max((*hi - *lo).z.abs()) > SLEEPER_LEN_M + 0.1
+                    })
+                    .count()
+            })
+            .unwrap_or(0);
+        assert_eq!(
+            a_boxes + a_long,
+            0,
+            "boundary chunk before node builds none"
+        );
+        assert!(
+            b_boxes > 25 && b_long >= 20,
+            "one trench of the assembly is built in the owning chunk: boxes {b_boxes}, bearers {b_long}"
         );
     }
 

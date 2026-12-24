@@ -389,6 +389,23 @@ pub struct OwGantry {
     pub radius: f32,
 }
 
+/// One Network Rail switch node (VALANCY 3): the through route, the
+/// diverging route and the three link centrelines that meet at the node.
+/// The chunk builder makes one shared turnout assembly for this node.
+#[derive(Debug, Clone, PartialEq)]
+pub struct OwTurnout {
+    pub node: Vec2,
+    /// Through centre line, ordered from the backward link through the node
+    /// to the forward link.
+    pub through: Vec<Vec2>,
+    /// Diverging centre line, ordered from the node outward.
+    pub diverging: Vec<Vec2>,
+    /// The three link centrelines, each ordered outward from the node.
+    pub links: Vec<Vec<Vec2>>,
+    pub s: f32,
+    pub radius: f32,
+}
+
 /// Corridor features projected into the local track frame (x east, z north).
 #[derive(Debug, Clone, Default)]
 pub struct OwFeatures {
@@ -406,6 +423,8 @@ pub struct OwFeatures {
     /// Every other railway line near the route (screened, sidings, loops,
     /// branches and other main lines).
     pub rails: Vec<OwRail>,
+    /// One shared assembly per Network Rail switch node.
+    pub turnouts: Vec<OwTurnout>,
     /// Wall, fence and guard-rail lines near the route.
     pub barriers: Vec<OwBarrier>,
     /// Small street furniture near the route: benches, shelters, bins...
@@ -484,6 +503,11 @@ impl OwFeatures {
                 .any(|x| x.s == r.s && x.radius == r.radius)
             {
                 self.rails.push(r);
+            }
+        }
+        for t in other.turnouts {
+            if !self.turnouts.iter().any(|x| x.node.distance(t.node) < 0.5) {
+                self.turnouts.push(t);
             }
         }
         for b in other.barriers {
@@ -1914,6 +1938,119 @@ fn add_default_companions(
     }
 }
 
+fn link_tangent_at_node(points: &[Vec2]) -> Vec2 {
+    if points.len() < 2 {
+        return Vec2::Y;
+    }
+    let mut acc = 0.0f32;
+    for w in points.windows(2) {
+        let seg = w[0].distance(w[1]);
+        if seg > 0.2 {
+            let dir = (w[1] - w[0]).normalize_or_zero();
+            if acc + seg >= 2.5 {
+                return dir;
+            }
+            acc += seg;
+        }
+    }
+    (points[points.len() - 1] - points[0]).normalize_or_zero()
+}
+
+/// Find every NWR VALANCY 3 switch node and build its three-link turnout
+/// description. The node position and link endpoints come from the NWR
+/// Track Model; no angle or turnout length is invented.
+fn add_nwr_turnouts(alignment: &Alignment, corridor: &CorridorData, out: &mut OwFeatures) {
+    if corridor.nwr_switches.is_empty() {
+        return;
+    }
+    let nwr_ways: Vec<Vec<Vec2>> = corridor
+        .rail
+        .ways
+        .iter()
+        .filter(|w| w.tags.way_id <= -2_000_000 && w.points.len() >= 2)
+        .map(|w| {
+            w.points
+                .iter()
+                .map(|p| to_local(alignment.origin, *p))
+                .collect()
+        })
+        .collect();
+    for sw in &corridor.nwr_switches {
+        let node = to_local(alignment.origin, *sw);
+        // Gather the three links whose endpoint is at this node.
+        let mut links: Vec<(f32, Vec<Vec2>)> = Vec::new();
+        for line in &nwr_ways {
+            let d0 = line[0].distance(node);
+            let d1 = line[line.len() - 1].distance(node);
+            let (d, mut pts) = if d0 <= d1 {
+                (d0, line.clone())
+            } else {
+                (d1, line.iter().rev().copied().collect())
+            };
+            if d <= 3.0 {
+                // Keep the exact node point as the link start.
+                pts[0] = node;
+                links.push((d, pts));
+            }
+        }
+        if links.len() < 3 {
+            continue;
+        }
+        links.sort_by(|a, b| a.0.total_cmp(&b.0));
+        links.truncate(3);
+        let tangents: Vec<Vec2> = links
+            .iter()
+            .map(|(_, pts)| link_tangent_at_node(pts))
+            .collect();
+        let mut pair = (0usize, 1usize);
+        let mut best = f32::INFINITY;
+        for i in 0..3 {
+            for j in i + 1..3 {
+                let dot = tangents[i].dot(tangents[j]);
+                if dot < best {
+                    best = dot;
+                    pair = (i, j);
+                }
+            }
+        }
+        if best > -0.2 {
+            continue;
+        }
+        let div_idx = (0..3).find(|&i| i != pair.0 && i != pair.1).unwrap();
+        let div_t = tangents[div_idx];
+        let fwd = if tangents[pair.0].dot(div_t) >= tangents[pair.1].dot(div_t) {
+            pair.0
+        } else {
+            pair.1
+        };
+        let back = if fwd == pair.0 { pair.1 } else { pair.0 };
+        let mut through: Vec<Vec2> = links[back].1.iter().rev().copied().collect();
+        through.extend_from_slice(&links[fwd].1[1..]);
+        let diverging = links[div_idx].1.clone();
+        if through.len() < 2 || diverging.len() < 2 {
+            continue;
+        }
+        let radius = through
+            .iter()
+            .chain(diverging.iter())
+            .map(|p| p.distance(node))
+            .fold(0.0f32, f32::max)
+            + 10.0;
+        out.turnouts.push(OwTurnout {
+            node,
+            through,
+            diverging,
+            links: vec![
+                links[pair.0].1.clone(),
+                links[pair.1].1.clone(),
+                links[div_idx].1.clone(),
+            ],
+            s: nearest_s(alignment, node),
+            radius,
+        });
+    }
+}
+
 fn dist_to_route(alignment: &Alignment, p: Vec2) -> f32 {
     let mut best = f32::INFINITY;
     for sm in &alignment.samples {
@@ -2228,6 +2365,7 @@ pub fn project_features(
         }
     }
     add_default_companions(alignment, &live_ways, &route_local, &raw_rails, &mut out);
+    add_nwr_turnouts(alignment, corridor, &mut out);
     // Every live track centre line beside the driven line shares the track
     // clearance zone. Snapshot the lines before scenery is filtered.
     let rails: Vec<super::world::OwRail> = out.rails.clone();

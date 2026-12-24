@@ -137,11 +137,21 @@ pub fn sleeper_shade_at(x: f32, z: f32) -> f32 {
 /// Emit the ballast bed, shoulders, rails, rail webs and sleepers for one
 /// contiguous run of track samples. This is the only code that builds track.
 pub fn emit_track_bed(chunk: &mut PhotoChunk, samples: &[TrackBedSample]) {
+    emit_track_bed_inner(chunk, samples, true);
+}
+
+/// Emit the same track bed and rails without the short plain-line sleepers.
+/// Used inside a turnout where the long bearer layer replaces the sleepers.
+pub fn emit_track_bed_no_sleepers(chunk: &mut PhotoChunk, samples: &[TrackBedSample]) {
+    emit_track_bed_inner(chunk, samples, false);
+}
+
+fn emit_track_bed_inner(chunk: &mut PhotoChunk, samples: &[TrackBedSample], with_sleepers: bool) {
     if samples.len() < 2 {
         return;
     }
     let hide_ballast = super::builder::proof_hidden("ballast");
-    let hide_sleepers = super::builder::proof_hidden("sleepers");
+    let hide_sleepers = !with_sleepers || super::builder::proof_hidden("sleepers");
     let hide_rails = super::builder::proof_hidden("rails");
     let look = TRACK_LOOK;
     let drop = Vec3::new(0.0, -BALLAST_DEPTH_M, 0.0);
