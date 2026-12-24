@@ -1810,6 +1810,45 @@ pub(crate) fn offset_polyline_right(pts: &[Vec2], dist: f32) -> Vec<Vec2> {
     out
 }
 
+/// True when a mapped rail line already runs parallel to `p`, at a real
+/// track spacing (not on top of it and not just crossing it).
+fn parallel_neighbour_at(p: Vec2, lines: &[&[Vec2]], max_d: f32) -> bool {
+    lines.iter().any(|line| {
+        let d = dist_to_polyline(p, line);
+        (SAME_CENTRELINE_M..=max_d).contains(&d)
+    })
+}
+
+/// Add an offset companion only on the runs of `base` that have no mapped
+/// parallel line alongside them. A mapped double track is therefore never
+/// covered by a second synthetic line, and a line that is only double over
+/// part of its length gets the missing companion only where it is missing.
+fn add_companion_runs(
+    out: &mut OwFeatures,
+    alignment: &Alignment,
+    base: &[Vec2],
+    candidates: &[&[Vec2]],
+    max_d: f32,
+) {
+    let mut i = 0usize;
+    while i < base.len() {
+        while i < base.len() && parallel_neighbour_at(base[i], candidates, max_d) {
+            i += 1;
+        }
+        if i >= base.len() {
+            break;
+        }
+        let start = i;
+        while i < base.len() && !parallel_neighbour_at(base[i], candidates, max_d) {
+            i += 1;
+        }
+        if i - start >= 2 {
+            let pts = offset_polyline_right(&base[start..i], DEFAULT_TRACK_CENTRE_M);
+            add_rail_feature(out, alignment, pts, false);
+        }
+    }
+}
+
 /// Add the default companion track where the data says the line is double
 /// (or more) but only one centre line is mapped.
 fn add_default_companions(
@@ -1830,7 +1869,7 @@ fn add_default_companions(
         .collect();
     let max_d = DEFAULT_TRACK_CENTRE_M + 2.0;
     // The route itself: tagged multi-track on its own way, with no mapped
-    // parallel way alongside it.
+    // parallel way alongside each part.
     let route_way = all_pts.iter().find(|(_, pts)| {
         let near = pts
             .iter()
@@ -1845,12 +1884,13 @@ fn add_default_companions(
             .and_then(|w| w.tags.tracks)
             .unwrap_or(1)
             >= 2;
-        let has_parallel = all_pts
-            .iter()
-            .any(|(id, pts)| id != route_id && has_parallel_line(pts, route_local, max_d));
-        if tagged && !has_parallel {
-            let pts = offset_polyline_right(route_local, DEFAULT_TRACK_CENTRE_M);
-            add_rail_feature(out, alignment, pts, false);
+        if tagged {
+            let cand: Vec<&[Vec2]> = all_pts
+                .iter()
+                .filter(|(id, _)| id != route_id)
+                .map(|(_, pts)| pts.as_slice())
+                .collect();
+            add_companion_runs(out, alignment, route_local, &cand, max_d);
         }
     }
     // Other mapped ways tagged as multi-track without a mapped twin.
@@ -1864,14 +1904,13 @@ fn add_default_companions(
         if w.tags.tracks.unwrap_or(1) < 2 {
             continue;
         }
-        let has_parallel = all_pts
+        let mut cand: Vec<&[Vec2]> = all_pts
             .iter()
-            .any(|(id, other)| id != way_id && has_parallel_line(pts, other, max_d))
-            || has_parallel_line(route_local, pts, max_d);
-        if !has_parallel {
-            let hp = offset_polyline_right(pts, DEFAULT_TRACK_CENTRE_M);
-            add_rail_feature(out, alignment, hp, false);
-        }
+            .filter(|(id, _)| id != way_id)
+            .map(|(_, p)| p.as_slice())
+            .collect();
+        cand.push(route_local);
+        add_companion_runs(out, alignment, pts, &cand, max_d);
     }
 }
 
@@ -2091,9 +2130,18 @@ pub fn project_features(
                 return true;
             }
             let pts: Vec<Vec2> = w.points.iter().map(|p| local(*p)).collect();
-            !nwr_lines_local
+            // Drop only a way whose own centre line is mostly on an NWR
+            // centre line. A parallel line of a double track is 2.9-4.3 m
+            // away: it is its own track and must stay.
+            let near = pts
                 .iter()
-                .any(|line| pts.iter().any(|p| dist_to_polyline(*p, line) <= 4.0))
+                .filter(|p| {
+                    nwr_lines_local
+                        .iter()
+                        .any(|line| dist_to_polyline(**p, line) <= SAME_CENTRELINE_M)
+                })
+                .count();
+            near * 5 < pts.len() * 4
         })
         .cloned()
         .collect();

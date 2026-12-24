@@ -441,6 +441,40 @@ fn nearest_sd(alignment: &Alignment, p: Vec2) -> (f32, f32) {
     (alignment.samples[bi].s_m, best.0.sqrt())
 }
 
+/// Distance along the alignment to the nearest point on its centre line,
+/// interpolated inside the nearest segment. Unlike `nearest_sd` this is
+/// continuous along a parallel track, so frame alignment and chunk clipping
+/// never step at an alignment sample.
+fn nearest_s_continuous(alignment: &Alignment, p: Vec2) -> f32 {
+    let n = alignment.samples.len();
+    if n == 0 {
+        return 0.0;
+    }
+    if n == 1 {
+        return alignment.samples[0].s_m;
+    }
+    let mut best_d2 = f32::INFINITY;
+    let mut best_s = 0.0f32;
+    for w in alignment.samples.windows(2) {
+        let a = w[0];
+        let b = w[1];
+        let ab = b.local - a.local;
+        let l2 = ab.length_squared();
+        let t = if l2 > 1e-12 {
+            ((p - a.local).dot(ab) / l2).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let q = a.local + ab * t;
+        let d2 = p.distance_squared(q);
+        if d2 < best_d2 {
+            best_d2 = d2;
+            best_s = a.s_m + (b.s_m - a.s_m) * t;
+        }
+    }
+    best_s
+}
+
 /// Lateral distance from a point to the rail alignment.
 fn dist_to_alignment(alignment: &Alignment, p: Vec2) -> f32 {
     let mut best = f32::INFINITY;
@@ -1440,7 +1474,7 @@ fn resample_rail_line(pts: &[Vec2], step: f32) -> Vec<(Vec2, Vec2, f32)> {
         return Vec::new();
     }
     let n = ((total / step).ceil() as usize).max(1);
-    let mut out = Vec::with_capacity(n + 1);
+    let mut line: Vec<(Vec2, f32)> = Vec::with_capacity(n + 1);
     for k in 0..=n {
         let d = total * k as f32 / n as f32;
         let mut i = 0usize;
@@ -1449,15 +1483,43 @@ fn resample_rail_line(pts: &[Vec2], step: f32) -> Vec<(Vec2, Vec2, f32)> {
         }
         let l = (cum[i + 1] - cum[i]).max(1e-6);
         let t = ((d - cum[i]) / l).clamp(0.0, 1.0);
-        let p = pts[i].lerp(pts[i + 1], t);
-        let dir = pts[i + 1] - pts[i];
-        let right = if dir.length_squared() > 1e-10 {
-            let dn = dir.normalize();
-            Vec2::new(-dn.y, dn.x)
+        line.push((pts[i].lerp(pts[i + 1], t), d));
+    }
+    // Tangent from the centre line itself, not from one short source chord.
+    // A centred difference over the resampled line is continuous at every
+    // sample; the one-sided second-order stencil at the link ends keeps the
+    // tangent continuous across a join between two links. The right vector is
+    // then a unit normal at every sample, so both rails stay at the same
+    // gauge and never flip or jog sideways at a source vertex.
+    let len = line.len();
+    let tangent_at = |k: usize| -> Vec2 {
+        let p = |j: usize| line[j].0;
+        let raw = if k == 0 {
+            if len >= 3 {
+                p(1) * 4.0 - p(2) - p(0) * 3.0
+            } else {
+                p(1) - p(0)
+            }
+        } else if k + 1 == len {
+            if len >= 3 {
+                p(len - 1) * 3.0 - p(len - 2) * 4.0 + p(len - 3)
+            } else {
+                p(len - 1) - p(len - 2)
+            }
         } else {
-            Vec2::ZERO
+            p(k + 1) - p(k - 1)
         };
-        out.push((p, right, d));
+        if raw.length_squared() > 1e-12 {
+            raw.normalize()
+        } else {
+            Vec2::Y
+        }
+    };
+    let mut out = Vec::with_capacity(len);
+    for (k, (p, d)) in line.iter().enumerate() {
+        let t = tangent_at(k);
+        let right = Vec2::new(-t.y, t.x);
+        out.push((*p, right, *d));
     }
     out
 }
@@ -1620,7 +1682,7 @@ fn build_other_rails(
         let samples: Vec<RailBedPoint> = raw
             .iter()
             .map(|(p, right, arc)| {
-                let (cs, _) = nearest_sd(alignment, *p);
+                let cs = nearest_s_continuous(alignment, *p);
                 let tangent = Vec2::new(right.y, -right.x);
                 let (dr, dl) =
                     bed_neighbor_dists(*p, *right, tangent, features, alignment, Some(ri), true);
@@ -1652,7 +1714,7 @@ fn build_other_rails(
             let shb = frame_shift(alignment, track, sb.cs.clamp(0.0, len));
             let qa = sa.p + sha;
             let qb = sb.p + shb;
-            if qa.distance(qb) < 0.03 {
+            if qa.distance(qb) < 1e-4 {
                 continue;
             }
             let ground_a = terrain_height(alignment, dem, sa.p);
@@ -6691,5 +6753,211 @@ mod tests {
         for k in 0..4 {
             assert!((mid[k] - expect[k]).abs() < 1e-6);
         }
+    }
+
+    // --- Job 40: rails stay at gauge from a continuous tangent ---
+
+    fn other_rail_mesh(points_sets: &[Vec<Vec2>], s0: f32, s1: f32) -> Vec<[f32; 3]> {
+        let (alignment, track, mut dem, mut features) = sample_alignment();
+        for pts in points_sets {
+            features.rails.push(super::super::world::OwRail {
+                points: pts.clone(),
+                s: alignment.length_m * 0.5,
+                radius: alignment.length_m,
+                connector: false,
+            });
+        }
+        let mut chunk = PhotoChunk::default();
+        super::build_other_rails(&mut chunk, &alignment, &features, &mut dem, &track, s0, s1);
+        chunk
+            .solid
+            .iter()
+            .find(|(s, _)| *s == Surface::RailSteel)
+            .map(|(_, m)| m.positions.clone())
+            .unwrap_or_default()
+    }
+
+    fn xz(p: [f32; 3]) -> Vec2 {
+        Vec2::new(p[0], p[2])
+    }
+
+    /// Two rail centre lines (at the start and end of each emitted pair).
+    fn rail_pairs(positions: &[[f32; 3]]) -> Vec<([Vec2; 2], [Vec2; 2])> {
+        assert_eq!(positions.len() % 8, 0, "rail head vertices per pair");
+        positions
+            .chunks_exact(8)
+            .map(|g| {
+                let left = [(xz(g[0]) + xz(g[3])) * 0.5, (xz(g[1]) + xz(g[2])) * 0.5];
+                let right = [(xz(g[4]) + xz(g[7])) * 0.5, (xz(g[5]) + xz(g[6])) * 0.5];
+                (left, right)
+            })
+            .collect()
+    }
+
+    fn check_rail_offsets(positions: &[[f32; 3]], label: &str) {
+        let pairs = rail_pairs(positions);
+        assert!(pairs.len() >= 2, "{label}: tracks must emit rails");
+        let mut prev: Option<([Vec2; 2], [Vec2; 2])> = None;
+        for (k, (left, right)) in pairs.iter().enumerate() {
+            for end in 0..2 {
+                let centres = (left[end] - right[end]).length();
+                let gauge = centres - 2.0 * super::super::track_look::RAIL_HALF_W_M;
+                assert!(
+                    (gauge - super::super::world::GAUGE_M).abs() < 2e-3,
+                    "{label} pair {k} end {end}: gauge {gauge}"
+                );
+            }
+            if let Some((pl, pr)) = prev {
+                assert!(
+                    (pl[1] - left[0]).length() < 0.01,
+                    "{label} pair {k}: left rail jogged sideways at a sample step"
+                );
+                assert!(
+                    (pr[1] - right[0]).length() < 0.01,
+                    "{label} pair {k}: right rail jogged sideways at a sample step"
+                );
+            }
+            prev = Some((*left, *right));
+        }
+    }
+
+    #[test]
+    fn straight_link_has_two_parallel_rails_at_constant_gauge() {
+        let pts = vec![Vec2::new(30.0, 100.0), Vec2::new(30.0, 500.0)];
+        let positions = other_rail_mesh(&[pts], 0.0, 1112.0);
+        check_rail_offsets(&positions, "straight link");
+        // Every rail centre line remains at the one lateral offset from the
+        // centre line, with no sideways step in the old chord normal.
+        let h = super::super::world::RAIL_HALF_SPACING_M;
+        for (left, right) in rail_pairs(&positions) {
+            for end in 0..2 {
+                let lx = left[end].x - 30.0;
+                let rx = right[end].x - 30.0;
+                assert!(
+                    (lx.abs() - h).abs() < 0.01 && (rx.abs() - h).abs() < 0.01,
+                    "straight rail offset {lx}, {rx} is not centre +/- half gauge"
+                );
+                assert!(lx * rx < 0.0, "one rail each side of the centre line");
+            }
+        }
+    }
+
+    #[test]
+    fn curved_link_keeps_gauge_at_every_sample() {
+        let pts: Vec<Vec2> = (0..=400)
+            .map(|i| {
+                let z = 100.0 + i as f32;
+                Vec2::new(30.0 + 8.0 * ((z - 100.0) / 55.0).sin(), z)
+            })
+            .collect();
+        let positions = other_rail_mesh(&[pts], 0.0, 1112.0);
+        check_rail_offsets(&positions, "curved link");
+    }
+
+    #[test]
+    fn dual_pair_at_3_4_m_emits_four_rails_without_overlap() {
+        let a = vec![Vec2::new(30.0, 100.0), Vec2::new(30.0, 500.0)];
+        let b = vec![Vec2::new(33.4, 100.0), Vec2::new(33.4, 500.0)];
+        let positions = other_rail_mesh(&[a, b], 0.0, 1112.0);
+        let half = positions.len() / 2;
+        assert!(half > 0 && half % 8 == 0);
+        let pa = rail_pairs(&positions[..half]);
+        let pb = rail_pairs(&positions[half..]);
+        assert_eq!(pa.len(), pb.len());
+        let h = super::super::world::RAIL_HALF_SPACING_M;
+        for (k, ((la, ra), (lb, rb))) in pa.iter().zip(pb.iter()).enumerate() {
+            for end in 0..2 {
+                let ca = (la[end] + ra[end]) * 0.5;
+                let cb = (lb[end] + rb[end]) * 0.5;
+                assert!(
+                    ((ca.x - cb.x).abs() - 3.4).abs() < 0.01,
+                    "pair {k} end {end}: track spacing {} not 3.4",
+                    (ca.x - cb.x).abs()
+                );
+                assert!((ca.y - cb.y).abs() < 0.01, "parallel centres stay level");
+            }
+            let mut xs = [la[0].x, ra[0].x, lb[0].x, rb[0].x];
+            xs.sort_by(f32::total_cmp);
+            let expected = [30.0 - h, 30.0 + h, 33.4 - h, 33.4 + h];
+            for (got, want) in xs.iter().zip(expected) {
+                assert!(
+                    (got - want).abs() < 0.01,
+                    "pair {k}: rail offset {got} vs {want}"
+                );
+            }
+        }
+        check_rail_offsets(&positions[..half], "dual first line");
+        check_rail_offsets(&positions[half..], "dual second line");
+    }
+
+    #[test]
+    fn every_track_in_a_made_up_corridor_emits_both_rails() {
+        let sets = vec![
+            vec![Vec2::new(25.0, 120.0), Vec2::new(25.0, 420.0)],
+            vec![Vec2::new(30.0, 120.0), Vec2::new(30.0, 420.0)],
+            (0..=200)
+                .map(|i| {
+                    let z = 120.0 + i as f32 * 1.5;
+                    Vec2::new(36.0 + 5.0 * ((z - 120.0) / 80.0).sin(), z)
+                })
+                .collect::<Vec<_>>(),
+            vec![Vec2::new(42.0, 150.0), Vec2::new(42.0, 400.0)],
+        ];
+        let positions = other_rail_mesh(&sets, 0.0, 1112.0);
+        assert_eq!(positions.len() % 8, 0);
+        let mut offset = 0usize;
+        for (i, pts) in sets.iter().enumerate() {
+            let n = resample_rail_line(pts, 2.5).len() - 1;
+            let take = n * 8;
+            let slice = &positions[offset..offset + take];
+            check_rail_offsets(slice, &format!("corridor track {i}"));
+            offset += take;
+        }
+        assert_eq!(offset, positions.len(), "every track is drawn");
+    }
+
+    #[test]
+    fn rail_line_across_a_chunk_boundary_has_no_jog() {
+        let pts: Vec<Vec2> = (0..=480)
+            .map(|i| {
+                let z = 20.0 + i as f32;
+                Vec2::new(30.0 + 6.0 * ((z - 20.0) / 70.0).sin(), z)
+            })
+            .collect();
+        let a = other_rail_mesh(&[pts.clone()], 0.0, 120.0);
+        let b = other_rail_mesh(&[pts], 120.0, 240.0);
+        check_rail_offsets(&a, "first chunk");
+        check_rail_offsets(&b, "second chunk");
+        let end_a = *rail_pairs(&a).last().unwrap();
+        let start_b = rail_pairs(&b)[0];
+        for side in 0..2 {
+            let gap = (end_a.0[1][side] - start_b.0[0][side]).abs();
+            assert!(
+                gap < 0.01,
+                "rail across the chunk boundary jogged sideways by {gap}"
+            );
+        }
+        let z_end = end_a.0[1].y;
+        assert!(
+            (z_end - 120.0).abs() < 0.2,
+            "chunk rail does not reach the boundary: z {z_end}"
+        );
+    }
+
+    #[test]
+    fn switch_keeps_gauge_on_both_routes() {
+        let through = vec![Vec2::new(30.0, 100.0), Vec2::new(30.0, 320.0)];
+        let diverge: Vec<Vec2> = (0..=220)
+            .map(|i| {
+                let z = 100.0 + i as f32;
+                let t = ((z - 160.0) / 140.0).clamp(0.0, 1.0);
+                Vec2::new(30.0 + 6.0 * t * t, z)
+            })
+            .collect();
+        let positions = other_rail_mesh(&[through.clone(), diverge.clone()], 0.0, 1112.0);
+        let n0 = resample_rail_line(&through, 2.5).len() - 1;
+        let split = n0 * 8;
+        check_rail_offsets(&positions[..split], "switch through route");
+        check_rail_offsets(&positions[split..], "switch diverging route");
     }
 }
