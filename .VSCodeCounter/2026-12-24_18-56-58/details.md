@@ -1,0 +1,143 @@
+# Details
+
+Date : 2026-12-24 18:56:58
+
+Directory /home/struan/Documents/linux-trainsim-
+
+Total : 128 files,  91546 codes, 7263 comments, 4858 blanks, all 103667 lines
+
+[Summary](results.md) / Details / [Diff Summary](diff.md) / [Diff Details](diff-details.md)
+
+## Files
+| filename | language | code | comment | blank | total |
+| :--- | :--- | ---: | ---: | ---: | ---: |
+| [AGENTS.md](/AGENTS.md) | Markdown | 26 | 0 | 9 | 35 |
+| [CREDITS.md](/CREDITS.md) | Markdown | 168 | 0 | 29 | 197 |
+| [Cargo.toml](/Cargo.toml) | TOML | 42 | 5 | 4 | 51 |
+| [OPEN\_WORLD.md](/OPEN_WORLD.md) | Markdown | 424 | 0 | 26 | 450 |
+| [OPEN\_WORLD\_PLAN.md](/OPEN_WORLD_PLAN.md) | Markdown | 1,073 | 0 | 363 | 1,436 |
+| [README.md](/README.md) | Markdown | 440 | 0 | 75 | 515 |
+| [RENDERER\_PLAN.md](/RENDERER_PLAN.md) | Markdown | 792 | 0 | 108 | 900 |
+| [THIRD\_PARTY.md](/THIRD_PARTY.md) | Markdown | 35 | 0 | 15 | 50 |
+| [assets/openrails/SampleLine/sample.s](/assets/openrails/SampleLine/sample.s) | Assembly | 35 | 0 | 1 | 36 |
+| [assets/openrails/SampleLine/sample\_tree.s](/assets/openrails/SampleLine/sample_tree.s) | Assembly | 33 | 0 | 1 | 34 |
+| [assets/openrails/SampleLine/terrain.ron](/assets/openrails/SampleLine/terrain.ron) | Markdown | 28 | 0 | 1 | 29 |
+| [assets/openworld/areas.ron](/assets/openworld/areas.ron) | Markdown | 17 | 0 | 1 | 18 |
+| [assets/route.ron](/assets/route.ron) | Markdown | 74 | 0 | 1 | 75 |
+| [assets/routes/northline.ron](/assets/routes/northline.ron) | Markdown | 76 | 0 | 1 | 77 |
+| [assets/routes/pennine.ron](/assets/routes/pennine.ron) | Markdown | 30 | 0 | 1 | 31 |
+| [assets/shaders/ow\_rt.wgsl](/assets/shaders/ow_rt.wgsl) | WGSL | 242 | 27 | 12 | 281 |
+| [assets/sounds/generate.py](/assets/sounds/generate.py) | Python | 305 | 21 | 48 | 374 |
+| [assets/trains.ron](/assets/trains.ron) | Markdown | 100 | 0 | 1 | 101 |
+| [src/audio.rs](/src/audio.rs) | Rust | 603 | 35 | 40 | 678 |
+| [src/cab.rs](/src/cab.rs) | Rust | 362 | 23 | 20 | 405 |
+| [src/cabview.rs](/src/cabview.rs) | Rust | 1,245 | 37 | 49 | 1,331 |
+| [src/camera.rs](/src/camera.rs) | Rust | 635 | 79 | 48 | 762 |
+| [src/content.rs](/src/content.rs) | Rust | 146 | 20 | 23 | 189 |
+| [src/drive.rs](/src/drive.rs) | Rust | 185 | 35 | 22 | 242 |
+| [src/environment.rs](/src/environment.rs) | Rust | 687 | 66 | 40 | 793 |
+| [src/graphics.rs](/src/graphics.rs) | Rust | 434 | 32 | 24 | 490 |
+| [src/hud.rs](/src/hud.rs) | Rust | 742 | 38 | 45 | 825 |
+| [src/main.rs](/src/main.rs) | Rust | 1,114 | 51 | 37 | 1,202 |
+| [src/menu.rs](/src/menu.rs) | Rust | 723 | 51 | 57 | 831 |
+| [src/menu\_actions.rs](/src/menu_actions.rs) | Rust | 1,388 | 36 | 26 | 1,450 |
+| [src/menu\_combo.rs](/src/menu_combo.rs) | Rust | 384 | 39 | 36 | 459 |
+| [src/menu\_pause.rs](/src/menu_pause.rs) | Rust | 749 | 17 | 24 | 790 |
+| [src/menu\_settings\_ui.rs](/src/menu_settings_ui.rs) | Rust | 784 | 12 | 26 | 822 |
+| [src/menu\_tests.rs](/src/menu_tests.rs) | Rust | 431 | 29 | 30 | 490 |
+| [src/menu\_ui.rs](/src/menu_ui.rs) | Rust | 607 | 18 | 23 | 648 |
+| [src/openrails/ace.rs](/src/openrails/ace.rs) | Rust | 622 | 36 | 15 | 673 |
+| [src/openrails/binary.rs](/src/openrails/binary.rs) | Rust | 595 | 16 | 27 | 638 |
+| [src/openrails/cvf.rs](/src/openrails/cvf.rs) | Rust | 867 | 47 | 43 | 957 |
+| [src/openrails/frame.rs](/src/openrails/frame.rs) | Rust | 33 | 12 | 4 | 49 |
+| [src/openrails/mod.rs](/src/openrails/mod.rs) | Rust | 737 | 65 | 48 | 850 |
+| [src/openrails/png.rs](/src/openrails/png.rs) | Rust | 203 | 7 | 5 | 215 |
+| [src/openrails/route\_sky.rs](/src/openrails/route_sky.rs) | Rust | 1,292 | 114 | 66 | 1,472 |
+| [src/openrails/shapes.rs](/src/openrails/shapes.rs) | Rust | 752 | 69 | 43 | 864 |
+| [src/openrails/shapes\_tests.rs](/src/openrails/shapes_tests.rs) | Rust | 585 | 27 | 28 | 640 |
+| [src/openrails/simisa.rs](/src/openrails/simisa.rs) | Rust | 413 | 32 | 29 | 474 |
+| [src/openrails/smooth\_tests.rs](/src/openrails/smooth_tests.rs) | Rust | 170 | 7 | 5 | 182 |
+| [src/openrails/sms.rs](/src/openrails/sms.rs) | Rust | 850 | 25 | 52 | 927 |
+| [src/openrails/tests.rs](/src/openrails/tests.rs) | Rust | 890 | 45 | 47 | 982 |
+| [src/openrails/texfind.rs](/src/openrails/texfind.rs) | Rust | 159 | 25 | 8 | 192 |
+| [src/openrails/topology.rs](/src/openrails/topology.rs) | Rust | 701 | 103 | 30 | 834 |
+| [src/openrails/track.rs](/src/openrails/track.rs) | Rust | 659 | 86 | 18 | 763 |
+| [src/openrails/trains.rs](/src/openrails/trains.rs) | Rust | 1,128 | 45 | 45 | 1,218 |
+| [src/openrails/world\_data.rs](/src/openrails/world_data.rs) | Rust | 1,890 | 212 | 106 | 2,208 |
+| [src/openrails/world\_openrails.rs](/src/openrails/world_openrails.rs) | Rust | 5 | 2 | 1 | 8 |
+| [src/openrails/world\_openrails\_p1.rs](/src/openrails/world_openrails_p1.rs) | Rust | 334 | 22 | 8 | 364 |
+| [src/openrails/world\_openrails\_p2.rs](/src/openrails/world_openrails_p2.rs) | Rust | 630 | 65 | 20 | 715 |
+| [src/openrails/world\_openrails\_p3.rs](/src/openrails/world_openrails_p3.rs) | Rust | 789 | 90 | 24 | 903 |
+| [src/openrails/world\_openrails\_p4.rs](/src/openrails/world_openrails_p4.rs) | Rust | 640 | 58 | 16 | 714 |
+| [src/openrails/world\_openrails\_p5.rs](/src/openrails/world_openrails_p5.rs) | Rust | 552 | 48 | 20 | 620 |
+| [src/openworld/auto.rs](/src/openworld/auto.rs) | Rust | 1,451 | 115 | 23 | 1,589 |
+| [src/openworld/basemap.rs](/src/openworld/basemap.rs) | Rust | 192 | 12 | 17 | 221 |
+| [src/openworld/builder.rs](/src/openworld/builder.rs) | Rust | 7,935 | 560 | 191 | 8,686 |
+| [src/openworld/clearance.rs](/src/openworld/clearance.rs) | Rust | 246 | 65 | 19 | 330 |
+| [src/openworld/conditions.rs](/src/openworld/conditions.rs) | Rust | 577 | 67 | 33 | 677 |
+| [src/openworld/corridor.rs](/src/openworld/corridor.rs) | Rust | 1,333 | 92 | 83 | 1,508 |
+| [src/openworld/corridor\_stream.rs](/src/openworld/corridor_stream.rs) | Rust | 655 | 60 | 41 | 756 |
+| [src/openworld/dem.rs](/src/openworld/dem.rs) | Rust | 436 | 59 | 37 | 532 |
+| [src/openworld/fetch.rs](/src/openworld/fetch.rs) | Rust | 1,080 | 96 | 64 | 1,240 |
+| [src/openworld/graph.rs](/src/openworld/graph.rs) | Rust | 1,006 | 83 | 40 | 1,129 |
+| [src/openworld/junction.rs](/src/openworld/junction.rs) | Rust | 592 | 114 | 51 | 757 |
+| [src/openworld/map.rs](/src/openworld/map.rs) | Rust | 1,104 | 79 | 60 | 1,243 |
+| [src/openworld/map\_data.rs](/src/openworld/map_data.rs) | Rust | 1,098 | 143 | 76 | 1,317 |
+| [src/openworld/materials.rs](/src/openworld/materials.rs) | Rust | 558 | 59 | 40 | 657 |
+| [src/openworld/mesh.rs](/src/openworld/mesh.rs) | Rust | 1,335 | 76 | 46 | 1,457 |
+| [src/openworld/mod.rs](/src/openworld/mod.rs) | Rust | 173 | 32 | 19 | 224 |
+| [src/openworld/nwr.rs](/src/openworld/nwr.rs) | Rust | 2,664 | 171 | 148 | 2,983 |
+| [src/openworld/os.rs](/src/openworld/os.rs) | Rust | 1,997 | 106 | 113 | 2,216 |
+| [src/openworld/os\_tests.rs](/src/openworld/os_tests.rs) | Rust | 536 | 23 | 33 | 592 |
+| [src/openworld/route\_build.rs](/src/openworld/route_build.rs) | Rust | 1,123 | 183 | 41 | 1,347 |
+| [src/openworld/rt.rs](/src/openworld/rt.rs) | Rust | 1,039 | 85 | 50 | 1,174 |
+| [src/openworld/sky.rs](/src/openworld/sky.rs) | Rust | 574 | 82 | 28 | 684 |
+| [src/openworld/testdata/ow\_rail\_dead\_branch.json](/src/openworld/testdata/ow_rail_dead_branch.json) | JSON | 1 | 0 | 0 | 1 |
+| [src/openworld/testdata/ow\_rail\_luzern.json](/src/openworld/testdata/ow_rail_luzern.json) | JSON | 1 | 0 | 0 | 1 |
+| [src/openworld/testdata/ow\_rail\_perth\_stirling.json](/src/openworld/testdata/ow_rail_perth_stirling.json) | JSON | 1 | 0 | 0 | 1 |
+| [src/openworld/testdata/ow\_rail\_structures.json](/src/openworld/testdata/ow_rail_structures.json) | JSON | 1 | 0 | 0 | 1 |
+| [src/openworld/tests.rs](/src/openworld/tests.rs) | Rust | 2,347 | 182 | 87 | 2,616 |
+| [src/openworld/textures.rs](/src/openworld/textures.rs) | Rust | 372 | 31 | 23 | 426 |
+| [src/openworld/track\_align.rs](/src/openworld/track_align.rs) | Rust | 521 | 53 | 27 | 601 |
+| [src/openworld/track\_look.rs](/src/openworld/track_look.rs) | Rust | 780 | 85 | 34 | 899 |
+| [src/openworld/turnout.rs](/src/openworld/turnout.rs) | Rust | 1,169 | 136 | 65 | 1,370 |
+| [src/openworld/turnout\_world.rs](/src/openworld/turnout_world.rs) | Rust | 746 | 103 | 44 | 893 |
+| [src/openworld/ui.rs](/src/openworld/ui.rs) | Rust | 1,677 | 90 | 51 | 1,818 |
+| [src/openworld/water.rs](/src/openworld/water.rs) | Rust | 172 | 37 | 12 | 221 |
+| [src/openworld/weather.rs](/src/openworld/weather.rs) | Rust | 2,284 | 264 | 128 | 2,676 |
+| [src/openworld/world.rs](/src/openworld/world.rs) | Rust | 5,856 | 360 | 188 | 6,404 |
+| [src/physics/brakes.rs](/src/physics/brakes.rs) | Rust | 298 | 58 | 28 | 384 |
+| [src/physics/couplers.rs](/src/physics/couplers.rs) | Rust | 301 | 47 | 22 | 370 |
+| [src/physics/forces.rs](/src/physics/forces.rs) | Rust | 358 | 37 | 23 | 418 |
+| [src/physics/mod.rs](/src/physics/mod.rs) | Rust | 463 | 53 | 47 | 563 |
+| [src/physics/placement.rs](/src/physics/placement.rs) | Rust | 542 | 65 | 30 | 637 |
+| [src/physics/sim.rs](/src/physics/sim.rs) | Rust | 729 | 94 | 53 | 876 |
+| [src/physics/traction.rs](/src/physics/traction.rs) | Rust | 308 | 69 | 27 | 404 |
+| [src/route.rs](/src/route.rs) | Rust | 1,559 | 198 | 91 | 1,848 |
+| [src/save.rs](/src/save.rs) | Rust | 479 | 49 | 33 | 561 |
+| [src/settings.rs](/src/settings.rs) | Rust | 710 | 105 | 71 | 886 |
+| [src/shape\_parts.rs](/src/shape_parts.rs) | Rust | 300 | 30 | 14 | 344 |
+| [src/signals.rs](/src/signals.rs) | Rust | 528 | 45 | 27 | 600 |
+| [src/sound\_engine.rs](/src/sound_engine.rs) | Rust | 1,477 | 39 | 71 | 1,587 |
+| [src/terrain\_overlay.rs](/src/terrain_overlay.rs) | Rust | 74 | 18 | 7 | 99 |
+| [src/texture\_util.rs](/src/texture_util.rs) | Rust | 103 | 15 | 7 | 125 |
+| [src/train.rs](/src/train.rs) | Rust | 621 | 78 | 46 | 745 |
+| [src/train\_build\_a.rs](/src/train_build_a.rs) | Rust | 1,187 | 67 | 15 | 1,269 |
+| [src/train\_build\_b.rs](/src/train_build_b.rs) | Rust | 1,123 | 60 | 19 | 1,202 |
+| [src/train\_mesh.rs](/src/train_mesh.rs) | Rust | 208 | 9 | 8 | 225 |
+| [src/train\_parts.rs](/src/train_parts.rs) | Rust | 1,187 | 68 | 26 | 1,281 |
+| [src/train\_shape.rs](/src/train_shape.rs) | Rust | 726 | 76 | 26 | 828 |
+| [src/train\_tests.rs](/src/train_tests.rs) | Rust | 176 | 2 | 12 | 190 |
+| [src/trains.rs](/src/trains.rs) | Rust | 524 | 56 | 27 | 607 |
+| [src/ui\_theme.rs](/src/ui_theme.rs) | Rust | 44 | 11 | 7 | 62 |
+| [src/upscale.rs](/src/upscale.rs) | Rust | 433 | 61 | 40 | 534 |
+| [src/world.rs](/src/world.rs) | Rust | 1,058 | 103 | 65 | 1,226 |
+| [src/world\_build.rs](/src/world_build.rs) | Rust | 674 | 24 | 25 | 723 |
+| [src/world\_tests.rs](/src/world_tests.rs) | Rust | 60 | 2 | 4 | 66 |
+| [src/world\_util.rs](/src/world_util.rs) | Rust | 112 | 13 | 16 | 141 |
+| [tools/openworld/build\_basemap.py](/tools/openworld/build_basemap.py) | Python | 139 | 17 | 23 | 179 |
+| [tools/openworld\_proof.py](/tools/openworld_proof.py) | Python | 570 | 48 | 47 | 665 |
+| [tools/proof\_display.sh](/tools/proof_display.sh) | Shell Script | 84 | 14 | 1 | 99 |
+| [tools/test\_openworld\_proof.py](/tools/test_openworld_proof.py) | Python | 104 | 0 | 13 | 117 |
+
+[Summary](results.md) / Details / [Diff Summary](diff.md) / [Diff Details](diff-details.md)
