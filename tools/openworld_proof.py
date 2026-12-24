@@ -525,6 +525,8 @@ def main(argv=None):
             tags = {"railway": "rail", "gauge": "1435", "usage": "main"}
             if i == 2:
                 tags["tunnel"] = "yes"
+                tags["layer"] = "-1"
+                tags["tunnel:name"] = "Proof Tunnel"
             elements.append({"type": "way", "id": i, "tags": tags,
                              "geometry": [{"lat": la, "lon": lo} for la, lo in line]})
         made_up_corridor.write_text(json.dumps({"elements": elements}))
