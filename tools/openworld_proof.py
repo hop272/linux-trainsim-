@@ -26,7 +26,7 @@ from pathlib import Path
 ROUTES = {
     "stirling": (56.1180, -3.9350, 56.1874, -3.9654),
     "bristol": (51.4491, -2.5813, 51.3771, -2.3570),
-    "rannoch": (56.7306, -4.4482, 56.7610, -4.6890),
+    "rannoch": (56.7226, -4.6288, 56.7588, -4.6885),
 }
 
 OS_TABLES = [
@@ -527,13 +527,20 @@ def main(argv=None):
             env["OW_AUTO_AHEAD"] = args.auto_ahead
         def run_game(extra_env, logname="game.log"):
             e = dict(env); e.update(extra_env)
-            proc = subprocess.run(
+            proc = subprocess.Popen(
                 [str(binary)], cwd=str(work), env=e,
                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
-                timeout=args.timeout,
             )
-            (shots / logname).write_text(proc.stdout)
-            print(proc.stdout[-1500:])
+            try:
+                out, _ = proc.communicate(timeout=args.timeout)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                out, _ = proc.communicate()
+                (shots / logname).write_text(out)
+                print(out[-1500:])
+                raise
+            (shots / logname).write_text(out)
+            print(out[-1500:])
             return proc.returncode
         # Report pass: the world writes every site, then exits at once.
         need_report = want_full_report or args.report_only or (args.site and not args.report_only)

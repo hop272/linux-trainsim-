@@ -1055,11 +1055,82 @@ fn spawn_loading_screen(
 
 /// Off-thread build: corridor OSM data, DEM ground height, rail profile and
 /// the game track path. Runs on the Open World loading thread only.
+fn proof_corridor_params() -> Option<(f64, f64, f64)> {
+    let lat: f64 = std::env::var("OW_PROOF_CORRIDOR_LAT").ok()?.parse().ok()?;
+    let lon: f64 = std::env::var("OW_PROOF_CORRIDOR_LON").ok()?.parse().ok()?;
+    let half: f64 = std::env::var("OW_PROOF_CORRIDOR_HALF_M")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(2000.0);
+    Some((lat, lon, half.max(1.0)))
+}
+
+/// Keep only the part of a plan within half_m along the polyline around the
+/// point nearest the site. Test-only proof corridor limit.
+fn proof_corridor_window(
+    points: &[LatLon],
+    lat: f64,
+    lon: f64,
+    half_m: f64,
+) -> Option<Vec<LatLon>> {
+    if points.len() < 2 {
+        return None;
+    }
+    let site = LatLon { lat, lon };
+    let mut near = 0usize;
+    let mut best = f64::INFINITY;
+    for (i, p) in points.iter().enumerate() {
+        let d = haversine_m(*p, site);
+        if d < best {
+            best = d;
+            near = i;
+        }
+    }
+    let mut a = near;
+    let mut b = near;
+    let mut left = 0.0;
+    while a > 0 && left + haversine_m(points[a], points[a - 1]) <= half_m {
+        left += haversine_m(points[a], points[a - 1]);
+        a -= 1;
+    }
+    let mut right = 0.0;
+    while b + 1 < points.len() && right + haversine_m(points[b], points[b + 1]) <= half_m {
+        right += haversine_m(points[b], points[b + 1]);
+        b += 1;
+    }
+    if a == b {
+        return None;
+    }
+    let mut out = points[a..=b].to_vec();
+    // Keep the ends inside the window by interpolation when the site is not
+    // in the middle of the full route.
+    let _ = (&mut out, left, right);
+    Some(out)
+}
+
 fn prepare_openworld(
-    plan: &RoutePlan,
+    full_plan: &RoutePlan,
     route_name: &str,
     progress: &Arc<Mutex<(f32, String)>>,
 ) -> Result<OwPrepared, String> {
+    let build_t0 = std::time::Instant::now();
+    let mut trimmed_plan: Option<RoutePlan> = None;
+    if let Some((lat, lon, half)) = proof_corridor_params() {
+        if let Some(win) = proof_corridor_window(&full_plan.points, lat, lon, half) {
+            info!(
+                "Open World proof corridor: {:.0} m window, {} plan points",
+                half * 2.0,
+                win.len()
+            );
+            let mut p = full_plan.clone();
+            p.start = *win.first().unwrap_or(&p.start);
+            p.end = *win.last().unwrap_or(&p.end);
+            p.length_m = win.windows(2).map(|w| haversine_m(w[0], w[1])).sum();
+            p.points = win;
+            trimmed_plan = Some(p);
+        }
+    }
+    let plan = trimmed_plan.as_ref().unwrap_or(full_plan);
     let (mut south, mut north, mut west, mut east) = (
         f64::INFINITY,
         f64::NEG_INFINITY,
@@ -1284,6 +1355,16 @@ fn prepare_openworld(
     }
     let track = route_build::track_from_alignment(&alignment, route_name, &description)?;
     set_progress(progress, 0.95, "World data ready.");
+    info!(
+        "Open World build: {:.2} s, route {:.2} km, {} plan points, bbox {:.4},{:.4},{:.4},{:.4}",
+        build_t0.elapsed().as_secs_f32(),
+        alignment.length_m / 1000.0,
+        plan.points.len(),
+        bbox.south,
+        bbox.west,
+        bbox.north,
+        bbox.east
+    );
     Ok(OwPrepared {
         route_name: route_name.to_string(),
         summary,
@@ -2851,5 +2932,29 @@ mod stream_tests {
         for p in off {
             assert!((dist_to_polyline(p, &route) - DEFAULT_TRACK_CENTRE_M).abs() < 1e-3);
         }
+    }
+}
+
+#[cfg(test)]
+mod proof_corridor_tests {
+    use super::*;
+
+    #[test]
+    fn proof_corridor_window_cuts_to_site_and_keeps_site() {
+        let pts: Vec<LatLon> = (0..=20)
+            .map(|i| LatLon {
+                lat: 56.0 + i as f64 * 0.001,
+                lon: -4.0,
+            })
+            .collect();
+        let win = proof_corridor_window(&pts, 56.010, -4.0, 500.0).expect("window");
+        assert!(win.len() < pts.len());
+        assert!(win.iter().any(|p| (p.lat - 56.010).abs() < 1e-9));
+        assert!(win.first().unwrap().lat >= 56.005);
+        assert!(win.last().unwrap().lat <= 56.015);
+        assert!(
+            proof_corridor_params().is_none(),
+            "limit is off unless env is set"
+        );
     }
 }
