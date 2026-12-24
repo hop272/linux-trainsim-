@@ -593,8 +593,27 @@ fn other_rail_bench_blend(
     natural: f32,
 ) -> f32 {
     let mut fits: Vec<(f32, f32)> = Vec::with_capacity(rails.len());
+    // The widest ballast-to-ground blend is 80 m beyond the 3.6 m flat bed.
+    // A rail farther away cannot change this point, so skip its height
+    // lookup (the expensive part) and its segments.
+    const REACH: f32 = 84.0;
     for r in rails {
         if r.points.len() < 2 {
+            continue;
+        }
+        let (mut x0, mut y0, mut x1, mut y1) = (
+            f32::INFINITY,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            f32::NEG_INFINITY,
+        );
+        for p in &r.points {
+            x0 = x0.min(p.x);
+            y0 = y0.min(p.y);
+            x1 = x1.max(p.x);
+            y1 = y1.max(p.y);
+        }
+        if pa.x < x0 - REACH || pa.x > x1 + REACH || pa.y < y0 - REACH || pa.y > y1 + REACH {
             continue;
         }
         let mut best: Option<(f32, Vec2)> = None;
@@ -614,6 +633,9 @@ fn other_rail_bench_blend(
         let Some((d, q)) = best else {
             continue;
         };
+        if d > REACH {
+            continue;
+        }
         let q_natural = terrain_height(alignment, dem, q);
         let bed = q_natural + RAIL_TOP_ABOVE_BED_M
             - (BALLAST_DEPTH_M + super::track_look::BALLAST_SHOULDER_DROP_M);
@@ -6553,6 +6575,36 @@ pub fn build_photo_chunk(
         (t5 - t4).as_millis(),
         (t6 - t5).as_millis()
     );
+    let mut nwr_lines = 0usize;
+    let mut os_lines = 0usize;
+    let mut osm_lines = 0usize;
+    if s0 < alignment.length_m && s1 > 0.0 {
+        match features.route_source {
+            "NWR" => nwr_lines += 1,
+            "OS" => os_lines += 1,
+            _ => osm_lines += 1,
+        }
+    }
+    for r in &features.rails {
+        if r.s + r.radius < s0 - 1.0 || r.s - r.radius > s1 + 1.0 {
+            continue;
+        }
+        match r.source {
+            "NWR" => nwr_lines += 1,
+            "OS" => os_lines += 1,
+            _ => osm_lines += 1,
+        }
+    }
+    bevy::log::info!(
+        "Open World chunk {:.0}-{:.0}: track lines by source: NWR {}, OS {}, OSM {} ({} total; route drawn by {})",
+        s0,
+        s1,
+        nwr_lines,
+        os_lines,
+        osm_lines,
+        nwr_lines + os_lines + osm_lines,
+        features.route_source
+    );
     proof_probe(&chunk, alignment, track);
     chunk
 }
@@ -6800,6 +6852,7 @@ mod tests {
             .collect();
         let centre = pts[pts.len() / 4];
         features.rails.push(super::super::world::OwRail {
+            source: "OSM",
             points: pts,
             s: 30.0,
             radius: 40.0,
@@ -6877,12 +6930,14 @@ mod tests {
         // Two track paths end to end at (30, 60): one NWR link and one OSM
         // way. Both are plain other-rail paths.
         features.rails.push(super::super::world::OwRail {
+            source: "OSM",
             points: vec![Vec2::new(30.0, 30.0), Vec2::new(30.0, 60.0)],
             s: 45.0,
             radius: 18.0,
             connector: false,
         });
         features.rails.push(super::super::world::OwRail {
+            source: "OSM",
             points: vec![Vec2::new(30.0, 60.0), Vec2::new(30.0, 90.0)],
             s: 75.0,
             radius: 18.0,
@@ -6990,6 +7045,7 @@ mod tests {
         let make = |connector: bool| {
             let mut features = OwFeatures::default();
             features.rails.push(super::super::world::OwRail {
+                source: "OSM",
                 points: vec![Vec2::new(30.0, 30.0), Vec2::new(30.0, 90.0)],
                 s: 60.0,
                 radius: 35.0,
@@ -7219,6 +7275,7 @@ mod tests {
     fn water_below_a_track_stays_below_it() {
         let (alignment, track, mut dem, mut features) = sample_alignment();
         let rail = super::super::world::OwRail {
+            source: "OSM",
             points: vec![Vec2::new(0.0, 0.0), Vec2::new(0.0, 100.0)],
             s: 50.0,
             radius: 60.0,
@@ -7256,6 +7313,7 @@ mod tests {
             Quality::Low,
         );
         features.rails.push(super::super::world::OwRail {
+            source: "OSM",
             points: vec![Vec2::new(30.0, 35.0), Vec2::new(30.0, 95.0)],
             s: 65.0,
             radius: 35.0,
@@ -7287,6 +7345,7 @@ mod tests {
         let mut make = |with_connector: bool| {
             let mut features = OwFeatures::default();
             features.rails.push(super::super::world::OwRail {
+                source: "OSM",
                 points: vec![Vec2::new(30.0, 20.0), Vec2::new(30.0, 100.0)],
                 s: 60.0,
                 radius: 45.0,
@@ -7294,6 +7353,7 @@ mod tests {
             });
             if with_connector {
                 features.rails.push(super::super::world::OwRail {
+                    source: "OSM",
                     points: vec![Vec2::new(34.0, 20.0), Vec2::new(34.0, 100.0)],
                     s: 60.0,
                     radius: 45.0,
@@ -7402,6 +7462,7 @@ mod tests {
     fn dead_end_rail_end_cap_has_no_vertical_ballast_face() {
         let (alignment, track, mut dem, mut features) = sample_alignment();
         features.rails.push(super::super::world::OwRail {
+            source: "OSM",
             points: vec![Vec2::new(30.0, 35.0), Vec2::new(30.0, 95.0)],
             s: 65.0,
             radius: 35.0,
@@ -7513,6 +7574,7 @@ mod tests {
         let (alignment, track, mut dem, mut features) = sample_alignment();
         for pts in points_sets {
             features.rails.push(super::super::world::OwRail {
+                source: "OSM",
                 points: pts.clone(),
                 s: alignment.length_m * 0.5,
                 radius: alignment.length_m,
@@ -7728,6 +7790,7 @@ mod tests {
         };
         for link in [back, forward, div] {
             features.rails.push(super::super::world::OwRail {
+                source: "OSM",
                 points: link,
                 s: 300.0,
                 radius: 200.0,
@@ -7974,6 +8037,7 @@ mod tests {
         let ahead = alignment.local_at(350.0).0;
         let dir = (ahead - node).normalize_or_zero();
         features.rails.push(super::super::world::OwRail {
+            source: "OSM",
             points: vec![node - dir * 80.0, node, node + dir * 80.0],
             s: 300.0,
             radius: 120.0,
@@ -8009,12 +8073,14 @@ mod tests {
         // with no turnout.
         let mut plain = OwFeatures::default();
         plain.rails.push(super::super::world::OwRail {
+            source: "OSM",
             points: vec![node - dir * 80.0, node],
             s: 260.0,
             radius: 100.0,
             connector: false,
         });
         plain.rails.push(super::super::world::OwRail {
+            source: "OSM",
             points: vec![node, node + dir * 80.0],
             s: 340.0,
             radius: 100.0,
@@ -8282,6 +8348,7 @@ mod tests {
         let (alignment, _, mut dem, mut features) = sample_alignment();
         for pts in &sets {
             features.rails.push(super::super::world::OwRail {
+                source: "OSM",
                 points: pts.clone(),
                 s: alignment.length_m * 0.5,
                 radius: alignment.length_m,

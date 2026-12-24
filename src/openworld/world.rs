@@ -355,6 +355,8 @@ pub struct OwRail {
     /// A short switch or crossover connector. It uses the same complete
     /// track bed (ballast, sleepers and rails) as plain line.
     pub connector: bool,
+    /// Track data source that drew this line: NWR, OS or OSM.
+    pub source: &'static str,
 }
 
 /// Wall, fence or guard-rail polyline near the route.
@@ -423,6 +425,8 @@ pub struct OwFeatures {
     /// Every other railway line near the route (screened, sidings, loops,
     /// branches and other main lines).
     pub rails: Vec<OwRail>,
+    /// Source that drew the driven route line: NWR, OS or OSM.
+    pub route_source: &'static str,
     /// One shared assembly per Network Rail switch node.
     pub turnouts: Vec<OwTurnout>,
     /// Wall, fence and guard-rail lines near the route.
@@ -595,6 +599,9 @@ pub struct OwData {
     pub cam_boxes: BTreeMap<i32, Vec<(Vec3, Vec3)>>,
     /// Background chunk builder and its bounded queues.
     pub stream: Option<ChunkStreamer>,
+    /// Chunks still to install behind the loading screen, and their total.
+    pub initial_indices: HashSet<i32>,
+    pub initial_total: usize,
     /// Render-thread chunk streaming cost of the last frame (for timing logs).
     pub stream_ms: f32,
     /// Mesh buffers added to the scene in the last frame.
@@ -619,6 +626,8 @@ impl Default for OwData {
             rt_tris: BTreeMap::new(),
             cam_boxes: BTreeMap::new(),
             stream: None,
+            initial_indices: HashSet::new(),
+            initial_total: 0,
             stream_ms: 0.0,
             stream_pieces: 0,
         }
@@ -711,9 +720,9 @@ const PREFETCH_SECONDS: f32 = 60.0;
 /// Upper limit on adaptive lookahead, to keep memory bounded.
 const PREFETCH_MAX_M: f32 = 4200.0;
 /// Most chunks that may be building or waiting for upload at the same time.
-const MAX_OUTSTANDING_CHUNKS: usize = 3;
-/// Most jobs queued to the single builder thread at once.
-const MAX_PENDING_JOBS: usize = 2;
+const MAX_OUTSTANDING_CHUNKS: usize = 6;
+/// Most jobs queued to the builder pool at once.
+const MAX_PENDING_JOBS: usize = 6;
 /// Mesh buffers admitted to the scene per frame (the work is spread over frames).
 const INSTALL_MAX_PIECES: usize = 2;
 /// Time budget for admitting mesh buffers per frame.
@@ -784,7 +793,7 @@ struct ChunkInstall {
 pub struct ChunkStreamer {
     tx: Option<Sender<ChunkJob>>,
     rx: Mutex<Receiver<BuiltChunk>>,
-    join: Option<JoinHandle<()>>,
+    workers: Vec<JoinHandle<()>>,
     /// Jobs sent to the builder but not returned yet.
     pending: HashSet<i32>,
     /// Built chunks waiting for their turn to be added to the scene.
@@ -799,7 +808,7 @@ impl Drop for ChunkStreamer {
         // Closing the job channel wakes the worker; join waits for the chunk
         // it is building, if any, so no thread lives past its session.
         self.tx.take();
-        if let Some(join) = self.join.take() {
+        for join in self.workers.drain(..) {
             let _ = join.join();
         }
     }
@@ -807,11 +816,16 @@ impl Drop for ChunkStreamer {
 
 fn build_chunk_worker(
     inputs: Arc<ChunkInputs>,
-    jobs: Receiver<ChunkJob>,
+    jobs: Arc<Mutex<Receiver<ChunkJob>>>,
     done: Sender<BuiltChunk>,
 ) {
     let mut dem = DemCache::new();
-    while let Ok(job) = jobs.recv() {
+    loop {
+        let job = match jobs.lock() {
+            Ok(guard) => guard.recv(),
+            Err(_) => break,
+        };
+        let Ok(job) = job else { break };
         let built = build_chunk_off_thread(&inputs, &mut dem, &job);
         if done.send(built).is_err() {
             break;
@@ -1024,6 +1038,13 @@ fn commit_install(data: &mut OwData, install: ChunkInstall) {
         data.receivers.insert(install.idx, install.receivers);
     }
     data.chunks.insert(install.idx);
+    if data.initial_indices.remove(&install.idx) && data.initial_total > 0 {
+        let done = data.initial_total - data.initial_indices.len();
+        info!(
+            "Open World initial chunks: {done} of {} ready",
+            data.initial_total
+        );
+    }
 }
 
 /// Add mesh buffers of the current chunk to the scene. `limit` is the
@@ -1186,6 +1207,7 @@ pub fn start_openworld_loading(
     ui: &super::map::OpenWorldUi,
     task: &OwLoadingTask,
     existing: &Query<Entity, With<crate::LoadingRoot>>,
+    use_osm: bool,
 ) {
     let Some(plan) = ui.preview.plan().cloned() else {
         return;
@@ -1211,7 +1233,7 @@ pub fn start_openworld_loading(
     std::thread::Builder::new()
         .name("openworld-build".to_string())
         .spawn(move || {
-            let result = prepare_openworld(&plan, &thread_name, &progress);
+            let result = prepare_openworld(&plan, &thread_name, &progress, use_osm);
             let _ = tx.send(result);
         })
         .expect("openworld build thread");
@@ -1352,6 +1374,7 @@ fn prepare_openworld(
     full_plan: &RoutePlan,
     route_name: &str,
     progress: &Arc<Mutex<(f32, String)>>,
+    use_osm: bool,
 ) -> Result<OwPrepared, String> {
     let build_t0 = std::time::Instant::now();
     let mut trimmed_plan: Option<RoutePlan> = None;
@@ -1416,78 +1439,110 @@ fn prepare_openworld(
     let mut corridor_chunks: Vec<CorridorChunkSpec> = Vec::new();
     let mut corridor_next_chunk = 0usize;
     let mut corridor_ready_until_s = 0.0f32;
-    let (corridor_result, corridor_cached) = if proof_mode {
-        super::corridor::fetch_corridor_with_progress(bbox, &|fraction, message| {
-            let overall = 0.12 + 0.33 * fraction.clamp(0.0, 1.0);
-            set_progress(progress, overall, message);
-        })
-    } else {
-        // Cut the route into about 500 m chunks. Fetch only the chunks under
-        // the train and the 60 s look-ahead before driving starts; the rest
-        // stream in from the background fetcher.
-        let mut stream = CorridorStream::new(&plan.points, CORRIDOR_CHUNK_LEN_M);
-        let cache_dir = super::corridor_stream::corridor_chunk_cache_dir();
-        let (outcomes, error) = stream.update(
-            0.0,
-            0.0,
-            100,
-            &cache_dir,
-            CORRIDOR_SOURCE_OVERPASS,
-            CORRIDOR_CACHE_VERSION,
-            |bbox| {
-                fetch_corridor_reply(bbox, &|fraction, message| {
-                    let overall = 0.12 + 0.25 * fraction.clamp(0.0, 1.0);
-                    set_progress(progress, overall, message);
-                })
-            },
-        );
-        let mut merged = CorridorData::default();
-        let mut all_cached = true;
-        let mut got_any = false;
-        for outcome in outcomes {
-            got_any = true;
-            all_cached &= outcome.cached;
-            merged.merge_from(&outcome.data);
-            if merged.bbox.south == 0.0 && merged.bbox.north == 0.0 {
-                merged.bbox = outcome.spec.bbox;
-            }
-        }
-        corridor_chunks = stream.chunks.clone();
-        corridor_next_chunk = stream.cursor;
-        corridor_ready_until_s = stream.contiguous_until_s;
+    let (corridor_result, corridor_cached) = if !use_osm {
         info!(
-            "Open World corridor chunks: {} of {} fetched before driving ({:.0} m ready), cache dir {}",
-            stream.fetched.len(),
-            stream.chunks.len(),
-            corridor_ready_until_s,
-            cache_dir.display()
+            "Open World mode: Use OSM in Open World = Off; using NWR, OS Open Zoomstack and DEM only, with zero OpenStreetMap features"
         );
-        if got_any {
-            if let Some(e) = error {
-                warn!("Open World corridor chunk fetch stopped: {e}");
-            }
-            (Ok(merged), all_cached)
+        let mut empty = CorridorData::default();
+        empty.bbox = bbox;
+        (Ok(empty), true)
+    } else {
+        info!("Open World mode: Use OSM in Open World = On");
+        if proof_mode {
+            super::corridor::fetch_corridor_with_progress(bbox, &|fraction, message| {
+                let overall = 0.12 + 0.33 * fraction.clamp(0.0, 1.0);
+                set_progress(progress, overall, message);
+            })
         } else {
-            (
-                Err(error.unwrap_or_else(|| "no corridor chunks fetched".to_string())),
-                false,
-            )
+            // Cut the route into about 500 m chunks. Fetch only the chunks under
+            // the train and the 60 s look-ahead before driving starts; the rest
+            // stream in from the background fetcher.
+            let mut stream = CorridorStream::new(&plan.points, CORRIDOR_CHUNK_LEN_M);
+            let cache_dir = super::corridor_stream::corridor_chunk_cache_dir();
+            let (outcomes, error) = stream.update(
+                0.0,
+                0.0,
+                100,
+                &cache_dir,
+                CORRIDOR_SOURCE_OVERPASS,
+                CORRIDOR_CACHE_VERSION,
+                |bbox| {
+                    fetch_corridor_reply(bbox, &|fraction, message| {
+                        let overall = 0.12 + 0.25 * fraction.clamp(0.0, 1.0);
+                        set_progress(progress, overall, message);
+                    })
+                },
+            );
+            let mut merged = CorridorData::default();
+            let mut all_cached = true;
+            let mut got_any = false;
+            for outcome in outcomes {
+                got_any = true;
+                all_cached &= outcome.cached;
+                merged.merge_from(&outcome.data);
+                if merged.bbox.south == 0.0 && merged.bbox.north == 0.0 {
+                    merged.bbox = outcome.spec.bbox;
+                }
+            }
+            corridor_chunks = stream.chunks.clone();
+            corridor_next_chunk = stream.cursor;
+            corridor_ready_until_s = stream.contiguous_until_s;
+            info!(
+                "Open World corridor chunks: {} of {} fetched before driving ({:.0} m ready), cache dir {}",
+                stream.fetched.len(),
+                stream.chunks.len(),
+                corridor_ready_until_s,
+                cache_dir.display()
+            );
+            if got_any {
+                if let Some(e) = error {
+                    warn!("Open World corridor chunk fetch stopped: {e}");
+                }
+                (Ok(merged), all_cached)
+            } else {
+                (
+                    Err(error.unwrap_or_else(|| "no corridor chunks fetched".to_string())),
+                    false,
+                )
+            }
         }
     };
     let mut corridor = corridor_result?;
+    let osm_raw = if use_osm {
+        (
+            corridor
+                .rail
+                .ways
+                .iter()
+                .filter(|w| w.tags.is_live())
+                .count(),
+            corridor.roads.len(),
+            corridor.buildings.len(),
+        )
+    } else {
+        (0, 0, 0)
+    };
     // Fit OSM rail ways as real alignments (straights, arcs, transitions)
     // before they are used as geometry or kept for structure detection.
-    let osm_fit_flagged = super::track_align::fit_corridor_osm_rail(&mut corridor);
+    let osm_fit_flagged = if use_osm {
+        super::track_align::fit_corridor_osm_rail(&mut corridor)
+    } else {
+        0
+    };
     info!("Open World OSM rail alignment fit: {osm_fit_flagged} way(s) flagged");
     // Keep the live OSM ways: they carry the bridge and tunnel tags when OS
     // maps or the Network Rail Track Model supply the track geometry.
-    corridor.osm_live_ways = corridor
-        .rail
-        .ways
-        .iter()
-        .filter(|w| w.tags.is_live())
-        .cloned()
-        .collect();
+    corridor.osm_live_ways = if use_osm {
+        corridor
+            .rail
+            .ways
+            .iter()
+            .filter(|w| w.tags.is_live())
+            .cloned()
+            .collect()
+    } else {
+        Vec::new()
+    };
 
     // OS Open Zoomstack, when the player has installed it. The file is read
     // read-only in this loading thread; when it is absent the corridor stays
@@ -1495,13 +1550,28 @@ fn prepare_openworld(
     let os_corridor: Option<super::os::OsCorridor> = match super::os::OsStore::open_if_present() {
         None => {
             info!(
-                "OS maps data: no OS GeoPackage was found in {}; using OpenStreetMap only",
-                super::os::os_data_dir().display()
+                "OS maps data: no OS GeoPackage was found in {}; {}",
+                super::os::os_data_dir().display(),
+                if use_osm {
+                    "using OpenStreetMap only"
+                } else {
+                    "OSM is off, so only NWR and DEM will draw the world"
+                }
             );
             None
         }
         Some(Err(error)) => {
-            crate::content::problem("OS maps", format!("{error}; using OpenStreetMap only"));
+            crate::content::problem(
+                "OS maps",
+                format!(
+                    "{error}; {}",
+                    if use_osm {
+                        "using OpenStreetMap only"
+                    } else {
+                        "OSM is off, so only NWR and DEM will draw the world"
+                    }
+                ),
+            );
             None
         }
         Some(Ok(store)) => {
@@ -1515,7 +1585,14 @@ fn prepare_openworld(
                 Err(error) => {
                     crate::content::problem(
                         "OS maps",
-                        format!("{error}; using OpenStreetMap only"),
+                        format!(
+                            "{error}; {}",
+                            if use_osm {
+                                "using OpenStreetMap only"
+                            } else {
+                                "OSM is off; no OSM features used"
+                            }
+                        ),
                     );
                     None
                 }
@@ -1530,9 +1607,12 @@ fn prepare_openworld(
     let mut plan = plan.clone();
     let nwr_model: Option<super::nwr::NwrTrackModel> = match super::nwr::find_nwr_zip() {
         None => {
-            info!(
-                "Network Rail Track Model: no zip was found in {}; using OS/OpenStreetMap rail",
-                super::nwr::nwr_data_dir().display()
+            crate::content::info(
+                "Open World sources",
+                format!(
+                    "NWR: no Track Model zip was found in {}; using OS/OpenStreetMap rail",
+                    super::nwr::nwr_data_dir().display()
+                ),
             );
             None
         }
@@ -1551,7 +1631,7 @@ fn prepare_openworld(
                 Err(error) => {
                     crate::content::problem(
                         "Network Rail",
-                        format!("{error}; using OS/OpenStreetMap rail"),
+                        format!("{error}; no valid NWR data, using OS/OpenStreetMap rail"),
                     );
                     None
                 }
@@ -1580,18 +1660,22 @@ fn prepare_openworld(
                     nwr_active = true;
                 }
                 Err(error) => {
-                    crate::content::problem(
-                        "Network Rail",
-                        format!(
-                            "NWR route plan failed ({}); using OS/OpenStreetMap rail",
-                            error.message(route_name, route_name)
-                        ),
+                    let message = format!(
+                        "NWR route plan failed ({}); NWR data is present for this corridor, so OS/OpenStreetMap rail is NOT used",
+                        error.message(route_name, route_name)
                     );
+                    crate::content::problem("Network Rail", &message);
+                    return Err(message);
                 }
             }
         } else {
-            info!(
-                "Network Rail Track Model: no NWR link lies near this route; using OS/OpenStreetMap rail"
+            crate::content::info(
+                "Open World sources",
+                format!(
+                    "NWR: no NWR link lies near this route ({} loaded in corridor); using {} rail",
+                    model.links.len(),
+                    if use_osm { "OS/OpenStreetMap" } else { "OS" }
+                ),
             );
         }
     }
@@ -1602,6 +1686,13 @@ fn prepare_openworld(
     } else {
         None
     };
+    report_openworld_sources(
+        &corridor,
+        nwr_model.as_ref(),
+        os_corridor.as_ref(),
+        use_osm,
+        osm_raw,
+    );
 
     set_progress(
         progress,
@@ -1641,13 +1732,24 @@ fn prepare_openworld(
     for w in &alignment.profile_warnings {
         info!("Open World rail profile: {w}");
     }
-    let source = match (nwr_active, os_corridor.is_some()) {
-        (true, true) => {
-            "Network Rail Track Model, OS Open Zoomstack, OpenStreetMap and Copernicus DEM"
+    let source = if use_osm {
+        match (nwr_active, os_corridor.is_some()) {
+            (true, true) => {
+                "Network Rail Track Model, OS Open Zoomstack, OpenStreetMap and Copernicus DEM"
+            }
+            (true, false) => "Network Rail Track Model, OpenStreetMap and Copernicus DEM",
+            (false, true) => "OpenStreetMap, OS Open Zoomstack and Copernicus DEM",
+            (false, false) => "OpenStreetMap and Copernicus DEM",
         }
-        (true, false) => "Network Rail Track Model, OpenStreetMap and Copernicus DEM",
-        (false, true) => "OpenStreetMap, OS Open Zoomstack and Copernicus DEM",
-        (false, false) => "OpenStreetMap and Copernicus DEM",
+    } else {
+        match (nwr_active, os_corridor.is_some()) {
+            (true, true) => {
+                "Network Rail Track Model, OS Open Zoomstack and Copernicus DEM (OSM off)"
+            }
+            (true, false) => "Network Rail Track Model and Copernicus DEM (OSM off)",
+            (false, true) => "OS Open Zoomstack and Copernicus DEM (OSM off)",
+            (false, false) => "Copernicus DEM only (OSM off; no rail source present)",
+        }
     };
     let description = format!(
         "Open World corridor, {:.2} km, built from {source}",
@@ -1694,6 +1796,109 @@ fn prepare_openworld(
         dem,
         bbox,
     })
+}
+
+/// Log and record in the F10 report exactly what each source gave and what
+/// is drawn, in plain countable terms.
+fn report_openworld_sources(
+    corridor: &CorridorData,
+    nwr: Option<&super::nwr::NwrTrackModel>,
+    os: Option<&super::os::OsCorridor>,
+    use_osm: bool,
+    osm_raw: (usize, usize, usize),
+) {
+    let count = |pick: &dyn Fn(i64) -> bool| -> usize {
+        corridor
+            .rail
+            .ways
+            .iter()
+            .filter(|w| pick(w.tags.way_id))
+            .count()
+    };
+    let nwr_drawn = count(&|id| id <= -2_000_000);
+    let os_drawn = count(&|id| id < 0 && id > -2_000_000);
+    let osm_drawn = count(&|id| id >= 0);
+    let os_roads_drawn = corridor.roads.iter().filter(|r| r.id < 0).count();
+    let osm_roads_drawn = corridor.roads.iter().filter(|r| r.id >= 0).count();
+    let route_source = if nwr_drawn > 0 {
+        "NWR"
+    } else if os_drawn > 0 {
+        "OS"
+    } else if osm_drawn > 0 {
+        "OSM"
+    } else {
+        "none"
+    };
+    crate::content::info(
+        "Open World sources",
+        format!(
+            "mode: Use OSM in Open World = {}; route track drawn by {route_source}; track lines drawn: NWR {}, OS {}, OSM {}",
+            if use_osm { "On" } else { "Off" },
+            nwr_drawn,
+            os_drawn,
+            osm_drawn
+        ),
+    );
+    match nwr {
+        Some(m) => {
+            let dropped = m.links.len().saturating_sub(nwr_drawn);
+            crate::content::info(
+                "Open World sources",
+                format!(
+                    "NWR: read {} link record(s) from zip; dropped {} outside corridor box, {} invalid geometry; {} loaded in corridor, {} used/drawn, {} dropped from build (duplicate geometry); {} fit-flagged, {} kept raw source points",
+                    m.links_scanned,
+                    m.links_outside_box,
+                    m.links_invalid,
+                    m.links.len(),
+                    nwr_drawn,
+                    dropped,
+                    corridor.nwr_fit_flagged,
+                    corridor.nwr_raw_fallback
+                ),
+            );
+        }
+        None => crate::content::info(
+            "Open World sources",
+            "NWR: 0 link records used (no Track Model zip was read)",
+        ),
+    }
+    match os {
+        Some(os) => crate::content::info(
+            "Open World sources",
+            format!(
+                "OS Open Zoomstack: {} rail line(s) read, {} drawn; {} road(s) read, {} drawn; {} building(s) read, 0 added to corridor; {} station(s)",
+                os.rail.len(),
+                os_drawn,
+                os.roads.len(),
+                os_roads_drawn,
+                os.buildings.len(),
+                os.stations.len()
+            ),
+        ),
+        None => crate::content::info(
+            "Open World sources",
+            "OS Open Zoomstack: not installed; 0 rail lines, 0 roads, 0 buildings",
+        ),
+    }
+    if use_osm {
+        crate::content::info(
+            "Open World sources",
+            format!(
+                "OSM: On; {} live rail way(s), {} road(s), {} building(s) read; drawn rail {}, roads {}, buildings {}",
+                osm_raw.0,
+                osm_raw.1,
+                osm_raw.2,
+                osm_drawn,
+                osm_roads_drawn,
+                corridor.buildings.len()
+            ),
+        );
+    } else {
+        crate::content::info(
+            "Open World sources",
+            "OSM: Off; 0 OSM ways read, 0 OSM rail lines, 0 OSM roads, 0 OSM buildings",
+        );
+    }
 }
 
 /// Poll the Open World loading thread. On success move to Preparing, on
@@ -1853,6 +2058,8 @@ fn add_companion_runs(
     base: &[Vec2],
     candidates: &[&[Vec2]],
     max_d: f32,
+    way_id: i64,
+    source: &'static str,
 ) {
     let mut i = 0usize;
     while i < base.len() {
@@ -1868,7 +2075,7 @@ fn add_companion_runs(
         }
         if i - start >= 2 {
             let pts = offset_polyline_right(&base[start..i], DEFAULT_TRACK_CENTRE_M);
-            add_rail_feature(out, alignment, pts, false);
+            add_rail_feature(out, alignment, pts, false, way_id, source);
         }
     }
 }
@@ -1914,7 +2121,15 @@ fn add_default_companions(
                 .filter(|(id, _)| id != route_id)
                 .map(|(_, pts)| pts.as_slice())
                 .collect();
-            add_companion_runs(out, alignment, route_local, &cand, max_d);
+            add_companion_runs(
+                out,
+                alignment,
+                route_local,
+                &cand,
+                max_d,
+                *route_id,
+                track_source_label(*route_id),
+            );
         }
     }
     // Other mapped ways tagged as multi-track without a mapped twin.
@@ -1934,7 +2149,15 @@ fn add_default_companions(
             .map(|(_, p)| p.as_slice())
             .collect();
         cand.push(route_local);
-        add_companion_runs(out, alignment, pts, &cand, max_d);
+        add_companion_runs(
+            out,
+            alignment,
+            pts,
+            &cand,
+            max_d,
+            *way_id,
+            track_source_label(*way_id),
+        );
     }
 }
 
@@ -2136,14 +2359,28 @@ fn centroid(points: &[Vec2]) -> Vec2 {
 
 /// Add one track centre line (an OSM way piece or a turnout curve) to the
 /// nearby-rail list when any of its points lies within the feature range.
+/// Plain source label for a rail way id: NWR links are <= -2,000,000,
+/// OS lines are other negative ids, OSM ways are non-negative.
+pub fn track_source_label(way_id: i64) -> &'static str {
+    if way_id <= -2_000_000 {
+        "NWR"
+    } else if way_id < 0 {
+        "OS"
+    } else {
+        "OSM"
+    }
+}
+
 fn add_rail_feature(
     out: &mut OwFeatures,
     alignment: &Alignment,
     points: Vec<Vec2>,
     keep_far: bool,
-) {
+    way_id: i64,
+    source: &'static str,
+) -> bool {
     if points.len() < 2 {
-        return;
+        return false;
     }
     let mut best = f32::INFINITY;
     let mut bi = 0usize;
@@ -2158,17 +2395,29 @@ fn add_rail_feature(
     // away from the driven route. Other mapped lines keep the near-route
     // range limit so distant scenery stays out of the chunk.
     if !keep_far && best > 170.0 {
-        return;
+        return false;
     }
     let c = centroid(&points);
     let radius = points.iter().map(|p| p.distance(c)).fold(0.0f32, f32::max);
     let s = nearest_s(alignment, points[bi]);
+    let len: f32 = points.windows(2).map(|w| w[0].distance(w[1])).sum();
+    crate::content::info(
+        "Track line",
+        format!(
+            "{source} way {way_id} drawn: {} point(s), {:.0} m, s={:.0} m",
+            points.len(),
+            len,
+            s
+        ),
+    );
     out.rails.push(OwRail {
         points,
         s,
         radius,
         connector: false,
+        source,
     });
+    true
 }
 
 /// Project every corridor feature into local metres, keeping only what lies
@@ -2245,6 +2494,25 @@ pub fn project_features(
         .ways
         .iter()
         .any(|w| w.tags.way_id <= -2_000_000);
+    let os_present = corridor
+        .rail
+        .ways
+        .iter()
+        .any(|w| w.tags.way_id < 0 && w.tags.way_id > -2_000_000);
+    out.route_source = if nwr_present {
+        "NWR"
+    } else if os_present {
+        "OS"
+    } else {
+        "OSM"
+    };
+    crate::content::info(
+        "Track line",
+        format!(
+            "route alignment {:.0} m drawn by {}",
+            alignment.length_m, out.route_source
+        ),
+    );
     let nwr_lines_local: Vec<Vec<Vec2>> = if nwr_present {
         corridor
             .rail
@@ -2336,11 +2604,12 @@ pub fn project_features(
             .map(|t| (t.from, t.to))
             .collect();
         let keep_far = way_id <= -2_000_000;
+        let source = track_source_label(way_id);
         if trims.is_empty() {
-            add_rail_feature(&mut out, alignment, pts, keep_far);
+            add_rail_feature(&mut out, alignment, pts, keep_far, way_id, source);
         } else {
             for piece in super::turnout_world::apply_trims(&pts, &trims) {
-                add_rail_feature(&mut out, alignment, piece, keep_far);
+                add_rail_feature(&mut out, alignment, piece, keep_far, way_id, source);
             }
         }
         if connector {
@@ -2359,7 +2628,14 @@ pub fn project_features(
     curve_s.dedup_by(|a, b| (*a - *b).abs() < 20);
     for curve in plan.curves {
         let before = out.rails.len();
-        add_rail_feature(&mut out, alignment, curve.points, false);
+        let curve_source = if nwr_present {
+            "NWR"
+        } else if os_present {
+            "OS"
+        } else {
+            "OSM"
+        };
+        add_rail_feature(&mut out, alignment, curve.points, false, 0, curve_source);
         for r in &mut out.rails[before..] {
             r.connector = true;
         }
@@ -2910,6 +3186,8 @@ pub fn setup_openworld(
     data.stream = None;
     data.corridor_fetch = CorridorFetcher::spawn(corridor_chunks, corridor_next_chunk);
     data.corridor_ready_until_s = corridor_ready_until_s;
+    let initial_alignment = Arc::new(alignment.clone());
+    let initial_features = Arc::new(features.clone());
     data.alignment = Some(alignment);
     data.features = features;
     data.corridors = Some(corridor);
@@ -2919,42 +3197,78 @@ pub fn setup_openworld(
     data.osm_timestamp = osm_timestamp;
     data.chunks.clear();
     data.receivers.clear();
-    build_chunks_around(
-        &mut commands,
-        &mut data,
-        &mut meshes,
-        &mats,
-        &track,
-        state.s_front,
-        settings.quality,
-    );
-    // Start the background builder for the chunks that stream in as the
-    // train moves. The initial chunks above are already in the scene.
+    data.initial_indices.clear();
+    data.initial_total = 0;
+
+    // Start a small worker pool and queue the initial chunks behind the
+    // loading screen. Nothing is built on the render thread, so the window
+    // stays responsive and the pool builds several chunks at once.
     let inputs = Arc::new(ChunkInputs {
         track: track.clone(),
         quality: settings.quality,
     });
     let (job_tx, job_rx) = mpsc::channel::<ChunkJob>();
+    let job_rx = Arc::new(Mutex::new(job_rx));
     let (res_tx, res_rx) = mpsc::channel::<BuiltChunk>();
-    match std::thread::Builder::new()
-        .name("ow-chunk-builder".into())
-        .spawn(move || build_chunk_worker(inputs, job_rx, res_tx))
-    {
-        Ok(join) => {
-            data.stream = Some(ChunkStreamer {
-                tx: Some(job_tx),
-                rx: Mutex::new(res_rx),
-                join: Some(join),
-                pending: HashSet::new(),
-                ready: BTreeMap::new(),
-                installing: None,
-                last_dir: 1.0,
-            });
-        }
-        Err(e) => {
-            warn!("Open World: chunk worker thread failed ({e}); using synchronous build");
+    let worker_count = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(2)
+        .clamp(2, 4);
+    let mut workers = Vec::new();
+    for w in 0..worker_count {
+        let inputs = inputs.clone();
+        let jobs = job_rx.clone();
+        let done = res_tx.clone();
+        match std::thread::Builder::new()
+            .name(format!("ow-chunk-builder-{w}"))
+            .spawn(move || build_chunk_worker(inputs, jobs, done))
+        {
+            Ok(join) => workers.push(join),
+            Err(e) => {
+                warn!("Open World: chunk worker {w} failed to start ({e})");
+                break;
+            }
         }
     }
+    drop(res_tx);
+    if workers.is_empty() {
+        warn!("Open World: no chunk worker thread could start; chunks will not be built");
+    } else {
+        let (lo, hi) = chunk_range(state.s_front);
+        let max_idx = (initial_alignment.length_m / CHUNK_LEN_M).ceil() as i32;
+        let initial: Vec<i32> = (lo.max(0)..=hi.min(max_idx))
+            .filter(|idx| {
+                let s0 = *idx as f32 * CHUNK_LEN_M;
+                (s0 + CHUNK_LEN_M).min(initial_alignment.length_m) > s0
+            })
+            .collect();
+        let mut stream = ChunkStreamer {
+            tx: Some(job_tx),
+            rx: Mutex::new(res_rx),
+            workers,
+            pending: HashSet::new(),
+            ready: BTreeMap::new(),
+            installing: None,
+            last_dir: 1.0,
+        };
+        data.initial_indices = initial.iter().copied().collect();
+        data.initial_total = initial.len();
+        for &idx in &initial {
+            if !queue_chunk(&mut stream, idx, &initial_alignment, &initial_features) {
+                warn!("Open World: chunk worker stopped while queueing initial chunks");
+                break;
+            }
+        }
+        info!(
+            "Open World initial chunks: {} queued on {} worker thread(s), {} of {} range",
+            initial.len(),
+            worker_count,
+            initial.len(),
+            data.initial_total
+        );
+        data.stream = Some(stream);
+    }
+    let _ = (&mut commands, &mut meshes, &mats);
 }
 
 fn hash_angle(seed: i32) -> f32 {
@@ -3185,6 +3499,36 @@ fn apply_corridor_outcome(data: &mut OwData, mut outcome: ChunkFetchOutcome) {
     );
 }
 
+/// Queue one chunk on the worker pool, unless it is already pending.
+fn queue_chunk(
+    stream: &mut ChunkStreamer,
+    idx: i32,
+    alignment: &Arc<Alignment>,
+    features: &Arc<OwFeatures>,
+) -> bool {
+    if stream.pending.contains(&idx) {
+        return true;
+    }
+    let sent = stream
+        .tx
+        .as_ref()
+        .map(|tx| {
+            tx.send(ChunkJob {
+                idx,
+                alignment: alignment.clone(),
+                features: features.clone(),
+            })
+            .is_ok()
+        })
+        .unwrap_or(false);
+    if sent {
+        stream.pending.insert(idx);
+    } else {
+        stream.tx = None;
+    }
+    sent
+}
+
 /// Stream chunks as the train moves, and free the chunks behind it.
 #[allow(clippy::too_many_arguments)]
 pub fn stream_openworld(
@@ -3256,18 +3600,8 @@ pub fn stream_openworld(
     }
     let centre = state.s_front;
     let Some(mut stream) = data.stream.take() else {
-        // No worker (thread spawn failed): keep the synchronous path.
-        let (lo, hi) = chunk_range(centre);
-        prune_chunks(&mut commands, &mut data, &chunks, lo, hi);
-        build_chunks_around(
-            &mut commands,
-            &mut data,
-            &mut meshes,
-            &mats,
-            &track,
-            centre,
-            settings.quality,
-        );
+        // No worker pool (thread spawn failed). Never build synchronously on
+        // the render thread: that would freeze the window.
         data.stream_ms = stream_started.elapsed().as_secs_f32() * 1000.0;
         data.stream_pieces = 0;
         return;
@@ -3369,23 +3703,22 @@ pub fn stream_openworld(
                 None,
             );
         }
-        if data.chunks.contains(&idx) {
+        if data.chunks.contains(&idx) || stream.pending.contains(&idx) {
             continue;
         }
-        info!(
-            "Open World urgent chunk {:.0}-{:.0}: built on the render thread",
-            idx as f32 * CHUNK_LEN_M,
-            ((idx + 1) as f32 * CHUNK_LEN_M).min(alignment_len)
-        );
-        build_chunk_now(
-            &mut commands,
-            &mut data,
-            &mut meshes,
-            &mats,
-            &track,
-            idx,
-            settings.quality,
-        );
+        // Queue the urgent chunk on the worker pool. Never build it on the
+        // render thread, so driving never freezes waiting for a chunk.
+        if let Some(alignment) = data.alignment.as_ref() {
+            let a = Arc::new(alignment.clone());
+            let f = Arc::new(data.features.clone());
+            if queue_chunk(&mut stream, idx, &a, &f) {
+                info!(
+                    "Open World urgent chunk {:.0}-{:.0}: queued on worker pool",
+                    idx as f32 * CHUNK_LEN_M,
+                    ((idx + 1) as f32 * CHUNK_LEN_M).min(alignment_len)
+                );
+            }
+        }
     }
 
     // Queue missing chunks that are inside the kept range, nearest in the
@@ -3458,17 +3791,9 @@ pub fn stream_openworld(
     }
 
     if stream.tx.is_none() {
-        // Worker is gone: fall back to the synchronous path for this session.
+        // Worker pool is gone: keep drawing what is already built rather
+        // than freezing the render thread with synchronous chunk builds.
         data.stream = Some(stream);
-        build_chunks_around(
-            &mut commands,
-            &mut data,
-            &mut meshes,
-            &mats,
-            &track,
-            centre,
-            settings.quality,
-        );
         data.stream_ms = stream_started.elapsed().as_secs_f32() * 1000.0;
         data.stream_pieces = pieces_added as u32;
         return;

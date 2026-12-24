@@ -144,7 +144,13 @@ fn start_loading(
     roots: Query<Entity, With<LoadingRoot>>,
 ) {
     if *kind == openworld::SessionKind::OpenWorld {
-        openworld::world::start_openworld_loading(&mut commands, &ow_ui, &ow_task, &roots);
+        openworld::world::start_openworld_loading(
+            &mut commands,
+            &ow_ui,
+            &ow_task,
+            &roots,
+            settings.use_osm_openworld,
+        );
         return;
     }
     let route_index = settings.selected_route;
@@ -1007,12 +1013,27 @@ fn finish_preparing(
     stream: Res<world::WorldStream>,
     kind: Res<openworld::SessionKind>,
     task: Res<LoadingTask>,
+    ow_data: Res<openworld::world::OwData>,
     cab_missing: Res<CabMissing>,
     mut message_line: ResMut<hud::MessageLine>,
     mut labels: Query<&mut Text, With<LoadingText>>,
     mut fills: Query<&mut Node, With<LoadingFill>>,
     mut next: ResMut<NextState<AppState>>,
 ) {
+    if *kind == openworld::SessionKind::OpenWorld {
+        let total = ow_data.initial_total;
+        let left = ow_data.initial_indices.len();
+        if total > 0 && left > 0 {
+            let done = total.saturating_sub(left).min(total);
+            let fraction = 0.98 + 0.02 * (done as f32 / total as f32);
+            let message = format!("Loading chunks {done} of {total}");
+            if let Ok(mut p) = task.progress.lock() {
+                *p = (fraction, message.clone());
+            }
+            set_loading_ui(fraction, &message, &mut labels, &mut fills);
+            return;
+        }
+    }
     if stream.initial {
         let total = stream.initial_total.max(1);
         let fraction = 0.72 + 0.27 * (stream.initial_loaded as f32 / total as f32);

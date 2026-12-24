@@ -67,6 +67,9 @@ pub struct CorridorData {
     pub nwr_switches: Vec<LatLon>,
     /// Network Rail Track Model nodes with 4 links (diamond crossings).
     pub nwr_diamonds: Vec<LatLon>,
+    /// How many NWR links were flagged by alignment fit / kept raw.
+    pub nwr_fit_flagged: usize,
+    pub nwr_raw_fallback: usize,
 }
 
 /// A fence, wall, retaining wall or guard rail mapped along the line.
@@ -271,6 +274,8 @@ impl CorridorData {
                 self.nwr_diamonds.push(*d);
             }
         }
+        self.nwr_fit_flagged = self.nwr_fit_flagged.max(other.nwr_fit_flagged);
+        self.nwr_raw_fallback = self.nwr_raw_fallback.max(other.nwr_raw_fallback);
     }
 
     pub fn is_empty(&self) -> bool {

@@ -434,6 +434,10 @@ pub struct NwrTrackModel {
     pub links: Vec<NwrLink>,
     pub nodes: Vec<NwrNode>,
     pub waymarks: Vec<NwrWaymark>,
+    /// Link records read from the zip and why some did not enter the model.
+    pub links_scanned: usize,
+    pub links_outside_box: usize,
+    pub links_invalid: usize,
     /// The `.prj` text of the links layer.
     pub prj: String,
     pub source: String,
@@ -460,8 +464,11 @@ impl NwrTrackModel {
 
     pub fn summary(&self) -> String {
         format!(
-            "{} NWR link(s), {} NWR node(s), {} switch(es), {} diamond(s), {} waymark(s)  {NWR_CREDIT}",
+            "{} NWR link(s) in corridor ({} read from zip, {} outside corridor box, {} invalid geometry), {} NWR node(s), {} switch(es), {} diamond(s), {} waymark(s)  {NWR_CREDIT}",
             self.links.len(),
+            self.links_scanned,
+            self.links_outside_box,
+            self.links_invalid,
             self.nodes.len(),
             self.switches().len(),
             self.diamonds().len(),
@@ -494,17 +501,79 @@ impl NwrTrackModel {
         self.fitted_rail_ways_with_tags(osm_ways).0
     }
 
+    /// Tags for one NWR link: default rail tags plus nearby live OSM tags.
+    fn link_way_tags(&self, i: usize, link: &NwrLink, osm_ways: &[RailWay]) -> RailTags {
+        let mut tags = RailTags {
+            railway: "rail".to_string(),
+            name: link.name.clone(),
+            gauge_mm: Some(1435.0),
+            way_id: -(2_000_000 + i as i64),
+            ..Default::default()
+        };
+        let mid = link.points[link.points.len() / 2];
+        let mut best: Option<(f64, &RailTags)> = None;
+        for w in osm_ways {
+            if w.points.len() < 2 || !w.tags.is_live() {
+                continue;
+            }
+            let d = distance_to_polyline_m(mid, &w.points);
+            if d <= 60.0 && best.map(|b| d < b.0).unwrap_or(true) {
+                best = Some((d, &w.tags));
+            }
+        }
+        if let Some((_, o)) = best {
+            tags.electrified = o.electrified.clone();
+            tags.maxspeed_kmh = o.maxspeed_kmh;
+            tags.usage = o.usage.clone();
+            if tags.name.trim().is_empty() {
+                tags.name = o.name.clone();
+            }
+        }
+        tags
+    }
+
+    /// Raw NWR link geometry for the route graph. Connectivity comes from
+    /// the source link points and shared NWR nodes, never from fitted
+    /// geometry whose smoothed endpoints could differ and split the graph.
+    pub fn raw_rail_ways(&self) -> Vec<RailWay> {
+        let mut out = Vec::with_capacity(self.links.len());
+        for (i, link) in self.links.iter().enumerate() {
+            if link.points.len() < 2 {
+                continue;
+            }
+            out.push(RailWay {
+                tags: self.link_way_tags(i, link, &[]),
+                points: link.points.clone(),
+            });
+        }
+        out
+    }
+
     /// Fit every NWR link as a real alignment. Links joined at a plain
     /// 2-link node are fitted as one continuous chain, so tangents and
     /// curvature join across the node. Switch and diamond links stay separate
     /// and keep their endpoint tangents, so a diverging route is never
     /// smoothed into the through route. Returns the ways and the number of
     /// links with flagged bad data.
-    fn fitted_rail_ways_with_tags(&self, osm_ways: &[RailWay]) -> (Vec<RailWay>, usize) {
+    fn fitted_rail_ways_with_tags(&self, osm_ways: &[RailWay]) -> (Vec<RailWay>, usize, usize) {
         let n_links = self.links.len();
         let mut visited = vec![false; n_links];
         let mut points_by_link: Vec<Option<Vec<LatLon>>> = vec![None; n_links];
         let mut flagged_links = 0usize;
+        let mut raw_fallback = 0usize;
+        let usable = |fit: &super::track_align::FittedTrack, src: &[LatLon]| -> bool {
+            fit.points.len() >= 2
+                && fit.max_error_m <= 0.5
+                && !fit.issues.iter().any(|i| {
+                    matches!(
+                        i.kind,
+                        super::track_align::FitIssueKind::OffTolerance
+                            | super::track_align::FitIssueKind::TooSharp
+                    )
+                })
+                && haversine_m(fit.points[0], src[0]) <= 0.5
+                && haversine_m(*fit.points.last().unwrap(), *src.last().unwrap()) <= 0.5
+        };
 
         let mergeable_node = |node: Option<usize>, li: usize| -> Option<usize> {
             let ni = node?;
@@ -605,7 +674,16 @@ impl NwrTrackModel {
                         log_fit_issue(self.links[li].id, &self.links[li].name, issue);
                     }
                 }
-                points_by_link[li] = Some(fit.points);
+                if usable(&fit, &self.links[li].points) {
+                    let mut pts = fit.points;
+                    pts[0] = self.links[li].points[0];
+                    let last = pts.len() - 1;
+                    pts[last] = *self.links[li].points.last().unwrap();
+                    points_by_link[li] = Some(pts);
+                } else {
+                    raw_fallback += 1;
+                    points_by_link[li] = Some(self.links[li].points.clone());
+                }
                 continue;
             }
 
@@ -669,8 +747,23 @@ impl NwrTrackModel {
                     log_fit_issue(self.links[first_li].id, &self.links[first_li].name, issue);
                 }
             }
+            if !usable(&fit, &chain_pts) {
+                raw_fallback += 1;
+                for &(li, reversed) in &chain {
+                    let mut pts = self.links[li].points.clone();
+                    if reversed {
+                        pts.reverse();
+                    }
+                    points_by_link[li] = Some(pts);
+                }
+                continue;
+            }
+            let mut fit_pts = fit.points;
+            fit_pts[0] = chain_pts[0];
+            let flast = fit_pts.len() - 1;
+            fit_pts[flast] = *chain_pts.last().unwrap();
             let total = cumulative.max(1e-6);
-            let m = fit.points.len().saturating_sub(1).max(1);
+            let m = fit_pts.len().saturating_sub(1).max(1);
             let step = total / m as f64;
             let mut prev_idx = 0usize;
             for (ci, &(li, _)) in chain.iter().enumerate() {
@@ -681,9 +774,9 @@ impl NwrTrackModel {
                 }
                 let end = if chain.len() - 1 == ci { m } else { idx };
                 if end > prev_idx {
-                    points_by_link[li] = Some(fit.points[prev_idx..=end].to_vec());
+                    points_by_link[li] = Some(fit_pts[prev_idx..=end].to_vec());
                 } else {
-                    points_by_link[li] = Some(vec![fit.points[prev_idx], fit.points[prev_idx]]);
+                    points_by_link[li] = Some(vec![fit_pts[prev_idx], fit_pts[prev_idx]]);
                 }
                 prev_idx = end;
             }
@@ -694,45 +787,20 @@ impl NwrTrackModel {
             if link.points.len() < 2 {
                 continue;
             }
-            let mut tags = RailTags {
-                railway: "rail".to_string(),
-                name: link.name.clone(),
-                gauge_mm: Some(1435.0),
-                way_id: -(2_000_000 + i as i64),
-                ..Default::default()
-            };
-            let mid = link.points[link.points.len() / 2];
-            let mut best: Option<(f64, &RailTags)> = None;
-            for w in osm_ways {
-                if w.points.len() < 2 || !w.tags.is_live() {
-                    continue;
-                }
-                let d = distance_to_polyline_m(mid, &w.points);
-                if d <= 60.0 && best.map(|b| d < b.0).unwrap_or(true) {
-                    best = Some((d, &w.tags));
-                }
-            }
-            if let Some((_, o)) = best {
-                tags.electrified = o.electrified.clone();
-                tags.maxspeed_kmh = o.maxspeed_kmh;
-                tags.usage = o.usage.clone();
-                if tags.name.trim().is_empty() {
-                    tags.name = o.name.clone();
-                }
-            }
+            let tags = self.link_way_tags(i, link, osm_ways);
             let points = points_by_link[i]
                 .take()
-                .unwrap_or_else(|| fit_track_line(&link.points, false).points);
+                .unwrap_or_else(|| link.points.clone());
             out.push(RailWay { tags, points });
         }
-        (out, flagged_links)
+        (out, flagged_links, raw_fallback)
     }
 
     /// Rail data for `plan_route`: NWR links as the track graph, plus the
     /// corridor stations from OS or OSM.
     pub fn rail_data(&self, stations: Vec<Station>) -> RailData {
         RailData {
-            ways: self.rail_ways(),
+            ways: self.raw_rail_ways(),
             stations,
             places: Vec::new(),
             boxes: Vec::new(),
@@ -767,17 +835,17 @@ impl NwrTrackModel {
             return Vec::new();
         }
         let mut out = Vec::new();
-        for way in self.rail_ways() {
-            if way.points.len() < 2 {
+        for (i, link) in self.links.iter().enumerate() {
+            if link.points.len() < 2 {
                 continue;
             }
-            let near = way
+            let near = link
                 .points
                 .iter()
                 .filter(|p| distance_to_polyline_m(**p, route) <= 1.8)
                 .count();
-            if near as f32 >= way.points.len() as f32 * 0.8 {
-                out.push(way.tags.way_id);
+            if near as f32 >= link.points.len() as f32 * 0.8 {
+                out.push(-(2_000_000 + i as i64));
             }
         }
         out
@@ -819,10 +887,29 @@ impl NwrTrackModel {
                     log_fit_issue(0, "route", issue);
                 }
             }
-            if out.is_empty() {
-                out = fit.points;
+            let mut pts = if fit.points.len() >= 2
+                && fit.max_error_m <= 0.5
+                && !fit.issues.iter().any(|i| {
+                    matches!(
+                        i.kind,
+                        super::track_align::FitIssueKind::OffTolerance
+                            | super::track_align::FitIssueKind::TooSharp
+                    )
+                })
+                && haversine_m(fit.points[0], slice[0]) <= 0.5
+                && haversine_m(*fit.points.last().unwrap(), *slice.last().unwrap()) <= 0.5
+            {
+                fit.points
             } else {
-                out.extend_from_slice(&fit.points[1..]);
+                slice.to_vec()
+            };
+            pts[0] = slice[0];
+            let plast = pts.len() - 1;
+            pts[plast] = slice[slice.len() - 1];
+            if out.is_empty() {
+                out = pts;
+            } else {
+                out.extend_from_slice(&pts[1..]);
             }
         }
         out
@@ -847,7 +934,8 @@ impl NwrTrackModel {
     /// ways for structure tags (bridges and tunnels). Returns the report
     /// line, or an empty string when there are no links.
     pub fn apply_to_corridor(&self, corridor: &mut CorridorData) -> String {
-        let (mut ways, fit_flagged) = self.fitted_rail_ways_with_tags(&corridor.osm_live_ways);
+        let (mut ways, fit_flagged, raw_fallback) =
+            self.fitted_rail_ways_with_tags(&corridor.osm_live_ways);
         if ways.is_empty() {
             return String::new();
         }
@@ -855,22 +943,46 @@ impl NwrTrackModel {
         // link: it is a duplicate or a ghost centre line beside the NWR
         // track, so it must not be drawn again as an extra rail-only line.
         let links: Vec<Vec<LatLon>> = self.links.iter().map(|l| l.points.clone()).collect();
+        let before = corridor.rail.ways.len();
         let kept: Vec<RailWay> = corridor
             .rail
             .ways
             .drain(..)
             .filter(|w| !way_runs_near_links(&w.points, &links))
             .collect();
+        let dropped_other = before.saturating_sub(kept.len());
+        let nwr_used = ways.len();
         ways.extend(kept);
+        let nwr_before_dedupe = ways.iter().filter(|w| w.tags.way_id <= -2_000_000).count();
         super::world::dedupe_rail_ways(&mut ways);
+        let nwr_drawn = ways.iter().filter(|w| w.tags.way_id <= -2_000_000).count();
+        let nwr_duplicates = nwr_before_dedupe.saturating_sub(nwr_drawn);
         corridor.rail.ways = ways;
+        corridor.nwr_fit_flagged = fit_flagged;
+        corridor.nwr_raw_fallback = raw_fallback;
         corridor.nwr_switches = self.switches().iter().map(|n| n.pos).collect();
         corridor.nwr_diamonds = self.diamonds().iter().map(|n| n.pos).collect();
+        let nwr_dropped = self.links.len().saturating_sub(nwr_drawn);
         let mut summary = self.summary();
         summary.push_str(&format!(
-            ", {fit_flagged} NWR link(s) flagged by alignment fit"
+            ", {nwr_used} NWR link(s) built, {nwr_dropped} dropped ({nwr_duplicates} duplicate geometry); {fit_flagged} flagged by alignment fit, {raw_fallback} kept raw source geometry; {dropped_other} OS/OSM rail way(s) removed under NWR links"
         ));
         crate::content::info("Network Rail", &summary);
+        crate::content::info(
+            "Open World sources",
+            format!(
+                "NWR: {} link records read from zip, {} outside corridor box, {} invalid geometry; {} loaded in corridor, {} used/drawn, {} dropped ({} duplicate geometry); {} fit-flagged, {} kept raw source points",
+                self.links_scanned,
+                self.links_outside_box,
+                self.links_invalid,
+                self.links.len(),
+                nwr_drawn,
+                nwr_dropped,
+                nwr_duplicates,
+                fit_flagged,
+                raw_fallback
+            ),
+        );
         summary
     }
 }
@@ -969,6 +1081,13 @@ enum ShpGeom {
     Lines(Vec<Vec<LatLon>>),
 }
 
+struct ShpRead {
+    geoms: Vec<Option<ShpGeom>>,
+    total: usize,
+    outside: usize,
+    invalid: usize,
+}
+
 fn le_i32(b: &[u8], o: usize) -> i32 {
     i32::from_le_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]])
 }
@@ -1023,11 +1142,7 @@ fn lines_hit_bbox(parts: &[Vec<LatLon>], bbox: Bbox) -> bool {
         .any(|pts| pts.windows(2).any(|w| segment_hits_bbox(w[0], w[1], bbox)))
 }
 
-fn read_shp_geoms<R: Read>(
-    mut r: R,
-    sys: CoordSys,
-    bbox: Option<Bbox>,
-) -> Result<Vec<Option<ShpGeom>>, String> {
+fn read_shp_geoms<R: Read>(mut r: R, sys: CoordSys, bbox: Option<Bbox>) -> Result<ShpRead, String> {
     let mut header = [0u8; 100];
     r.read_exact(&mut header)
         .map_err(|e| format!("shapefile header: {e}"))?;
@@ -1035,6 +1150,9 @@ fn read_shp_geoms<R: Read>(
         return Err("not a shapefile".to_string());
     }
     let mut out = Vec::new();
+    let mut total = 0usize;
+    let mut outside = 0usize;
+    let mut invalid = 0usize;
     loop {
         let mut hdr = [0u8; 8];
         match r.read_exact(&mut hdr) {
@@ -1042,6 +1160,7 @@ fn read_shp_geoms<R: Read>(
             Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
             Err(e) => return Err(format!("shapefile record header: {e}")),
         }
+        total += 1;
         let words = i32::from_be_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]);
         if words <= 0 || words > 32_000_000 {
             return Err("bad shapefile record length".to_string());
@@ -1051,6 +1170,7 @@ fn read_shp_geoms<R: Read>(
         r.read_exact(&mut buf)
             .map_err(|e| format!("shapefile record: {e}"))?;
         if len < 4 {
+            invalid += 1;
             out.push(None);
             continue;
         }
@@ -1058,23 +1178,29 @@ fn read_shp_geoms<R: Read>(
         // Point, PointZ, PointM.
         if matches!(stype, 1 | 11 | 21) {
             if len < 20 {
+                invalid += 1;
                 out.push(None);
                 continue;
             }
             let p = transform_point(sys, le_f64(&buf, 4), le_f64(&buf, 12));
             let keep = bbox.map(|b| b.contains(p)).unwrap_or(true);
+            if !keep {
+                outside += 1;
+            }
             out.push(keep.then_some(ShpGeom::Point(p)));
             continue;
         }
         // PolyLine, Polygon and their Z/M variants.
         if matches!(stype, 3 | 5 | 13 | 15 | 23 | 25) {
             if len < 44 {
+                invalid += 1;
                 out.push(None);
                 continue;
             }
             let n_parts = le_i32(&buf, 36);
             let n_points = le_i32(&buf, 40);
             if n_parts < 0 || n_points < 0 {
+                invalid += 1;
                 out.push(None);
                 continue;
             }
@@ -1117,16 +1243,26 @@ fn read_shp_geoms<R: Read>(
                 }
             }
             if parts.is_empty() {
+                invalid += 1;
                 out.push(None);
                 continue;
             }
             let keep = bbox.map(|b| lines_hit_bbox(&parts, b)).unwrap_or(true);
+            if !keep {
+                outside += 1;
+            }
             out.push(keep.then_some(ShpGeom::Lines(parts)));
             continue;
         }
+        invalid += 1;
         out.push(None);
     }
-    Ok(out)
+    Ok(ShpRead {
+        geoms: out,
+        total,
+        outside,
+        invalid,
+    })
 }
 
 struct DbfField {
@@ -1326,7 +1462,7 @@ pub fn read_zip(path: &Path, bbox: Option<Bbox>) -> Result<NwrTrackModel, String
     let (_node_prj, _node_shx_records) = layer_aux(node_entries[0]);
     let sys = coord_sys_from_prj(&prj);
 
-    let read_geoms = |entry: &EntryInfo| -> Result<Vec<Option<ShpGeom>>, String> {
+    let read_geoms = |entry: &EntryInfo| -> Result<ShpRead, String> {
         let mut archive = ZipArchive::new(File::open(path).map_err(|e| format!("open zip: {e}"))?)
             .map_err(|e| format!("zip archive: {e}"))?;
         let file = archive
@@ -1343,7 +1479,11 @@ pub fn read_zip(path: &Path, bbox: Option<Bbox>) -> Result<NwrTrackModel, String
 
     // Railway Links.
     let links_entry = link_entries[0];
-    let link_geoms = read_geoms(links_entry)?;
+    let link_shp = read_geoms(links_entry)?;
+    model.links_scanned = link_shp.total;
+    model.links_outside_box = link_shp.outside;
+    model.links_invalid = link_shp.invalid;
+    let link_geoms = link_shp.geoms;
     let link_attrs = {
         let mut archive = ZipArchive::new(File::open(path).map_err(|e| format!("open zip: {e}"))?)
             .map_err(|e| format!("zip archive: {e}"))?;
@@ -1380,7 +1520,7 @@ pub fn read_zip(path: &Path, bbox: Option<Bbox>) -> Result<NwrTrackModel, String
 
     // Railway Nodes.
     let nodes_entry = node_entries[0];
-    let node_geoms = read_geoms(nodes_entry)?;
+    let node_geoms = read_geoms(nodes_entry)?.geoms;
     let node_attrs = {
         let mut archive = ZipArchive::new(File::open(path).map_err(|e| format!("open zip: {e}"))?)
             .map_err(|e| format!("zip archive: {e}"))?;
@@ -1440,7 +1580,7 @@ pub fn read_zip(path: &Path, bbox: Option<Bbox>) -> Result<NwrTrackModel, String
     // Network Waymarks (mileposts).
     if let Some(waymarks_entry) = layer_entries(&mut archive, &infos, Layer::Waymarks).first() {
         let (_waymark_prj, _waymark_shx_records) = layer_aux(waymarks_entry);
-        let waymark_geoms = read_geoms(waymarks_entry)?;
+        let waymark_geoms = read_geoms(waymarks_entry)?.geoms;
         let waymark_attrs = {
             let mut archive =
                 ZipArchive::new(File::open(path).map_err(|e| format!("open zip: {e}"))?)
@@ -2555,6 +2695,131 @@ mod tests {
         assert!(text.contains(NWR_CREDIT), "{text}");
 
         let _ = fs::remove_dir_all(&work);
+    }
+
+    #[test]
+    fn real_nwr_stirling_dunblane_corridor_is_nwr_only() {
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("localdata/nwr/NWR_TrackModel20261221.zip");
+        if !path.exists() {
+            eprintln!("SKIP: committed NWR Track Model zip is not present");
+            return;
+        }
+        let stirling = LatLon::new(56.11965, -3.93430);
+        let dunblane = LatLon::new(56.18584, -3.96571);
+        let bbox = Bbox::around(stirling, dunblane, 0.04);
+        let model = read_zip_near(&path, bbox).expect("read committed NWR zip");
+        assert!(!model.links.is_empty(), "NWR links in Stirling corridor");
+        let nearest_link_point = |target: LatLon| -> LatLon {
+            let mut best = (f64::INFINITY, target);
+            for link in &model.links {
+                for p in &link.points {
+                    let d = haversine_m(*p, target);
+                    if d < best.0 {
+                        best = (d, *p);
+                    }
+                }
+            }
+            best.1
+        };
+        let start = nearest_link_point(stirling);
+        let end = nearest_link_point(dunblane);
+        let plan = model
+            .plan_route(Vec::new(), start, end, "Stirling", "Dunblane")
+            .expect("Stirling to Dunblane NWR route plan must succeed");
+        assert!(plan.way_count > 0, "NWR route uses links");
+        assert!(
+            plan.length_m > 6_000.0,
+            "Stirling to Dunblane route length {:.0} m",
+            plan.length_m
+        );
+        let max_gap = plan
+            .points
+            .windows(2)
+            .map(|w| haversine_m(w[0], w[1]))
+            .fold(0.0f64, f64::max);
+        assert!(
+            max_gap < 200.0,
+            "one connected NWR path, largest gap {max_gap:.1} m"
+        );
+        assert!(haversine_m(*plan.points.first().unwrap(), start) < 20.0);
+        assert!(haversine_m(*plan.points.last().unwrap(), end) < 20.0);
+
+        // Competing OSM and OS rail ways laid along the same corridor must
+        // be removed by NWR, so no OSM/OS rail line is drawn over NWR.
+        let mut corridor = CorridorData::default();
+        corridor.bbox = bbox;
+        let osm_tags = RailTags {
+            railway: "rail".to_string(),
+            gauge_mm: Some(1435.0),
+            way_id: 123456,
+            ..Default::default()
+        };
+        let os_tags = RailTags {
+            railway: "rail".to_string(),
+            gauge_mm: Some(1435.0),
+            way_id: -500,
+            ..Default::default()
+        };
+        let competing = plan.points.clone();
+        corridor.rail.ways.push(RailWay {
+            tags: osm_tags,
+            points: competing.clone(),
+        });
+        corridor.rail.ways.push(RailWay {
+            tags: os_tags,
+            points: competing,
+        });
+        let summary = model.apply_to_corridor(&mut corridor);
+        assert!(summary.contains("NWR link(s) built"), "{summary}");
+        assert!(
+            corridor
+                .rail
+                .ways
+                .iter()
+                .all(|w| w.tags.way_id <= -2_000_000),
+            "only NWR rail ways remain: {:?}",
+            corridor
+                .rail
+                .ways
+                .iter()
+                .map(|w| w.tags.way_id)
+                .collect::<Vec<_>>()
+        );
+        let nwr_ways = corridor.rail.ways.len();
+        assert!(nwr_ways > 0 && nwr_ways <= model.links.len());
+        assert!(
+            corridor.nwr_raw_fallback > 0,
+            "long NWR links keep raw source points"
+        );
+
+        let alignment =
+            super::super::route_build::build_alignment_with_os(&plan, &corridor, None, |_| Ok(0.0))
+                .expect("build NWR alignment");
+        let mut dem = super::super::dem::DemCache::new();
+        let features = super::super::world::project_features(&alignment, &corridor, &mut dem);
+        assert_eq!(features.route_source, "NWR");
+        assert!(!features.rails.is_empty(), "NWR links are drawn as lines");
+        assert!(
+            features.rails.iter().all(|r| r.source == "NWR"),
+            "no OSM/OS track line is drawn: {:?}",
+            features.rails.iter().map(|r| r.source).collect::<Vec<_>>()
+        );
+        eprintln!(
+            "REAL NWR Stirling-Dunblane: {} links loaded / {} scanned ({} outside box, {} invalid), route {} links {:.0} m, {} NWR ways kept ({} duplicate geometry), {} NWR lines drawn incl. route, {} fit-flagged, {} raw source; drawn sources NWR={} OS=0 OSM=0",
+            model.links.len(),
+            model.links_scanned,
+            model.links_outside_box,
+            model.links_invalid,
+            plan.way_count,
+            plan.length_m,
+            nwr_ways,
+            model.links.len().saturating_sub(nwr_ways),
+            features.rails.len() + 1,
+            corridor.nwr_fit_flagged,
+            corridor.nwr_raw_fallback,
+            features.rails.len() + 1
+        );
     }
 
     #[test]

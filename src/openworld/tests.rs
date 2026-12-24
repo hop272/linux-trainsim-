@@ -2478,6 +2478,7 @@ fn parallel_track_shares_the_clearance_zone() {
     // A second track 3.4 m to the right of the driven line.
     let offset = 3.4f32;
     let other = OwRail {
+        source: "OSM",
         points: vec![
             loc + right * offset - fwd * 120.0,
             loc + right * offset + fwd * 120.0,

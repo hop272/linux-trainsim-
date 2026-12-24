@@ -117,6 +117,9 @@ pub struct Settings {
     pub selected_activity: usize,
     /// Folder that holds OpenRails / MSTS content to load.
     pub openrails_folder: String,
+    /// Use OpenStreetMap features in the Open World world and terrain.
+    /// The map and station search always use OSM. Default on.
+    pub use_osm_openworld: bool,
     /// Explore Route or the Timetable stub.
     pub drive_mode: DriveMode,
     /// Explore Route start point as a fraction (0.0 to 1.0) of the line.
@@ -454,6 +457,7 @@ impl Default for Settings {
             selected_train: 0,
             selected_activity: 0,
             openrails_folder: String::new(),
+            use_osm_openworld: true,
             drive_mode: DriveMode::Explore,
             explore_start: 0.0,
             explore_reverse: false,
