@@ -1316,16 +1316,19 @@ fn prepare_openworld(
 
     set_progress(progress, 0.65, "Building the rail profile on the ground...");
     let os_ref = os_corridor.as_ref();
-    let alignment = route_build::build_alignment_with_os(
-        &plan,
-        &corridor,
-        os_ref.map(|os| os.rail.as_slice()),
-        |p| {
-            let h = super::mesh::dem_ground(&mut dem, p.lat, p.lon)
-                .ok_or_else(|| format!("DEM height at {:.5}, {:.5}", p.lat, p.lon))?;
-            Ok(os_ref.and_then(|os| os.steady_height(p, h)).unwrap_or(h))
-        },
-    )?;
+    // With the Network Rail Track Model in use the route follows the NWR link
+    // geometry. Do not snap it to an OS rail centre line, which can sit
+    // between the two tracks of a double line and pull the route off them.
+    let os_snap = if nwr_active {
+        None
+    } else {
+        os_ref.map(|os| os.rail.as_slice())
+    };
+    let alignment = route_build::build_alignment_with_os(&plan, &corridor, os_snap, |p| {
+        let h = super::mesh::dem_ground(&mut dem, p.lat, p.lon)
+            .ok_or_else(|| format!("DEM height at {:.5}, {:.5}", p.lat, p.lon))?;
+        Ok(os_ref.and_then(|os| os.steady_height(p, h)).unwrap_or(h))
+    })?;
     for st in &alignment.structures {
         info!(
             "Open World structure {:?} s {:.0}-{:.0} m, height {:.1} m, name {:?}",
@@ -1556,7 +1559,7 @@ fn add_default_companions(
             .any(|(id, pts)| id != route_id && has_parallel_line(pts, route_local, max_d));
         if tagged && !has_parallel {
             let pts = offset_polyline_right(route_local, DEFAULT_TRACK_CENTRE_M);
-            add_rail_feature(out, alignment, pts);
+            add_rail_feature(out, alignment, pts, false);
         }
     }
     // Other mapped ways tagged as multi-track without a mapped twin.
@@ -1576,7 +1579,7 @@ fn add_default_companions(
             || has_parallel_line(route_local, pts, max_d);
         if !has_parallel {
             let hp = offset_polyline_right(pts, DEFAULT_TRACK_CENTRE_M);
-            add_rail_feature(out, alignment, hp);
+            add_rail_feature(out, alignment, hp, false);
         }
     }
 }
@@ -1666,7 +1669,12 @@ fn centroid(points: &[Vec2]) -> Vec2 {
 
 /// Add one track centre line (an OSM way piece or a turnout curve) to the
 /// nearby-rail list when any of its points lies within the feature range.
-fn add_rail_feature(out: &mut OwFeatures, alignment: &Alignment, points: Vec<Vec2>) {
+fn add_rail_feature(
+    out: &mut OwFeatures,
+    alignment: &Alignment,
+    points: Vec<Vec2>,
+    keep_far: bool,
+) {
     if points.len() < 2 {
         return;
     }
@@ -1679,7 +1687,10 @@ fn add_rail_feature(out: &mut OwFeatures, alignment: &Alignment, points: Vec<Vec
             bi = i;
         }
     }
-    if best > 170.0 {
+    // Every Network Rail link in the corridor box is built, even a link well
+    // away from the driven route. Other mapped lines keep the near-route
+    // range limit so distant scenery stays out of the chunk.
+    if !keep_far && best > 170.0 {
         return;
     }
     let c = centroid(&points);
@@ -1819,11 +1830,12 @@ pub fn project_features(
             .filter(|t| t.way_id == way_id)
             .map(|t| (t.from, t.to))
             .collect();
+        let keep_far = way_id <= -2_000_000;
         if trims.is_empty() {
-            add_rail_feature(&mut out, alignment, pts);
+            add_rail_feature(&mut out, alignment, pts, keep_far);
         } else {
             for piece in super::turnout_world::apply_trims(&pts, &trims) {
-                add_rail_feature(&mut out, alignment, piece);
+                add_rail_feature(&mut out, alignment, piece, keep_far);
             }
         }
         if connector {
@@ -1842,7 +1854,7 @@ pub fn project_features(
     curve_s.dedup_by(|a, b| (*a - *b).abs() < 20);
     for curve in plan.curves {
         let before = out.rails.len();
-        add_rail_feature(&mut out, alignment, curve.points);
+        add_rail_feature(&mut out, alignment, curve.points, false);
         for r in &mut out.rails[before..] {
             r.connector = true;
         }

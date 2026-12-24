@@ -1632,7 +1632,15 @@ mod tests {
         use super::super::world::project_features;
         let dir = temp_dir("spacing");
         let path = make_zip(&dir, "trackmodel.zip");
-        let model = read_zip(&path, None).unwrap();
+        let mut model = read_zip(&path, None).unwrap();
+        // A third, unrelated NWR link far away in the same corridor box.
+        model.links.push(NwrLink {
+            id: 999,
+            points: vec![ll(-100.0, 900.0), ll(100.0, 900.0)],
+            name: String::new(),
+            from_node: None,
+            to_node: None,
+        });
         // Plan along the lower track of the pair at y = 600.
         let plan = model
             .plan_route(Vec::new(), ll(-200.0, 600.0), ll(200.0, 600.0), "A", "B")
@@ -1681,7 +1689,44 @@ mod tests {
             (best - 3.4).abs() < 0.15,
             "parallel centre spacing kept: {best} m"
         );
-        let _ = to_local;
+        // Both lines of the pair are built: the routed line is the alignment
+        // and the other NWR link is beside it. The routed link is not built a
+        // second time as an other rail.
+        let doubled = features
+            .rails
+            .iter()
+            .filter(|r| r.points.iter().all(|p| dist_to_route(*p) <= 1.0))
+            .count();
+        assert_eq!(doubled, 0, "the routed NWR link is not built twice");
+        let edge = best * 0.5 - super::super::track_look::BED_GAP_HALF_M;
+        assert!(
+            edge > 1.0 && 2.0 * edge < best,
+            "no ballast bed overlap: edge {edge}, spacing {best}"
+        );
+        // The unrelated third link far from the route is built once, not
+        // skipped and not duplicated.
+        let far_mid = to_local(alignment.origin, ll(0.0, 900.0));
+        let dist_to_rail = |r: &super::super::world::OwRail| -> f32 {
+            r.points
+                .windows(2)
+                .map(|w| {
+                    let ab = w[1] - w[0];
+                    let l2 = ab.length_squared();
+                    let t = if l2 > 1e-12 {
+                        ((far_mid - w[0]).dot(ab) / l2).clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    };
+                    far_mid.distance(w[0] + ab * t)
+                })
+                .fold(f32::INFINITY, f32::min)
+        };
+        let far_count = features
+            .rails
+            .iter()
+            .filter(|r| dist_to_rail(r) < 2.0)
+            .count();
+        assert_eq!(far_count, 1, "far NWR link built once");
         let _ = mid;
     }
 
