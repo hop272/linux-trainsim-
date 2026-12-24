@@ -16,7 +16,7 @@ use super::world::{BALLAST_DEPTH_M, BALLAST_HALF_W, CONTACT_WIRE_HEIGHT_M, OwRai
 pub const CLEARANCE_MARGIN_M: f32 = 0.8;
 /// Depth of the track bed below the rail top: ballast depth plus the soil
 /// bed under the ballast, metres.
-pub const TRACK_BED_DEPTH_M: f32 = BALLAST_DEPTH_M + 0.55;
+pub const TRACK_BED_DEPTH_M: f32 = BALLAST_DEPTH_M + super::track_look::BALLAST_SHOULDER_DROP_M;
 /// Top of the clearance zone above the rail top: over the contact wire,
 /// metres (about 5.5 m).
 pub const CLEARANCE_TOP_M: f32 = CONTACT_WIRE_HEIGHT_M + 0.2;

@@ -448,6 +448,10 @@ pub struct TrackPath {
     /// before converting local coordinates to f32.
     pub world_origin_precise: [f64; 2],
     steps: Vec<TrackSample>,
+    /// Explicit alignment vertices `(s, TrackSample)` in travel order. When
+    /// present, `sample` interpolates these vertices directly, so the train,
+    /// camera, ballast and rails all share the one fitted alignment line.
+    polyline: Vec<(f32, TrackSample)>,
     /// Exact straight/arc pieces in travel order, used to evaluate the path
     /// analytically at any distance like the OpenRails `Traveller`.
     pub(crate) pieces: Vec<ExactPiece>,
@@ -870,6 +874,7 @@ impl TrackPath {
             signals,
             trains_ahead: Vec::new(),
             steps,
+            polyline: Vec::new(),
             pieces,
             world_anchor: None,
             world_path: Vec::new(),
@@ -878,6 +883,67 @@ impl TrackPath {
             segment_ends,
             segment_names,
         })
+    }
+
+    /// Make the train/camera path follow an explicit alignment polyline
+    /// exactly: `(s_m, position, heading, curvature, grade_percent)` at each
+    /// fitted alignment vertex. This is the one source of truth for Open World
+    /// track geometry; no curvature integration or uniform resampling is used
+    /// between vertices.
+    pub fn use_alignment_polyline(&mut self, verts: &[(f32, Vec3, f32, f32, f32)]) {
+        if verts.len() < 2 {
+            return;
+        }
+        let mut line: Vec<(f32, TrackSample)> = Vec::with_capacity(verts.len());
+        for &(s, position, heading, curvature, grade_percent) in verts {
+            line.push((
+                s,
+                TrackSample {
+                    position,
+                    heading,
+                    grade_percent,
+                    curvature,
+                    cant_m: 0.0,
+                },
+            ));
+        }
+        line.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let total = line.last().map(|v| v.0).unwrap_or(0.0).max(0.0);
+        self.length = total;
+        self.polyline = line;
+        let sample_count = ((total / SAMPLE_SPACING_M).ceil() as usize).max(1);
+        self.step_len = total / sample_count as f32;
+        let mut steps = Vec::with_capacity(sample_count + 1);
+        for i in 0..=sample_count {
+            let s = (i as f32 * self.step_len).min(total);
+            steps.push(Self::sample_polyline(&self.polyline, s));
+        }
+        self.steps = steps;
+        // Exact arc pieces are intentionally empty: the alignment polyline is
+        // the authoritative path.
+        self.pieces.clear();
+    }
+
+    fn sample_polyline(line: &[(f32, TrackSample)], s: f32) -> TrackSample {
+        let last = line.len() - 1;
+        let total = line[last].0;
+        if !s.is_finite() || s <= line[0].0 {
+            return line[0].1;
+        }
+        if s >= total {
+            return line[last].1;
+        }
+        let idx = line.partition_point(|v| v.0 <= s).clamp(1, line.len() - 1);
+        let (sa, a) = line[idx - 1];
+        let (sb, b) = line[idx];
+        let f = ((s - sa) / (sb - sa).max(1e-6)).clamp(0.0, 1.0);
+        TrackSample {
+            position: a.position.lerp(b.position, f),
+            heading: a.heading + (b.heading - a.heading) * f,
+            grade_percent: a.grade_percent + (b.grade_percent - a.grade_percent) * f,
+            curvature: a.curvature + (b.curvature - a.curvature) * f,
+            cant_m: 0.0,
+        }
     }
 
     /// Rebuild the baked centre line from exact OpenRails track pieces.
@@ -1239,6 +1305,9 @@ impl TrackPath {
     /// `Traveller.SetLocation`: position and heading change smoothly with
     /// distance instead of following a 2 m chord polyline.
     pub fn sample(&self, s: f32) -> TrackSample {
+        if !self.polyline.is_empty() {
+            return Self::sample_polyline(&self.polyline, s);
+        }
         if !self.pieces.is_empty() {
             return self.sample_exact(s as f64);
         }

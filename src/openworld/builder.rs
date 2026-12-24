@@ -35,7 +35,8 @@ use super::route_build::{
 };
 use super::track_look::{
     BED_GAP_DEPTH_M, BED_GAP_HALF_M, BED_JOIN_MAX_M, MIN_TRACK_SPACING_M, RAIL_TOP_ABOVE_BED_M,
-    TrackBedSample, emit_track_bed, emit_track_bed_no_sleepers, emit_track_end_cap,
+    TrackBedSample, emit_track_bed, emit_track_bed_ends, emit_track_bed_no_sleepers,
+    emit_track_end_cap,
 };
 use super::world::OwRoad;
 use super::world::{
@@ -614,7 +615,8 @@ fn other_rail_bench_blend(
             continue;
         };
         let q_natural = terrain_height(alignment, dem, q);
-        let bed = q_natural + RAIL_TOP_ABOVE_BED_M - BALLAST_DEPTH_M - 0.55;
+        let bed = q_natural + RAIL_TOP_ABOVE_BED_M
+            - (BALLAST_DEPTH_M + super::track_look::BALLAST_SHOULDER_DROP_M);
         fits.push((d, bed));
     }
     blend_rail_benches(natural, &fits)
@@ -697,7 +699,8 @@ fn other_rail_bed_at(
     }
     let (d, q) = best?;
     let natural = terrain_height(alignment, dem, q);
-    let bed = natural + RAIL_TOP_ABOVE_BED_M - BALLAST_DEPTH_M - 0.55;
+    let bed = natural + RAIL_TOP_ABOVE_BED_M
+        - (BALLAST_DEPTH_M + super::track_look::BALLAST_SHOULDER_DROP_M);
     Some((d, bed))
 }
 
@@ -1220,32 +1223,47 @@ fn turnout_route_zone(
     turnout: &OwTurnout,
     layout: &TurnoutLayout,
 ) -> Option<(f32, f32)> {
+    let _ = (track, turnout);
     let node_s = nearest_s_continuous(alignment, layout.node);
-    if node_s < -1.0 || node_s > alignment.length_m + 1.0 {
+    let len = alignment.length_m;
+    if node_s < -1.0 || node_s > len + 1.0 {
         return None;
     }
-    let p0 = alignment.local_at(node_s.clamp(0.0, alignment.length_m)).0;
+    let p0 = alignment.local_at(node_s.clamp(0.0, len)).0;
     if p0.distance(layout.node) > 1.5 {
         return None;
     }
-    let s_ahead = (node_s + 4.0).clamp(0.0, alignment.length_m);
+    let s_ahead = (node_s + 4.0).clamp(0.0, len);
+    let d = s_ahead - node_s.clamp(0.0, len);
     let p1 = alignment.local_at(s_ahead).0;
-    let expected =
-        layout.node + layout.through_dir * (s_ahead - node_s.clamp(0.0, alignment.length_m));
-    if p1.distance(expected) > 1.8 {
+    let expected_through = layout.node + layout.through_dir * d;
+    let expected_div = layout.node + layout.div_dir * d;
+    let dt = p1.distance(expected_through);
+    let dd = p1.distance(expected_div);
+    let on_through = dt <= 1.8;
+    let on_div = dd <= 1.8;
+    if !on_through && !on_div {
         return None;
     }
-    let start = (node_s + layout.back_s - layout.toe_s).clamp(0.0, alignment.length_m);
-    let end = (node_s + layout.end_through - layout.toe_s).clamp(0.0, alignment.length_m);
+    let div_route = on_div && (!on_through || dd + 0.02 < dt);
+    let start = (node_s + layout.back_s - layout.toe_s).clamp(0.0, len);
+    let end = if div_route {
+        // The diverging road ends where its fitted link ends, converted to
+        // the driven alignment's arc coordinate.
+        let raw = resample_rail_line(&turnout.diverging, 2.0);
+        let end_arc = layout
+            .end_div
+            .min(raw.last().map(|x| x.2).unwrap_or(layout.end_div));
+        let end_pt = turnout_frame_at(&raw, end_arc).0;
+        nearest_s_continuous(alignment, end_pt).clamp(0.0, len)
+    } else {
+        (node_s + layout.end_through - layout.toe_s).clamp(0.0, len)
+    };
     if end > start + 0.5 {
         Some((start, end))
     } else {
         None
     }
-    .map(|z| {
-        let _ = track;
-        z
-    })
 }
 
 fn build_track(
@@ -1259,64 +1277,98 @@ fn build_track(
 ) {
     let step = 2.5f32;
     let n = (((s1 - s0) / step).ceil() as usize).max(1);
+    let len = alignment.length_m;
     // Where a switch sits on the driven route, the shared turnout assembly
-    // takes over the route's plain bed, rails and short sleepers.
-    let mut runs: Vec<(f32, f32)> = vec![(s0, s1)];
+    // takes over the route's plain bed, rails and short sleepers. Detect the
+    // road the route actually follows so a route over the diverging road is
+    // also handed to the assembly.
+    let mut zones: Vec<(f32, f32)> = Vec::new();
     for turnout in &features.turnouts {
         let Some(layout) = turnout_layout(turnout) else {
             continue;
         };
-        let Some((a, b)) = turnout_route_zone(alignment, track, turnout, &layout) else {
-            continue;
-        };
-        let mut next: Vec<(f32, f32)> = Vec::new();
-        for (ra, rb) in runs {
-            if b <= ra || a >= rb {
-                next.push((ra, rb));
-                continue;
-            }
-            if a > ra + 0.1 {
-                next.push((ra, a.min(rb)));
-            }
-            if b < rb - 0.1 {
-                next.push((b.max(ra), rb));
-            }
+        if let Some(z) = turnout_route_zone(alignment, track, turnout, &layout) {
+            zones.push(z);
         }
-        runs = next;
     }
-    for (ra, rb) in runs {
-        if rb <= ra + 0.05 {
+    // Global breakpoints at every 2.5 m and at turnout zone ends. No chunk
+    // boundary is a breakpoint: one chunk owns each whole segment (by its
+    // midpoint), so ballast, rails and sleepers cross chunk seams unbroken.
+    let mut cuts: Vec<f32> = vec![0.0, len];
+    // Every in-range alignment vertex is a breakpoint too, so a rail quad
+    // never chords across a fitted link vertex.
+    for sm in &alignment.samples {
+        if sm.s_m > 1e-3 && sm.s_m < len - 1e-3 {
+            cuts.push(sm.s_m);
+        }
+    }
+    let mut k = 1u32;
+    while {
+        let s = k as f32 * step;
+        if s < len - 1e-3 {
+            cuts.push(s);
+            k += 1;
+            true
+        } else {
+            false
+        }
+    } {}
+    for &(a, b) in &zones {
+        if a > 1e-3 && a < len - 1e-3 {
+            cuts.push(a);
+        }
+        if b > 1e-3 && b < len - 1e-3 {
+            cuts.push(b);
+        }
+    }
+    cuts.sort_by(f32::total_cmp);
+    cuts.dedup_by(|a, b| (*a - *b).abs() < 1e-3);
+    let sample_at = |s: f32| -> TrackBedSample {
+        let smp = track.sample(s);
+        let right = smp.right();
+        let p = smp.position;
+        let (p_align, _) = alignment.local_at(s);
+        let h = smp.heading;
+        let right2 = Vec2::new(-h.cos(), h.sin());
+        let tangent2 = Vec2::new(right2.y, -right2.x);
+        let (dr, dl) =
+            bed_neighbor_dists(p_align, right2, tangent2, features, alignment, None, false);
+        let (edge_r, join_r) = bed_edge(dr);
+        let (edge_l, join_l) = bed_edge(dl);
+        TrackBedSample {
+            p,
+            right,
+            arc: s,
+            edge_l,
+            edge_r,
+            nb_l: if join_l { dl } else { 0.0 },
+            nb_r: if join_r { dr } else { 0.0 },
+            join_l,
+            join_r,
+            bed: true,
+        }
+    };
+    for pair in cuts.windows(2) {
+        let (a, b) = (pair[0], pair[1]);
+        if b - a < 1e-3 {
             continue;
         }
-        let rn = (((rb - ra) / step).ceil() as usize).max(1);
-        let mut samples: Vec<TrackBedSample> = Vec::with_capacity(rn + 1);
-        for k in 0..=rn {
-            let s = ra + (rb - ra) * k as f32 / rn as f32;
-            let smp = track.sample(s);
-            let right = smp.right();
-            let p = smp.position;
-            let (p_align, _) = alignment.local_at(s);
-            let h = smp.heading;
-            let right2 = Vec2::new(-h.cos(), h.sin());
-            let tangent2 = Vec2::new(right2.y, -right2.x);
-            let (dr, dl) =
-                bed_neighbor_dists(p_align, right2, tangent2, features, alignment, None, false);
-            let (edge_r, join_r) = bed_edge(dr);
-            let (edge_l, join_l) = bed_edge(dl);
-            samples.push(TrackBedSample {
-                p,
-                right,
-                arc: s,
-                edge_l,
-                edge_r,
-                nb_l: if join_l { dl } else { 0.0 },
-                nb_r: if join_r { dr } else { 0.0 },
-                join_l,
-                join_r,
-                bed: true,
-            });
+        let mid = (a + b) * 0.5;
+        if zones
+            .iter()
+            .any(|(za, zb)| mid >= *za - 1e-4 && mid <= *zb + 1e-4)
+        {
+            continue;
         }
-        emit_track_bed(chunk, &samples);
+        if !chunk_owns_s(mid, s0, s1, len) {
+            continue;
+        }
+        let sa = sample_at(a);
+        let sb = sample_at(b);
+        if sa.p.distance(sb.p) < 1e-4 && (sb.arc - sa.arc).abs() < 1e-4 {
+            continue;
+        }
+        emit_track_bed_ends(chunk, &[sa, sb], a <= 1e-3, b >= len - 1e-3);
     }
 
     // Signals: a post with a small head next to the line.
@@ -1542,9 +1594,16 @@ fn resample_rail_line(pts: &[Vec2], step: f32) -> Vec<(Vec2, Vec2, f32)> {
         return Vec::new();
     }
     let n = ((total / step).ceil() as usize).max(1);
-    let mut line: Vec<(Vec2, f32)> = Vec::with_capacity(n + 1);
-    for k in 0..=n {
-        let d = total * k as f32 / n as f32;
+    // Include every source vertex as well as the regular samples, so
+    // resampling never cuts a corner off the fitted link centreline.
+    let mut ds: Vec<f32> = (0..=n).map(|k| total * k as f32 / n as f32).collect();
+    for c in cum.iter().skip(1).take(cum.len().saturating_sub(2)) {
+        ds.push(*c);
+    }
+    ds.sort_by(f32::total_cmp);
+    ds.dedup_by(|a, b| (*a - *b).abs() < 1e-3);
+    let mut line: Vec<(Vec2, f32)> = Vec::with_capacity(ds.len());
+    for d in ds {
         let mut i = 0usize;
         while i + 2 < pts.len() && cum[i + 1] < d {
             i += 1;
@@ -1623,6 +1682,24 @@ fn lerp_rail_bed(a: RailBedPoint, b: RailBedPoint, t: f32) -> RailBedPoint {
     }
 }
 
+/// True when chunk `[s0, s1)` owns this route arc position. The final chunk
+/// also owns the closed end at the real corridor end. Geometry is never split
+/// on a chunk boundary: one chunk owns each whole pair, so a bed, rail and
+/// sleeper crossing the boundary is emitted once and continues unbroken.
+fn chunk_owns_s(s: f32, s0: f32, s1: f32, len: f32) -> bool {
+    let eps = 1e-4;
+    if s < s0 - eps || s > s1 + eps {
+        return false;
+    }
+    if s >= s0 - eps && s < s1 - eps {
+        return true;
+    }
+    // Exact boundary point belongs to the chunk that starts at it; the last
+    // chunk also takes the real closed end.
+    (s - s0).abs() <= eps || (s1 >= len - 1e-3 && s <= len + eps)
+}
+
+#[allow(dead_code)]
 fn clip_rail_bed_pair(
     a: RailBedPoint,
     b: RailBedPoint,
@@ -2068,36 +2145,26 @@ fn emit_turnout(
         emit_track_bed(chunk, &div_samples);
     }
 
-    // Switch rails: the moving blades at the toe. Each blade starts exactly
-    // at the through rail (no gap at the toe) and eases to its diverging
-    // rail at the heel without overlapping the through rail after the start.
-    let (toe_p, toe_right, _) = turnout_frame_at(&through_raw, layout.toe_s);
-    let blade_segs = 10usize;
+    // Switch rails: the moving blades at the toe follow the fitted diverging
+    // link centreline at gauge from the node to the heel, so a train on the
+    // diverging route is centred between its two rails to the millimetre.
+    let blade_segs = 20usize;
+    let heel_div = layout.heel_div.min(div_total);
     for side in [-RAIL_HALF_SPACING_M, RAIL_HALF_SPACING_M] {
-        let start_p = toe_p + toe_right * side;
-        let mut prev = start_p;
+        let (p0, r0, _) = turnout_frame_at(&div_raw, 0.0);
+        let mut prev = p0 + r0 * side;
         let mut prev_y = rail_point(prev).1;
         for k in 1..=blade_segs {
-            let t = k as f32 / blade_segs as f32;
-            let s = t * layout.heel_div.min(div_total);
+            let s = heel_div * k as f32 / blade_segs as f32;
             let (dp, dr, _) = turnout_frame_at(&div_raw, s);
-            let ease = t * t * (3.0 - 2.0 * t);
-            let centre = toe_p.lerp(dp, ease);
-            let mut br = toe_right.lerp(dr, ease);
-            if br.length_squared() < 1e-8 {
-                br = toe_right;
-            }
-            let br = br.normalize();
-            let cur = centre + br * side;
+            let cur = dp + dr * side;
             let cy = rail_point(cur).1;
             let d = cur - prev;
             let seg_len = d.length();
             if seg_len > 1e-4 {
                 let yaw = d.x.atan2(d.y);
                 let mid = (prev + cur) * 0.5;
-                let (q, _) = rail_point(mid);
                 let y = (prev_y + cy) * 0.5;
-                let _ = q;
                 let shift = frame_shift(
                     alignment,
                     track,
@@ -2252,12 +2319,26 @@ fn build_other_rails(
 ) {
     let layouts: Vec<Option<TurnoutLayout>> =
         features.turnouts.iter().map(turnout_layout).collect();
+    let len_align = alignment.length_m;
     for (ri, r) in features.rails.iter().enumerate() {
-        if r.points.len() < 2 || r.s + r.radius + 4.0 < s0 || r.s - r.radius - 4.0 > s1 {
+        if r.points.len() < 2 {
             continue;
         }
         let raw = resample_rail_line(&r.points, 2.5);
         if raw.len() < 2 {
+            continue;
+        }
+        // Quick reject only on the actual route projection range of this
+        // link, not on the stored centroid/radius estimate (which can miss a
+        // long line's far chunk).
+        let mut cs_lo = f32::INFINITY;
+        let mut cs_hi = f32::NEG_INFINITY;
+        for (p, _, _) in &raw {
+            let cs = nearest_s_continuous(alignment, *p);
+            cs_lo = cs_lo.min(cs);
+            cs_hi = cs_hi.max(cs);
+        }
+        if cs_hi < s0 - 0.5 || cs_lo > s1 + 0.5 {
             continue;
         }
         // A link that meets a switch node is drawn by the shared turnout
@@ -2330,7 +2411,7 @@ fn build_other_rails(
                 }
             })
             .collect();
-        let len = alignment.length_m;
+        let len = len_align;
         for (pi, pair) in samples.windows(2).enumerate() {
             if let Some(inside) = owned.as_ref() {
                 if inside.get(pi).copied().unwrap_or(false)
@@ -2339,9 +2420,15 @@ fn build_other_rails(
                     continue;
                 }
             }
-            let Some((sa, sb)) = clip_rail_bed_pair(pair[0], pair[1], s0, s1) else {
+            // Own whole pairs by their midpoint's route coordinate. No pair
+            // is clipped at a chunk edge, so bed and sleepers run straight
+            // across the seam and never show an end wall.
+            let mid = (pair[0].p + pair[1].p) * 0.5;
+            let mid_cs = nearest_s_continuous(alignment, mid);
+            if !chunk_owns_s(mid_cs, s0, s1, len) {
                 continue;
-            };
+            }
+            let (sa, sb) = (pair[0], pair[1]);
             let sha = frame_shift(alignment, track, sa.cs.clamp(0.0, len));
             let shb = frame_shift(alignment, track, sb.cs.clamp(0.0, len));
             let qa = sa.p + sha;
@@ -2391,7 +2478,7 @@ fn build_other_rails(
                 join_r: sb.join_r,
                 bed: sb.bed,
             };
-            emit_track_bed(chunk, &[ma, mb]);
+            emit_track_bed_ends(chunk, &[ma, mb], sa.arc <= 1e-3, sb.arc >= total - 1e-3);
             // Proper end caps: a siding or line stops at its real end.
             let dir_w = Vec3::new(qb.x - qa.x, 0.0, qb.y - qa.y).normalize_or_zero();
             if sa.arc <= 1e-3 && sa.bed && !endpoint_connected(alignment, features, ri, sa.p) {
@@ -6367,6 +6454,38 @@ pub fn build_photo_chunk(
     set_proof_tag("other_rail_bed:build_other_rails");
     build_other_rails(&mut chunk, alignment, features, dem, track, s0, s1);
     build_turnouts(&mut chunk, alignment, features, dem, track, s0, s1);
+    {
+        // Rail-pair audit log: every plain track segment must have exactly two
+        // rail heads (a missing pair is logged as an error, never silently
+        // left for the screen).
+        let (pairs, missing) = chunk
+            .solid
+            .iter()
+            .find(|(s, _)| *s == Surface::RailSteel)
+            .map(|(_, head)| {
+                let quads = head.positions.len().saturating_sub(head.boxes.len() * 24) / 4;
+                (quads / 2, quads % 2 != 0)
+            })
+            .unwrap_or((0, false));
+        if missing {
+            bevy::log::error!(
+                "Open World tracks {:.0}-{:.0}: MISSING RAIL PAIR (odd rail head count)",
+                s0,
+                s1
+            );
+        }
+        bevy::log::info!(
+            "Open World tracks {:.0}-{:.0}: {} rail pairs, two rails each, {}",
+            s0,
+            s1,
+            pairs,
+            if missing {
+                "MISSING RAIL PAIR"
+            } else {
+                "complete"
+            }
+        );
+    }
     build_platforms(&mut chunk, alignment, features, track, s0, s1);
     if !proof_hidden("buildings") {
         for (b, pad) in chunk_buildings.iter().zip(pads.iter()) {
@@ -7420,8 +7539,8 @@ mod tests {
         positions
             .chunks_exact(8)
             .map(|g| {
-                let left = [(xz(g[0]) + xz(g[3])) * 0.5, (xz(g[1]) + xz(g[2])) * 0.5];
-                let right = [(xz(g[4]) + xz(g[7])) * 0.5, (xz(g[5]) + xz(g[6])) * 0.5];
+                let left = [(xz(g[0]) + xz(g[1])) * 0.5, (xz(g[2]) + xz(g[3])) * 0.5];
+                let right = [(xz(g[4]) + xz(g[5])) * 0.5, (xz(g[6]) + xz(g[7])) * 0.5];
                 (left, right)
             })
             .collect()
@@ -7572,8 +7691,13 @@ mod tests {
         }
         let z_end = end_a.0[1].y;
         assert!(
-            (z_end - 120.0).abs() < 0.2,
-            "chunk rail does not reach the boundary: z {z_end}"
+            z_end >= 118.0,
+            "chunk rail stops too far before the boundary: z {z_end}"
+        );
+        assert!(
+            start_b.0[0].y <= 120.5,
+            "next chunk does not continue across the boundary: z {}",
+            start_b.0[0].y
         );
     }
 
@@ -7988,5 +8112,318 @@ mod tests {
         let split = n0 * 8;
         check_rail_offsets(&positions[..split], "switch through route");
         check_rail_offsets(&positions[split..], "switch diverging route");
+    }
+    fn rail_centre_segments(positions: &[[f32; 3]]) -> Vec<(Vec2, Vec2)> {
+        assert_eq!(positions.len() % 8, 0, "rail head vertices per segment");
+        positions
+            .chunks_exact(8)
+            .map(|g| {
+                let l0 = (xz(g[0]) + xz(g[1])) * 0.5;
+                let l1 = (xz(g[2]) + xz(g[3])) * 0.5;
+                let r0 = (xz(g[4]) + xz(g[5])) * 0.5;
+                let r1 = (xz(g[6]) + xz(g[7])) * 0.5;
+                ((l0 + r0) * 0.5, (l1 + r1) * 0.5)
+            })
+            .collect()
+    }
+
+    fn dist_to_segments(p: Vec2, segs: &[(Vec2, Vec2)]) -> f32 {
+        let mut best = f32::INFINITY;
+        for &(a, b) in segs {
+            let ab = b - a;
+            let l2 = ab.length_squared();
+            let t = if l2 > 1e-12 {
+                ((p - a).dot(ab) / l2).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            best = best.min(p.distance(a + ab * t));
+        }
+        best
+    }
+
+    #[test]
+    fn train_is_centred_between_rails_on_straight_and_curve() {
+        // Straight route through build_track, then a 200 m radius curved
+        // NWR route that keeps every fitted 2 m link vertex.
+        let (straight_align, straight_track, mut dem, features) = sample_alignment();
+        let runs: Vec<(bool, Alignment, TrackPath)> = vec![(true, straight_align, straight_track)]
+            .into_iter()
+            .chain({
+                let origin = LatLon::new(56.12, -3.94);
+                let r = 200.0f32;
+                let pts: Vec<LatLon> = (0..=100)
+                    .map(|i| {
+                        let s = i as f32 * 2.0;
+                        let a = s / r;
+                        super::super::route_build::from_local(
+                            origin,
+                            Vec2::new(r * (1.0 - a.cos()), r * a.sin()),
+                        )
+                    })
+                    .collect();
+                let plan = super::super::graph::RoutePlan {
+                    start: pts[0],
+                    end: *pts.last().unwrap(),
+                    points: pts.clone(),
+                    length_m: 200.0,
+                    stations: vec![],
+                    start_snap_m: 0.0,
+                    end_snap_m: 0.0,
+                    electrified: false,
+                    electrified_fraction: 0.0,
+                    gauge_assumed: false,
+                    maxspeed_kmh: None,
+                    tracks_max: 1,
+                    warnings: vec![],
+                    way_count: 1,
+                };
+                let mut corridor = super::super::corridor::CorridorData::default();
+                corridor.nwr_routed_way_ids.push(-2_000_000);
+                let alignment = super::super::route_build::build_alignment_with_os(
+                    &plan,
+                    &corridor,
+                    None,
+                    |_| Ok(120.0),
+                )
+                .expect("curve alignment");
+                let track =
+                    track_from_alignment(&alignment, "curve", "curve").expect("curve track");
+                Some((false, alignment, track))
+            })
+            .collect();
+        for (is_straight, alignment, track) in runs {
+            let mut chunk = PhotoChunk::default();
+            super::build_track(
+                &mut chunk,
+                &alignment,
+                &features,
+                &mut dem,
+                &track,
+                0.0,
+                alignment.length_m,
+            );
+            let head = mesh_of(&chunk, Surface::RailSteel).expect("route rails");
+            let segs = rail_centre_segments(&head.positions);
+            let step = 0.37f32;
+            let mut s = 0.0f32;
+            while s <= alignment.length_m {
+                let p = track.sample(s).position;
+                let d = dist_to_segments(Vec2::new(p.x, p.z), &segs);
+                assert!(
+                    d < 1e-3,
+                    "{} at s {s:.2}: train is {d:.4} m off the centre between its rails",
+                    if is_straight { "straight" } else { "curve" }
+                );
+                s += step;
+            }
+        }
+    }
+
+    #[test]
+    fn train_is_centred_between_rails_through_the_switch() {
+        let (alignment, track, mut dem, features, turnout) = turnout_fixture(8.0);
+        let layout = turnout_layout(&turnout).expect("layout");
+        let mut chunk = PhotoChunk::default();
+        super::build_track(
+            &mut chunk,
+            &alignment,
+            &features,
+            &mut dem,
+            &track,
+            0.0,
+            alignment.length_m,
+        );
+        let mut assembly = PhotoChunk::default();
+        super::emit_turnout(
+            &mut assembly,
+            &alignment,
+            &mut dem,
+            &track,
+            &turnout,
+            &layout,
+            0.0,
+            alignment.length_m,
+        );
+        let through_raw = resample_rail_line(&turnout.through, 2.5);
+        let total = through_raw.last().unwrap().2;
+        let start = layout.back_s.clamp(0.0, total);
+        let end = layout.end_through.clamp(start + 0.1, total);
+        let n = (((end - start) / 2.5).ceil() as usize).max(1);
+        let head = mesh_of(&assembly, Surface::RailSteel).expect("switch rails");
+        let segs = rail_centre_segments(&head.positions[..n * 8]);
+        let node_s = nearest_s_continuous(&alignment, layout.node);
+        let mut s = (node_s - 1.0).max(0.0);
+        let end_s = (node_s + 12.0).min(alignment.length_m);
+        while s <= end_s {
+            let p = track.sample(s).position;
+            let d = dist_to_segments(Vec2::new(p.x, p.z), &segs);
+            assert!(
+                d < 1e-3,
+                "switch at s {s:.2}: train is {d:.4} m off the centre between the through rails"
+            );
+            s += 0.5;
+        }
+    }
+
+    #[test]
+    fn every_source_emits_both_rails_in_every_chunk() {
+        let sets = vec![
+            vec![Vec2::new(25.0, 20.0), Vec2::new(25.0, 500.0)],
+            (0..=240)
+                .map(|i| {
+                    let z = 20.0 + i as f32 * 2.0;
+                    Vec2::new(31.0 + 4.0 * ((z - 20.0) / 90.0).sin(), z)
+                })
+                .collect::<Vec<_>>(),
+            vec![Vec2::new(39.0, 20.0), Vec2::new(39.0, 500.0)],
+            vec![Vec2::new(46.0, 20.0), Vec2::new(46.0, 500.0)],
+        ];
+        let (alignment, _, mut dem, mut features) = sample_alignment();
+        for pts in &sets {
+            features.rails.push(super::super::world::OwRail {
+                points: pts.clone(),
+                s: alignment.length_m * 0.5,
+                radius: alignment.length_m,
+                connector: false,
+            });
+        }
+        for (s0, s1) in [(0.0f32, 260.0f32), (260.0, 520.0)] {
+            let mut chunk = PhotoChunk::default();
+            super::build_other_rails(
+                &mut chunk,
+                &alignment,
+                &features,
+                &mut dem,
+                &track_from_alignment(&alignment, "t", "t").unwrap(),
+                s0,
+                s1,
+            );
+            let head = mesh_of(&chunk, Surface::RailSteel).expect("rails");
+            let mut offset = 0usize;
+            for (li, pts) in sets.iter().enumerate() {
+                let raw = resample_rail_line(pts, 2.5);
+                let owned = raw
+                    .windows(2)
+                    .filter(|w| {
+                        let mid = (w[0].0 + w[1].0) * 0.5;
+                        let cs = nearest_s_continuous(&alignment, mid);
+                        chunk_owns_s(cs, s0, s1, alignment.length_m)
+                    })
+                    .count();
+                assert!(owned > 0, "chunk {s0}-{s1} link {li} emitted no rail pair");
+                let take = owned * 8;
+                check_rail_offsets(
+                    &head.positions[offset..offset + take],
+                    &format!("chunk {s0}-{s1} link {li}"),
+                );
+                offset += take;
+            }
+            assert_eq!(offset, head.positions.len(), "each link emits two rails");
+        }
+    }
+
+    #[test]
+    fn adjacent_chunks_keep_bed_and_sleepers_continuous_with_same_spacing() {
+        let (alignment, track, mut dem, features) = sample_alignment();
+        let len = alignment.length_m;
+        let mut chunk_a = PhotoChunk::default();
+        let mut chunk_b = PhotoChunk::default();
+        super::build_track(
+            &mut chunk_a,
+            &alignment,
+            &features,
+            &mut dem,
+            &track,
+            0.0,
+            500.0,
+        );
+        super::build_track(
+            &mut chunk_b,
+            &alignment,
+            &features,
+            &mut dem,
+            &track,
+            500.0,
+            len,
+        );
+        // No vertical ballast end face at the chunk seam (or anywhere).
+        for chunk in [&chunk_a, &chunk_b] {
+            let ballast = mesh_of(chunk, Surface::Ballast).expect("ballast");
+            for tri in ballast.indices.chunks(3) {
+                let vs: Vec<Vec3> = tri
+                    .iter()
+                    .map(|&i| Vec3::from_array(ballast.positions[i as usize]))
+                    .collect();
+                for a in 0..3 {
+                    for b in a + 1..3 {
+                        let dxz = (vs[a].x - vs[b].x).abs() + (vs[a].z - vs[b].z).abs();
+                        let dy = (vs[a].y - vs[b].y).abs();
+                        assert!(
+                            dxz > 1e-3 || dy < 0.02,
+                            "vertical ballast face at chunk seam: dy {dy}"
+                        );
+                    }
+                }
+            }
+        }
+        // Combined rails are one continuous polyline across the seam.
+        let mut segs: Vec<(f32, Vec2, Vec2)> = Vec::new();
+        for chunk in [&chunk_a, &chunk_b] {
+            let head = mesh_of(chunk, Surface::RailSteel).expect("rails");
+            for (a, b) in rail_centre_segments(&head.positions) {
+                segs.push((a.y, a, b));
+            }
+        }
+        segs.sort_by(|a, b| a.0.total_cmp(&b.0));
+        for w in segs.windows(2) {
+            let gap = (w[0].2 - w[1].1).length();
+            assert!(gap < 0.01, "rail gap {gap} m across chunk seam");
+        }
+        let z_min = segs
+            .iter()
+            .map(|s| s.1.y.min(s.2.y))
+            .fold(f32::INFINITY, f32::min);
+        let z_max = segs
+            .iter()
+            .map(|s| s.1.y.max(s.2.y))
+            .fold(f32::NEG_INFINITY, f32::max);
+        let z0 = track.sample(0.0).position.z;
+        let z1 = track.sample(len).position.z;
+        assert!(z_min <= z0 + 0.05, "rail path starts late: {z_min}");
+        assert!(
+            (z_max - z1).abs() < 0.05,
+            "rail path ends in the wrong place: {z_max} vs {z1}"
+        );
+        assert!(
+            segs.iter().any(|s| s.1.y < 500.0 && s.2.y > 500.0)
+                || segs
+                    .iter()
+                    .any(|s| (s.1.y - 500.0).abs() < 0.01 || (s.2.y - 500.0).abs() < 0.01),
+            "the two chunks must join continuously at the seam"
+        );
+        // Combined sleepers have one unchanged global spacing across the seam.
+        let mut centres: Vec<f32> = Vec::new();
+        for chunk in [&chunk_a, &chunk_b] {
+            let sleepers = mesh_of(chunk, Surface::Sleeper).expect("sleepers");
+            for (lo, hi) in &sleepers.boxes {
+                centres.push((lo.z + hi.z) * 0.5);
+            }
+        }
+        centres.sort_by(f32::total_cmp);
+        assert!(centres.windows(2).any(|w| w[0] < 500.0 && w[1] > 500.0));
+        for w in centres.windows(2) {
+            assert!(
+                ((w[1] - w[0]) - SLEEPER_SPACING_M).abs() < 0.02,
+                "sleeper spacing changed across seam: {} at {} -> {}",
+                w[1] - w[0],
+                w[0],
+                w[1]
+            );
+        }
+        let z_end = track.sample(len).position.z;
+        assert!(
+            centres.first().copied().unwrap() > 0.0 && centres.last().copied().unwrap() < z_end
+        );
     }
 }

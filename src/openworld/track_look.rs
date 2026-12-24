@@ -42,7 +42,7 @@ pub const BED_JOIN_MAX_M: f32 = BALLAST_HALF_W * 2.0 + BED_GAP_HALF_M * 2.0;
 /// Centres closer than this are the same line, not two tracks.
 pub const MIN_TRACK_SPACING_M: f32 = 1.8;
 /// Rail top above the flat trackbed ground (bed + ballast + rail).
-pub const RAIL_TOP_ABOVE_BED_M: f32 = BALLAST_DEPTH_M + 0.55;
+pub const RAIL_TOP_ABOVE_BED_M: f32 = BALLAST_DEPTH_M + BALLAST_SHOULDER_DROP_M;
 /// Half width of a rail head.
 pub const RAIL_HALF_W_M: f32 = 0.036;
 /// Depth of the rail web below the rail head.
@@ -137,16 +137,33 @@ pub fn sleeper_shade_at(x: f32, z: f32) -> f32 {
 /// Emit the ballast bed, shoulders, rails, rail webs and sleepers for one
 /// contiguous run of track samples. This is the only code that builds track.
 pub fn emit_track_bed(chunk: &mut PhotoChunk, samples: &[TrackBedSample]) {
-    emit_track_bed_inner(chunk, samples, true);
+    emit_track_bed_inner(chunk, samples, true, false, false);
+}
+
+/// Emit a track bed pair with explicit real corridor-end sleeper clipping.
+/// Chunk seams are never clipped here; whole pairs cross them unbroken.
+pub fn emit_track_bed_ends(
+    chunk: &mut PhotoChunk,
+    samples: &[TrackBedSample],
+    clip_start: bool,
+    clip_end: bool,
+) {
+    emit_track_bed_inner(chunk, samples, true, clip_start, clip_end);
 }
 
 /// Emit the same track bed and rails without the short plain-line sleepers.
 /// Used inside a turnout where the long bearer layer replaces the sleepers.
 pub fn emit_track_bed_no_sleepers(chunk: &mut PhotoChunk, samples: &[TrackBedSample]) {
-    emit_track_bed_inner(chunk, samples, false);
+    emit_track_bed_inner(chunk, samples, false, false, false);
 }
 
-fn emit_track_bed_inner(chunk: &mut PhotoChunk, samples: &[TrackBedSample], with_sleepers: bool) {
+fn emit_track_bed_inner(
+    chunk: &mut PhotoChunk,
+    samples: &[TrackBedSample],
+    with_sleepers: bool,
+    clip_start: bool,
+    clip_end: bool,
+) {
     if samples.len() < 2 {
         return;
     }
@@ -280,12 +297,12 @@ fn emit_track_bed_inner(chunk: &mut PhotoChunk, samples: &[TrackBedSample], with
                 let nt1 = p + r1 + right * w;
                 let rail_drop = Vec3::new(0.0, -RAIL_WEB_DEPTH_M, 0.0);
                 chunk.solid(look.rail_head).quad(
-                    [rt0, nt0, nt1, rt1],
+                    [rt0, rt1, nt1, nt0],
                     [
                         railv(side - w, ps),
-                        railv(side - w, s),
-                        railv(side + w, s),
                         railv(side + w, ps),
+                        railv(side + w, s),
+                        railv(side - w, s),
                     ],
                     look.rail_head_colour,
                 );
@@ -313,6 +330,15 @@ fn emit_track_bed_inner(chunk: &mut PhotoChunk, samples: &[TrackBedSample], with
             }
         }
 
+        if !hide_rails {
+            bevy::log::trace!(
+                "track rails: segment {:.2}-{:.2} m emits both rails at +/-{:.4} m",
+                ps,
+                s,
+                RAIL_HALF_SPACING_M
+            );
+        }
+
         super::builder::set_proof_tag("sleeper");
         if has_bed && !hide_sleepers {
             // Sleepers: the same timber block, spacing and shade rule everywhere.
@@ -332,6 +358,12 @@ fn emit_track_bed_inner(chunk: &mut PhotoChunk, samples: &[TrackBedSample], with
                         break;
                     }
                     if d < ps - EPS {
+                        k += 1;
+                        continue;
+                    }
+                    if (clip_start && d - SLEEPER_HALF_W_M < ps - EPS)
+                        || (clip_end && d + SLEEPER_HALF_W_M > s + EPS)
+                    {
                         k += 1;
                         continue;
                     }
@@ -402,9 +434,10 @@ mod tests {
     use super::*;
 
     fn straight() -> Vec<TrackBedSample> {
+        // Project convention: north heading has right vector (-1, 0, 0).
         vec![
-            TrackBedSample::plain(Vec3::new(0.0, 10.0, 0.0), Vec3::X, 0.0),
-            TrackBedSample::plain(Vec3::new(0.0, 10.0, 10.0), Vec3::X, 10.0),
+            TrackBedSample::plain(Vec3::new(0.0, 10.0, 0.0), Vec3::NEG_X, 0.0),
+            TrackBedSample::plain(Vec3::new(0.0, 10.0, 10.0), Vec3::NEG_X, 10.0),
         ]
     }
 
@@ -662,6 +695,51 @@ mod tests {
             assert_eq!(a.1.positions, b.1.positions);
             assert_eq!(a.1.uvs, b.1.uvs);
             assert_eq!(a.1.colors, b.1.colors);
+        }
+    }
+    #[test]
+    fn rail_heads_face_up_and_each_segment_emits_two_rails() {
+        for samples in [
+            straight(),
+            vec![
+                TrackBedSample::plain(Vec3::new(10.0, 10.0, 0.0), Vec3::NEG_X, 0.0),
+                TrackBedSample::plain(Vec3::new(10.0, 10.0, 10.0), Vec3::NEG_X, 10.0),
+            ],
+        ] {
+            let mut chunk = PhotoChunk::default();
+            emit_track_bed(&mut chunk, &samples);
+            let head = mesh(&chunk, Surface::RailSteel);
+            // Each segment emits two rail head quads: 8 vertices.
+            assert_eq!(head.positions.len(), (samples.len() - 1) * 8);
+            for rail in head.positions.chunks_exact(4) {
+                let a = Vec3::from_array(rail[0]);
+                let b = Vec3::from_array(rail[1]);
+                let c = Vec3::from_array(rail[2]);
+                let n = (b - a).cross(c - a).normalize_or_zero();
+                assert!(
+                    n.y > 0.9,
+                    "rail head top must face up (visible from above), got normal {n:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn real_track_ends_keep_sleepers_inside_the_bed() {
+        let mut chunk = PhotoChunk::default();
+        let a = TrackBedSample::plain(Vec3::new(0.0, 10.0, 0.0), Vec3::X, 0.0);
+        let b = TrackBedSample::plain(Vec3::new(0.0, 10.0, 5.0), Vec3::X, 5.0);
+        let c = TrackBedSample::plain(Vec3::new(0.0, 10.0, 10.0), Vec3::X, 10.0);
+        emit_track_bed_ends(&mut chunk, &[a, b], true, false);
+        emit_track_bed_ends(&mut chunk, &[b, c], false, true);
+        let sleepers = mesh(&chunk, Surface::Sleeper);
+        assert!(!sleepers.boxes.is_empty());
+        for (lo, hi) in &sleepers.boxes {
+            let half = SLEEPER_HALF_W_M;
+            assert!(
+                lo.z >= -half + 0.01 && hi.z <= 10.0 + half - 0.01,
+                "sleeper overhangs the real bed end: {lo:?} {hi:?}"
+            );
         }
     }
 }

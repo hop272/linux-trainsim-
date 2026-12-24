@@ -2,7 +2,7 @@
 //! `TrackPath`: real OSM geometry, ground height from the Copernicus DEM,
 //! smoothed into a drivable rail profile with a safe gradient.
 
-use bevy::math::Vec2;
+use bevy::math::{Vec2, Vec3};
 use bevy::prelude::Resource;
 
 use super::LatLon;
@@ -195,12 +195,21 @@ impl Alignment {
         if self.samples.len() < 2 {
             return (0, 0.0);
         }
-        // Samples are evenly spaced along the route; the last interval can
-        // be a little shorter than the rest.
-        let step = (self.samples[1].s_m - self.samples[0].s_m).max(1e-3);
-        let t = (s.max(0.0) / step).min((self.samples.len() - 1) as f32);
-        let i = (t.floor() as usize).min(self.samples.len() - 2);
-        (i, t - i as f32)
+        let total = self.samples.last().map(|sm| sm.s_m).unwrap_or(0.0);
+        if !s.is_finite() || s <= 0.0 {
+            return (0, 0.0);
+        }
+        if s >= total {
+            return (self.samples.len() - 2, 1.0);
+        }
+        let idx = self
+            .samples
+            .partition_point(|sm| sm.s_m <= s)
+            .clamp(1, self.samples.len() - 1);
+        let a = &self.samples[idx - 1];
+        let b = &self.samples[idx];
+        let span = (b.s_m - a.s_m).max(1e-6);
+        (idx - 1, ((s - a.s_m) / span).clamp(0.0, 1.0))
     }
 
     /// Interpolated local position (x, rail level relative to the base, z)
@@ -452,7 +461,18 @@ pub fn build_alignment_with_os(
             Some(points) => points,
             None => plan.points.clone(),
         };
-    let route_points: Vec<LatLon> = if live.is_empty() {
+    // Network Rail route geometry is already the fitted centreline of its
+    // links. Do not rewrite it with OSM junction/turnout heuristics and do not
+    // resample it coarser: every fitted route vertex is kept as an alignment
+    // vertex, so track, ballast, rails, train and camera share one line.
+    let nwr_route = !corridor.nwr_routed_way_ids.is_empty()
+        || !corridor.nwr_switches.is_empty()
+        || corridor
+            .rail
+            .ways
+            .iter()
+            .any(|w| w.tags.way_id <= -2_000_000);
+    let route_points: Vec<LatLon> = if nwr_route || live.is_empty() {
         base_points
     } else {
         let mut detection = super::junction::detect(&live);
@@ -468,7 +488,25 @@ pub fn build_alignment_with_os(
         }
         super::turnout::apply_detection_to_route(&base_points, &detection)
     };
-    let (points, _, total) = resample_polyline(&route_points, ALIGN_STEP_M)?;
+    let (points, s_vals, total) = if nwr_route {
+        let origin = route_points[0];
+        let locals: Vec<Vec2> = route_points.iter().map(|p| to_local(origin, *p)).collect();
+        let mut s_vals = Vec::with_capacity(route_points.len());
+        let mut acc = 0.0f32;
+        s_vals.push(0.0);
+        for w in locals.windows(2) {
+            acc += w[0].distance(w[1]);
+            s_vals.push(acc);
+        }
+        let total = acc as f64;
+        (route_points, s_vals, total)
+    } else {
+        let (points, _, total) = resample_polyline(&route_points, ALIGN_STEP_M)?;
+        let n = points.len();
+        let step = total / (n - 1) as f64;
+        let s_vals: Vec<f32> = (0..n).map(|i| (i as f64 * step) as f32).collect();
+        (points, s_vals, total)
+    };
     let step = total / (points.len() - 1) as f64;
     let n = points.len();
     let origin = points[0];
@@ -541,7 +579,7 @@ pub fn build_alignment_with_os(
     for i in 0..n {
         let a = i.saturating_sub(1);
         let b = (i + 1).min(n - 1);
-        let ds = ((b - a) as f64 * step).max(1e-6) as f32;
+        let ds = (s_vals[b] - s_vals[a]).abs().max(1e-6);
         curvature[i] = wrap_angle(heading[b] - heading[a]) / ds;
     }
     let cs = curvature.clone();
@@ -557,12 +595,13 @@ pub fn build_alignment_with_os(
         // uses the same segment grades so its rail top matches the profile.
         let grade_percent = if n >= 2 {
             let a = i.min(n - 2);
-            ((elev[a + 1] - elev[a]) / step * 100.0) as f32
+            let ds = (s_vals[a + 1] - s_vals[a]).abs().max(1e-4) as f64;
+            ((elev[a + 1] - elev[a]) / ds * 100.0) as f32
         } else {
             0.0
         };
         samples.push(AlignSample {
-            s_m: (i as f64 * step) as f32,
+            s_m: s_vals[i],
             pos: points[i],
             local: locals[i],
             elev_m: elev[i] as f32,
@@ -1136,6 +1175,20 @@ pub fn track_from_alignment(
         stations,
         start_heading,
     )?;
+    let verts: Vec<(f32, Vec3, f32, f32, f32)> = alignment
+        .samples
+        .iter()
+        .map(|sm| {
+            (
+                sm.s_m,
+                Vec3::new(sm.local.x, sm.elev_m - alignment.base_elev_m, sm.local.y),
+                sm.heading,
+                sm.curvature,
+                sm.grade_percent,
+            )
+        })
+        .collect();
+    track.use_alignment_polyline(&verts);
     track.electrified = alignment.electrified;
     track.max_line_voltage = if alignment.electrified { 25_000.0 } else { 0.0 };
     Ok(track)
