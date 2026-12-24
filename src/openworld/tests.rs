@@ -612,6 +612,190 @@ fn alignment_clamps_grade() {
     assert!(last > alignment.samples[0].elev_m + 20.0);
 }
 
+/// Offline: the solved profile follows a hill with the gradient limit and
+/// smooth vertical curves, with no gradient step at any sample or join.
+#[test]
+fn vertical_profile_through_a_hill_is_smooth_and_gradient_limited() {
+    use super::corridor::CorridorData;
+    use super::route_build::{
+        MAX_GRADE_PERCENT, MAX_GRADE_RATE_PERCENT_PER_M, build_alignment, track_from_alignment,
+    };
+    let plan = flat_plan();
+    let corridor = CorridorData::default();
+    let alignment = build_alignment(&plan, &corridor, |p| {
+        let f = ((p.lon + 4.0) / 0.02).clamp(0.0, 1.0);
+        let g = (-((f - 0.5) / 0.22).powi(2)).exp();
+        Ok((100.0 + 30.0 * g) as f32)
+    })
+    .expect("alignment");
+    let step = (alignment.samples[1].s_m - alignment.samples[0].s_m) as f64;
+    let mut max_grade = 0.0f32;
+    let mut max_rate = 0.0f64;
+    let mut lo = f32::INFINITY;
+    let mut hi = f32::NEG_INFINITY;
+    for sm in &alignment.samples {
+        max_grade = max_grade.max(sm.grade_percent.abs());
+        lo = lo.min(sm.elev_m);
+        hi = hi.max(sm.elev_m);
+    }
+    for w in alignment.samples.windows(2) {
+        let dg = (w[1].grade_percent - w[0].grade_percent).abs() as f64;
+        max_rate = max_rate.max(dg / step);
+    }
+    assert!(
+        max_grade <= MAX_GRADE_PERCENT as f32 + 0.05,
+        "hill gradient {max_grade}% above {}%",
+        MAX_GRADE_PERCENT
+    );
+    assert!(
+        max_rate <= MAX_GRADE_RATE_PERCENT_PER_M * 1.05,
+        "grade change {max_rate}%/m above {}%/m (gradient kink)",
+        MAX_GRADE_RATE_PERCENT_PER_M
+    );
+    assert!(
+        hi - lo > 4.0,
+        "the profile follows the hill: range {lo}..{hi} m"
+    );
+    // The game track uses the same grade segments, so its rail top matches
+    // the profile at chunk boundaries and joins.
+    let track = track_from_alignment(&alignment, "hill", "test").expect("track");
+    for s in [0.0f32, 500.0, 1000.0, alignment.length_m] {
+        let s = s.min(track.length);
+        let smp = track.sample(s);
+        let (_, y_rel) = alignment.local_at(s);
+        assert!(
+            (smp.position.y - y_rel).abs() < 0.05,
+            "track y {} vs profile {y_rel} at s {s}",
+            smp.position.y
+        );
+    }
+}
+
+/// Offline: a wood (a high DEM patch over the track) does not lift the rail.
+#[test]
+fn wood_over_a_straight_route_does_not_lift_the_profile() {
+    use super::corridor::CorridorData;
+    use super::route_build::build_alignment;
+    let plan = flat_plan();
+    let corridor = CorridorData::default();
+    let alignment = build_alignment(&plan, &corridor, |p| {
+        let f = ((p.lon + 4.0) / 0.02).clamp(0.0, 1.0);
+        // A 15 m high canopy patch over about 370 m of the line.
+        Ok(if (0.35..=0.65).contains(&f) {
+            115.0
+        } else {
+            100.0
+        })
+    })
+    .expect("alignment");
+    for sm in &alignment.samples {
+        assert!(
+            (sm.elev_m - 100.0).abs() < 0.25,
+            "wood lifted rail to {} m at s {}",
+            sm.elev_m,
+            sm.s_m
+        );
+    }
+}
+
+/// Offline: a step in the DEM is logged and smoothed into a vertical curve,
+/// not turned into a bump in the rail.
+#[test]
+fn dem_step_is_logged_and_smoothed_into_a_vertical_curve() {
+    use super::corridor::CorridorData;
+    use super::route_build::{
+        MAX_GRADE_PERCENT, MAX_GRADE_RATE_PERCENT_PER_M, PROFILE_DEM_DISAGREEMENT_M,
+        build_alignment,
+    };
+    let plan = flat_plan();
+    let corridor = CorridorData::default();
+    let alignment = build_alignment(&plan, &corridor, |p| {
+        let f = ((p.lon + 4.0) / 0.02).clamp(0.0, 1.0);
+        Ok(if f > 0.5 { 115.0 } else { 100.0 })
+    })
+    .expect("alignment");
+    assert!(
+        !alignment.profile_warnings.is_empty(),
+        "DEM/profile disagreement must be logged (limit {PROFILE_DEM_DISAGREEMENT_M} m)"
+    );
+    let step = (alignment.samples[1].s_m - alignment.samples[0].s_m) as f64;
+    let mut max_rate = 0.0f64;
+    for w in alignment.samples.windows(2) {
+        let dg = (w[1].grade_percent - w[0].grade_percent).abs() as f64;
+        max_rate = max_rate.max(dg / step);
+        assert!(
+            w[1].grade_percent.abs() <= MAX_GRADE_PERCENT as f32 + 0.05,
+            "step made grade {}%",
+            w[1].grade_percent
+        );
+        let dy = (w[1].elev_m - w[0].elev_m).abs();
+        assert!(
+            dy <= (MAX_GRADE_PERCENT as f32 / 100.0) * step as f32 + 0.02,
+            "step made a {dy} m rise in {step} m"
+        );
+    }
+    assert!(
+        max_rate <= MAX_GRADE_RATE_PERCENT_PER_M * 1.05,
+        "step made a grade kink {max_rate}%/m"
+    );
+}
+
+/// Offline: terrain at the track bed conforms to the finished rail profile
+/// across the corridor, with cuttings/embankments outside it.
+#[test]
+fn terrain_at_the_track_bed_matches_the_solved_profile() {
+    use super::dem::DemCache;
+    use super::mesh::terrain_height;
+    use super::route_build::{build_alignment, to_local};
+    use super::track_look::RAIL_TOP_ABOVE_BED_M;
+    use bevy::math::Vec2;
+    let plan = flat_plan();
+    let corridor = super::corridor::CorridorData::default();
+    let alignment = build_alignment(&plan, &corridor, |p| {
+        let f = ((p.lon + 4.0) / 0.02).clamp(0.0, 1.0);
+        Ok((100.0 + 20.0 * f) as f32)
+    })
+    .expect("alignment");
+    let mut dem = DemCache::new();
+    let spot = |s: f32| {
+        let (loc, rail) = alignment.local_at(s);
+        let (i, _) = alignment.at(s);
+        let sm = alignment.samples[i];
+        let heading = sm.heading;
+        let right = Vec2::new(-heading.cos(), heading.sin());
+        let bed = rail - RAIL_TOP_ABOVE_BED_M;
+        (loc, right, bed)
+    };
+    for s in [150.0f32, 400.0, 800.0, 1050.0] {
+        let (loc, right, bed) = spot(s);
+        for d in [-3.0f32, 0.0, 3.0] {
+            let y = terrain_height(&alignment, &mut dem, loc + right * d);
+            assert!(
+                (y - bed).abs() < 0.08,
+                "track bed at s {s}, lateral {d} is {y} not profile bed {bed}"
+            );
+        }
+        // Outside the track bed the ground returns to the natural DEM with a
+        // cutting or embankment slope, not a flat shelf.
+        let far = terrain_height(&alignment, &mut dem, loc + right * 120.0);
+        assert!(far.is_finite());
+    }
+    let _ = to_local;
+}
+
+/// A route with its own OpenRails track elevation keeps it unchanged.
+#[test]
+fn openrails_route_keeps_its_own_track_elevation() {
+    let ron = r#"(name: "Own elevation", segments: [(name: "a", length_m: 200.0, curve: Straight, grade_percent: 1.5), (name: "b", length_m: 200.0, curve: Straight, grade_percent: 0.5)])"#;
+    let track = crate::route::TrackPath::from_ron(ron).expect("OpenRails track");
+    let a = track.sample(50.0);
+    assert!((a.grade_percent - 1.5).abs() < 1e-4);
+    assert!((a.position.y - 0.75).abs() < 0.02, "y {}", a.position.y);
+    let b = track.sample(300.0);
+    assert!((b.grade_percent - 0.5).abs() < 1e-4);
+    assert!((b.position.y - 3.5).abs() < 0.03, "y {}", b.position.y);
+}
+
 /// Offline: polygon triangulation and point-in-polygon checks.
 #[test]
 fn geometry_helpers() {
@@ -2140,7 +2324,7 @@ fn road_at_same_level_is_resolved_by_ground_shape() {
     // Rail on an embankment: the rail sits at 100 m and the ground beside
     // the line is 6 m lower, so the road goes under it.
     let (embank, _, _) = crossing_alignment_with("", |p| {
-        Ok(if (p.lon + 3.0).abs() < 1e-6 {
+        Ok(if (p.lon + 3.0).abs() < 2e-4 {
             100.0
         } else {
             94.0
@@ -2158,7 +2342,7 @@ fn road_at_same_level_is_resolved_by_ground_shape() {
     // Rail in a cutting: the rail sits at 100 m and the ground beside the
     // line is 6 m higher, so the road goes over it.
     let (cutting, _, _) = crossing_alignment_with("", |p| {
-        Ok(if (p.lon + 3.0).abs() < 1e-6 {
+        Ok(if (p.lon + 3.0).abs() < 2e-4 {
             100.0
         } else {
             106.0

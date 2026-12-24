@@ -1614,6 +1614,9 @@ fn prepare_openworld(
             st.kind, st.s0, st.s1, st.height_m, st.name
         );
     }
+    for w in &alignment.profile_warnings {
+        info!("Open World rail profile: {w}");
+    }
     let source = match (nwr_active, os_corridor.is_some()) {
         (true, true) => {
             "Network Rail Track Model, OS Open Zoomstack, OpenStreetMap and Copernicus DEM"
@@ -1634,6 +1637,12 @@ fn prepare_openworld(
     if let Some(nwr) = &nwr_summary {
         summary.push_str("; ");
         summary.push_str(nwr);
+    }
+    if !alignment.profile_warnings.is_empty() {
+        summary.push_str(&format!(
+            "; {} DEM/profile warning(s)",
+            alignment.profile_warnings.len()
+        ));
     }
     let track = route_build::track_from_alignment(&alignment, route_name, &description)?;
     set_progress(progress, 0.95, "World data ready.");

@@ -5266,7 +5266,7 @@ fn build_portal(
     let inner = bore_outline(BORE_HALF_W, BORE_FLOOR_DROP, BORE_ARCH_C, BORE_ARCH_R, 8);
     // The outer headwall must reach the hill face around the portal. Take
     // the highest ground near the face and keep the arch above it.
-    let mut hill_top = smp.position.y + BORE_ARCH_C + BORE_ARCH_R + 0.35;
+    let mut hill_top = smp.position.y + BORE_ARCH_C + BORE_ARCH_R + 0.25;
     let pshift = frame_shift(alignment, track, face_s);
     for ds in [0.0f32, 1.5, 3.5] {
         let ss = (face_s + inward * ds).clamp(0.0, alignment.length_m);
@@ -5276,7 +5276,7 @@ fn build_portal(
             let px = ps.position.x + pr.x * lat;
             let pz = ps.position.z + pr.z * lat;
             let g = terrain_height(alignment, dem, Vec2::new(px - pshift.x, pz - pshift.y));
-            hill_top = hill_top.max(g + 0.35);
+            hill_top = hill_top.max(g + 0.25);
         }
     }
     // Outer arch apex follows the ground at the arch, with a small margin,
