@@ -476,9 +476,9 @@ def main(argv=None):
     made_up_lines = None
     if args.made_up_rail:
         mlat, mlon = [float(v) for v in args.made_up_rail.split(",")]
-        # Straight north-south rail line: 1.5 km each side, 100 m tunnel.
-        def ll(north_m):
-            return (mlat + north_m / 111320.0, mlon)
+        # Straight east-west rail line: 1.5 km each side, 100 m tunnel.
+        def ll(east_m):
+            return (mlat, mlon + east_m / (111320.0 * math.cos(math.radians(mlat))))
         made_up_lines = [[ll(y) for y in range(-1500, -49, 25)],
                          [ll(y) for y in range(-50, 51, 25)],
                          [ll(y) for y in range(50, 1501, 25)]]
