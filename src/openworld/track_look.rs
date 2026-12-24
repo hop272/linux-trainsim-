@@ -80,7 +80,7 @@ pub const TRACK_LOOK: TrackLook = TrackLook {
     ballast_colour: WHITE,
     sleeper_colour: WHITE,
     rail_head_colour: WHITE,
-    rail_web_colour: [0.62, 0.52, 0.46, 1.0],
+    rail_web_colour: [0.30, 0.28, 0.27, 1.0],
 };
 
 /// One cross-section of a track bed: rail top centre, right vector and the
@@ -131,17 +131,27 @@ pub fn track_uv(lateral: f32, arc: f32, tile: f32) -> Vec2 {
 /// Sleeper colour multiplier, taken from its local position so the same
 /// pattern continues across joins between track paths.
 pub fn sleeper_shade_at(x: f32, z: f32) -> f32 {
-    0.84 + hash01((x * 100.0).round() as i32, (z * 100.0).round() as i32, 17) * 0.26
+    0.92 + hash01((x * 100.0).round() as i32, (z * 100.0).round() as i32, 17) * 0.12
 }
 
 /// Emit the ballast bed, shoulders, rails, rail webs and sleepers for one
 /// contiguous run of track samples. This is the only code that builds track.
 pub fn emit_track_bed(chunk: &mut PhotoChunk, samples: &[TrackBedSample]) {
+    emit_track_bed_inner(chunk, samples, true);
+}
+
+/// Emit the same track bed and rails without the short plain-line sleepers.
+/// Used inside a turnout where the long bearer layer replaces the sleepers.
+pub fn emit_track_bed_no_sleepers(chunk: &mut PhotoChunk, samples: &[TrackBedSample]) {
+    emit_track_bed_inner(chunk, samples, false);
+}
+
+fn emit_track_bed_inner(chunk: &mut PhotoChunk, samples: &[TrackBedSample], with_sleepers: bool) {
     if samples.len() < 2 {
         return;
     }
     let hide_ballast = super::builder::proof_hidden("ballast");
-    let hide_sleepers = super::builder::proof_hidden("sleepers");
+    let hide_sleepers = !with_sleepers || super::builder::proof_hidden("sleepers");
     let hide_rails = super::builder::proof_hidden("rails");
     let look = TRACK_LOOK;
     let drop = Vec3::new(0.0, -BALLAST_DEPTH_M, 0.0);
@@ -310,9 +320,21 @@ pub fn emit_track_bed(chunk: &mut PhotoChunk, samples: &[TrackBedSample]) {
             if seg > 1e-4 {
                 let delta = Vec3::new(p.x - pp.x, 0.0, p.z - pp.z);
                 let yaw = delta.x.atan2(delta.z);
-                let mut k = (ps / SLEEPER_SPACING_M).ceil() as i64;
-                while (k as f32) * SLEEPER_SPACING_M < s - 1e-4 {
+                // Lay sleepers on one global arc-length grid. A small
+                // tolerance at pair boundaries makes sure a sleeper exactly
+                // on a boundary is laid once and never skipped, so no dark
+                // gap opens across a 2.5 m segment join.
+                const EPS: f32 = 1e-3;
+                let mut k = (((ps - EPS) / SLEEPER_SPACING_M).ceil() as i64).max(0);
+                loop {
                     let d = k as f32 * SLEEPER_SPACING_M;
+                    if d >= s - EPS {
+                        break;
+                    }
+                    if d < ps - EPS {
+                        k += 1;
+                        continue;
+                    }
                     let t = ((d - ps) / seg).clamp(0.0, 1.0);
                     let q = pp.lerp(p, t);
                     let shade = sleeper_shade_at(q.x, q.z);
@@ -564,6 +586,67 @@ mod tests {
                     assert!(dxz > 1e-3 || dy < 1e-3, "vertical face edge in end cap");
                 }
             }
+        }
+    }
+
+    #[test]
+    fn sleepers_cover_the_full_length_with_even_spacing() {
+        let mut chunk = PhotoChunk::default();
+        // Emit in odd arc slices, including boundaries just past a sleeper
+        // grid point, as chunk clipping and resampling can produce.
+        let cuts = [0.0f32, 1.9500001, 4.0, 6.5004, 7.8, 10.0];
+        for pair in cuts.windows(2) {
+            let a = TrackBedSample::plain(Vec3::new(0.0, 10.0, pair[0]), Vec3::X, pair[0]);
+            let b = TrackBedSample::plain(Vec3::new(0.0, 10.0, pair[1]), Vec3::X, pair[1]);
+            emit_track_bed(&mut chunk, &[a, b]);
+        }
+        let sleepers = mesh(&chunk, Surface::Sleeper);
+        let mut zs: Vec<f32> = sleepers
+            .boxes
+            .iter()
+            .map(|(lo, hi)| (lo.z + hi.z) * 0.5)
+            .collect();
+        zs.sort_by(|a, b| a.total_cmp(b));
+        let expected = (9.998f32 / SLEEPER_SPACING_M).ceil() as usize + 1;
+        assert!(
+            zs.len() >= expected - 1 && zs.len() <= expected + 1,
+            "sleeper count {} for 10 m, expected about {expected}",
+            zs.len()
+        );
+        for pair in zs.windows(2) {
+            assert!(
+                ((pair[1] - pair[0]) - SLEEPER_SPACING_M).abs() < 0.01,
+                "sleeper gap {} m at z {}, {}",
+                pair[1] - pair[0],
+                pair[0],
+                pair[1]
+            );
+        }
+    }
+
+    #[test]
+    fn track_colours_come_from_the_shared_look() {
+        let mut chunk = PhotoChunk::default();
+        emit_track_bed(&mut chunk, &straight());
+        let ballast = mesh(&chunk, Surface::Ballast);
+        let sleepers = mesh(&chunk, Surface::Sleeper);
+        let head = mesh(&chunk, Surface::RailSteel);
+        let web = mesh(&chunk, Surface::MastSteel);
+        assert!(
+            ballast
+                .colors
+                .iter()
+                .all(|c| *c == TRACK_LOOK.ballast_colour)
+        );
+        assert!(
+            head.colors
+                .iter()
+                .all(|c| *c == TRACK_LOOK.rail_head_colour)
+        );
+        assert!(web.colors.iter().all(|c| *c == TRACK_LOOK.rail_web_colour));
+        for c in &sleepers.colors {
+            assert!(c[0] >= 0.9 && c[0] <= 1.05, "sleeper shade {}", c[0]);
+            assert!((c[0] - c[1]).abs() < 1e-5 && (c[1] - c[2]).abs() < 1e-5);
         }
     }
 

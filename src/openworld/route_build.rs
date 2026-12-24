@@ -14,8 +14,28 @@ use crate::route::{SpeedLimit, Station as RouteStation, TrackPath};
 
 /// Spacing of the alignment samples in metres.
 pub const ALIGN_STEP_M: f64 = 20.0;
-/// Highest gradient allowed in the built rail profile, in percent.
+/// Highest gradient allowed in the built rail profile, in percent (1 in 40).
 pub const MAX_GRADE_PERCENT: f64 = 2.5;
+/// Largest allowed change of gradient along the route, percent per metre.
+/// At 0.01 %/m the vertical curve radius is about 10,000 m, so a full 2.5%
+/// change of gradient is spread over 250 m and is not visible as a bump.
+pub const MAX_GRADE_RATE_PERCENT_PER_M: f64 = 0.01;
+/// Offsets across the track bed used to sample the DEM for the profile, m.
+/// A median over these points rejects tree and building spikes in the DEM.
+pub const DEM_CORRIDOR_OFFSETS_M: [f64; 9] = [-10.0, -7.5, -5.0, -2.5, 0.0, 2.5, 5.0, 7.5, 10.0];
+/// A cross-section whose median is this much above its lower quartile is
+/// treated as a tree canopy or building spike and the lower value is used.
+const DEM_SPIKE_SKEW_M: f64 = 4.0;
+/// Half window of the along-route median filter for the profile target, m.
+/// A wood or village patch shorter than this window does not lift the line.
+pub const PROFILE_ROBUST_HALF_WINDOW_M: f64 = 400.0;
+/// Half window of the light straightening smooth after the median filter, m.
+pub const PROFILE_SMOOTH_HALF_WINDOW_M: f64 = 100.0;
+/// Log when the DEM and the solved rail profile disagree by more than this
+/// over a short distance, instead of bending the rail to the DEM, m.
+pub const PROFILE_DEM_DISAGREEMENT_M: f64 = 6.0;
+/// Minimum run length of a DEM/profile disagreement before it is logged, m.
+pub const PROFILE_DEM_DISAGREEMENT_RUN_M: f64 = 40.0;
 
 /// Metres per degree of longitude and latitude at a latitude.
 pub fn metres_per_deg(lat_deg: f64) -> (f64, f64) {
@@ -152,6 +172,9 @@ pub struct Alignment {
     pub structures: Vec<AlignStructure>,
     /// Road crossings along the route, resolved from the OSM tags and ground.
     pub road_crossings: Vec<RoadCrossing>,
+    /// Logged cases where the DEM and the solved rail profile disagree by
+    /// more than the allowed amount over a short distance.
+    pub profile_warnings: Vec<String>,
 }
 
 impl Alignment {
@@ -245,6 +268,147 @@ pub fn resample_polyline(
     Ok((out, s_out, total))
 }
 
+/// Median of a slice of heights, copying to keep the caller's order.
+fn median_height(values: &[f64]) -> f64 {
+    if values.is_empty() {
+        return 0.0;
+    }
+    let mut v = values.to_vec();
+    v.sort_by(f64::total_cmp);
+    let m = v.len() / 2;
+    if v.len() % 2 == 1 {
+        v[m]
+    } else {
+        (v[m - 1] + v[m]) * 0.5
+    }
+}
+
+/// Robust ground height from the DEM samples across the track bed. The
+/// median rejects spikes from trees and buildings; when the median sits well
+/// above the lower quartile, the lower quartile is used instead so a canopy
+/// or roofs over more than half the samples do not lift the railway.
+fn robust_cross_section(mut values: Vec<f64>) -> f64 {
+    if values.is_empty() {
+        return 0.0;
+    }
+    values.sort_by(f64::total_cmp);
+    let med = median_height(&values);
+    if values.len() >= 4 {
+        let q25 = values[(values.len() - 1) / 4];
+        if med - q25 > DEM_SPIKE_SKEW_M {
+            return q25;
+        }
+    }
+    med
+}
+
+/// Build the profile target from the robust ground: a long along-route
+/// median filter rejects a wood or village patch, then two light passes
+/// straighten the small steps of the median without lifting a flat line.
+fn vertical_profile_target(raw: &[f64], step: f64) -> Vec<f64> {
+    let n = raw.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    let half = ((PROFILE_ROBUST_HALF_WINDOW_M / step.max(1.0)).round() as usize).max(1);
+    let mut target = Vec::with_capacity(n);
+    for i in 0..n {
+        let lo = i.saturating_sub(half);
+        let hi = (i + half).min(n - 1);
+        target.push(median_height(&raw[lo..=hi]));
+    }
+    let sh = ((PROFILE_SMOOTH_HALF_WINDOW_M / step.max(1.0)).round() as usize).max(1);
+    for _ in 0..2 {
+        let src = target.clone();
+        for (i, t) in target.iter_mut().enumerate() {
+            let lo = i.saturating_sub(sh);
+            let hi = (i + sh).min(n - 1);
+            let sum: f64 = src[lo..=hi].iter().sum();
+            *t = sum / (hi - lo + 1) as f64;
+        }
+    }
+    target
+}
+
+/// Solve the rail vertical profile: clamp the gradient to the hard limit and
+/// smooth every change of gradient into a vertical curve. The result is a
+/// smooth line: no step in gradient at any sample, link join or chunk edge.
+fn solve_vertical_profile(target: &[f64], step: f64) -> Vec<f64> {
+    let n = target.len();
+    if n < 2 {
+        return target.to_vec();
+    }
+    let max_g = MAX_GRADE_PERCENT / 100.0;
+    let max_dg = MAX_GRADE_RATE_PERCENT_PER_M / 100.0 * step;
+    let mut grades: Vec<f64> = (0..n - 1)
+        .map(|i| (target[i + 1] - target[i]) / step)
+        .collect();
+    for _ in 0..64 {
+        for g in &mut grades {
+            *g = g.clamp(-max_g, max_g);
+        }
+        for i in 1..grades.len() {
+            grades[i] = grades[i].clamp(grades[i - 1] - max_dg, grades[i - 1] + max_dg);
+        }
+        for i in (0..grades.len() - 1).rev() {
+            grades[i] = grades[i].clamp(grades[i + 1] - max_dg, grades[i + 1] + max_dg);
+        }
+    }
+    let mut elev = Vec::with_capacity(n);
+    elev.push(target[0]);
+    for g in &grades {
+        elev.push(elev[elev.len() - 1] + g * step);
+    }
+    // Keep the profile on the ground datum by removing the mean offset. This
+    // changes no gradient and no vertical curve.
+    let mean_t = target.iter().sum::<f64>() / n as f64;
+    let mean_e = elev.iter().sum::<f64>() / n as f64;
+    let offset = mean_t - mean_e;
+    for e in &mut elev {
+        *e += offset;
+    }
+    elev
+}
+
+/// Find runs where the robust DEM and the solved profile disagree by more
+/// than the allowed amount. The rail is not bent to fit the DEM; the
+/// disagreement is logged for the plan.
+fn profile_disagreement_warnings(raw: &[f64], elev: &[f64], step: f64) -> Vec<String> {
+    let n = raw.len().min(elev.len());
+    let min_samples = ((PROFILE_DEM_DISAGREEMENT_RUN_M / step.max(1.0)).ceil() as usize).max(2);
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i < n {
+        if (raw[i] - elev[i]).abs() <= PROFILE_DEM_DISAGREEMENT_M {
+            i += 1;
+            continue;
+        }
+        let mut j = i;
+        let mut worst = 0.0f64;
+        let mut high_ground = false;
+        while j < n && (raw[j] - elev[j]).abs() > PROFILE_DEM_DISAGREEMENT_M {
+            let d = raw[j] - elev[j];
+            if d.abs() > worst {
+                worst = d.abs();
+                high_ground = d > 0.0;
+            }
+            j += 1;
+        }
+        let count = j - i;
+        if count >= min_samples || worst > PROFILE_DEM_DISAGREEMENT_M * 2.5 {
+            out.push(format!(
+                "DEM and rail profile disagree by {:.1} m (ground {} rail) from {:.0} to {:.0} m; kept the solved rail profile",
+                worst,
+                if high_ground { "above" } else { "below" },
+                i as f64 * step,
+                j as f64 * step
+            ));
+        }
+        i = j;
+    }
+    out
+}
+
 /// Build the alignment of a route from its polyline and a ground height
 /// function. The rail level follows the ground, smoothed and clamped to a
 /// safe gradient so trains never see a cliff in the profile.
@@ -307,58 +471,56 @@ pub fn build_alignment_with_os(
     let (points, _, total) = resample_polyline(&route_points, ALIGN_STEP_M)?;
     let step = total / (points.len() - 1) as f64;
     let n = points.len();
+    let origin = points[0];
+    let locals: Vec<Vec2> = points.iter().map(|p| to_local(origin, *p)).collect();
 
-    // Ground height at each sample.
+    // Robust ground height at each sample: a median over several points
+    // across the track bed, not one DEM pixel. Trees and buildings are
+    // surface spikes in GLO-30; the median and the along-route filter keep
+    // them from lifting the railway. The Track Model has no elevation, so
+    // the DEM is the only elevation source for the Open World profile.
     let mut raw_g: Vec<f64> = Vec::with_capacity(n);
-    for p in &points {
-        raw_g.push(ground_height(*p)? as f64);
-    }
-    let mut elev = raw_g.clone();
-
-    // Smooth the profile (moving average, three passes, window about 400 m):
-    // a real line bridges a river or a small valley instead of dipping into
-    // it, and a rail profile is gentle over hundreds of metres.
-    let half = (130.0 / step.max(1.0)).round() as isize;
-    let half = half.clamp(1, 40) as usize;
-    for _ in 0..3 {
-        let src = elev.clone();
-        for i in 0..n {
-            let lo = i.saturating_sub(half);
-            let hi = (i + half).min(n - 1);
-            let sum: f64 = src[lo..=hi].iter().sum();
-            elev[i] = sum / (hi - lo + 1) as f64;
+    for i in 0..n {
+        let a = locals[i.saturating_sub(1)];
+        let b = locals[(i + 1).min(n - 1)];
+        let mut tangent = b - a;
+        if tangent.length_squared() < 1e-6 {
+            tangent = Vec2::Y;
         }
+        let tangent = tangent.normalize();
+        let right = Vec2::new(tangent.y, -tangent.x);
+        let mut samples = Vec::with_capacity(DEM_CORRIDOR_OFFSETS_M.len());
+        for off in DEM_CORRIDOR_OFFSETS_M {
+            let q = from_local(origin, locals[i] + right * off as f32);
+            samples.push(ground_height(q)? as f64);
+        }
+        raw_g.push(robust_cross_section(samples));
     }
-    // Bridges and tunnels from the OSM tags of the ways on the route: the
-    // rail runs straight from end to end of the structure instead of
-    // following the valley or the hill, and a tagged bridge height lifts the
-    // deck to at least that height above the lowest ground under it.
-    // Clamp the gradient: forward pass limits climbs, backward limits drops.
-    let max_dy = MAX_GRADE_PERCENT / 100.0 * step;
-    for i in 1..n {
-        let hi = elev[i - 1] + max_dy;
-        let lo = elev[i - 1] - max_dy;
-        elev[i] = elev[i].clamp(lo, hi);
-    }
-    for i in (0..n - 1).rev() {
-        let hi = elev[i + 1] + max_dy;
-        let lo = elev[i + 1] - max_dy;
-        elev[i] = elev[i].clamp(lo, hi);
-    }
+    let target = vertical_profile_target(&raw_g, step);
+    let mut elev = solve_vertical_profile(&target, step);
     // Bridges and tunnels from the OSM tags of the ways on the route: the
     // rail runs straight from end to end of the structure instead of
     // following the valley or the hill, and a tagged bridge height lifts the
     // deck to at least that height above the lowest ground under it, with a
     // ramp at the safe gradient on each approach.
+    let max_dy = MAX_GRADE_PERCENT / 100.0 * step;
     let structures = apply_structures(&points, &structure_sources, &raw_g, &mut elev, step, max_dy);
-
-    let origin = points[0];
+    let profile_warnings = profile_disagreement_warnings(&raw_g, &elev, step);
+    for w in &profile_warnings {
+        bevy::log::warn!("Open World rail profile: {w}");
+    }
+    bevy::log::info!(
+        "Open World rail profile: {n} samples, gradient limit {:.1}% (1 in {:.0}), grade change limit {:.2}%/m (vertical curves at every change), elevation from a robust Copernicus DEM sample only (the Network Rail Track Model gives no elevation); {} DEM/profile warning(s)",
+        MAX_GRADE_PERCENT,
+        100.0 / MAX_GRADE_PERCENT,
+        MAX_GRADE_RATE_PERCENT_PER_M,
+        profile_warnings.len()
+    );
     // The track path starts at height zero and integrates the grade, so
     // the alignment height origin is the rail level at the start of the
     // route. Everything that asks for a world height (terrain, pads, water,
     // features) is then in the same frame as the track the train drives on.
     let base_elev_m = elev[0] as f32;
-    let locals: Vec<Vec2> = points.iter().map(|p| to_local(origin, *p)).collect();
 
     // Heading from the local tangent.
     let mut heading = vec![0.0f32; n];
@@ -391,10 +553,14 @@ pub fn build_alignment_with_os(
 
     let mut samples = Vec::with_capacity(n);
     for i in 0..n {
-        let a = i.saturating_sub(1);
-        let b = (i + 1).min(n - 1);
-        let ds = ((b - a) as f64 * step).max(1e-6);
-        let grade_percent = ((elev[b] - elev[a]) / ds * 100.0) as f32;
+        // The segment grade from this sample to the next one; the track path
+        // uses the same segment grades so its rail top matches the profile.
+        let grade_percent = if n >= 2 {
+            let a = i.min(n - 2);
+            ((elev[a + 1] - elev[a]) / step * 100.0) as f32
+        } else {
+            0.0
+        };
         samples.push(AlignSample {
             s_m: (i as f64 * step) as f32,
             pos: points[i],
@@ -440,6 +606,7 @@ pub fn build_alignment_with_os(
         maxspeed_kmh: plan.maxspeed_kmh,
         structures,
         road_crossings,
+        profile_warnings,
     })
 }
 
@@ -637,6 +804,33 @@ fn resolve_road_crossings(
         }
     }
     out
+}
+
+/// Add the road crossings from a newly fetched corridor chunk to an
+/// existing alignment. The track profile stays as built; only the crossing
+/// records for the new roads are added.
+#[allow(dead_code)]
+pub(crate) fn extend_road_crossings(
+    alignment: &mut Alignment,
+    corridor: &CorridorData,
+    dem: &mut super::dem::DemCache,
+) {
+    if corridor.roads.is_empty() || alignment.samples.len() < 2 {
+        return;
+    }
+    let raw_g: Vec<f64> = alignment.samples.iter().map(|s| s.elev_m as f64).collect();
+    let base = alignment.base_elev_m;
+    let mut ground = |p: LatLon| -> Result<f32, String> {
+        let h = super::mesh::dem_ground(dem, p.lat, p.lon)
+            .ok_or_else(|| "no DEM ground".to_string())?;
+        Ok(h + base)
+    };
+    let found = resolve_road_crossings(corridor, &alignment.samples, &raw_g, &mut ground);
+    let ids: std::collections::HashSet<i64> = corridor.roads.iter().map(|r| r.id).collect();
+    alignment
+        .road_crossings
+        .retain(|c| !ids.contains(&c.road_id));
+    alignment.road_crossings.extend(found);
 }
 
 fn dist_point_segment(p: Vec2, a: Vec2, b: Vec2) -> f32 {
@@ -913,7 +1107,9 @@ pub fn track_from_alignment(
         let b = &alignment.samples[i + 1];
         let len = (b.s_m - a.s_m).max(0.05);
         let curvature = (a.curvature + b.curvature) * 0.5;
-        let grade = (a.grade_percent + b.grade_percent) * 0.5;
+        // Exact segment grade from the solved profile, so the rail top on the
+        // game track matches the alignment and the terrain conforms to it.
+        let grade = ((b.elev_m - a.elev_m) / len * 100.0).clamp(-20.0, 20.0);
         segments.push((format!("OpenWorld {}", i + 1), len, curvature, grade));
     }
     let line_kmh = alignment

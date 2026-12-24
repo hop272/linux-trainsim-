@@ -495,7 +495,9 @@ pub fn update_hud(
     let next = track.next_limit_for(state.s_front, state.consist_length, forward);
     let excess = speed_kmh - current_limit;
 
-    let speed_text = format!("{speed_kmh:.0} km/h");
+    let unit = settings.speed_unit;
+    let unit_label = unit.label();
+    let speed_text = format!("{:.0} {unit_label}", unit.from_kmh(speed_kmh));
     let throttle_on = state.throttle.clamp(0, MAX_THROTTLE);
     let brake_on = state.brake.clamp(0, MAX_BRAKE);
     let throttle_text = format!("{:.0} %", state.throttle_fraction() * 100.0);
@@ -528,10 +530,12 @@ pub fn update_hud(
 
     let limit_text = match next {
         Some((distance, limit, _)) if current_limit > 0.0 => format!(
-            "{current_limit:.0} km/h  >  {limit:.0} in {:.0} m",
+            "{:.0} {unit_label}  >  {:.0} {unit_label} in {:.0} m",
+            unit.from_kmh(current_limit),
+            unit.from_kmh(limit),
             distance.max(0.0)
         ),
-        _ if current_limit > 0.0 => format!("{current_limit:.0} km/h"),
+        _ if current_limit > 0.0 => format!("{:.0} {unit_label}", unit.from_kmh(current_limit)),
         _ => "--".to_string(),
     };
 
@@ -558,7 +562,8 @@ pub fn update_hud(
     let mut warning_text = if excess > 0.5 {
         if excess > 5.0 {
             format!(
-                "OVERSPEED  +{excess:.0} km/h ({})",
+                "OVERSPEED  +{:.0} {unit_label} ({})",
+                unit.from_kmh(excess),
                 if settings.enforce_speed_limit {
                     "light brake assist"
                 } else {
@@ -566,7 +571,7 @@ pub fn update_hud(
                 }
             )
         } else {
-            format!("OVERSPEED  +{excess:.0} km/h")
+            format!("OVERSPEED  +{:.0} {unit_label}", unit.from_kmh(excess))
         }
     } else {
         String::new()

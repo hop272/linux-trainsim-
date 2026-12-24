@@ -232,6 +232,13 @@ pub(super) fn build_settings(
                         );
                         setting_row(
                             left,
+                            "Speed units",
+                            MenuLabel::SpeedUnit,
+                            MenuAction::CycleSpeedUnit(-1),
+                            MenuAction::CycleSpeedUnit(1),
+                        );
+                        setting_row(
+                            left,
                             "Speed limit assist",
                             MenuLabel::Enforce,
                             MenuAction::ToggleEnforce,

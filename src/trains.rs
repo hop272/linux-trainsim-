@@ -573,14 +573,27 @@ mod tests {
         assert_eq!(class66.max_speed_kmh, 120.0);
         assert_eq!(class66.power_kw, 2460.0);
         assert_eq!(class66.max_tractive_kn, 409.0);
-        // The electric unit tops the 125 mph (201 km/h) range.
+        // The electric unit reaches 140 mph (226 km/h) and still has power
+        // left to pull against its straight-track resistance at that speed.
         let electric = catalog
             .trains
             .iter()
             .find(|t| t.spec.kind == TrainKind::Electric)
             .expect("electric train");
-        assert!((electric.spec.max_speed_kmh - 201.0).abs() < 0.5);
+        let max_mph = crate::settings::kmh_to_mph(electric.spec.max_speed_kmh);
+        assert!(max_mph >= 140.0, "Pendolino max speed {max_mph} mph");
         assert!(electric.spec.power_kw > 4000.0);
+        let v140 = 140.0 * 0.447_04;
+        let mut pull_n = 0.0_f32;
+        let mut drag_n = 0.0_f32;
+        for phys in electric.spec.vehicle_physics_list() {
+            pull_n += crate::physics::traction_force_n(&phys, 1.0, v140);
+            drag_n += crate::physics::resistance_n(&phys, v140, 20.0);
+        }
+        assert!(
+            pull_n > drag_n,
+            "Pendolino full-throttle pull {pull_n} N must beat drag {drag_n} N at 140 mph"
+        );
         // The shunter is slow and heavy for its size.
         let shunter = catalog
             .trains

@@ -13,6 +13,12 @@ Some third-party parts keep their own licences. They are listed below.
 | [Bevy](https://bevyengine.org) 0.20.1 (`bevy`, `bevy_ui`) | MIT OR Apache-2.0 | Engine: rendering, UI, audio, input, windowing |
 | [ron](https://github.com/ron-rs/ron) 0.12.3 | MIT OR Apache-2.0 | Route and train data files |
 | [serde](https://serde.rs) 1.0.230 | MIT OR Apache-2.0 | Data file decoding |
+| [serde_json](https://github.com/serde-rs/json) 1.0.157 | MIT OR Apache-2.0 | OpenStreetMap and Open-Meteo JSON |
+| [ureq](https://github.com/algesten/ureq) 2.12.1 | MIT OR Apache-2.0 | Open World HTTPS fetch |
+| [flate2](https://github.com/rust-lang/flate2-rs) 1.1.11 | MIT OR Apache-2.0 | Copernicus DEM GeoTIFF sub-tile decompression |
+| [image](https://github.com/image-rs/image) 0.25.10 | MIT OR Apache-2.0 | Open World JPEG texture decode |
+| [rusqlite](https://github.com/rusqlite/rusqlite) 0.44.0 (bundled SQLite) | MIT, SQLite public domain | OS Open Zoomstack GeoPackage read |
+| [zip](https://github.com/zip-rs/zip2) 9.10.1 | MIT | Network Rail Track Model and OS zip read |
 | Rust standard library and the crates Bevy pulls in | MIT OR Apache-2.0 (see each crate) | Build and run time |
 
 The repository does not include `Cargo.lock`. The versions above come from
@@ -22,6 +28,15 @@ crate before a release.
 
 The game links against system libraries (Vulkan loader, X11, Wayland, ALSA,
 libxkbcommon). These are not bundled with this repository.
+
+## Development tools
+
+`assets/sounds/generate.py`, `tools/openworld_proof.py`,
+`tools/test_openworld_proof.py`, `tools/proof_display.sh` and
+`tools/openworld/build_basemap.py` are our own code. `tools/proof_display.sh`
+downloads Ubuntu packages into a private temp folder to provide a headless
+display and software Vulkan for proof runs; those packages keep their own
+licences and are not redistributed with this repository.
 
 ## Shaders
 
@@ -43,11 +58,15 @@ Open Font License. The full licence text is in `assets/fonts/OFL.txt`.
 
 ## Map and track data
 
-- Network Rail Track Model: Contains Network Rail Track Model data © Network Rail, licensed under the Open Government Licence v3.0. The player installs the zip in `localdata/nwr/`; the game reads it read-only and does not ship it.
-- OS Open Zoomstack: Contains OS data © Crown copyright and database right.
-- OpenStreetMap: Map data © OpenStreetMap contributors, ODbL 1.0.
-- Copernicus DEM GLO-30: © DLR e.V. 2010-2014, Airbus DS GmbH, ESA.
-- Open-Meteo weather data: CC BY 4.0.
+The credit lines below are the exact text shown by the game where the data
+is used.
+
+- **Network Rail Track Model**: Contains Network Rail Track Model data © Network Rail (Open Government Licence v3.0), https://www.nationalarchives.gov.uk/doc/open-government-licence/version/3/. The player downloads the Shapefile zip from raildata.org.uk and picks it in Options, or puts it in `localdata/nwr/`. The game reads the zip read-only, never unpacks it, and does not ship it.
+- **OS Open Zoomstack**: Contains OS data © Crown copyright and database right. Licensed under the Open Government Licence v3.0, https://www.nationalarchives.gov.uk/doc/open-government-licence/version/3/. The player downloads the GeoPackage through Options, or puts it in `localdata/os/`. The game reads it read-only and does not ship it.
+- **OpenStreetMap**: Map data © OpenStreetMap contributors, ODbL 1.0, https://opendatacommons.org/licenses/odbl/.
+- **Copernicus DEM GLO-30**: Elevation: Copernicus DEM GLO-30 © DLR e.V. 2010-2014, Airbus DS GmbH, ESA, https://doi.org/10.5270/ESA-c5d3d65.
+- **Natural Earth**: map background, public domain, https://www.naturalearthdata.com.
+- **Open-Meteo**: Weather data by Open-Meteo.com (CC BY 4.0), https://creativecommons.org/licenses/by/4.0/. Free access is for non-commercial use.
 
 ## Game content
 
@@ -83,7 +102,9 @@ copied or linked into this game, and the game is not derived from OpenRails
 source. The OpenRails source (`github.com/openrails/openrails`, GPL-3.0) was
 read as a format and behaviour reference, for example `SBR.cs`, `TokenID.cs`,
 `STFReader.cs`, `ShapeFile.cs`, `AceFile.cs`, `WorldFile.cs`, `EngineFile.cs`,
-`WagonFile.cs` and `MSTSWagon.cs`.
+`WagonFile.cs`, `MSTSWagon.cs`, `MSTSLocomotive.cs`, `Simulator.cs`,
+`CabViewFile.cs`, `CabViewDigitalRenderer.cs` and the sound and terrain
+file readers.
 
 Microsoft Train Simulator, OpenRails and railway company names and logos are
 the property of their owners. They are used here only as factual references
@@ -119,6 +140,20 @@ OpenStreetMap, elevation, model or texture data is stored in this repository.
   (https://creativecommons.org/licenses/by/4.0/). Free access is for
   non-commercial use; the credit line is shown on the map screen and in the
   content report.
+- **OS Open Zoomstack** (https://osdatahub.os.uk/downloads/open/OpenZoomstack):
+  optional Great Britain rail, stations, roads, buildings, woodland, contours
+  and surface water. Contains OS data © Crown copyright and database right,
+  licensed under the Open Government Licence v3.0. The player downloads the
+  GeoPackage through Options or puts it in `localdata/os/`; the game reads it
+  read-only and does not ship it. Credit line: `Contains OS data © Crown
+  copyright and database right`.
+- **Network Rail Track Model** (https://raildata.org.uk): optional Great
+  Britain Railway Links and Railway Nodes. Contains Network Rail Track Model
+  data © Network Rail (Open Government Licence v3.0). The player downloads
+  the Shapefile zip and picks it in Options, or puts it in `localdata/nwr/`;
+  the game reads the zip read-only, never unpacks it and does not ship it.
+  Credit line: `Contains Network Rail Track Model data © Network Rail (Open
+  Government Licence v3.0)`.
 - **VasTexture PBR materials** (https://sites.google.com/view/infinitexture/home):
   the Open World photoreal textures in `assets/openworld/textures/` are
   optimised copies of real-world photo-derived PBR materials from the

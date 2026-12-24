@@ -108,6 +108,8 @@ pub struct Settings {
     pub master_volume: f32,
     /// Mouse look multiplier, 0.2 to 4.0.
     pub mouse_sensitivity: f32,
+    /// Speed unit for the HUD and cab readouts: km/h (default) or mph.
+    pub speed_unit: SpeedUnit,
     pub selected_route: usize,
     pub selected_train: usize,
     /// 0 is Explore Route (no activity). 1 and up pick an activity from the
@@ -346,6 +348,51 @@ impl Settings {
     }
 }
 
+/// Kilometres per hour in one mile per hour.
+pub const KMH_PER_MPH: f32 = 1.609_344;
+
+/// Convert a speed from km/h to mph.
+pub fn kmh_to_mph(kmh: f32) -> f32 {
+    kmh / KMH_PER_MPH
+}
+
+/// Convert a speed from mph to km/h.
+pub fn mph_to_kmh(mph: f32) -> f32 {
+    mph * KMH_PER_MPH
+}
+
+/// Speed unit used by the HUD and cab speed readouts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum SpeedUnit {
+    #[default]
+    Kmh,
+    Mph,
+}
+
+impl SpeedUnit {
+    pub fn label(self) -> &'static str {
+        match self {
+            SpeedUnit::Kmh => "km/h",
+            SpeedUnit::Mph => "mph",
+        }
+    }
+
+    /// Convert a speed in km/h into the selected unit.
+    pub fn from_kmh(self, kmh: f32) -> f32 {
+        match self {
+            SpeedUnit::Kmh => kmh,
+            SpeedUnit::Mph => kmh_to_mph(kmh),
+        }
+    }
+
+    /// Step through the offered units.
+    pub fn next(self, step: i32) -> Self {
+        let order = [SpeedUnit::Kmh, SpeedUnit::Mph];
+        let current = order.iter().position(|u| *u == self).unwrap_or(0) as i32;
+        order[(current + step).rem_euclid(order.len() as i32) as usize]
+    }
+}
+
 /// Weather states for the driving environment.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Weather {
@@ -402,6 +449,7 @@ impl Default for Settings {
             sharpen_amount: SHARPEN_AMOUNT_DEFAULT,
             master_volume: 0.8,
             mouse_sensitivity: 1.0,
+            speed_unit: SpeedUnit::Kmh,
             selected_route: 0,
             selected_train: 0,
             selected_activity: 0,
@@ -794,6 +842,31 @@ mod tests {
         assert_eq!(bad.ow_wind_ms, 2.0);
         assert_eq!(bad.ow_visibility_m, 24_000.0);
         assert_eq!(bad.ow_time_speed, OW_CLOCK_SPEED_DEFAULT);
+    }
+
+    #[test]
+    fn speed_unit_conversion_and_toggle_default() {
+        assert!((mph_to_kmh(60.0) - 96.560_64).abs() < 1e-3);
+        assert!((kmh_to_mph(96.560_64) - 60.0).abs() < 1e-3);
+        assert!((kmh_to_mph(mph_to_kmh(125.0)) - 125.0).abs() < 1e-4);
+        let s = Settings::default();
+        assert_eq!(s.speed_unit, SpeedUnit::Kmh);
+        assert_eq!(s.speed_unit.label(), "km/h");
+        assert!((s.speed_unit.from_kmh(201.0) - 201.0).abs() < 1e-4);
+        assert_eq!(SpeedUnit::Kmh.next(1), SpeedUnit::Mph);
+        assert_eq!(SpeedUnit::Mph.next(1), SpeedUnit::Kmh);
+        assert_eq!(SpeedUnit::Kmh.next(-1), SpeedUnit::Mph);
+        assert_eq!(SpeedUnit::Mph.label(), "mph");
+        assert!((SpeedUnit::Mph.from_kmh(160.934_4) - 100.0).abs() < 1e-3);
+        // The choice is saved with the other settings.
+        let mut saved = Settings::default();
+        saved.speed_unit = SpeedUnit::Mph;
+        let text = ron::ser::to_string_pretty(&saved, ron::ser::PrettyConfig::default()).unwrap();
+        let back: Settings = ron::from_str(&text).unwrap();
+        assert_eq!(back.speed_unit, SpeedUnit::Mph);
+        // Old settings files without the field use the km/h default.
+        let old: Settings = ron::from_str("(quality: High, fsr: false)").unwrap();
+        assert_eq!(old.speed_unit, SpeedUnit::Kmh);
     }
 
     #[test]

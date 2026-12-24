@@ -581,18 +581,28 @@ pub fn build_map_screen(
                         for (i, result) in ui.search_results.iter().take(4).enumerate() {
                             let area = if result.display_name.trim().is_empty() {
                                 if result.kind.is_empty() {
-                                    "railway station".to_string()
+                                    String::new()
                                 } else {
                                     result.kind.clone()
                                 }
                             } else {
                                 result.display_name.clone()
                             };
-                            let name = format!(
-                                "{} — {}",
-                                result.name,
-                                truncate(&area, 46)
-                            );
+                            let dist = if result.distance_m < 1000.0 {
+                                format!("{:.0} m", result.distance_m.max(0.0))
+                            } else {
+                                format!("{:.1} km", result.distance_m / 1000.0)
+                            };
+                            let name = if area.trim().is_empty() {
+                                format!("{} — {}", result.name, dist)
+                            } else {
+                                format!(
+                                    "{} — {} — {}",
+                                    result.name,
+                                    truncate(&area, 34),
+                                    dist
+                                )
+                            };
                             map_button(
                                 panel,
                                 &name,
@@ -808,7 +818,10 @@ pub(crate) fn start_search(ui: &mut OpenWorldUi, net: &NetClient) -> bool {
         fallback
     ));
     let area_key = ui.view.visible_bbox().key();
-    let want_seed = known == 0 || fallback;
+    // Load the station seed for the visible map area once, even when the
+    // global cache already has stations from other places. That keeps the
+    // search over every source loaded for this area, including OS stations.
+    let want_seed = known == 0 || fallback || ui.stations_area != Some(area_key);
     let mut asked = false;
     if want_seed && ui.stations_area != Some(area_key) {
         ui.stations_area = Some(area_key);
@@ -832,23 +845,22 @@ pub(crate) fn start_search(ui: &mut OpenWorldUi, net: &NetClient) -> bool {
         ui.dirty_text = true;
         return had_results;
     }
-    ui.search_error.clear();
     ui.search_results = results;
-    ui.search_note = if fallback {
+    if ui.search_results.is_empty() {
         if asked {
-            format!(
-                "No station name matches '{}'. Showing nearest stations while other stations load…",
+            ui.search_error.clear();
+            ui.search_note = format!(
+                "No stations found for '{}' yet. Searching stations for this map area…",
                 query
-            )
+            );
         } else {
-            format!(
-                "No station name matches '{}'. Showing nearest stations to this view.",
-                query
-            )
+            ui.search_note.clear();
+            ui.search_error = format!("No stations found for '{}'.", query);
         }
     } else {
-        String::new()
-    };
+        ui.search_error.clear();
+        ui.search_note.clear();
+    }
     ui.dirty_text = true;
     true
 }

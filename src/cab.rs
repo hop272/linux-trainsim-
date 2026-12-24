@@ -348,6 +348,7 @@ pub fn update_cab(
 /// Animate the levers, the speedometer needle and the lamp colours.
 pub fn update_cab_controls(
     state: Res<TrainState>,
+    settings: Res<crate::settings::Settings>,
     signals: Res<SignalState>,
     aws: Res<AwsState>,
     scene: Option<Res<CabScene>>,
@@ -365,7 +366,7 @@ pub fn update_cab_controls(
     if let Ok(mut transform) = transforms.get_mut(scene.brake) {
         transform.rotation = Quat::from_rotation_x(-0.65 + 0.9 * brake_fraction);
     }
-    let speed_fraction = (state.speed_kmh() / 200.0).clamp(0.0, 1.0);
+    let speed_fraction = (settings.speed_unit.from_kmh(state.speed_kmh()) / 200.0).clamp(0.0, 1.0);
     if let Ok(mut transform) = transforms.get_mut(scene.needle) {
         transform.rotation = Quat::from_rotation_z(2.1 - 4.2 * speed_fraction);
     }

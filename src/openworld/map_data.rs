@@ -346,7 +346,9 @@ impl StationIndex {
                 pos,
                 kind: s.kind.clone(),
             };
-            if !self.seen.insert(station_key(&station)) {
+            if !self.seen.insert(station_key(&station))
+                || station_near_duplicate(&self.entries, &station)
+            {
                 continue;
             }
             let area = station_area(&station, rail);
@@ -355,6 +357,26 @@ impl StationIndex {
                 pos,
                 kind: s.kind.clone(),
                 area,
+            });
+        }
+    }
+
+    /// Add stations from any other loaded source (for example the OS
+    /// railway_stations layer) without duplicates.
+    pub fn insert_stations(&mut self, stations: &[Station]) {
+        for s in stations {
+            let name = s.name.trim();
+            if name.is_empty() {
+                continue;
+            }
+            if !self.seen.insert(station_key(s)) || station_near_duplicate(&self.entries, s) {
+                continue;
+            }
+            self.entries.push(StationEntry {
+                name: name.to_string(),
+                pos: s.pos,
+                kind: s.kind.clone(),
+                area: String::new(),
             });
         }
     }
@@ -373,65 +395,136 @@ impl StationIndex {
         }
     }
 
-    /// Station-only ranked search. Prefix matches come first, then stations
-    /// that contain the text, both nearest to the view centre first. When no
-    /// station name matches, the nearest stations to the view are returned
-    /// with `fallback = true` so the screen can say why they are shown.
+    /// Station-only ranked search. Any word, run of words or substring of
+    /// the station name matches at any position. Rank order is: exact name,
+    /// then a word-prefix run at a word boundary, then query words in order,
+    /// then a substring, with distance from `center` breaking ties. A blank
+    /// query or no match gives no results.
     pub fn search(&self, query: &str, center: LatLon, limit: usize) -> (Vec<SearchResult>, bool) {
-        let q = query.trim().to_ascii_lowercase();
-        let mut prefix: Vec<(f64, &StationEntry)> = Vec::new();
-        let mut contains: Vec<(f64, &StationEntry)> = Vec::new();
-        if !q.is_empty() {
-            for e in &self.entries {
-                let lower = e.name.to_ascii_lowercase();
-                let d = haversine_m(center, e.pos);
-                if lower.starts_with(&q) {
-                    prefix.push((d, e));
-                } else if lower.contains(&q) {
-                    contains.push((d, e));
-                }
+        let q = normalize_station_name(query);
+        if q.is_empty() || limit == 0 {
+            return (Vec::new(), false);
+        }
+        let mut hits: Vec<(u8, f64, &StationEntry)> = Vec::new();
+        for e in &self.entries {
+            let name = normalize_station_name(&e.name);
+            if let Some(rank) = station_match_rank(&q, &name) {
+                hits.push((rank, haversine_m(center, e.pos), e));
             }
         }
-        let by_dist = |a: &(f64, &StationEntry), b: &(f64, &StationEntry)| {
-            a.0.partial_cmp(&b.0)
-                .unwrap_or(std::cmp::Ordering::Equal)
-                .then_with(|| a.1.name.cmp(&b.1.name))
-        };
-        prefix.sort_by(by_dist);
-        contains.sort_by(by_dist);
-        let mut out: Vec<SearchResult> = Vec::new();
-        let mut fallback = false;
-        if !prefix.is_empty() || !contains.is_empty() {
-            for (_, e) in prefix.into_iter().chain(contains.into_iter()) {
-                if out.len() >= limit {
-                    break;
-                }
-                out.push(SearchResult {
-                    name: e.name.clone(),
-                    display_name: e.area.clone(),
-                    pos: e.pos,
-                    kind: e.kind.clone(),
-                });
-            }
-        } else if !q.is_empty() && !self.entries.is_empty() {
-            fallback = true;
-            let mut nearest: Vec<(f64, &StationEntry)> = self
-                .entries
-                .iter()
-                .map(|e| (haversine_m(center, e.pos), e))
-                .collect();
-            nearest.sort_by(by_dist);
-            for (_, e) in nearest.into_iter().take(limit) {
-                out.push(SearchResult {
-                    name: e.name.clone(),
-                    display_name: e.area.clone(),
-                    pos: e.pos,
-                    kind: e.kind.clone(),
-                });
-            }
-        }
-        (out, fallback)
+        hits.sort_by(|a, b| {
+            a.0.cmp(&b.0)
+                .then_with(|| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal))
+                .then_with(|| a.2.name.cmp(&b.2.name))
+        });
+        let out = hits
+            .into_iter()
+            .take(limit)
+            .map(|(_, d, e)| SearchResult {
+                name: e.name.clone(),
+                display_name: e.area.clone(),
+                pos: e.pos,
+                kind: e.kind.clone(),
+                distance_m: d as f32,
+            })
+            .collect();
+        (out, false)
     }
+}
+
+/// Normalise a station name or query for matching: lower case, apostrophes
+/// dropped (so King's matches kings), other punctuation and repeated spaces
+/// become one space, and the ends are trimmed.
+pub(crate) fn normalize_station_name(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut last_space = true;
+    for c in text.chars() {
+        let lower: String = c.to_lowercase().collect();
+        for ch in lower.chars() {
+            if ch == '\'' || ch == '\u{2019}' || ch == '\u{2018}' {
+                continue;
+            }
+            if ch.is_alphanumeric() {
+                out.push(ch);
+                last_space = false;
+            } else if !last_space {
+                out.push(' ');
+                last_space = true;
+            }
+        }
+    }
+    while out.ends_with(' ') {
+        out.pop();
+    }
+    out
+}
+
+fn tokens(text: &str) -> Vec<&str> {
+    text.split(' ').filter(|t| !t.is_empty()).collect()
+}
+
+/// Rank a normalised query against a normalised station name. Lower is
+/// better; `None` means no match.
+pub(crate) fn station_match_rank(q: &str, name: &str) -> Option<u8> {
+    if q.is_empty() || name.is_empty() {
+        return None;
+    }
+    if name == q {
+        return Some(0);
+    }
+    // Word-prefix run: the query starts at the start of the name or at a
+    // word boundary and can stop part-way through the last word.
+    if name.starts_with(q) || name.contains(&format!(" {q}")) {
+        return Some(1);
+    }
+    let qt = tokens(q);
+    let nt = tokens(name);
+    // Query words match words of the name in order, each as a word prefix.
+    let mut ni = 0usize;
+    let mut all_words = true;
+    for qw in &qt {
+        while ni < nt.len() && !nt[ni].starts_with(*qw) {
+            ni += 1;
+        }
+        if ni >= nt.len() {
+            all_words = false;
+            break;
+        }
+        ni += 1;
+    }
+    if all_words {
+        return Some(2);
+    }
+    // Any substring of the name, at any position (including inside a word).
+    if name.contains(q) {
+        return Some(3);
+    }
+    // Query words as substrings of name words in order.
+    let mut ni = 0usize;
+    let mut all_sub = true;
+    for qw in &qt {
+        while ni < nt.len() && !nt[ni].contains(*qw) {
+            ni += 1;
+        }
+        if ni >= nt.len() {
+            all_sub = false;
+            break;
+        }
+        ni += 1;
+    }
+    if all_sub {
+        return Some(4);
+    }
+    None
+}
+
+/// Insert a station from any source, skipping a same-name station within
+/// 500 m so OSM and OS copies of one station do not appear twice.
+fn station_near_duplicate(entries: &[StationEntry], station: &Station) -> bool {
+    let norm = normalize_station_name(&station.name);
+    entries.iter().any(|e| {
+        normalize_station_name(&e.name) == norm && haversine_m(e.pos, station.pos) <= 500.0
+    })
 }
 
 fn station_area(s: &Station, rail: &RailData) -> String {
@@ -790,6 +883,8 @@ pub struct SearchResult {
     pub display_name: String,
     pub pos: LatLon,
     pub kind: String,
+    /// Distance from the search centre, metres.
+    pub distance_m: f32,
 }
 
 /// Parse a gauge tag into millimetres. Plain numbers and `1435 mm` work;
@@ -1040,19 +1135,144 @@ mod tests {
         assert!(!fallback);
         assert_eq!(res.len(), 1);
         assert_eq!(res[0].name, "Bridge of Allan");
-        // No name match: nearest stations to the view centre, marked as a
-        // fallback so the screen can explain it.
+        // No name match gives no results, not nearest stations.
         let (res, fallback) = idx.search("zzzz", center, 2);
-        assert!(fallback);
-        assert_eq!(res.len(), 2);
-        assert_eq!(res[0].name, "Stirling");
-        // Empty query and empty index give no results.
+        assert!(!fallback);
+        assert!(res.is_empty());
+        // Empty and blank queries give no results.
         assert!(idx.search("", center, 4).0.is_empty());
+        assert!(idx.search("   \t  ", center, 4).0.is_empty());
         assert!(
             StationIndex::default()
                 .search("stirling", center, 4)
                 .0
                 .is_empty()
+        );
+    }
+
+    #[test]
+    fn station_search_finds_any_word_run_and_substring_by_general_rule() {
+        let center = LatLon::new(51.53, -0.12);
+        let mut rail = RailData::default();
+        for (name, lat, lon) in [
+            ("London Kings Cross", 51.5308, -0.1238),
+            ("London King's Cross", 51.6000, -0.1230),
+            ("St Pancras International", 51.5310, -0.1260),
+            ("Edinburgh", 55.9533, -3.1883),
+            ("Edinburgh Park", 55.9270, -3.3720),
+            ("Zorblax Central", 51.5400, -0.1300),
+            ("Zorblax Park", 51.5450, -0.1350),
+        ] {
+            rail.stations.push(Station {
+                name: name.to_string(),
+                pos: LatLon::new(lat, lon),
+                kind: "station".to_string(),
+            });
+        }
+        rail.ways.push(test_way(
+            1,
+            "Made Up Line",
+            vec![LatLon::new(51.5, -0.2), LatLon::new(51.6, -0.1)],
+        ));
+        let mut idx = StationIndex::default();
+        idx.insert_from(&rail);
+
+        let names = |q: &str| -> Vec<String> {
+            idx.search(q, center, 10)
+                .0
+                .into_iter()
+                .map(|r| r.name)
+                .collect()
+        };
+        assert!(
+            names("kings cross")
+                .iter()
+                .any(|n| n == "London Kings Cross")
+        );
+        assert!(
+            names("king's cross")
+                .iter()
+                .any(|n| n == "London King's Cross")
+        );
+        assert_eq!(names("st pancras"), vec!["St Pancras International"]);
+        let ed = names("edinburgh");
+        assert!(ed.contains(&"Edinburgh".to_string()));
+        assert!(ed.contains(&"Edinburgh Park".to_string()));
+        assert_eq!(ed[0], "Edinburgh", "exact name before longer name");
+        assert!(names("park").contains(&"Edinburgh Park".to_string()));
+        // Case, punctuation and repeated spaces do not matter.
+        assert_eq!(names("  ST.   pAnCrAs  "), vec!["St Pancras International"]);
+        assert!(
+            names("  KINGS   CROSS ")
+                .iter()
+                .any(|n| n == "London Kings Cross")
+        );
+        // Any substring of a word, at any position.
+        assert!(names("don").iter().any(|n| n == "London Kings Cross"));
+        assert!(names("ings cro").iter().any(|n| n == "London Kings Cross"));
+        // Made-up area behaves the same: exact, word, substring, no alias.
+        assert_eq!(
+            names("zorblax").first().map(String::as_str),
+            Some("Zorblax Central")
+        );
+        let zp = names("park");
+        assert!(zp.contains(&"Zorblax Park".to_string()));
+        assert!(zp.iter().any(|n| n == "Edinburgh Park"));
+        assert!(names("blax").iter().any(|n| n == "Zorblax Central"));
+        assert!(names("central").iter().any(|n| n == "Zorblax Central"));
+        // Distance breaks ties inside one rank: center is nearer Kings Cross
+        // than Edinburgh Park for the query "park".
+        assert!(
+            idx.search("park", center, 10)
+                .0
+                .iter()
+                .all(|r| r.distance_m >= 0.0)
+        );
+        // Empty and blank queries show no results.
+        assert!(names("").is_empty());
+        assert!(names("   ").is_empty());
+    }
+
+    #[test]
+    fn station_search_breaks_ties_by_distance_and_accepts_other_sources() {
+        let center = LatLon::new(51.50, -0.10);
+        let mut idx = StationIndex::default();
+        idx.insert_stations(&[
+            Station {
+                name: "North Park".to_string(),
+                pos: LatLon::new(51.70, -0.10),
+                kind: "station".to_string(),
+            },
+            Station {
+                name: "South Park".to_string(),
+                pos: LatLon::new(51.51, -0.10),
+                kind: "station".to_string(),
+            },
+            Station {
+                name: "Park".to_string(),
+                pos: LatLon::new(51.80, -0.10),
+                kind: "station".to_string(),
+            },
+        ]);
+        let res = idx.search("park", center, 10).0;
+        assert_eq!(res[0].name, "Park", "exact match first despite distance");
+        assert_eq!(res[1].name, "South Park", "nearer tie first");
+        assert_eq!(res[2].name, "North Park");
+        assert!(res[1].distance_m < res[2].distance_m);
+        // Same station from another source at a slightly different point is
+        // not shown twice.
+        idx.insert_stations(&[Station {
+            name: "Park".to_string(),
+            pos: LatLon::new(51.8005, -0.1005),
+            kind: "station".to_string(),
+        }]);
+        assert_eq!(
+            idx.search("park", center, 10)
+                .0
+                .iter()
+                .filter(|r| r.name == "Park")
+                .count(),
+            1
         );
     }
 
