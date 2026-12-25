@@ -550,6 +550,25 @@ pub fn plan_skipping(ways: &[RailWay], origin: LatLon, route: &[Vec2], skip: &[V
     plan_detection(&detection, ways, origin, route)
 }
 
+/// Plan only junctions that are real mapped switch nodes. A junction without
+/// switch data is not a turnout and gets no synthetic connector curve.
+pub fn plan_with_switches(
+    ways: &[RailWay],
+    origin: LatLon,
+    route: &[Vec2],
+    skip: &[Vec2],
+    switches: &[Vec2],
+) -> WorldPlan {
+    let mut detection = detect(ways);
+    detection.junctions.retain(|j| {
+        let xy = to_local(origin, j.node);
+        let skipped = skip.iter().any(|s| s.distance(xy) <= 2.0);
+        let real_switch = switches.iter().any(|s| s.distance(xy) <= 4.0);
+        !skipped && real_switch
+    });
+    plan_detection(&detection, ways, origin, route)
+}
+
 /// Same as `plan`, using an existing junction detection.
 pub fn plan_detection(
     detection: &crate::openworld::junction::Detection,
@@ -683,6 +702,23 @@ mod tests {
         (-15..=15)
             .map(|i| Vec2::new(i as f32 * 20.0, 0.0))
             .collect()
+    }
+
+    #[test]
+    fn only_a_real_switch_node_gets_a_turnout_curve() {
+        let ways = y_junction("siding", "industrial");
+        let route = main_route();
+        let origin = base();
+        let plain = plan_with_switches(&ways, origin, &route, &[], &[]);
+        assert!(
+            plain.curves.is_empty() && plain.trims.is_empty(),
+            "a plain shared node with no switch data must not invent rails or trims"
+        );
+        let real = plan_with_switches(&ways, origin, &route, &[], &[Vec2::new(0.0, 0.0)]);
+        assert!(
+            !real.curves.is_empty(),
+            "a mapped switch node still builds its real turnout curve"
+        );
     }
 
     #[test]

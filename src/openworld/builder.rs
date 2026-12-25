@@ -1631,6 +1631,47 @@ fn turnout_route_zone(
     }
 }
 
+/// Place a signal post beside the line it controls. The mapped point may be
+/// on the centre line or within the loading gauge; the post must stand at least
+/// one clearance half width from every running line, never on the track.
+pub(super) fn signal_beside_track(
+    alignment: &Alignment,
+    features: &OwFeatures,
+    sig: Vec2,
+) -> Option<(f32, Vec2)> {
+    let s = nearest_s(alignment, sig).clamp(0.0, alignment.length_m);
+    let (centre, _) = alignment.local_at(s);
+    let i = alignment
+        .samples
+        .partition_point(|x| x.s_m < s)
+        .min(alignment.samples.len().saturating_sub(1));
+    let heading = alignment.samples.get(i)?.heading;
+    let right = Vec2::new(-heading.cos(), heading.sin());
+    let mapped = (sig - centre).dot(right);
+    let preferred = if mapped.abs() >= 0.8 {
+        mapped.signum()
+    } else {
+        1.0
+    };
+    let gauge = clearance::clearance_half_width();
+    let min_offset = gauge + 0.5;
+    let max_offset = min_offset + 10.0;
+    // Search near to far, trying the mapped side first at each distance.
+    let mut off = min_offset;
+    while off <= max_offset + 1e-4 {
+        for side in [preferred, -preferred] {
+            let cand = centre + right * (side * off);
+            let from_route = clearance::lateral_distance(alignment, cand);
+            let from_other = clearance::other_track_distance(&features.rails, cand);
+            if from_route >= gauge && from_other >= gauge {
+                return Some((s, cand));
+            }
+        }
+        off += 0.25;
+    }
+    None
+}
+
 fn build_track(
     chunk: &mut PhotoChunk,
     alignment: &Alignment,
@@ -1738,15 +1779,20 @@ fn build_track(
         emit_track_bed_ends(chunk, &[sa, sb], a <= 1e-3, b >= len - 1e-3);
     }
 
-    // Signals: a post with a small head next to the line.
+    // Signals: a post with a small head beside the line it controls. The
+    // mapped point may sit on the centre line, so place the post outside the
+    // loading gauge of every running line, on the mapped side when that side
+    // is clear.
     for sig in &features.signals {
-        let s = nearest_s(alignment, *sig);
+        let Some((s, local_p)) = signal_beside_track(alignment, features, *sig) else {
+            continue;
+        };
         if s < s0 - 3.0 || s > s1 + 3.0 || s > alignment.length_m {
             continue;
         }
         let shift = frame_shift(alignment, track, s);
-        let p = *sig + shift;
-        let g = terrain_height(alignment, dem, p - shift);
+        let p = local_p + shift;
+        let g = terrain_height(alignment, dem, local_p);
         let yaw = track.sample(s.clamp(0.0, alignment.length_m)).heading;
         chunk.solid(Surface::MastSteel).box_yaw(
             Vec3::new(p.x, g + 2.2, p.y),
@@ -2808,47 +2854,40 @@ fn build_other_rails(
         }
         // A link that meets a switch node is drawn by the shared turnout
         // assembly inside the switch zone; keep its plain rails and bed only
-        // outside that zone, so the node has no duplicate rails or bed.
-        let mut owned: Option<Vec<bool>> = None;
+        // outside that zone, so the node has no duplicate rails or bed. A
+        // long merged chain may contain the switch link and other links end
+        // to end, so ownership is decided at each sample, never by requiring
+        // the whole chain to match one link.
+        let mut zones: Vec<(&[Vec2], f32, f32)> = Vec::new();
         for (ti, turnout) in features.turnouts.iter().enumerate() {
             let Some(Some(layout)) = layouts.get(ti) else {
                 continue;
             };
-            // The three link ways plus the combined through and diverging
-            // centre lines (a test or another source may join links end to end).
-            let mut candidates: Vec<(&[Vec2], f32, f32)> = Vec::new();
             for (li, link) in turnout.links.iter().enumerate() {
                 let zone = layout.link_zones.get(li).copied().unwrap_or(0.0);
-                candidates.push((link.as_slice(), 0.0, zone));
+                zones.push((link.as_slice(), 0.0, zone));
             }
-            candidates.push((
+            zones.push((
                 turnout.through.as_slice(),
                 (layout.toe_s - TURNOUT_BACK_M).max(0.0),
                 layout.end_through,
             ));
-            candidates.push((turnout.diverging.as_slice(), 0.0, layout.end_div));
-            for (line, z0, z1) in candidates {
-                let matches = raw
-                    .iter()
-                    .step_by(4)
-                    .all(|(p, _, _)| turnout_nearest_arc(line, *p).1 < 1.0);
-                if !matches {
-                    continue;
-                }
-                let inside: Vec<bool> = raw
-                    .iter()
-                    .map(|(p, _, _)| {
-                        let (arc, dist, _) = turnout_nearest_arc(line, *p);
-                        dist < 1.2 && arc >= z0 - 0.01 && arc <= z1 + 0.01
-                    })
-                    .collect();
-                owned = Some(inside);
-                break;
-            }
-            if owned.is_some() {
-                break;
-            }
+            zones.push((turnout.diverging.as_slice(), 0.0, layout.end_div));
         }
+        let owned: Option<Vec<bool>> = if zones.is_empty() {
+            None
+        } else {
+            Some(
+                raw.iter()
+                    .map(|(p, _, _)| {
+                        zones.iter().any(|(line, z0, z1)| {
+                            let (arc, dist, _) = turnout_nearest_arc(line, *p);
+                            dist < 1.2 && arc >= *z0 - 0.01 && arc <= *z1 + 0.01
+                        })
+                    })
+                    .collect(),
+            )
+        };
         let total = raw.last().map(|(_, _, a)| *a).unwrap_or(0.0);
         let samples: Vec<RailBedPoint> = raw
             .iter()
@@ -7982,6 +8021,49 @@ mod tests {
     }
 
     #[test]
+    fn signal_post_stands_beside_the_line_outside_loading_gauge() {
+        let (alignment, _track, _dem, mut features) = sample_alignment();
+        let centre = alignment.local_at(300.0).0;
+        let smp = alignment
+            .samples
+            .iter()
+            .min_by(|a, b| (a.s_m - 300.0).abs().total_cmp(&(b.s_m - 300.0).abs()))
+            .expect("alignment samples");
+        let right = Vec2::new(-smp.heading.cos(), smp.heading.sin());
+        let gauge = super::super::clearance::clearance_half_width();
+        let (s, p) = super::signal_beside_track(&alignment, &features, centre)
+            .expect("a signal on a plain line has a clear side");
+        assert!((s - 300.0).abs() < 25.0);
+        assert!(
+            super::super::clearance::lateral_distance(&alignment, p) >= gauge + 0.4,
+            "signal post is inside the loading gauge"
+        );
+        // Add the real second track of a double line on the right. The signal
+        // mapped on the centre line must choose the free left side.
+        features.rails.push(super::super::world::OwRail {
+            source: "OSM",
+            points: vec![
+                centre + right * 3.4,
+                centre + right * 3.4 + Vec2::new(0.0, 200.0),
+            ],
+            s: 300.0,
+            radius: 200.0,
+            connector: false,
+            look: 0,
+        });
+        let (_, placed) = super::signal_beside_track(&alignment, &features, centre)
+            .expect("the free side is clear");
+        assert!(
+            (placed - centre).dot(right) < 0.0,
+            "the signal must stand on the side with no other running line"
+        );
+        assert!(
+            super::super::clearance::other_track_distance(&features.rails, placed) >= gauge,
+            "the signal must stay outside the loading gauge of the other line"
+        );
+    }
+
+    #[test]
     fn default_companion_sits_at_3_4_m_when_data_has_one_centre_line() {
         let (alignment, _track, _dem, _features) = sample_alignment();
         let right = Vec2::new(-1.0, 0.0);
@@ -9358,6 +9440,103 @@ mod tests {
             }
         }
         let _ = near_toe;
+    }
+
+    #[test]
+    fn plain_route_draws_one_pair_of_rails_and_no_duplicate_strip() {
+        let (alignment, track, mut dem, features) = sample_alignment();
+        let chunk = build_photo_chunk(
+            &alignment,
+            &features,
+            &mut dem,
+            &track,
+            0.0,
+            alignment.length_m,
+            Quality::Low,
+        );
+        let head = mesh_of(&chunk, Surface::RailSteel).expect("rail steel");
+        let pairs = rail_pairs(&head.positions);
+        assert!(!pairs.is_empty() && head.boxes.is_empty());
+        for (left, right) in &pairs {
+            for end in 0..2 {
+                let gauge = (left[end] - right[end]).length()
+                    - 2.0 * super::super::track_look::RAIL_HALF_W_M;
+                assert!((gauge - GAUGE_M).abs() < 2e-3, "gauge {gauge}");
+                assert!(
+                    left[end].distance(right[end]) > 1.4,
+                    "a segment must carry one rail each side, not a second strip on one rail"
+                );
+            }
+        }
+        // No segment is emitted twice in a row at the same place.
+        for pair in pairs.windows(2) {
+            let same = |a: Vec2, b: Vec2| a.distance(b) < 0.05;
+            assert!(
+                !(same(pair[0].0[0], pair[1].0[0])
+                    && same(pair[0].1[0], pair[1].1[0])
+                    && same(pair[0].0[1], pair[1].0[1])
+                    && same(pair[0].1[1], pair[1].1[1])),
+                "the same rail pair is drawn twice at the same place"
+            );
+        }
+    }
+
+    #[test]
+    fn merged_chain_through_switch_gets_no_second_rails() {
+        let (alignment, track, mut dem, features, turnout) = turnout_fixture(8.0);
+        let base = build_photo_chunk(
+            &alignment,
+            &features,
+            &mut dem,
+            &track,
+            0.0,
+            600.0,
+            Quality::Low,
+        );
+        let mut merged = features.clone();
+        let node = turnout.node;
+        let dir = (alignment.local_at(350.0).0 - node).normalize_or_zero();
+        let side = Vec2::new(-dir.y, dir.x);
+        merged.rails.retain(|r| {
+            let touches_node = r.points.iter().any(|p| p.distance(node) < 1.0);
+            let through = r.points.iter().all(|p| (p - node).dot(side).abs() < 0.5);
+            !(touches_node && through)
+        });
+        merged.rails.push(super::super::world::OwRail {
+            source: "NWR",
+            points: vec![node - dir * 140.0, node + dir * 140.0],
+            s: 300.0,
+            radius: 200.0,
+            connector: false,
+            look: 0,
+        });
+        let other = build_photo_chunk(
+            &alignment,
+            &merged,
+            &mut dem,
+            &track,
+            0.0,
+            600.0,
+            Quality::Low,
+        );
+        let node_s = nearest_s_continuous(&alignment, node);
+        let shift = frame_shift(&alignment, &track, node_s);
+        let node_w = node + shift;
+        let count_near = |chunk: &PhotoChunk| {
+            mesh_of(chunk, Surface::RailSteel)
+                .map(|m| {
+                    m.positions
+                        .iter()
+                        .filter(|p| Vec2::new(p[0], p[2]).distance(node_w) < 30.0)
+                        .count()
+                })
+                .unwrap_or(0)
+        };
+        assert_eq!(
+            count_near(&other),
+            count_near(&base),
+            "the merged chain must not draw a second through rail over the switch"
+        );
     }
 
     #[test]

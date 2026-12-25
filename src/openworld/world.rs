@@ -72,8 +72,9 @@ pub const BALLAST_HALF_W: f32 = 2.35;
 /// (UK standard, about 11 ft 4 in). Used only when the data has no mapped
 /// companion line and the way is tagged with more than one track.
 pub const DEFAULT_TRACK_CENTRE_M: f32 = 3.4;
-/// Two ways closer than this are the same centre line, not two tracks.
-pub const SAME_CENTRELINE_M: f32 = 1.8;
+/// Two ways closer than this are the same centre line, not two tracks. This is
+/// above OS/OSM generalisation error and below real double-track spacing.
+pub const SAME_CENTRELINE_M: f32 = 2.4;
 /// A way is a duplicate when at least this fraction of its length lies within
 /// `SAME_CENTRELINE_M` of an accepted line (or the route).
 const DUPLICATE_COVER_FRACTION: f32 = 0.8;
@@ -435,6 +436,43 @@ impl LocalSegmentIndex {
     fn is_near(&self, point: Vec2, max_distance: f32) -> bool {
         self.project(point, max_distance).is_some()
     }
+
+    /// True when `point` lies on an accepted line within `max_distance` and
+    /// runs parallel to it (same direction within about 45 degrees).
+    fn parallel_near(&self, point: Vec2, dir: Vec2, max_distance: f32) -> bool {
+        if dir.length_squared() < 0.25 {
+            return false;
+        }
+        let cell_x = (point.x / LOCAL_SPATIAL_CELL_M).floor() as i32;
+        let cell_y = (point.y / LOCAL_SPATIAL_CELL_M).floor() as i32;
+        let radius_cells = (max_distance / LOCAL_SPATIAL_CELL_M).ceil() as i32 + 1;
+        let max2 = max_distance * max_distance;
+        for y in cell_y - radius_cells..=cell_y + radius_cells {
+            for x in cell_x - radius_cells..=cell_x + radius_cells {
+                let Some(indices) = self.cells.get(&(x, y)) else {
+                    continue;
+                };
+                for &index in indices {
+                    let segment = self.segments[index];
+                    let delta = segment.b - segment.a;
+                    let len2 = delta.length_squared();
+                    if len2 <= 1e-8 {
+                        continue;
+                    }
+                    let t = ((point - segment.a).dot(delta) / len2).clamp(0.0, 1.0);
+                    let closest = segment.a + delta * t;
+                    if point.distance_squared(closest) > max2 {
+                        continue;
+                    }
+                    let tangent = delta / len2.sqrt();
+                    if tangent.dot(dir).abs() >= 0.7 {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
 }
 
 fn local_covered_by(pts: &[Vec2], accepted: &LocalSegmentIndex) -> bool {
@@ -447,6 +485,41 @@ fn local_covered_by(pts: &[Vec2], accepted: &LocalSegmentIndex) -> bool {
         .filter(|p| accepted.is_near(**p, SAME_CENTRELINE_M))
         .count();
     near as f32 >= samples.len() as f32 * DUPLICATE_COVER_FRACTION
+}
+
+/// Cut out the stretches of a rail line that run on top of a line already
+/// accepted (the route or a higher-priority track). A crossing stays whole;
+/// only a shared parallel stretch is removed, so every rail has one owner.
+fn split_parallel_overlap(pts: &[Vec2], accepted: &LocalSegmentIndex) -> Vec<Vec<Vec2>> {
+    let samples = sample_local_points(pts);
+    if samples.len() < 2 {
+        return Vec::new();
+    }
+    let mut pieces: Vec<Vec<Vec2>> = Vec::new();
+    let mut cur: Vec<Vec2> = Vec::new();
+    let flush = |cur: &mut Vec<Vec2>, pieces: &mut Vec<Vec<Vec2>>| {
+        if cur.len() >= 2 && local_polyline_length(cur) >= 2.0 {
+            pieces.push(std::mem::take(cur));
+        } else {
+            cur.clear();
+        }
+    };
+    for (i, p) in samples.iter().enumerate() {
+        let prev = if i > 0 { samples[i - 1] } else { *p };
+        let next = if i + 1 < samples.len() {
+            samples[i + 1]
+        } else {
+            *p
+        };
+        let dir = (next - prev).normalize_or_zero();
+        if accepted.parallel_near(*p, dir, SAME_CENTRELINE_M) {
+            flush(&mut cur, &mut pieces);
+        } else {
+            cur.push(*p);
+        }
+    }
+    flush(&mut cur, &mut pieces);
+    pieces
 }
 
 /// Drop rail ways that describe the same rails as a higher-priority source
@@ -3938,6 +4011,7 @@ fn add_companion_runs(
 
 /// Add the default companion track where the data says the line is double
 /// (or more) but only one centre line is mapped.
+#[allow(dead_code)]
 fn add_default_companions(
     alignment: &Alignment,
     route_index: &LocalSegmentIndex,
@@ -4988,6 +5062,12 @@ fn project_features_indexed(
     // NWR links already carry exact switch nodes and junctions. Do not run
     // the OSM junction/trimming planner on them: it would cut links and add
     // duplicate synthetic curves.
+    let switch_nodes: Vec<Vec2> = corridor
+        .rail_nodes
+        .iter()
+        .filter(|n| n.kind == "switch")
+        .map(|n| local(n.pos))
+        .collect();
     let plan = if nwr_present {
         super::turnout_world::WorldPlan {
             curves: Vec::new(),
@@ -4997,7 +5077,15 @@ fn project_features_indexed(
             missing_main: 0,
         }
     } else {
-        super::turnout_world::plan_skipping(&live_ways, origin, &route_local, &nwr_diamonds_local)
+        // Only a mapped switch node is turnout data. A plain shared node is
+        // not a switch and gets no invented connector curve.
+        super::turnout_world::plan_with_switches(
+            &live_ways,
+            origin,
+            &route_local,
+            &nwr_diamonds_local,
+            &switch_nodes,
+        )
     };
     let mut raw_rails: Vec<(i64, Vec<Vec2>, bool, bool)> = Vec::new();
     for w in &live_ways {
@@ -5066,31 +5154,36 @@ fn project_features_indexed(
         let look = look_by_way.get(&way_id).copied().unwrap_or(0);
         let keep_far = way_id <= -2_000_000;
         let nwr_link = way_id <= -2_000_000;
-        let draw_pieces: Vec<Vec<Vec2>> = if nwr_present && nwr_link && !connector {
+        let base_pieces: Vec<Vec<Vec2>> = if nwr_present && nwr_link && !connector {
             trim_route_parallel_overlap(alignment, route_index, &pts)
         } else {
             vec![pts.clone()]
         };
-        if draw_pieces.is_empty() {
-            continue;
-        }
-        accepted.insert_polyline(&pts);
-        let before = out.rails.len();
         let trims: Vec<(Vec2, Vec2)> = plan
             .trims
             .iter()
             .filter(|t| t.way_id == way_id)
             .map(|t| (t.from, t.to))
             .collect();
+        let mut draw_pieces: Vec<Vec<Vec2>> = Vec::new();
+        for piece in base_pieces {
+            let planned = if trims.is_empty() {
+                vec![piece]
+            } else {
+                super::turnout_world::apply_trims(&piece, &trims)
+            };
+            for pc in planned {
+                draw_pieces.extend(split_parallel_overlap(&pc, &accepted));
+            }
+        }
+        if draw_pieces.is_empty() {
+            continue;
+        }
+        accepted.insert_polyline(&pts);
+        let before = out.rails.len();
         let source = track_source_label(way_id);
-        if trims.is_empty() {
-            for piece in draw_pieces {
-                add_rail_feature(&mut out, route_index, piece, keep_far, way_id, source, look);
-            }
-        } else {
-            for piece in super::turnout_world::apply_trims(&pts, &trims) {
-                add_rail_feature(&mut out, route_index, piece, keep_far, way_id, source, look);
-            }
+        for piece in draw_pieces {
+            add_rail_feature(&mut out, route_index, piece, keep_far, way_id, source, look);
         }
         if connector {
             for r in &mut out.rails[before..] {
@@ -5128,16 +5221,8 @@ fn project_features_indexed(
             r.connector = true;
         }
     }
-    if !nwr_present {
-        add_default_companions(
-            alignment,
-            route_index,
-            &live_ways,
-            &route_local,
-            &raw_rails,
-            &mut out,
-        );
-    }
+    // No synthetic companion track is invented from a "tracks" tag: every
+    // other rail must come from a real mapped track line with its own source.
     add_nwr_turnouts(alignment, route_index, corridor, &mut out);
     // Every live track centre line beside the driven line shares the track
     // clearance zone. Snapshot the lines before scenery is filtered.
@@ -9372,6 +9457,121 @@ mod stream_tests {
         assert!(
             max_k < 0.05,
             "unexpectedly tight route curve {max_k:.4} 1/m"
+        );
+    }
+
+    #[test]
+    fn shared_parallel_rail_is_cut_and_one_pair_has_one_owner() {
+        let route = vec![Vec2::new(0.0, 0.0), Vec2::new(0.0, 200.0)];
+        let mut accepted = LocalSegmentIndex::default();
+        accepted.insert_polyline(&route);
+        // A duplicate line slightly offset is removed whole.
+        let dup = vec![Vec2::new(0.7, 0.0), Vec2::new(0.7, 200.0)];
+        assert!(
+            split_parallel_overlap(&dup, &accepted).is_empty(),
+            "a second strip on the same track must not be drawn"
+        );
+        // A real branch keeps its own part and loses only the shared stretch.
+        let branch = vec![
+            Vec2::new(0.1, 0.0),
+            Vec2::new(0.1, 100.0),
+            Vec2::new(20.0, 160.0),
+        ];
+        let pieces = split_parallel_overlap(&branch, &accepted);
+        assert!(!pieces.is_empty(), "the real branch must stay");
+        assert!(
+            pieces
+                .iter()
+                .flatten()
+                .all(|p| p.distance(Vec2::new(0.0, p.y)) > 2.0 || p.y < 95.0),
+            "no piece remains on the shared route stretch"
+        );
+        // A real parallel track at proper spacing is kept whole.
+        let parallel = vec![Vec2::new(3.4, 0.0), Vec2::new(3.4, 200.0)];
+        let kept = split_parallel_overlap(&parallel, &accepted);
+        assert_eq!(kept.len(), 1);
+        assert!(local_polyline_length(&kept[0]) > 190.0);
+    }
+
+    #[test]
+    fn no_rail_exists_without_a_real_mapped_track_source() {
+        use super::super::corridor::{CorridorData, RailNode};
+        use super::super::graph::RoutePlan;
+        use super::super::map_data::{Bbox, RailTags, RailWay};
+        use super::super::route_build::{build_alignment_with_os, from_local};
+        let origin = LatLon::new(56.0, -3.0);
+        let end = from_local(origin, Vec2::new(0.0, 500.0));
+        let plan = RoutePlan {
+            start: origin,
+            end,
+            points: vec![origin, end],
+            length_m: haversine_m(origin, end),
+            stations: Vec::new(),
+            start_snap_m: 0.0,
+            end_snap_m: 0.0,
+            electrified: false,
+            electrified_fraction: 0.0,
+            gauge_assumed: false,
+            maxspeed_kmh: None,
+            tracks_max: 2,
+            warnings: Vec::new(),
+            way_count: 1,
+        };
+        let mut corridor = CorridorData::default();
+        corridor.bbox = Bbox::around(origin, end, 0.02);
+        let tags = |id: i64, tracks: u32| RailTags {
+            railway: "rail".into(),
+            usage: "main".into(),
+            tracks: Some(tracks),
+            way_id: id,
+            ..Default::default()
+        };
+        corridor.rail.ways.push(RailWay {
+            tags: tags(1, 2),
+            points: vec![origin, end],
+        });
+        // One real mapped siding leaves the route at a plain shared node.
+        let mut siding = Vec::new();
+        for k in 0..=8 {
+            siding.push(from_local(
+                origin,
+                Vec2::new(5.0 * k as f32, 250.0 + 20.0 * k as f32),
+            ));
+        }
+        corridor.rail.ways.push(RailWay {
+            tags: tags(2, 1),
+            points: siding,
+        });
+        // A signal mapped on the centre line must be built beside it.
+        let sig_pos = from_local(origin, Vec2::new(0.0, 300.0));
+        corridor.rail_nodes.push(RailNode {
+            pos: sig_pos,
+            kind: "signal".into(),
+            name: String::new(),
+            direction: String::new(),
+        });
+        let mut dem = DemCache::new();
+        let alignment =
+            build_alignment_with_os(&plan, &corridor, None, |_| Ok(30.0)).expect("alignment");
+        let features = project_features(&alignment, &corridor, &mut dem);
+        assert_eq!(
+            features.rails.len(),
+            1,
+            "only the real mapped siding is drawn"
+        );
+        assert_eq!(features.rails[0].source, "OSM");
+        assert!(
+            local_polyline_length(&features.rails[0].points) < 180.0,
+            "the siding's shared start is cut, not drawn on the route"
+        );
+        assert_eq!(features.signals.len(), 1);
+        let (_, placed) =
+            super::super::builder::signal_beside_track(&alignment, &features, features.signals[0])
+                .expect("signal placement");
+        let request = super::super::clearance::clearance_half_width();
+        assert!(
+            super::super::clearance::lateral_distance(&alignment, placed) >= request,
+            "a signal mapped on the track must stand outside its loading gauge"
         );
     }
 
