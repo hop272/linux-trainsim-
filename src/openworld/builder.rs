@@ -265,6 +265,10 @@ pub struct PhotoChunk {
     pub tree_count: usize,
     /// Floating station name labels for this chunk (world space text).
     pub station_labels: Vec<StationLabel>,
+    /// True when some ground lookups got real DEM heights and others did not.
+    /// The ground mesh is withheld in that case so no flat fallback sheet is
+    /// drawn over real terrain.
+    pub dem_partial: bool,
 }
 
 /// One station name shown above its platform in world space.
@@ -307,7 +311,12 @@ fn proof_tag() -> &'static str {
     PROOF_TAG.with(|t| t.get())
 }
 
-/// Test-only switch: comma list of shape kinds to hide in proof runs.
+/// True when the proof run asks for per-mesh sheet numbers in the log.
+pub(crate) fn proof_sheets() -> bool {
+    std::env::var_os("OW_PROOF_SHEETS").is_some_and(|v| v != "0" && !v.is_empty())
+}
+
+// Proof-only switch: comma list of shape kinds to hide in proof runs.
 pub(crate) fn proof_hidden(kind: &str) -> bool {
     std::env::var("OW_PROOF_HIDE")
         .map(|v| v.split(',').any(|x| x.trim().eq_ignore_ascii_case(kind)))
@@ -607,17 +616,16 @@ fn ground_surface(
     for w in waters {
         if w.contains(p2) {
             shore_cap = f32::INFINITY;
+            let bench = terrain_height(alignment, dem, pa);
+            let natural = natural_ground_at(alignment, dem, pa).unwrap_or(bench);
+            // Its bed stays below the same surface that build_water uses, so
+            // a coarse terrain grid never buries the water and the water never
+            // rises above the bank DEM.
             y = if w.flowing {
-                // A flowing water area follows its own valley ground. Never
-                // let the rail bench lift it into a sheet above the town.
-                let bench = terrain_height(alignment, dem, pa);
-                let natural = natural_ground_at(alignment, dem, pa).unwrap_or(bench);
                 bench.min(natural) - 0.55
             } else {
-                // Land under the water outline always stays below the
-                // water sheet, so a coarse terrain grid never buries it.
-                let bench = terrain_height(alignment, dem, pa);
-                bench.min(w.level) - 0.8
+                let top = w.level.min(natural - 0.05);
+                bench.min(top) - 0.55
             };
             break;
         }
@@ -687,6 +695,19 @@ fn natural_ground_at(alignment: &Alignment, dem: &mut DemCache, p: Vec2) -> Opti
 thread_local! {
     static RAIL_BOUNDS_CACHE: std::cell::RefCell<Option<RailCache>> =
         const { std::cell::RefCell::new(None) };
+    /// World-space ground area of the chunk being built. Other-track beds are
+    /// only evaluated inside this area (plus the blend reach), so a worker's
+    /// DEM cache is never asked for land far along the route.
+    static CHUNK_BED_BOUNDS: std::cell::Cell<Option<[f32; 4]>> = const { std::cell::Cell::new(None) };
+}
+
+fn bed_point_in_chunk(p: Vec2) -> bool {
+    CHUNK_BED_BOUNDS.with(|b| match b.get() {
+        Some([x0, z0, x1, z1]) => {
+            p.x >= x0 - 140.0 && p.x <= x1 + 140.0 && p.y >= z0 - 140.0 && p.y <= z1 + 140.0
+        }
+        None => true,
+    })
 }
 
 struct RailCache {
@@ -746,9 +767,14 @@ fn with_rail_bounds<R>(
                     // Each point takes the route bench only while it is beside
                     // the route. A line that leaves the route returns to its
                     // own ground instead of carrying the route height across
-                    // the whole town.
-                    let (bed, _) = other_rail_bed_and_top(alignment, dem, *p);
-                    b.push(bed);
+                    // the whole town. Points far from this chunk keep no bed,
+                    // so their DEM is never needed by this chunk build.
+                    if bed_point_in_chunk(*p) {
+                        let (bed, _) = other_rail_bed_and_top(alignment, dem, *p);
+                        b.push(bed);
+                    } else {
+                        b.push(f32::NAN);
+                    }
                 }
                 bounds.push([x0, y0, x1, y1]);
                 beds.push(b);
@@ -821,8 +847,16 @@ fn other_rail_bench_blend(
                 let q = w[0] + ab * t;
                 let d = pa.distance(q);
                 if best.map_or(true, |(bd, _)| d < bd) {
-                    let b0 = beds[i].get(k).copied().unwrap_or(natural);
-                    let b1 = beds[i].get(k + 1).copied().unwrap_or(b0);
+                    let b0 = beds[i]
+                        .get(k)
+                        .copied()
+                        .filter(|v| v.is_finite())
+                        .unwrap_or(natural);
+                    let b1 = beds[i]
+                        .get(k + 1)
+                        .copied()
+                        .filter(|v| v.is_finite())
+                        .unwrap_or(b0);
                     best = Some((d, b0 + (b1 - b0) * t));
                 }
             }
@@ -940,27 +974,32 @@ fn water_surface_y(
     p: Vec2,
     level: f32,
     flowing: bool,
-) -> f32 {
+) -> Option<f32> {
     let pa = p - shift;
-    let g = terrain_height(alignment, dem, pa);
-    let natural = natural_ground_at(alignment, dem, pa).unwrap_or(g);
-    // A flowing water area follows the lower of the local valley ground and
-    // the rail bench. On an embankment the stream stays in the ground below
-    // the line instead of forming a flat sheet at track height.
+    // Water heights come from the real DEM only. If the bank DEM is missing,
+    // leave this water vertex out instead of lifting it to any fallback or
+    // default height.
+    let natural = super::mesh::real_ground(alignment, dem, pa)?;
+    let bench = terrain_height(alignment, dem, pa);
+    let ground = bench.min(natural);
+    // A flowing water area follows the valley ground. A still sheet keeps its
+    // flat level but never sits above the local bank DEM, so a river polygon
+    // at a fixed level or a level sampled far away cannot float over town
+    // roofs or trees along its course.
     let mut y = if flowing {
-        g.min(natural) - 0.05
+        ground - 0.05
     } else {
-        level
+        level.min(natural - 0.05)
     };
     if clearance::lateral_distance(alignment, pa) < clearance::clearance_half_width() + 0.5 {
-        y = y.min(g - 0.8);
+        y = y.min(ground - 0.5);
     }
     if let Some((d, bed)) = other_rail_bed_at(alignment, dem, rails, pa) {
         if d <= 4.5 {
-            y = y.min(bed - 0.15);
+            y = y.min(bed - 0.15).min(natural - 0.05);
         }
     }
-    y
+    Some(y)
 }
 
 /// Distance in metres from a point outside a polygon to its nearest edge.
@@ -974,12 +1013,12 @@ fn dist_to_outline(p: Vec2, outline: &[Vec2]) -> f32 {
     best
 }
 
-/// True when a point lies in a still water body (lake, pond, reservoir):
-/// inside the outline or within 2 m of its shore. Walls, fences, guard rails,
-/// gantries and plants are dropped there, so nothing stands on the carved
-/// lip or in the water.
+/// True when a point lies in a water body (still or flowing): inside the
+/// outline or within 2 m of its shore. Walls, fences, guard rails, gantries
+/// and plants are dropped there, so nothing stands on the carved lip or in
+/// the water and pokes through a river ribbon.
 fn in_still_water(waters: &[WaterBed], p2: Vec2) -> bool {
-    waters.iter().any(|w| !w.flowing && w.contains(p2))
+    waters.iter().any(|w| w.contains(p2))
 }
 
 fn build_terrain(
@@ -6079,6 +6118,13 @@ fn build_water(
     s1: f32,
 ) {
     let in_chunk = |s: f32, radius: f32| s + radius >= s0 - 1.0 && s - radius <= s1 + 1.0;
+    let sheets = proof_sheets();
+    let dem_at = |dem: &mut DemCache, local: Vec2| -> Option<f32> {
+        let ll = super::route_build::from_local(alignment.origin, local);
+        dem.height(ll.lat, ll.lon)
+            .ok()
+            .map(|h| h - alignment.base_elev_m)
+    };
     for w in &features.water_areas {
         if !in_chunk(w.s, w.radius + 2.0) || w.outline.len() < 3 {
             continue;
@@ -6089,9 +6135,12 @@ fn build_water(
         // A lake is one flat sheet. A river or canal surface follows the
         // valley: a flat sheet at one level would flood the whole shore.
         let flowing = water_flows(w.kind);
-        let mut surface = |p: Vec2| -> f32 {
+        let mut surface = |p: Vec2| -> Option<f32> {
             water_surface_y(alignment, dem, &features.rails, shift, p, y, flowing)
         };
+        let mut ymin = f32::INFINITY;
+        let mut ymax = f32::NEG_INFINITY;
+        let mut water_tris = 0usize;
         for tri in triangulate(&w.outline) {
             let a = pts[tri[0] as usize];
             let b = pts[tri[1] as usize];
@@ -6105,11 +6154,19 @@ fn build_water(
             {
                 continue;
             }
+            let (Some(sa), Some(sb), Some(sc)) = (surface(a), surface(b), surface(c)) else {
+                continue;
+            };
             let (va, vb, vc) = (
-                Vec3::new(a.x, surface(a), a.y),
-                Vec3::new(b.x, surface(b), b.y),
-                Vec3::new(c.x, surface(c), c.y),
+                Vec3::new(a.x, sa, a.y),
+                Vec3::new(b.x, sb, b.y),
+                Vec3::new(c.x, sc, c.y),
             );
+            for v in [va, vb, vc] {
+                ymin = ymin.min(v.y);
+                ymax = ymax.max(v.y);
+            }
+            water_tris += 1;
             let up = (vb - va).cross(vc - va).y >= 0.0;
             let uvs = [
                 Vec2::new(a.x, a.y),
@@ -6141,14 +6198,40 @@ fn build_water(
         }
         // Planar receivers only for still water of a sensible size.
         if !flowing && w.radius <= 700.0 {
+            let cx = (min_x + max_x) * 0.5;
+            let cz = (min_z + max_z) * 0.5;
+            let rec_y = surface(Vec2::new(cx, cz)).unwrap_or(y);
             chunk.receivers.push(Receiver {
-                centre: Vec3::new((min_x + max_x) * 0.5, y, (min_z + max_z) * 0.5),
+                centre: Vec3::new(cx, rec_y, cz),
                 right: Vec3::X,
                 up: Vec3::Z,
                 half_w: (max_x - min_x) * 0.5,
                 half_h: (max_z - min_z) * 0.5,
                 kind: 0,
             });
+        }
+        if sheets {
+            let c = Vec2::new((min_x + max_x) * 0.5, (min_z + max_z) * 0.5) - shift;
+            let dem_c = dem_at(dem, c);
+            bevy::log::info!(
+                "OW_SHEET water_area chunk={:.0}-{:.0} kind={:?} flowing={} level={:.2} outline={} tris={} y_min={:.2} y_max={:.2} bbox=({:.0},{:.0})-({:.0},{:.0}) centre_dem={:?} s={:.0} radius={:.0}",
+                s0,
+                s1,
+                w.kind,
+                flowing,
+                w.level,
+                w.outline.len(),
+                water_tris,
+                if ymin.is_finite() { ymin } else { f32::NAN },
+                if ymax.is_finite() { ymax } else { f32::NAN },
+                min_x,
+                min_z,
+                max_x,
+                max_z,
+                dem_c,
+                w.s,
+                w.radius
+            );
         }
     }
     for w in &features.water_lines {
@@ -6164,6 +6247,9 @@ fn build_water(
             _ => 2.0,
         };
         let pts: Vec<Vec2> = w.points.iter().map(|p| *p + shift).collect();
+        let mut ymin = f32::INFINITY;
+        let mut ymax = f32::NEG_INFINITY;
+        let mut quads = 0usize;
         for pair in pts.windows(2) {
             let (a, c) = (pair[0], pair[1]);
             let dir = (c - a).normalize_or_zero();
@@ -6180,10 +6266,15 @@ fn build_water(
             {
                 continue;
             }
-            let ya = water_surface_y(alignment, dem, &features.rails, shift, a, 0.0, true)
-                .min(terrain_height(alignment, dem, a - shift) - 0.02);
-            let yc = water_surface_y(alignment, dem, &features.rails, shift, c, 0.0, true)
-                .min(terrain_height(alignment, dem, c - shift) - 0.02);
+            let (Some(ya), Some(yc)) = (
+                water_surface_y(alignment, dem, &features.rails, shift, a, 0.0, true),
+                water_surface_y(alignment, dem, &features.rails, shift, c, 0.0, true),
+            ) else {
+                continue;
+            };
+            ymin = ymin.min(ya).min(yc);
+            ymax = ymax.max(ya).max(yc);
+            quads += 1;
             let p = [
                 Vec3::new(a0.x, ya, a0.y),
                 Vec3::new(a1.x, ya, a1.y),
@@ -6218,6 +6309,23 @@ fn build_water(
                     kind: 0,
                 });
             }
+        }
+        if sheets {
+            let c = centroid(&pts) - shift;
+            let dem_c = dem_at(dem, c);
+            bevy::log::info!(
+                "OW_SHEET water_line chunk={:.0}-{:.0} kind={:?} points={} quads={} y_min={:.2} y_max={:.2} centre_dem={:?} s={:.0} radius={:.0}",
+                s0,
+                s1,
+                w.kind,
+                w.points.len(),
+                quads,
+                if ymin.is_finite() { ymin } else { f32::NAN },
+                if ymax.is_finite() { ymax } else { f32::NAN },
+                dem_c,
+                w.s,
+                w.radius
+            );
         }
     }
     let _ = WaterKind::Lake;
@@ -7642,6 +7750,12 @@ pub fn build_photo_chunk(
     if s1 <= s0 {
         return chunk;
     }
+    super::mesh::reset_ground_fallbacks();
+    // Every chunk starts with fresh other-track beds and its own world bounds,
+    // so a worker's cached beds from an earlier chunk never carry a stale
+    // fallback height into this one.
+    RAIL_BOUNDS_CACHE.with(|c| *c.borrow_mut() = None);
+    CHUNK_BED_BOUNDS.with(|c| c.set(None));
     // Ground pads for the buildings of this chunk, computed before the
     // terrain so the ground can be levelled under each footprint.
     let mut pads: Vec<BuildingPad> = Vec::new();
@@ -7738,6 +7852,7 @@ pub fn build_photo_chunk(
     }
     // One grid step of slack on each side.
     let (cx0, cx1, cz0, cz1) = (cx0 - 8.0, cx1 + 8.0, cz0 - 8.0, cz1 + 8.0);
+    CHUNK_BED_BOUNDS.with(|c| c.set(Some([cx0, cz0, cx1, cz1])));
     let terrain_pads: Vec<BuildingPad> = pads
         .iter()
         .filter(|p| p.bbox.2 >= cx0 && p.bbox.0 <= cx1 && p.bbox.3 >= cz0 && p.bbox.1 <= cz1)
@@ -7841,6 +7956,57 @@ pub fn build_photo_chunk(
         );
     }
     build_water(&mut chunk, alignment, features, dem, track, s0, s1);
+    // If some ground heights are real DEM and others had to fall back, a
+    // fallback patch would be a flat sheet over real terrain. Hide this
+    // chunk's ground instead; the streamer rebuilds it when stepping on.
+    if super::mesh::ground_fallbacks() > 0 && super::mesh::dem_hits() > 0 {
+        chunk.dem_partial = true;
+        chunk.ground = PhotoMesh::default();
+        // Water with no ground under it would float over the void too.
+        chunk.water = PhotoMesh::default();
+    }
+    if proof_sheets() {
+        let (mut gy0, mut gy1) = (f32::INFINITY, f32::NEG_INFINITY);
+        for p in &chunk.ground.positions {
+            gy0 = gy0.min(p[1]);
+            gy1 = gy1.max(p[1]);
+        }
+        let mid = (s0 + s1) * 0.5;
+        let shift = frame_shift(alignment, track, mid);
+        let (centre_local, _) = alignment.local_at(mid.clamp(0.0, alignment.length_m));
+        let ll = super::route_build::from_local(alignment.origin, centre_local);
+        let dem_c = dem
+            .height(ll.lat, ll.lon)
+            .ok()
+            .map(|h| h - alignment.base_elev_m);
+        let prof = alignment
+            .samples
+            .iter()
+            .min_by(|a, b| (a.s_m - mid).abs().total_cmp(&(b.s_m - mid).abs()))
+            .and_then(|a| {
+                alignment
+                    .samples
+                    .iter()
+                    .position(|x| std::ptr::eq(x, a))
+                    .and_then(|i| alignment.ground_profile_m.get(i).copied())
+            });
+        bevy::log::info!(
+            "OW_SHEET ground chunk={:.0}-{:.0} verts={} tris={} y_min={:.2} y_max={:.2} centre=({:.0},{:.0}) dem_centre={:?} profile={:?} fallback_lookups={} dem_hits={} hidden={}",
+            s0,
+            s1,
+            chunk.ground.positions.len(),
+            chunk.ground.tri_count(),
+            if gy0.is_finite() { gy0 } else { f32::NAN },
+            if gy1.is_finite() { gy1 } else { f32::NAN },
+            centre_local.x + shift.x,
+            centre_local.y + shift.y,
+            dem_c,
+            prof,
+            super::mesh::ground_fallbacks(),
+            super::mesh::dem_hits(),
+            chunk.dem_partial
+        );
+    }
     let t5 = std::time::Instant::now();
     build_vegetation(
         &mut chunk, alignment, features, dem, track, s0, s1, quality, &pads, &waters,
@@ -7921,6 +8087,7 @@ pub fn build_photo_chunk(
         features.route_source
     );
     proof_probe(&chunk, alignment, track);
+    CHUNK_BED_BOUNDS.with(|c| c.set(None));
     chunk
 }
 
@@ -8267,6 +8434,248 @@ mod tests {
         }
         assert!(far > 100, "terrain vertices checked: {far}");
         let _ = std::fs::remove_file(&bad_root);
+    }
+
+    /// Write a small synthetic DEM tile around the test alignment. With
+    /// `corrupt_east` the east half of the southern sub-tile row is damaged,
+    /// so some real DEM heights exist and some lookups fail.
+    fn write_test_dem(root: &std::path::Path, corrupt_east: bool) {
+        use super::super::dem::tile_name;
+        use std::io::Write;
+        let tile_dir = root.join("dem").join(tile_name(56, -4));
+        std::fs::create_dir_all(&tile_dir).expect("test DEM folder");
+        let n = 64u32;
+        let tw = 32u32;
+        let th = 32u32;
+        let scale = 0.0002f64;
+        let north = 56.132f64;
+        let west = -3.946f64;
+        let write_tile = |tx: u32, ty: u32| -> Vec<u8> {
+            let mut vals = Vec::with_capacity((tw * th) as usize);
+            for ly in 0..th {
+                for lx in 0..tw {
+                    let row = ty * th + ly;
+                    let col = tx * tw + lx;
+                    vals.push(20.0f32 + row as f32 * 3.0 + col as f32 * 0.2);
+                }
+            }
+            let raw: Vec<u8> = vals.iter().flat_map(|v| v.to_be_bytes()).collect();
+            let mut enc =
+                flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+            enc.write_all(&raw).expect("zlib");
+            enc.finish().expect("zlib finish")
+        };
+        for i in 0..4u32 {
+            let tx = i % 2;
+            let ty = i / 2;
+            let path = tile_dir.join(format!("tile_{i}.bin"));
+            if corrupt_east && i == 3 {
+                std::fs::write(&path, b"not a dem sub-tile").expect("bad DEM sub-tile");
+            } else {
+                std::fs::write(&path, write_tile(tx, ty)).expect("test DEM sub-tile");
+            }
+        }
+        let entries: [(u16, u16, u32, u32); 10] = [
+            (256, 4, 1, n),
+            (257, 4, 1, n),
+            (259, 3, 1, 8),
+            (317, 3, 1, 1),
+            (322, 4, 1, tw),
+            (323, 4, 1, th),
+            (324, 4, 4, 0),
+            (325, 4, 4, 0),
+            (33550, 12, 3, 0),
+            (33922, 12, 6, 0),
+        ];
+        let ifd = 8usize;
+        let data_start = ifd + 2 + entries.len() * 12;
+        let scale_at = data_start;
+        let tie_at = scale_at + 24;
+        let offs_at = tie_at + 48;
+        let cnts_at = offs_at + 16;
+        let mut head = vec![0u8; cnts_at + 16];
+        head[0..2].copy_from_slice(b"II");
+        head[2..4].copy_from_slice(&42u16.to_le_bytes());
+        head[4..8].copy_from_slice(&(ifd as u32).to_le_bytes());
+        head[ifd..ifd + 2].copy_from_slice(&(entries.len() as u16).to_le_bytes());
+        for (i, (tag, typ, cnt, val)) in entries.iter().enumerate() {
+            let e = ifd + 2 + i * 12;
+            head[e..e + 2].copy_from_slice(&tag.to_le_bytes());
+            head[e + 2..e + 4].copy_from_slice(&typ.to_le_bytes());
+            head[e + 4..e + 8].copy_from_slice(&cnt.to_le_bytes());
+            let at = if *tag == 33550 {
+                scale_at as u32
+            } else if *tag == 33922 {
+                tie_at as u32
+            } else if *tag == 324 {
+                offs_at as u32
+            } else if *tag == 325 {
+                cnts_at as u32
+            } else {
+                *val
+            };
+            head[e + 8..e + 12].copy_from_slice(&at.to_le_bytes());
+        }
+        for (i, v) in [scale, scale, 0.0].iter().enumerate() {
+            let at = scale_at + i * 8;
+            head[at..at + 8].copy_from_slice(&v.to_le_bytes());
+        }
+        for (i, v) in [0.0f64, 0.0, 0.0, west, north, 0.0].iter().enumerate() {
+            let at = tie_at + i * 8;
+            head[at..at + 8].copy_from_slice(&v.to_le_bytes());
+        }
+        for i in 0..4u32 {
+            let o = offs_at + i as usize * 4;
+            let c = cnts_at + i as usize * 4;
+            head[o..o + 4].copy_from_slice(&0u32.to_le_bytes());
+            head[c..c + 4].copy_from_slice(&1u32.to_le_bytes());
+        }
+        std::fs::write(tile_dir.join("head.bin"), head).expect("test DEM header");
+    }
+
+    fn ribbon_outline() -> Vec<Vec2> {
+        vec![
+            Vec2::new(30.0, 40.0),
+            Vec2::new(42.0, 40.0),
+            Vec2::new(42.0, 160.0),
+            Vec2::new(30.0, 160.0),
+        ]
+    }
+
+    fn test_dem_root(tag: &str) -> std::path::PathBuf {
+        std::env::temp_dir().join(format!(
+            "lts-water-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ))
+    }
+
+    #[test]
+    fn water_surface_never_rises_above_bank_dem_along_course() {
+        let (alignment, track, _dem, _features) = sample_alignment();
+        let root = test_dem_root("bank");
+        write_test_dem(&root, false);
+        let mut dem = DemCache::with_root(root.clone());
+        let mut features = OwFeatures::default();
+        // A long, still water polygon with a fixed level far above the real
+        // banks: the worst case for a river ribbon filled at one height.
+        features.water_areas.push(super::super::world::OwWaterArea {
+            outline: ribbon_outline(),
+            kind: WaterKind::Lake,
+            level: 1000.0,
+            s: 100.0,
+            radius: 220.0,
+        });
+        let chunk = build_photo_chunk(
+            &alignment,
+            &features,
+            &mut dem,
+            &track,
+            0.0,
+            200.0,
+            Quality::Low,
+        );
+        assert!(!chunk.water.positions.is_empty(), "water triangles drawn");
+        let shift = frame_shift(&alignment, &track, 100.0);
+        let mut ymin = f32::INFINITY;
+        let mut ymax = f32::NEG_INFINITY;
+        for p in &chunk.water.positions {
+            let pa = Vec2::new(p[0], p[2]) - shift;
+            let bank =
+                super::super::mesh::real_ground(&alignment, &mut dem, pa).expect("bank DEM height");
+            assert!(
+                p[1] <= bank - 0.02,
+                "water vertex {} rose above the bank DEM {} at {:?}",
+                p[1],
+                bank,
+                pa
+            );
+            ymin = ymin.min(p[1]);
+            ymax = ymax.max(p[1]);
+        }
+        assert!(
+            ymax - ymin > 0.5,
+            "river surface must follow its course, not stay flat: {ymin}..{ymax}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn river_ribbon_stays_below_bank_and_drops_trees_in_the_water() {
+        let (alignment, track, _dem, _features) = sample_alignment();
+        let root = test_dem_root("ribbon");
+        write_test_dem(&root, false);
+        let mut dem = DemCache::with_root(root.clone());
+        let mut features = OwFeatures::default();
+        features.water_areas.push(super::super::world::OwWaterArea {
+            outline: ribbon_outline(),
+            kind: WaterKind::River,
+            level: 1000.0,
+            s: 100.0,
+            radius: 220.0,
+        });
+        features.trees.push(super::super::world::OwTree {
+            pos: Vec2::new(36.0, 100.0),
+            kind: super::super::corridor::TreeKind::Broadleaf,
+            height: 14.0,
+            s: 100.0,
+        });
+        let chunk = build_photo_chunk(
+            &alignment,
+            &features,
+            &mut dem,
+            &track,
+            0.0,
+            200.0,
+            Quality::Low,
+        );
+        assert!(!chunk.water.positions.is_empty(), "river ribbon drawn");
+        let shift = frame_shift(&alignment, &track, 100.0);
+        for p in &chunk.water.positions {
+            let pa = Vec2::new(p[0], p[2]) - shift;
+            let bank =
+                super::super::mesh::real_ground(&alignment, &mut dem, pa).expect("bank DEM height");
+            assert!(
+                p[1] <= bank - 0.02,
+                "river ribbon {} sits above the bank or roof ground {}",
+                p[1],
+                bank
+            );
+        }
+        assert_eq!(
+            chunk.tree_count, 0,
+            "a tree inside the river ribbon must not stick through it"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn partial_missing_dem_hides_the_ground_tile_instead_of_a_flat_sheet() {
+        let (alignment, track, _dem, _features) = sample_alignment();
+        let root = test_dem_root("partial");
+        write_test_dem(&root, true);
+        let mut dem = DemCache::with_root(root.clone());
+        let chunk = build_photo_chunk(
+            &alignment,
+            &OwFeatures::default(),
+            &mut dem,
+            &track,
+            0.0,
+            120.0,
+            Quality::Low,
+        );
+        assert!(
+            chunk.dem_partial,
+            "partly missing DEM must be marked as partial"
+        );
+        assert!(
+            chunk.ground.positions.is_empty(),
+            "a partly missing DEM ground tile must stay hidden, not become a flat sheet"
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -8906,7 +9315,8 @@ mod tests {
             p,
             200.0,
             false,
-        );
+        )
+        .expect("real DEM water surface");
         assert!(
             y <= g - 0.79,
             "water level {y} must stay below the track ground {g}"
