@@ -14,6 +14,19 @@ use std::path::PathBuf;
 pub const RAIL_TOP_ABOVE_PIN_M: f32 = 0.325;
 
 pub const ROUTE_RON: &str = include_str!("../assets/route.ron");
+
+/// Minimal straight line used only when the default route data cannot be
+/// loaded, so the game still starts and reports the bad resource.
+pub const FALLBACK_ROUTE_RON: &str = r#"(
+    name: "Fallback test line",
+    description: "Short straight fallback used when the route data could not be loaded.",
+    speed_limit_kmh: 40.0,
+    speed_limits: [],
+    stations: [],
+    segments: [
+        (name: "Fallback", length_m: 500.0, curve: Straight, grade_percent: 0.0),
+    ],
+)"#;
 pub const PENNINE_RON: &str = include_str!("../assets/routes/pennine.ron");
 pub const NORTHLINE_RON: &str = include_str!("../assets/routes/northline.ron");
 
@@ -463,6 +476,64 @@ impl TrackPath {
     /// Build the track from the route file in the repository.
     pub fn load_default() -> Result<Self, String> {
         Self::from_ron(ROUTE_RON)
+    }
+
+    /// Load route data from a file path, naming the path in the error.
+    pub fn load_from_path(path: &std::path::Path) -> Result<Self, String> {
+        let text = std::fs::read_to_string(path)
+            .map_err(|error| format!("{}: {error}", path.display()))?;
+        Self::from_ron(&text).map_err(|error| format!("{}: {error}", path.display()))
+    }
+
+    /// Load from a file, warning with its path and returning the short built-in
+    /// straight fallback when the file is missing or invalid.
+    pub fn load_or_fallback(path: &std::path::Path) -> Self {
+        match Self::load_from_path(path) {
+            Ok(track) => track,
+            Err(error) => {
+                crate::content::missing_resource(
+                    "Routes",
+                    path,
+                    &format!(
+                        "cannot load route ({error}); using the built-in straight fallback line"
+                    ),
+                );
+                Self::fallback()
+            }
+        }
+    }
+
+    /// Short built-in straight line, used when route data cannot be loaded.
+    pub fn fallback() -> Self {
+        Self::from_ron(FALLBACK_ROUTE_RON).unwrap_or_else(|_| Self::empty_fallback())
+    }
+
+    fn empty_fallback() -> Self {
+        // The fallback RON above is a compile-time constant and always parses;
+        // this guard keeps the loader panic-free even if that ever changes.
+        Self {
+            name: "Fallback".to_string(),
+            description: String::new(),
+            length: 1.0,
+            step_len: 1.0,
+            default_limit_kmh: 40.0,
+            speed_limits: Vec::new(),
+            electrified: false,
+            max_line_voltage: 0.0,
+            stations: Vec::new(),
+            switches: Vec::new(),
+            signals: Vec::new(),
+            trains_ahead: Vec::new(),
+            world_anchor: None,
+            world_path: Vec::new(),
+            world_origin: [0.0, 0.0],
+            world_origin_precise: [0.0, 0.0],
+            steps: Vec::new(),
+            polyline: Vec::new(),
+            pieces: Vec::new(),
+            segment_ends: Vec::new(),
+            segment_names: Vec::new(),
+        }
     }
 
     /// Parse RON route data and bake it into evenly spaced samples, with
@@ -1501,6 +1572,39 @@ fn advance(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn missing_route_file_warns_and_uses_fallback() {
+        let dir = std::env::temp_dir().join(format!("lts_route_missing_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let missing = dir.join("absent-route.ron");
+        let track = TrackPath::load_or_fallback(&missing);
+        assert!(track.length > 0.0, "fallback route has a length");
+        let lines = crate::content::lines();
+        assert!(
+            lines.iter().any(|line| {
+                line.contains(&missing.display().to_string())
+                    && line.contains("built-in straight fallback line")
+            }),
+            "missing route warning: {lines:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn present_route_file_and_fallback_route_load() {
+        let dir = std::env::temp_dir().join(format!("lts_route_present_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("present-route.ron");
+        std::fs::write(&path, FALLBACK_ROUTE_RON).unwrap();
+        let track = TrackPath::load_from_path(&path).expect("present route loads");
+        assert!(track.length > 0.0);
+        let fallback = TrackPath::fallback();
+        assert!(fallback.length > 0.0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn embedded_route_is_valid() {

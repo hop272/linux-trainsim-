@@ -441,11 +441,18 @@ fn poll_os_download(mut os: ResMut<openworld::os::OsDownload>, mut dirty: ResMut
 }
 
 fn main() {
+    content::clear_all();
     let track = TrackPath::load_default().unwrap_or_else(|error| {
-        panic!("Could not load the route data (assets/route.ron): {error}");
+        content::missing_resource(
+            "Routes",
+            "assets/route.ron",
+            &format!(
+                "cannot load default route ({error}); using the built-in straight fallback line"
+            ),
+        );
+        TrackPath::fallback()
     });
     let mut settings = Settings::load();
-    content::clear_all();
     content::info("Open World", openworld::OSM_CREDIT);
     content::info("Open World", openworld::NOMINATIM_CREDIT);
     content::info("Open World", openworld::NATURAL_EARTH_CREDIT);
