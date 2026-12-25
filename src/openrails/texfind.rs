@@ -160,8 +160,32 @@ pub fn load_route_texture_in(
         }
     }
     match last_error {
-        Some(reason) => Err(reason),
-        None => Ok(None),
+        Some(reason) => {
+            crate::content::missing_resource(
+                "Textures",
+                roots
+                    .first()
+                    .map(|root| root.join(texture_name))
+                    .unwrap_or_else(|| PathBuf::from(texture_name)),
+                &format!(
+                    "texture {texture_name} could not be decoded ({reason}); caller uses a placeholder pattern or skips it"
+                ),
+            );
+            Err(reason)
+        }
+        None => {
+            crate::content::missing_resource(
+                "Textures",
+                roots
+                    .first()
+                    .map(|root| root.join(texture_name))
+                    .unwrap_or_else(|| PathBuf::from(texture_name)),
+                &format!(
+                    "texture {texture_name} not found; caller uses a placeholder pattern or skips it"
+                ),
+            );
+            Ok(None)
+        }
     }
 }
 

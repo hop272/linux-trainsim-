@@ -518,6 +518,7 @@ pub fn setup_cab_view(
     let mut title = format!("{train_title} cab");
     let mut cab3d_entity: Option<Entity> = None;
     let mut tex_dims: HashMap<usize, (u32, u32)> = HashMap::new();
+    let mut cab_warning_path = PathBuf::from("CABVIEW");
 
     if let Some(spec) = cab_spec.as_ref() {
         let folder = spec
@@ -525,6 +526,7 @@ pub fn setup_cab_view(
             .clone()
             .or_else(|| vehicle.and_then(|v| v.shape_folder.clone()))
             .unwrap_or_else(|| PathBuf::from("."));
+        cab_warning_path = folder.join("CABVIEW");
         let mut cab_roots = Vec::new();
         if let Some(dir) = find_dir_ci(&folder, "CABVIEW") {
             cab_roots.push(dir);
@@ -606,7 +608,13 @@ pub fn setup_cab_view(
                     );
                 }
                 Err(e) => {
-                    warn!("CABVIEW 3D cab unavailable: {e}");
+                    crate::content::missing_resource(
+                        "Trains",
+                        &cab_warning_path,
+                        &format!(
+                            "3D cab for {train_title} unavailable ({e}); using the 2D cab view or the built-in fallback cab"
+                        ),
+                    );
                 }
             }
         }
@@ -707,8 +715,13 @@ pub fn setup_cab_view(
 
     let warning = spawn_warning(&mut commands, &title, &reason);
     if status == CabStatus::Missing {
-        warn!("CABVIEW missing for {train_title}: {reason}");
-        crate::content::problem("Trains", format!("Cab view for {train_title}: {reason}"));
+        crate::content::missing_resource(
+            "Trains",
+            &cab_warning_path,
+            &format!(
+                "cab view for {train_title} unavailable ({reason}); using the built-in fallback cab with keyboard controls"
+            ),
+        );
     }
 
     if status != CabStatus::Missing {

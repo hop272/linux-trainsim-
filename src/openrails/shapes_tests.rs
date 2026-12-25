@@ -553,16 +553,33 @@ fn shapes_and_textures_are_found_in_nested_folders() {
         .expect("texture");
     assert_eq!((w, h), (4, 4));
     assert_eq!(&pixels[0..4], &[255, 0, 0, 255]);
-    // Missing texture: no file, no error.
+    // Missing texture: no file, no error, and one warning names the path and
+    // the placeholder fallback.
     assert!(load_route_texture(&dir, "missing.ace").unwrap().is_none());
     let (pw, ph, pattern) = placeholder_texture("missing.ace");
     assert_eq!((pw, ph), (64, 64));
     assert_eq!(pattern.len(), 64 * 64 * 4);
-    // A missing shape gives a clear reason.
+    let lines = crate::content::lines();
+    assert!(
+        lines.iter().any(|line| {
+            line.contains(&dir.join("missing.ace").display().to_string())
+                && line.contains("placeholder pattern")
+        }),
+        "missing texture warning: {lines:?}"
+    );
+    // A missing shape gives a clear reason and a warning naming its path.
     assert!(
         load_shape(&dir, "nope.s")
             .unwrap_err()
             .contains("not found")
+    );
+    let lines = crate::content::lines();
+    assert!(
+        lines.iter().any(|line| {
+            line.contains(&dir.join("nope.s").display().to_string())
+                && line.contains("box or placeholder fallback")
+        }),
+        "missing shape warning: {lines:?}"
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
