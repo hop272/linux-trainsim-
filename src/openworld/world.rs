@@ -5163,24 +5163,50 @@ fn project_features_indexed(
             // pixels over a lake or pond are flat at the water level, while
             // the filtered ground around them can stand several metres
             // higher (tree canopy, buildings); the terrain is pulled down
-            // to the shore in build_terrain. The lowest of five samples
-            // inside the outline is the surface.
-            let mut level = f32::INFINITY;
-            for (fx, fy) in [
-                (0.0, 0.0),
-                (0.45, 0.0),
-                (-0.45, 0.0),
-                (0.0, 0.45),
-                (0.0, -0.45),
-            ] {
-                let ll = from_local(alignment.origin, c + Vec2::new(fx, fy) * radius);
-                if let Ok(h) = dem.height(ll.lat, ll.lon) {
-                    level = level.min(h - alignment.base_elev_m);
+            // to the shore in build_terrain. Sample inside the real outline,
+            // not its bounding circle: a curved river strip has its centroid
+            // and circle points on roofs or banks, which used to put the
+            // water sheet at roof height over the town. Use the lowest tenth
+            // of interior samples as the flat water surface.
+            let (mut x0, mut z0, mut x1, mut z1) = (
+                f32::INFINITY,
+                f32::INFINITY,
+                f32::NEG_INFINITY,
+                f32::NEG_INFINITY,
+            );
+            for p in &pts {
+                x0 = x0.min(p.x);
+                z0 = z0.min(p.y);
+                x1 = x1.max(p.x);
+                z1 = z1.max(p.y);
+            }
+            let mut heights: Vec<f32> = Vec::new();
+            const N: usize = 8;
+            for iy in 0..=N {
+                for ix in 0..=N {
+                    let q = Vec2::new(
+                        x0 + (x1 - x0) * ix as f32 / N as f32,
+                        z0 + (z1 - z0) * iy as f32 / N as f32,
+                    );
+                    if !super::mesh::point_in_poly(q, &pts) {
+                        continue;
+                    }
+                    let ll = from_local(alignment.origin, q);
+                    if let Ok(h) = dem.height(ll.lat, ll.lon) {
+                        let rel = h - alignment.base_elev_m;
+                        if rel.is_finite() {
+                            heights.push(rel);
+                        }
+                    }
                 }
             }
-            if !level.is_finite() {
-                level = 0.0;
+            if heights.is_empty() {
+                // No DEM yet: do not draw a sheet at a made-up default level.
+                continue;
             }
+            heights.sort_by(f32::total_cmp);
+            let take = (heights.len() / 10).max(1);
+            let level = heights[..take].iter().sum::<f32>() / take as f32;
             let level = level - 0.05;
             out.water_areas.push(OwWaterArea {
                 outline: pts,

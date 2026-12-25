@@ -457,6 +457,40 @@ fn route_profile_at(alignment: &Alignment, p: Vec2) -> (f32, f32) {
     (rail_top, d)
 }
 
+/// How much an other track shares the driven route's bench at `p`: one right
+/// beside the route, zero beyond the blend band, smooth in between. The
+/// decision is per point, never per whole line, so a branch that leaves the
+/// route comes back down to its own ground instead of carrying the route
+/// height across the town.
+fn route_bench_weight(alignment: &Alignment, p: Vec2) -> f32 {
+    let (_, d) = route_profile_at(alignment, p);
+    if d <= NEAR_ROUTE_M {
+        1.0
+    } else if d >= NEAR_ROUTE_M + NEAR_ROUTE_BLEND_M {
+        0.0
+    } else {
+        let t = (d - NEAR_ROUTE_M) / NEAR_ROUTE_BLEND_M;
+        1.0 - t * t * (3.0 - 2.0 * t)
+    }
+}
+
+/// Ground bed and rail top of another track at `p`. Near the driven route it
+/// shares the solved route profile; away from it, it sits on its own local
+/// ground `terrain_height` at the standard rail height above the bed. This
+/// matches the bench fit used for the terrain around that track.
+fn other_rail_bed_and_top(alignment: &Alignment, dem: &mut DemCache, p: Vec2) -> (f32, f32) {
+    let (rail_top, _) = route_profile_at(alignment, p);
+    let w = route_bench_weight(alignment, p);
+    if w >= 0.999 {
+        let bed = rail_top - RAIL_TOP_ABOVE_BED_M;
+        return (bed, rail_top);
+    }
+    let far_bed = terrain_height(alignment, dem, p);
+    let near_bed = rail_top - RAIL_TOP_ABOVE_BED_M;
+    let bed = near_bed * w + far_bed * (1.0 - w);
+    (bed, bed + RAIL_TOP_ABOVE_BED_M)
+}
+
 /// Distance along the alignment to the nearest point on its centre line,
 /// interpolated inside the nearest segment. Unlike `nearest_sd` this is
 /// continuous along a parallel track, so frame alignment and chunk clipping
@@ -565,11 +599,16 @@ fn ground_surface(
         if w.contains(p2) {
             shore_cap = f32::INFINITY;
             y = if w.flowing {
-                terrain_height(alignment, dem, pa) - 0.55
+                // A flowing water area follows its own valley ground. Never
+                // let the rail bench lift it into a sheet above the town.
+                let bench = terrain_height(alignment, dem, pa);
+                let natural = natural_ground_at(alignment, dem, pa).unwrap_or(bench);
+                bench.min(natural) - 0.55
             } else {
                 // Land under the water outline always stays below the
                 // water sheet, so a coarse terrain grid never buries it.
-                w.level - 0.8
+                let bench = terrain_height(alignment, dem, pa);
+                bench.min(w.level) - 0.8
             };
             break;
         }
@@ -629,6 +668,14 @@ fn ground_surface(
     y
 }
 
+/// Natural ground at `p` in the alignment datum, with no track bench fit.
+/// Flowing water uses this so an artificial rail bench cannot lift a river
+/// above the town beside the line.
+fn natural_ground_at(alignment: &Alignment, dem: &mut DemCache, p: Vec2) -> Option<f32> {
+    let ll = super::route_build::from_local(alignment.origin, p);
+    super::mesh::dem_ground(dem, ll.lat, ll.lon).map(|h| h - alignment.base_elev_m)
+}
+
 thread_local! {
     static RAIL_BOUNDS_CACHE: std::cell::RefCell<Option<RailCache>> =
         const { std::cell::RefCell::new(None) };
@@ -683,23 +730,16 @@ fn with_rail_bounds<R>(
                     f32::NEG_INFINITY,
                 );
                 let mut b = Vec::with_capacity(r.points.len());
-                // Decide once per line, not per point, so a line that crosses
-                // the near-route range never steps between two bed heights.
-                let near = r
-                    .points
-                    .iter()
-                    .any(|p| route_profile_at(alignment, *p).1 <= NEAR_ROUTE_M);
                 for p in &r.points {
                     x0 = x0.min(p.x);
                     y0 = y0.min(p.y);
                     x1 = x1.max(p.x);
                     y1 = y1.max(p.y);
-                    let bed = if near {
-                        let (rail_top, _) = route_profile_at(alignment, *p);
-                        rail_top - RAIL_TOP_ABOVE_BED_M
-                    } else {
-                        terrain_height(alignment, dem, *p)
-                    };
+                    // Each point takes the route bench only while it is beside
+                    // the route. A line that leaves the route returns to its
+                    // own ground instead of carrying the route height across
+                    // the whole town.
+                    let (bed, _) = other_rail_bed_and_top(alignment, dem, *p);
                     b.push(bed);
                 }
                 bounds.push([x0, y0, x1, y1]);
@@ -895,7 +935,15 @@ fn water_surface_y(
 ) -> f32 {
     let pa = p - shift;
     let g = terrain_height(alignment, dem, pa);
-    let mut y = if flowing { g - 0.05 } else { level };
+    let natural = natural_ground_at(alignment, dem, pa).unwrap_or(g);
+    // A flowing water area follows the lower of the local valley ground and
+    // the rail bench. On an embankment the stream stays in the ground below
+    // the line instead of forming a flat sheet at track height.
+    let mut y = if flowing {
+        g.min(natural) - 0.05
+    } else {
+        level
+    };
     if clearance::lateral_distance(alignment, pa) < clearance::clearance_half_width() + 0.5 {
         y = y.min(g - 0.8);
     }
@@ -2063,7 +2111,6 @@ struct RailBedPoint {
     join_l: bool,
     join_r: bool,
     bed: bool,
-    near_route: bool,
 }
 
 fn lerp_rail_bed(a: RailBedPoint, b: RailBedPoint, t: f32) -> RailBedPoint {
@@ -2079,7 +2126,6 @@ fn lerp_rail_bed(a: RailBedPoint, b: RailBedPoint, t: f32) -> RailBedPoint {
         join_l: a.join_l && b.join_l,
         join_r: a.join_r && b.join_r,
         bed: a.bed && b.bed,
-        near_route: a.near_route || b.near_route,
     }
 }
 
@@ -2422,19 +2468,21 @@ fn rail_near_other(features: &OwFeatures, self_idx: usize, p: Vec2, margin: f32)
 /// Rail top for an other rail: on a bridge deck or inside a tunnel bore it
 /// follows the track path height; everywhere else it sits on the ground at
 /// DEM height, not on the driven route profile.
-fn other_rail_rail_y(ground_y: f32, path_y: f32, on_structure: bool, near_route: bool) -> f32 {
-    if on_structure || near_route {
+fn other_rail_rail_y(ground_y: f32, path_y: f32, on_structure: bool, near_route: f32) -> f32 {
+    if on_structure {
         // `path_y` is already the route rail top: an adjacent track shares
         // the route deck or bench height, and never floats above it.
-        path_y
-    } else {
-        ground_y + RAIL_TOP_ABOVE_BED_M
+        return path_y;
     }
+    let w = near_route.clamp(0.0, 1.0);
+    path_y * w + (ground_y + RAIL_TOP_ABOVE_BED_M) * (1.0 - w)
 }
 
 /// Lateral range beside the driven route where every track shares the route
-/// profile and bench height.
+/// profile and bench height, and the width of the smooth band back to its
+/// own ground beyond that range.
 const NEAR_ROUTE_M: f32 = 30.0;
+const NEAR_ROUTE_BLEND_M: f32 = 45.0;
 
 fn emit_turnout_box(
     chunk: &mut PhotoChunk,
@@ -2480,7 +2528,7 @@ fn emit_turnout(
                 AlignStructureKind::Bridge | AlignStructureKind::Tunnel
             )
         });
-        (q, other_rail_rail_y(ground, path_y, on_struct, true))
+        (q, other_rail_rail_y(ground, path_y, on_struct, 1.0))
     };
     let look = super::track_look::TRACK_LOOK;
     let through_total = through_raw[through_raw.len() - 1].2;
@@ -2737,11 +2785,6 @@ fn build_other_rails(
         if raw.len() < 2 {
             continue;
         }
-        // One bench rule per line: near the driven line the whole line shares
-        // the route profile and bench height.
-        let rail_near_route = raw
-            .iter()
-            .any(|(p, _, _)| route_profile_at(alignment, *p).1 <= NEAR_ROUTE_M);
         // link, not on the stored centroid/radius estimate (which can miss a
         // long line's far chunk).
         let mut cs_lo = f32::INFINITY;
@@ -2802,7 +2845,6 @@ fn build_other_rails(
             .iter()
             .map(|(p, right, arc)| {
                 let cs = nearest_s_continuous(alignment, *p);
-                let near_route = rail_near_route;
                 let tangent = Vec2::new(right.y, -right.x);
                 let (dr, dl) =
                     bed_neighbor_dists(*p, *right, tangent, features, alignment, Some(ri), true);
@@ -2822,7 +2864,6 @@ fn build_other_rails(
                     bed: !r.connector
                         || (clearance::lateral_distance(alignment, *p) >= BED_JOIN_MAX_M
                             && !rail_near_other(features, ri, *p, BED_JOIN_MAX_M)),
-                    near_route,
                 }
             })
             .collect();
@@ -2851,8 +2892,6 @@ fn build_other_rails(
             if qa.distance(qb) < 1e-4 {
                 continue;
             }
-            let ground_a = terrain_height(alignment, dem, sa.p);
-            let ground_b = terrain_height(alignment, dem, sb.p);
             let path_a = track.sample(sa.cs.clamp(0.0, len)).position.y;
             let path_b = track.sample(sb.cs.clamp(0.0, len)).position.y;
             let on_struct = |cs: f32| {
@@ -2865,8 +2904,12 @@ fn build_other_rails(
                         )
                     })
             };
-            let rail_a = other_rail_rail_y(ground_a, path_a, on_struct(sa.cs), sa.near_route);
-            let rail_b = other_rail_rail_y(ground_b, path_b, on_struct(sb.cs), sb.near_route);
+            let ground_a = terrain_height(alignment, dem, sa.p);
+            let ground_b = terrain_height(alignment, dem, sb.p);
+            let near_a = route_bench_weight(alignment, sa.p);
+            let near_b = route_bench_weight(alignment, sb.p);
+            let rail_a = other_rail_rail_y(ground_a, path_a, on_struct(sa.cs), near_a);
+            let rail_b = other_rail_rail_y(ground_b, path_b, on_struct(sb.cs), near_b);
             let ra = Vec3::new(sa.right.x, 0.0, sa.right.y);
             let rb = Vec3::new(sb.right.x, 0.0, sb.right.y);
             let ma = TrackBedSample {
@@ -7879,16 +7922,49 @@ mod tests {
     #[test]
     fn other_rail_on_ground_uses_ground_and_on_bridge_uses_path_height() {
         assert!(
-            (other_rail_rail_y(-9.0, -2.5, true, false) - (-2.5)).abs() < 1e-6,
+            (other_rail_rail_y(-9.0, -2.5, true, 0.0) - (-2.5)).abs() < 1e-6,
             "a track on a structure shares the route deck height"
         );
         assert!(
-            (other_rail_rail_y(-9.0, -2.5, false, true) - (-2.5)).abs() < 1e-6,
+            (other_rail_rail_y(-9.0, -2.5, false, 1.0) - (-2.5)).abs() < 1e-6,
             "a track beside the route shares the route bench height"
         );
         assert!(
-            (other_rail_rail_y(-9.0, -2.5, false, false) - (-9.0 + RAIL_TOP_ABOVE_BED_M)).abs()
+            (other_rail_rail_y(-9.0, -2.5, false, 0.0) - (-9.0 + RAIL_TOP_ABOVE_BED_M)).abs()
                 < 1e-6
+        );
+        let expected = -2.5 * 0.5 + (-9.0 + RAIL_TOP_ABOVE_BED_M) * 0.5;
+        assert!(
+            (other_rail_rail_y(-9.0, -2.5, false, 0.5) - expected).abs() < 1e-6,
+            "a track leaving the route blends down to its own ground"
+        );
+    }
+
+    #[test]
+    fn other_rail_far_from_the_route_keeps_its_own_ground() {
+        let (alignment, _track, _dem, _features) = sample_alignment();
+        // Right beside the route and far across the town.
+        let w_near = route_bench_weight(&alignment, Vec2::new(0.0, 300.0));
+        let w_far = route_bench_weight(&alignment, Vec2::new(250.0, 300.0));
+        assert!(
+            w_near > 0.99,
+            "track beside the route shares its bench: {w_near}"
+        );
+        assert!(
+            w_far < 0.01,
+            "track far from the route must not share its bench: {w_far}"
+        );
+        // A line that approaches the route at one end must not hold the route
+        // height along its whole length: the local weight decides each point.
+        let mid = route_bench_weight(&alignment, Vec2::new(50.0, 300.0));
+        assert!(mid > 0.0 && mid < 1.0, "blend band is smooth: {mid}");
+        let near_y = other_rail_rail_y(40.0, 110.0, false, w_near);
+        let far_y = other_rail_rail_y(40.0, 110.0, false, w_far);
+        assert!((near_y - 110.0).abs() < 1e-4);
+        assert!((far_y - (40.0 + RAIL_TOP_ABOVE_BED_M)).abs() < 1e-4);
+        assert!(
+            far_y < near_y - 60.0,
+            "a branch leaving the route comes down to its own ground"
         );
     }
 

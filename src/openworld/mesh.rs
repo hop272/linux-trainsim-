@@ -428,8 +428,8 @@ pub(crate) fn terrain_height(alignment: &Alignment, dem: &mut DemCache, p: Vec2)
     // never shows and the track stays hidden. A cutting or an embankment has
     // steep sides from the trackbed up or down to the natural ground. The
     // open approaches to a tunnel are cut steeply back to the portal face.
-    let mut slope_div = 4.0f32;
-    let mut min_width = 26.0f32;
+    let mut slope_div = 1.6f32;
+    let mut min_width = 8.0f32;
     let mut flat_half = 3.4f32;
     if let Some(st) = alignment.structure_at(s) {
         match st.kind {
@@ -485,9 +485,11 @@ pub(crate) fn terrain_height(alignment: &Alignment, dem: &mut DemCache, p: Vec2)
     let bed = rail - RAIL_TOP_ABOVE_BED_M;
     let delta = raw - bed;
     // The ground leaves the trackbed at a steep side slope for a cutting or
-    // an embankment (about 1:0.9 down and 1:0.8 up) and with a gentle slope
-    // of at most 1:4, over at least 26 m, everywhere else.
-    let width = (delta.abs() * slope_div).clamp(min_width, 220.0);
+    // an embankment (about 1:0.9 down and 1:0.8 up), and at about 1:1.6
+    // everywhere else. The width is set by the real height difference, with
+    // no fixed cutoff radius, so the bench stays close to the corridor and
+    // never forms a flat sheet or terrace across the town beside the line.
+    let width = (delta.abs() * slope_div).max(min_width);
     let t = ((d - flat_half) / width).clamp(0.0, 1.0);
     let smooth = t * t * (3.0 - 2.0 * t);
     let mut y = bed + delta * smooth;
