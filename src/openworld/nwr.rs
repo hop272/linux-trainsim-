@@ -2856,6 +2856,61 @@ fn link_part_points(link: &IndexedLink) -> Vec<LatLon> {
     link.link.points.clone()
 }
 
+fn nwr_unit(a: LatLon, b: LatLon) -> (f64, f64) {
+    let dy = (b.lat - a.lat) * 111_195.0;
+    let dx = (b.lon - a.lon) * 111_320.0 * a.lat.to_radians().cos().abs().max(0.01);
+    let len = (dx * dx + dy * dy).sqrt();
+    if len < 1e-9 {
+        (0.0, 0.0)
+    } else {
+        (dx / len, dy / len)
+    }
+}
+
+fn nwr_outward(link: &IndexedLink, at_end: bool) -> (f64, f64) {
+    let p = &link.link.points;
+    if p.len() < 2 {
+        return (0.0, 0.0);
+    }
+    if at_end {
+        nwr_unit(p[p.len() - 2], p[p.len() - 1])
+    } else {
+        nwr_unit(p[1], p[0])
+    }
+}
+
+fn nwr_near_end_join(link: &IndexedLink, vpos: LatLon) -> Option<(LazyVertex, Vec<LatLon>)> {
+    use super::graph::LINK_JOIN_GAP_M;
+    let p = &link.link.points;
+    if p.len() < 2 {
+        return None;
+    }
+    let mut best: Option<(f64, bool)> = None;
+    for at_end in [false, true] {
+        let end = if at_end { *p.last().unwrap() } else { p[0] };
+        let gap = haversine_m(end, vpos);
+        if gap < 0.05 || gap > LINK_JOIN_GAP_M {
+            continue;
+        }
+        let g = nwr_unit(end, vpos);
+        let out = nwr_outward(link, at_end);
+        if g.0 * out.0 + g.1 * out.1 > 0.5 {
+            if best.as_ref().map(|b| gap < b.0).unwrap_or(true) {
+                best = Some((gap, at_end));
+            }
+        }
+    }
+    let (_, at_end) = best?;
+    let mut pts = link.link.points.clone();
+    if at_end {
+        pts.reverse();
+    }
+    if haversine_m(pts[0], vpos) > 0.05 {
+        pts.insert(0, vpos);
+    }
+    Some((link_end_key(link, !at_end), pts))
+}
+
 fn path_length(points: &[LatLon]) -> f64 {
     points.windows(2).map(|w| haversine_m(w[0], w[1])).sum()
 }
@@ -2915,7 +2970,7 @@ pub fn plan_route_indexed(
     stations: Vec<Station>,
     max_stretch_m: Option<f64>,
 ) -> Result<NwrIndexedPlan, String> {
-    use super::graph::DRIVE_SNAP_STATION_M;
+    use super::graph::{DRIVE_SNAP_STATION_M, proof_route_enabled};
     let index = NwrIndex::open(path)?;
     let mut graph = LazyGraph::new(&index);
     let start_snap = graph
@@ -2924,6 +2979,37 @@ pub fn plan_route_indexed(
     let destination_snap = graph
         .snap(to, DRIVE_SNAP_STATION_M)?
         .ok_or_else(|| format!("No NWR track near {to_name}"))?;
+    if proof_route_enabled() {
+        eprintln!(
+            "OW_PROOF_ROUTE NWR indexed: {} links; start {from_name} nearest link {} (way {}) at {:.2} m, attached true; end {to_name} nearest link {} (way {}) at {:.2} m, attached true",
+            index.total_links(),
+            start_snap.link.link.id,
+            start_snap.link.way_id,
+            start_snap.dist_m,
+            destination_snap.link.link.id,
+            destination_snap.link.way_id,
+            destination_snap.dist_m
+        );
+        for s in &stations {
+            if s.kind == "platform" {
+                continue;
+            }
+            if haversine_m(s.pos, from) > 5000.0 && haversine_m(s.pos, to) > 5000.0 {
+                continue;
+            }
+            if let Ok(Some(snap)) = graph.snap(s.pos, DRIVE_SNAP_STATION_M) {
+                eprintln!(
+                    "  [NWR station {}] nearest link {} (way {}) at {:.2} m, attached true, nodes {:?}->{:?}",
+                    s.name,
+                    snap.link.link.id,
+                    snap.link.way_id,
+                    snap.dist_m,
+                    snap.link.link.from_node,
+                    snap.link.link.to_node
+                );
+            }
+        }
+    }
     if haversine_m(from, to) < 1.0 {
         return Err(
             "Start and end are on the same point of track. Pick two different stations."
@@ -3118,6 +3204,8 @@ pub fn plan_route_indexed(
                 let mut p = link_part_points(&link);
                 p.reverse();
                 (ka, p)
+            } else if let Some(joined) = nwr_near_end_join(&link, vpos) {
+                joined
             } else {
                 continue;
             };
