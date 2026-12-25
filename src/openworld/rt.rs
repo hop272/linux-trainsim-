@@ -53,9 +53,9 @@ pub const RECEIVER_RANGE_M: f32 = 450.0;
 /// Upper limit on receivers passed to the shader per frame.
 pub const MAX_RECEIVERS: usize = 320;
 /// Upper limit on triangles in the BVH, nearest chunks to the camera first.
-pub const MAX_RT_TRIS: usize = 800_000;
+pub const MAX_RT_TRIS: usize = 400_000;
 /// Upper limit on source triangles kept per installed chunk for the BVH.
-pub const MAX_RT_SOURCE_TRIS_PER_CHUNK: usize = 300_000;
+pub const MAX_RT_SOURCE_TRIS_PER_CHUNK: usize = 200_000;
 /// Water receivers are always kept up to this count.
 pub const WATER_CAP: usize = 160;
 /// Glass receivers are kept within this distance of the camera.
@@ -302,10 +302,16 @@ fn tri_centroid(t: &RtTri) -> Vec3 {
 /// (two vec4 per node) and the flat triangle array (three vec4 per triangle,
 /// reordered so leaf ranges are contiguous).
 pub fn build_bvh(tris: &[RtTri]) -> (Vec<[f32; 4]>, Vec<[f32; 4]>) {
-    let mut work: Vec<RtTri> = tris.to_vec();
-    let mut nodes: Vec<[f32; 4]> = Vec::with_capacity(tris.len());
-    let mut flat: Vec<[f32; 4]> = Vec::with_capacity(tris.len() * 6);
-    if tris.is_empty() {
+    build_bvh_owned(tris.to_vec())
+}
+
+/// Same as `build_bvh`, but consumes the source vector instead of cloning it.
+/// The caller takes triangles out of the saved chunk arrays into this vector,
+/// so cloning it would double the transient BVH rebuild buffer.
+pub fn build_bvh_owned(mut work: Vec<RtTri>) -> (Vec<[f32; 4]>, Vec<[f32; 4]>) {
+    let mut nodes: Vec<[f32; 4]> = Vec::with_capacity(work.len());
+    let mut flat: Vec<[f32; 4]> = Vec::with_capacity(work.len() * 6);
+    if work.is_empty() {
         return (nodes, flat);
     }
     fn build(
@@ -556,7 +562,7 @@ pub fn update_ow_rt(
                 keys.len()
             );
         }
-        let (nodes, flat) = build_bvh(&all);
+        let (nodes, flat) = build_bvh_owned(all);
         scene.version += 1;
         scene.node_count = (nodes.len() / 2) as u32;
         scene.tri_count = flat.len() as u32 / 3;
@@ -1074,6 +1080,14 @@ pub fn note_rt_failure(gpu: &mut OwRtGpu, err: &str) {
     }
 }
 
+/// Publish the render-world mesh slab bytes for the Open World memory report.
+fn sample_render_mesh_slabs(allocator: Res<bevy::render::mesh::allocator::MeshAllocator>) {
+    super::memory::RENDER_MESH_BYTES.store(
+        allocator.slabs_size() as usize,
+        std::sync::atomic::Ordering::Relaxed,
+    );
+}
+
 /// Register the main-world systems and the render-world pass.
 pub fn ow_rt_plugins(app: &mut App) {
     let cfg = RtConfig::from_env();
@@ -1085,6 +1099,7 @@ pub fn ow_rt_plugins(app: &mut App) {
         return;
     };
     render_app
+        .add_systems(Render, sample_render_mesh_slabs)
         .init_resource::<OwRtGpu>()
         .init_resource::<OwRtFrame>()
         .init_resource::<OwRtScene>()

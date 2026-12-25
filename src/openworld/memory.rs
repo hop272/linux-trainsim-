@@ -6,12 +6,51 @@ use bevy::image::Image;
 use bevy::mesh::{Indices, Mesh};
 use bevy::prelude::Resource;
 use std::sync::Arc;
+use std::sync::atomic::AtomicUsize;
 
 #[derive(Resource, Default)]
 pub struct OwMemoryLog {
     pub ready_logged: bool,
     pub ten_km_logged: bool,
     pub playing_frames: u32,
+    /// Highest RSS/peak RSS seen by the optional OW_MEM_TRACE sampler.
+    pub trace_peak_rss: u64,
+    pub trace_peak_hwm: u64,
+}
+
+/// Total bytes of GPU-side mesh slab buffers in the render world, sampled each
+/// render frame by the Open World render plugin.
+pub static RENDER_MESH_BYTES: AtomicUsize = AtomicUsize::new(0);
+
+#[cfg(target_env = "gnu")]
+unsafe extern "C" {
+    fn mallopt(param: i32, value: i32) -> i32;
+    fn malloc_trim(pad: usize) -> i32;
+}
+
+/// Keep large transient allocations (chunk mesh buffers, BVH rebuild arrays)
+/// on their own mmap mappings so the C allocator returns them to the OS as
+/// soon as a chunk is installed or dropped. Without this glibc raises its
+/// dynamic mmap threshold and keeps freed hundreds-of-MiB buffers in its heap
+/// for the whole drive.
+pub fn tune_allocator() {
+    #[cfg(target_env = "gnu")]
+    unsafe {
+        const M_TRIM_THRESHOLD: i32 = -1;
+        const M_MMAP_THRESHOLD: i32 = -3;
+        const M_ARENA_MAX: i32 = -8;
+        mallopt(M_MMAP_THRESHOLD, 256 * 1024);
+        mallopt(M_TRIM_THRESHOLD, 256 * 1024);
+        mallopt(M_ARENA_MAX, 6);
+    }
+}
+
+/// Release free heap pages back to the OS after chunks leave the window.
+pub fn trim_heap() {
+    #[cfg(target_env = "gnu")]
+    unsafe {
+        malloc_trim(0);
+    }
 }
 
 pub fn vec_bytes<T>(v: &Vec<T>) -> usize {
