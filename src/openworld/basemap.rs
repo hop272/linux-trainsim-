@@ -192,7 +192,15 @@ impl Basemap {
             }
         };
         match Self::parse(&bytes) {
-            Ok(map) => Some(map),
+            Ok(map) => {
+                if crate::openworld::builder::proof_sheets() {
+                    bevy::log::info!(
+                        "OW_PROOF_SHEETS mesh n=basemap kind=basemap_map source=\"Natural Earth 1:50m\" layer=\"land+lakes+borders\" origin=\"{}\" chunk=map size_m=NA y_min=NA y_max=NA dem_centre=NA dem_c1=NA dem_c2=NA dem_c3=NA hidden=false",
+                        path.display()
+                    );
+                }
+                Some(map)
+            }
             Err(error) => {
                 crate::content::missing_resource(
                     "Map",

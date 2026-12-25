@@ -626,6 +626,9 @@ pub struct OwBuilding {
     pub roof_colour: Option<[u8; 3]>,
     pub levels: u32,
     pub name: String,
+    /// Source map and layer that supplied this footprint.
+    pub source: &'static str,
+    pub layer: &'static str,
     /// True when the footprint contains the railway line: an over-track
     /// shed (built with its ends open toward the platforms).
     pub shed: bool,
@@ -650,6 +653,8 @@ pub struct OwRoad {
     pub maxspeed_kmh: Option<f32>,
     pub sidewalk: super::corridor::Sidewalk,
     pub surface: String,
+    pub source: &'static str,
+    pub layer: &'static str,
     pub s: f32,
     pub radius: f32,
 }
@@ -658,6 +663,8 @@ pub struct OwRoad {
 pub struct OwWaterLine {
     pub points: Vec<Vec2>,
     pub kind: super::corridor::WaterKind,
+    pub source: &'static str,
+    pub layer: &'static str,
     pub s: f32,
     pub radius: f32,
 }
@@ -667,6 +674,8 @@ pub struct OwWaterArea {
     pub outline: Vec<Vec2>,
     /// River, stream, canal or drain: the surface follows the valley slope.
     pub kind: super::corridor::WaterKind,
+    pub source: &'static str,
+    pub layer: &'static str,
     pub level: f32,
     pub s: f32,
     pub radius: f32,
@@ -678,6 +687,8 @@ pub struct OwArea {
     pub kind: super::corridor::AreaKind,
     pub bbox: (f32, f32, f32, f32),
     pub leaf_type: String,
+    pub source: &'static str,
+    pub layer: &'static str,
     pub s: f32,
     pub radius: f32,
 }
@@ -694,6 +705,8 @@ pub struct OwTree {
 pub struct OwPlatform {
     pub outline: Vec<Vec2>,
     pub area: bool,
+    pub source: &'static str,
+    pub layer: &'static str,
     pub s: f32,
     pub radius: f32,
 }
@@ -2109,6 +2122,7 @@ struct InstallPiece {
     kind: PieceKind,
     mesh: Mesh,
     shadow: bool,
+    probe: Option<super::builder::SheetProbe>,
 }
 
 struct BuiltChunk {
@@ -2321,6 +2335,35 @@ fn drain_chunk_results(data: &mut OwData, stream: &mut ChunkStreamer) -> Vec<Bui
     out
 }
 
+type ProofSourceMap =
+    std::collections::BTreeMap<String, std::collections::BTreeSet<(&'static str, &'static str)>>;
+
+fn proof_sheets_hidden(mesh: &super::builder::PhotoMesh) -> bool {
+    super::builder::proof_sheets() && mesh.is_empty()
+}
+
+fn photo_mesh_probe(
+    sources: &ProofSourceMap,
+    key: &str,
+    kind: &str,
+    positions: &[[f32; 3]],
+    alignment: &Alignment,
+    dem: &mut DemCache,
+    track: &TrackPath,
+    s0: f32,
+    s1: f32,
+    idx: i32,
+    hidden: bool,
+) -> Option<super::builder::SheetProbe> {
+    if !super::builder::proof_sheets() {
+        return None;
+    }
+    let (source, layer) = super::builder::sheet_probe_labels(sources, key);
+    Some(super::builder::sheet_probe(
+        kind, &source, &layer, positions, alignment, dem, track, s0, s1, idx, hidden,
+    ))
+}
+
 /// Build one chunk (geometry and mesh buffers) away from the render thread.
 fn build_chunk_off_thread(inputs: &ChunkInputs, dem: &mut DemCache, job: &ChunkJob) -> BuiltChunk {
     let idx = job.idx;
@@ -2355,6 +2398,7 @@ fn build_chunk_off_thread(inputs: &ChunkInputs, dem: &mut DemCache, job: &ChunkJ
     );
     let tree_count = chunk.tree_count;
     let dem_partial = chunk.dem_partial;
+    let proof_sources = std::mem::take(&mut chunk.proof_sources);
     let mut rt_tris = Vec::new();
     super::rt::collect_chunk_tris(&chunk, &mut rt_tris);
     // A worker only needs the ground around the chunk it is building; release
@@ -2379,15 +2423,65 @@ fn build_chunk_off_thread(inputs: &ChunkInputs, dem: &mut DemCache, job: &ChunkJ
     let receivers = std::mem::take(&mut chunk.receivers);
     let obstacles = std::mem::take(&mut chunk.obstacles);
     let mut pieces = Vec::new();
+    if proof_sheets_hidden(&chunk.ground) {
+        if let Some(p) = photo_mesh_probe(
+            &proof_sources,
+            "ground",
+            "ground",
+            &[],
+            &job.alignment,
+            dem,
+            &track,
+            s0,
+            s1,
+            idx,
+            true,
+        ) {
+            super::builder::log_sheet_line(&p, true);
+        }
+    }
+    let ground_probe = photo_mesh_probe(
+        &proof_sources,
+        "ground",
+        "ground",
+        &chunk.ground.positions,
+        &job.alignment,
+        dem,
+        &track,
+        s0,
+        s1,
+        idx,
+        chunk.dem_partial,
+    );
     if let Some(mesh) = chunk.ground.into_mesh(false) {
         pieces.push(InstallPiece {
             kind: PieceKind::Ground,
             mesh,
             shadow: false,
+            probe: ground_probe,
         });
     }
     // Solid surfaces: one buffer per material, as in the synchronous builder.
     for (surface, buf) in chunk.solid {
+        let probe = if super::builder::proof_sheets() && !buf.is_empty() {
+            let key = super::builder::surface_proof_key(surface);
+            let kind = format!("surface:{surface:?}");
+            photo_mesh_probe(
+                &proof_sources,
+                key,
+                &kind,
+                &buf.positions,
+                &job.alignment,
+                dem,
+                &track,
+                s0,
+                s1,
+                idx,
+                false,
+            )
+        } else {
+            None
+        };
         let tangents = surface.spec().0.is_some() && surface != Surface::Glass;
         let Some(mesh) = buf.into_mesh(tangents) else {
             continue;
@@ -2401,33 +2495,97 @@ fn build_chunk_off_thread(inputs: &ChunkInputs, dem: &mut DemCache, job: &ChunkJ
         } else {
             PieceKind::Surface(surface)
         };
-        pieces.push(InstallPiece { kind, mesh, shadow });
+        pieces.push(InstallPiece {
+            kind,
+            mesh,
+            shadow,
+            probe,
+        });
     }
-    for (buf, kind) in [
-        (chunk.broad, PieceKind::Broad),
-        (chunk.conifer, PieceKind::Conifer),
-        (chunk.bush, PieceKind::Bush),
+    for (buf, kind, name) in [
+        (chunk.broad, PieceKind::Broad, "broad"),
+        (chunk.conifer, PieceKind::Conifer, "conifer"),
+        (chunk.bush, PieceKind::Bush, "bush"),
     ] {
+        let probe = photo_mesh_probe(
+            &proof_sources,
+            "area",
+            name,
+            &buf.positions,
+            &job.alignment,
+            dem,
+            &track,
+            s0,
+            s1,
+            idx,
+            false,
+        );
         if let Some(mesh) = buf.into_mesh(false) {
             pieces.push(InstallPiece {
                 kind,
                 mesh,
                 shadow: true,
+                probe,
             });
         }
     }
+    let grass_probe = photo_mesh_probe(
+        &proof_sources,
+        "area",
+        "grass",
+        &chunk.grass.positions,
+        &job.alignment,
+        dem,
+        &track,
+        s0,
+        s1,
+        idx,
+        false,
+    );
     if let Some(mesh) = chunk.grass.into_mesh(false) {
         pieces.push(InstallPiece {
             kind: PieceKind::Grass,
             mesh,
             shadow: false,
+            probe: grass_probe,
         });
     }
+    if proof_sheets_hidden(&chunk.water) {
+        if let Some(p) = photo_mesh_probe(
+            &proof_sources,
+            "water",
+            "water",
+            &[],
+            &job.alignment,
+            dem,
+            &track,
+            s0,
+            s1,
+            idx,
+            true,
+        ) {
+            super::builder::log_sheet_line(&p, true);
+        }
+    }
+    let water_probe = photo_mesh_probe(
+        &proof_sources,
+        "water",
+        "water",
+        &chunk.water.positions,
+        &job.alignment,
+        dem,
+        &track,
+        s0,
+        s1,
+        idx,
+        false,
+    );
     if let Some(mesh) = chunk.water.into_mesh(false) {
         pieces.push(InstallPiece {
             kind: PieceKind::Water,
             mesh,
             shadow: false,
+            probe: water_probe,
         });
     }
     info!(
@@ -2455,32 +2613,8 @@ fn spawn_chunk_piece(
     idx: i32,
     piece: InstallPiece,
 ) -> Entity {
-    if super::builder::proof_sheets() {
-        let kind = match &piece.kind {
-            PieceKind::Ground => "ground".to_string(),
-            PieceKind::Glass => "glass".to_string(),
-            PieceKind::Surface(s) => format!("surface:{s:?}"),
-            PieceKind::Broad => "broad".to_string(),
-            PieceKind::Conifer => "conifer".to_string(),
-            PieceKind::Bush => "bush".to_string(),
-            PieceKind::Grass => "grass".to_string(),
-            PieceKind::Water => "water".to_string(),
-        };
-        let (mut y0, mut y1) = (f32::INFINITY, f32::NEG_INFINITY);
-        if let Some(bevy::mesh::VertexAttributeValues::Float32x3(ps)) =
-            piece.mesh.attribute(Mesh::ATTRIBUTE_POSITION)
-        {
-            for p in ps {
-                y0 = y0.min(p[1]);
-                y1 = y1.max(p[1]);
-            }
-        }
-        info!(
-            "OW_SHEET spawn chunk={idx} kind={kind} verts={} y_min={:.2} y_max={:.2}",
-            piece.mesh.count_vertices(),
-            if y0.is_finite() { y0 } else { f32::NAN },
-            if y1.is_finite() { y1 } else { f32::NAN }
-        );
+    if let Some(probe) = &piece.probe {
+        super::builder::log_sheet_line(probe, true);
     }
     let mesh = meshes.add(piece.mesh);
     match piece.kind {
@@ -5302,6 +5436,8 @@ fn project_features_indexed(
         out.platforms.push(OwPlatform {
             outline: pts,
             area: pf.area,
+            source: "OpenStreetMap Overpass",
+            layer: "railway=platform",
             s: nearest_s_index(route_index, c),
             radius,
         });
@@ -5739,6 +5875,12 @@ fn project_features_indexed(
             roof_colour: b.roof_colour,
             levels,
             name: b.name.clone(),
+            source: if b.id < 0 {
+                "OS Open Zoomstack"
+            } else {
+                "OpenStreetMap Overpass"
+            },
+            layer: if b.id < 0 { "Building" } else { "building" },
             shed: false,
             shop: b.shop,
             s: nearest_s_index(&route_index, c),
@@ -5802,6 +5944,12 @@ fn project_features_indexed(
                 maxspeed_kmh: road.maxspeed_kmh,
                 sidewalk: road.sidewalk,
                 surface: road.surface.clone(),
+                source: if road.id < 0 {
+                    "OS Open Zoomstack"
+                } else {
+                    "OpenStreetMap Overpass"
+                },
+                layer: if road.id < 0 { "Roads" } else { "highway" },
                 s: nearest_s_index(&route_index, c),
                 radius,
             });
@@ -5905,6 +6053,16 @@ fn project_features_indexed(
             out.water_areas.push(OwWaterArea {
                 outline: pts,
                 kind: w.kind,
+                source: if w.id < 0 {
+                    "OS Open Zoomstack"
+                } else {
+                    "OpenStreetMap Overpass"
+                },
+                layer: if w.id < 0 {
+                    "Surface Water"
+                } else {
+                    "water area"
+                },
                 // Sit the surface just below the banks so the shore stays dry.
                 level: level - 0.12,
                 s,
@@ -5925,6 +6083,16 @@ fn project_features_indexed(
                 out.water_lines.push(OwWaterLine {
                     points: piece,
                     kind: w.kind,
+                    source: if w.id < 0 {
+                        "OS Open Zoomstack"
+                    } else {
+                        "OpenStreetMap Overpass"
+                    },
+                    layer: if w.id < 0 {
+                        "Surface Water"
+                    } else {
+                        "waterway"
+                    },
                     s: nearest_s_index(&route_index, pc),
                     radius: pr,
                 });
@@ -5956,6 +6124,12 @@ fn project_features_indexed(
             kind: a.kind,
             bbox,
             leaf_type: a.leaf_type.clone(),
+            source: if a.id < 0 {
+                "OS Open Zoomstack"
+            } else {
+                "OpenStreetMap Overpass"
+            },
+            layer: if a.id < 0 { "Woodland" } else { "landuse" },
             s: nearest_s_index(&route_index, c),
             radius,
         });
@@ -6556,6 +6730,7 @@ fn spawn_chunk(
         return;
     };
     let mut chunk = build_photo_chunk(alignment, &data.features, dem, track, s0, s1, quality);
+    let proof_sources = std::mem::take(&mut chunk.proof_sources);
     // Triangles for the ray-tracing BVH (moved, not cloned, later).
     let mut rt_tris = Vec::new();
     super::rt::collect_chunk_tris(&chunk, &mut rt_tris);
@@ -6572,8 +6747,42 @@ fn spawn_chunk(
         data.receivers
             .insert(idx, std::mem::take(&mut chunk.receivers));
     }
+    let log_probe = |probe: Option<super::builder::SheetProbe>| {
+        if let Some(p) = probe {
+            super::builder::log_sheet_line(&p, true);
+        }
+    };
+    if proof_sheets_hidden(&chunk.ground) {
+        log_probe(photo_mesh_probe(
+            &proof_sources,
+            "ground",
+            "ground",
+            &[],
+            alignment,
+            dem,
+            track,
+            s0,
+            s1,
+            idx,
+            true,
+        ));
+    }
+    let ground_probe = photo_mesh_probe(
+        &proof_sources,
+        "ground",
+        "ground",
+        &chunk.ground.positions,
+        alignment,
+        dem,
+        track,
+        s0,
+        s1,
+        idx,
+        chunk.dem_partial,
+    );
     // Terrain: never a shadow caster.
     if let Some(mesh) = chunk.ground.into_mesh(false) {
+        log_probe(ground_probe);
         commands.spawn((
             Mesh3d(meshes.add(mesh)),
             MeshMaterial3d(mats.ground.clone()),
@@ -6585,11 +6794,31 @@ fn spawn_chunk(
     }
     // Solid surfaces: one draw per material.
     for (surface, buf) in chunk.solid {
+        let probe = if super::builder::proof_sheets() && !buf.is_empty() {
+            let key = super::builder::surface_proof_key(surface);
+            let kind = format!("surface:{surface:?}");
+            photo_mesh_probe(
+                &proof_sources,
+                key,
+                &kind,
+                &buf.positions,
+                alignment,
+                dem,
+                track,
+                s0,
+                s1,
+                idx,
+                false,
+            )
+        } else {
+            None
+        };
         // Surfaces with a normal map get tangents for normal mapping.
         let tangents = surface.spec().0.is_some() && surface != Surface::Glass;
         let Some(mesh) = buf.into_mesh(tangents) else {
             continue;
         };
+        log_probe(probe);
         // Glass uses the water-style material so it gets ray-traced
         // reflection and refraction from the compute pass.
         if surface == Surface::Glass {
@@ -6617,14 +6846,28 @@ fn spawn_chunk(
         }
     }
     // Vegetation holds the wind sway in its vertex colour alpha.
-    for (buf, material) in [
-        (chunk.broad, mats.foliage_broad.clone()),
-        (chunk.conifer, mats.foliage_conifer.clone()),
-        (chunk.bush, mats.bush.clone()),
+    for (buf, material, name) in [
+        (chunk.broad, mats.foliage_broad.clone(), "broad"),
+        (chunk.conifer, mats.foliage_conifer.clone(), "conifer"),
+        (chunk.bush, mats.bush.clone(), "bush"),
     ] {
+        let probe = photo_mesh_probe(
+            &proof_sources,
+            "area",
+            name,
+            &buf.positions,
+            alignment,
+            dem,
+            track,
+            s0,
+            s1,
+            idx,
+            false,
+        );
         let Some(mesh) = buf.into_mesh(false) else {
             continue;
         };
+        log_probe(probe);
         commands.spawn((
             Mesh3d(meshes.add(mesh)),
             MeshMaterial3d(material),
@@ -6633,7 +6876,21 @@ fn spawn_chunk(
             SessionEntity,
         ));
     }
+    let grass_probe = photo_mesh_probe(
+        &proof_sources,
+        "area",
+        "grass",
+        &chunk.grass.positions,
+        alignment,
+        dem,
+        track,
+        s0,
+        s1,
+        idx,
+        false,
+    );
     if let Some(mesh) = chunk.grass.into_mesh(false) {
+        log_probe(grass_probe);
         commands.spawn((
             Mesh3d(meshes.add(mesh)),
             MeshMaterial3d(mats.grass.clone()),
@@ -6643,7 +6900,36 @@ fn spawn_chunk(
             SessionEntity,
         ));
     }
+    if proof_sheets_hidden(&chunk.water) {
+        log_probe(photo_mesh_probe(
+            &proof_sources,
+            "water",
+            "water",
+            &[],
+            alignment,
+            dem,
+            track,
+            s0,
+            s1,
+            idx,
+            true,
+        ));
+    }
+    let water_probe = photo_mesh_probe(
+        &proof_sources,
+        "water",
+        "water",
+        &chunk.water.positions,
+        alignment,
+        dem,
+        track,
+        s0,
+        s1,
+        idx,
+        false,
+    );
     if let Some(mesh) = chunk.water.into_mesh(false) {
+        log_probe(water_probe);
         commands.spawn((
             Mesh3d(meshes.add(mesh)),
             MeshMaterial3d(mats.water.clone()),

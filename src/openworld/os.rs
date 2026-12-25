@@ -1984,13 +1984,23 @@ fn wkb_geometry(r: &mut WkbReader, srs: i64, out: &mut Vec<Vec<LatLon>>) -> Resu
         }
         3 => {
             let rings = r.u32(little)? as usize;
-            for _ in 0..rings {
+            let mut outer: Option<Vec<LatLon>> = None;
+            for ring in 0..rings {
                 let count = r.u32(little)? as usize;
                 let mut pts = Vec::with_capacity(count.min(100_000));
                 for _ in 0..count {
                     pts.push(read_point(r)?);
                 }
-                if !pts.is_empty() {
+                if ring == 0 && !pts.is_empty() {
+                    outer = Some(pts);
+                }
+            }
+            // A ring with holes cannot be filled without also filling the
+            // holes (islands, courtyards). Skip that whole polygon instead of
+            // turning an inner ring into a separate filled water/building/
+            // woodland sheet over the land it surrounds.
+            if rings == 1 {
+                if let Some(pts) = outer {
                     out.push(pts);
                 }
             }
@@ -2181,6 +2191,30 @@ fn point_in_polygon(p: LatLon, poly: &[LatLon]) -> bool {
     inside
 }
 
+/// Kind of an OS Surface Water polygon. OS only gives a scale class and an
+/// optional name; a named lake/pond/loch is still water, while every other
+/// surface water polygon is treated as flowing water so each vertex follows
+/// the real DEM bed instead of one flat level across a slope or town.
+pub fn water_kind_from_os(class: &str, name: &str) -> WaterKind {
+    let text = format!("{class} {name}").to_ascii_lowercase();
+    let has = |words: &[&str]| words.iter().any(|w| text.contains(w));
+    if has(&["reservoir"]) {
+        WaterKind::Reservoir
+    } else if has(&["pond"]) {
+        WaterKind::Pond
+    } else if has(&["lake", "loch", "tarn", "mere"]) {
+        WaterKind::Lake
+    } else if has(&["canal"]) {
+        WaterKind::Canal
+    } else if has(&["drain", "ditch"]) {
+        WaterKind::Drain
+    } else if has(&["stream", "burn", "beck"]) {
+        WaterKind::Stream
+    } else {
+        WaterKind::River
+    }
+}
+
 pub fn apply_os_to_corridor(corridor: &mut CorridorData, os: &OsCorridor) -> String {
     if !os.rail.is_empty() {
         let mut ways = os.rail_ways();
@@ -2284,7 +2318,7 @@ pub fn apply_os_to_corridor(corridor: &mut CorridorData, os: &OsCorridor) -> Str
             if w.points.len() >= 3 {
                 corridor.water.push(Water {
                     id: -(i as i64 + 1),
-                    kind: WaterKind::Lake,
+                    kind: water_kind_from_os(&w.class, &w.name),
                     points: w.points.clone(),
                     area: true,
                     name: w.name.clone(),
