@@ -151,6 +151,7 @@ enum MenuAction {
     CycleSpeedUnit(i32),
     ToggleEnforce,
     ToggleAws,
+    ToggleOwOsm,
     TimeStep(i32),
     CycleWeather(i32),
     // Open World time and weather override (Options and pause menu).
@@ -243,6 +244,7 @@ pub enum MenuLabel {
     SpeedUnit,
     Enforce,
     Aws,
+    OwUseOsm,
     TimeOfDay,
     Weather,
     OwTimeMode,

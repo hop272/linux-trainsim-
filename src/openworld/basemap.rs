@@ -60,6 +60,32 @@ fn polygon_bounds(poly: &[Ring]) -> [f32; 4] {
 }
 
 impl Basemap {
+    /// Bytes allocated by the loaded basemap rings and bounds.
+    pub fn memory_bytes(&self) -> usize {
+        fn ring_bytes(r: &Ring) -> usize {
+            r.capacity() * std::mem::size_of::<(f32, f32)>()
+        }
+        fn polys_bytes(p: &Vec<Vec<Ring>>) -> usize {
+            let mut bytes = p.capacity() * std::mem::size_of::<Vec<Ring>>();
+            for poly in p {
+                bytes += poly.capacity() * std::mem::size_of::<Ring>();
+                for ring in poly {
+                    bytes += ring_bytes(ring);
+                }
+            }
+            bytes
+        }
+        let mut bytes = polys_bytes(&self.land) + polys_bytes(&self.lakes);
+        bytes += self.borders.capacity() * std::mem::size_of::<Ring>();
+        for ring in &self.borders {
+            bytes += ring_bytes(ring);
+        }
+        bytes += self.land_bounds.capacity() * std::mem::size_of::<[f32; 4]>();
+        bytes += self.lake_bounds.capacity() * std::mem::size_of::<[f32; 4]>();
+        bytes += self.border_bounds.capacity() * std::mem::size_of::<[f32; 4]>();
+        bytes
+    }
+
     /// Bounds of a shape for view culling: visible lon/lat box intersects it.
     pub fn bounds_visible(b: [f32; 4], west: f32, south: f32, east: f32, north: f32) -> bool {
         !(b[2] < west || b[0] > east || b[3] < south || b[1] > north)
@@ -73,11 +99,20 @@ struct Reader<'a> {
 
 impl<'a> Reader<'a> {
     fn u32(&mut self) -> Result<u32, String> {
-        if self.pos + 4 > self.data.len() {
+        let end = self
+            .pos
+            .checked_add(4)
+            .ok_or_else(|| "basemap offset overflow".to_string())?;
+        if end > self.data.len() {
             return Err("basemap ends early".to_string());
         }
-        let v = u32::from_le_bytes(self.data[self.pos..self.pos + 4].try_into().unwrap());
-        self.pos += 4;
+        let v = u32::from_le_bytes([
+            self.data[self.pos],
+            self.data[self.pos + 1],
+            self.data[self.pos + 2],
+            self.data[self.pos + 3],
+        ]);
+        self.pos = end;
         Ok(v)
     }
 
@@ -140,8 +175,54 @@ impl Basemap {
         })
     }
 
+    /// Load a basemap from one file path. Missing or unreadable files log a
+    /// warning naming the path and return None; the map uses its other data.
+    pub fn load_from_path(path: &std::path::Path) -> Option<Self> {
+        let bytes = match std::fs::read(path) {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                crate::content::missing_resource(
+                    "Map",
+                    path,
+                    &format!(
+                        "cannot read basemap ({error}); basemap outline disabled, OpenStreetMap and NWR data still load"
+                    ),
+                );
+                return None;
+            }
+        };
+        match Self::parse(&bytes) {
+            Ok(map) => {
+                if crate::openworld::builder::proof_sheets() {
+                    bevy::log::info!(
+                        "OW_PROOF_SHEETS mesh n=basemap kind=basemap_map source=\"Natural Earth 1:50m\" layer=\"land+lakes+borders\" origin=\"{}\" chunk=map size_m=NA y_min=NA y_max=NA dem_centre=NA dem_c1=NA dem_c2=NA dem_c3=NA hidden=false",
+                        path.display()
+                    );
+                }
+                Some(map)
+            }
+            Err(error) => {
+                crate::content::missing_resource(
+                    "Map",
+                    path,
+                    &format!(
+                        "cannot parse basemap ({error}); basemap outline disabled, OpenStreetMap and NWR data still load"
+                    ),
+                );
+                None
+            }
+        }
+    }
+
     pub fn load() -> Option<Self> {
-        let path = asset_file("openworld/basemap.bin")?;
+        let Some(path) = asset_file("openworld/basemap.bin") else {
+            crate::content::missing_resource(
+                "Map",
+                "assets/openworld/basemap.bin",
+                "basemap outline disabled; OpenStreetMap and NWR data still load",
+            );
+            return None;
+        };
         // Cache the basemap bytes in the map cache folder keyed by the asset
         // length and modified time. A stale cache entry never matches, and
         // the shared cache prune keeps the folder under its size cap.
@@ -171,16 +252,12 @@ impl Basemap {
         }
         crate::openworld::map::map_timing("basemap read from asset");
         let bytes = std::fs::read(&path).ok()?;
-        match Self::parse(&bytes) {
-            Ok(map) => {
-                crate::openworld::fetch::cache_write_bytes("basemap", &key, &bytes);
-                Some(map)
-            }
-            Err(error) => {
-                warn!("Could not read {}: {error}", path.display());
-                None
-            }
+        if let Ok(map) = Self::parse(&bytes) {
+            crate::openworld::fetch::cache_write_bytes("basemap", &key, &bytes);
+            return Some(map);
         }
+        // Only report once, through load_from_path, when the asset is bad.
+        Self::load_from_path(&path)
     }
 }
 
@@ -205,6 +282,52 @@ mod tests {
         assert_eq!(map.land[0][0].len(), 3);
         assert!((map.land[0][0][2].0 - 1.0).abs() < 1e-4);
         assert!(Basemap::parse(b"nope").is_err());
+    }
+
+    #[test]
+    fn missing_and_truncated_basemap_warn_without_panicking() {
+        let dir = std::env::temp_dir().join(format!("lts_basemap_missing_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let missing = dir.join("absent-basemap.bin");
+        assert!(Basemap::load_from_path(&missing).is_none());
+        let lines = crate::content::lines();
+        assert!(
+            lines.iter().any(|line| {
+                line.contains(&missing.display().to_string())
+                    && line.contains("basemap outline disabled")
+            }),
+            "missing basemap warning: {lines:?}"
+        );
+        let truncated = dir.join("truncated-basemap.bin");
+        std::fs::write(&truncated, b"LTBM1\x01\x00").unwrap();
+        assert!(Basemap::load_from_path(&truncated).is_none());
+        assert!(Basemap::parse(b"LTBM1\x01\x00").is_err());
+        let lines = crate::content::lines();
+        assert!(
+            lines.iter().any(|line| {
+                line.contains(&truncated.display().to_string())
+                    && line.contains("basemap outline disabled")
+            }),
+            "truncated basemap warning: {lines:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn present_basemap_file_still_loads() {
+        let dir = std::env::temp_dir().join(format!("lts_basemap_present_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut bytes = b"LTBM1".to_vec();
+        bytes.extend_from_slice(&0u32.to_le_bytes());
+        bytes.extend_from_slice(&0u32.to_le_bytes());
+        bytes.extend_from_slice(&0u32.to_le_bytes());
+        let path = dir.join("basemap.bin");
+        std::fs::write(&path, &bytes).unwrap();
+        let map = Basemap::load_from_path(&path).expect("present basemap loads");
+        assert!(map.land.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

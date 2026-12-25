@@ -16,7 +16,7 @@ use super::world::{BALLAST_DEPTH_M, BALLAST_HALF_W, CONTACT_WIRE_HEIGHT_M, OwRai
 pub const CLEARANCE_MARGIN_M: f32 = 0.8;
 /// Depth of the track bed below the rail top: ballast depth plus the soil
 /// bed under the ballast, metres.
-pub const TRACK_BED_DEPTH_M: f32 = BALLAST_DEPTH_M + 0.55;
+pub const TRACK_BED_DEPTH_M: f32 = BALLAST_DEPTH_M + super::track_look::BALLAST_SHOULDER_DROP_M;
 /// Top of the clearance zone above the rail top: over the contact wire,
 /// metres (about 5.5 m).
 pub const CLEARANCE_TOP_M: f32 = CONTACT_WIRE_HEIGHT_M + 0.2;
@@ -52,6 +52,22 @@ pub fn clearance_half_width() -> f32 {
     BALLAST_HALF_W + CLEARANCE_MARGIN_M
 }
 
+/// Small extra gap so a curved platform edge does not touch the rail on a
+/// chord between two platform rings, metres.
+pub const PLATFORM_CURVE_MARGIN_M: f32 = 0.05;
+
+/// Minimum lateral distance from the track centre line to a platform edge:
+/// the loading gauge half width plus the full rail head width, metres.
+pub fn platform_edge_clearance() -> f32 {
+    clearance_half_width() + 2.0 * super::track_look::RAIL_HALF_W_M
+}
+
+/// Platform edge geometry offset: the required clearance plus a small curve
+/// margin, metres.
+pub fn platform_edge_min_lateral() -> f32 {
+    platform_edge_clearance() + PLATFORM_CURVE_MARGIN_M
+}
+
 /// Distance along the route, signed lateral distance (positive to the right
 /// of travel) and rail top height relative to the route base of the closest
 /// point on the track to `p` (alignment local frame).
@@ -70,8 +86,25 @@ pub fn nearest_lateral(alignment: &Alignment, p: Vec2) -> (f32, f32, f32) {
             sm.elev_m - alignment.base_elev_m,
         );
     }
+    // Coarse scan over samples, then project on the nearby segments only.
+    // Feature and ground ribbon builders call this hundreds of thousands of
+    // times; a full walk of every sample each time is quadratic.
+    let step = (n / 64).max(1);
+    let mut near_i = 0usize;
+    let mut near_d2 = f32::INFINITY;
+    let mut i = 0usize;
+    while i < n {
+        let d = alignment.samples[i].local.distance_squared(p);
+        if d < near_d2 {
+            near_d2 = d;
+            near_i = i;
+        }
+        i += step;
+    }
+    let lo = near_i.saturating_sub(step + 1);
+    let hi = (near_i + step).min(n.saturating_sub(2));
     let mut best = (f32::INFINITY, 0.0f32, 0.0f32, 0.0f32);
-    for w in alignment.samples.windows(2) {
+    for w in alignment.samples[lo..=hi].windows(2) {
         let (a, b) = (&w[0], &w[1]);
         let ab = b.local - a.local;
         let l2 = ab.length_squared();

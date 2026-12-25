@@ -472,7 +472,9 @@ pub fn spawn_signal_posts(
     let lamp_mesh = meshes.add(Sphere::new(0.15).mesh().uv(10, 6));
     for (index, signal) in track.signals.iter().enumerate() {
         let sample = track.sample(signal.at_m);
-        let base = sample.position + sample.right() * 2.7;
+        // Stand the post outside the loading gauge of the line it controls.
+        let offset = crate::openworld::clearance::clearance_half_width() + 0.5;
+        let base = sample.position + sample.right() * offset;
         commands
             .spawn((
                 Transform::from_translation(base + Vec3::Y * 2.2)

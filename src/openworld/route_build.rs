@@ -2,8 +2,9 @@
 //! `TrackPath`: real OSM geometry, ground height from the Copernicus DEM,
 //! smoothed into a drivable rail profile with a safe gradient.
 
-use bevy::math::Vec2;
+use bevy::math::{Vec2, Vec3};
 use bevy::prelude::Resource;
+use std::collections::HashMap;
 
 use super::LatLon;
 use super::corridor::CorridorData;
@@ -23,6 +24,8 @@ pub const MAX_GRADE_RATE_PERCENT_PER_M: f64 = 0.01;
 /// Offsets across the track bed used to sample the DEM for the profile, m.
 /// A median over these points rejects tree and building spikes in the DEM.
 pub const DEM_CORRIDOR_OFFSETS_M: [f64; 9] = [-10.0, -7.5, -5.0, -2.5, 0.0, 2.5, 5.0, 7.5, 10.0];
+/// Spacing of ground cross-sections used to shape the route profile, m.
+const PROFILE_GROUND_SAMPLE_STEP_M: f64 = 100.0;
 /// A cross-section whose median is this much above its lower quartile is
 /// treated as a tree canopy or building spike and the lower value is used.
 const DEM_SPIKE_SKEW_M: f64 = 4.0;
@@ -159,6 +162,11 @@ pub struct Alignment {
     /// World origin height: the rail level at the start of the route, the
     /// vertical datum of the track path.
     pub base_elev_m: f32,
+    /// Natural ground height from the DEM along the route, relative to
+    /// `base_elev_m`, one per sample. Used only where a DEM lookup is missing
+    /// or failed, so fallback ground follows real terrain and never the rail
+    /// height.
+    pub ground_profile_m: Vec<f32>,
     pub samples: Vec<AlignSample>,
     pub length_m: f32,
     /// Stations on the corridor that lie within 250 m of the path, in
@@ -178,6 +186,25 @@ pub struct Alignment {
 }
 
 impl Alignment {
+    /// Bytes allocated by the alignment samples and their side lists.
+    pub fn memory_bytes(&self) -> usize {
+        let mut bytes = self.samples.capacity() * std::mem::size_of::<AlignSample>();
+        bytes += self.stations.capacity() * std::mem::size_of::<(String, f32)>();
+        for (name, _) in &self.stations {
+            bytes += name.capacity();
+        }
+        bytes += self.structures.capacity() * std::mem::size_of::<AlignStructure>();
+        for st in &self.structures {
+            bytes += st.name.capacity();
+        }
+        bytes += self.road_crossings.capacity() * std::mem::size_of::<RoadCrossing>();
+        bytes += self.profile_warnings.capacity() * std::mem::size_of::<String>();
+        for warning in &self.profile_warnings {
+            bytes += warning.capacity();
+        }
+        bytes
+    }
+
     /// Distance along the route of the closest alignment sample to a point.
     pub fn nearest_s(&self, p: LatLon) -> f32 {
         let mut best = (f64::INFINITY, 0.0f32);
@@ -195,21 +222,73 @@ impl Alignment {
         if self.samples.len() < 2 {
             return (0, 0.0);
         }
-        // Samples are evenly spaced along the route; the last interval can
-        // be a little shorter than the rest.
-        let step = (self.samples[1].s_m - self.samples[0].s_m).max(1e-3);
-        let t = (s.max(0.0) / step).min((self.samples.len() - 1) as f32);
-        let i = (t.floor() as usize).min(self.samples.len() - 2);
-        (i, t - i as f32)
+        let total = self.samples.last().map(|sm| sm.s_m).unwrap_or(0.0);
+        if !s.is_finite() || s <= 0.0 {
+            return (0, 0.0);
+        }
+        if s >= total {
+            return (self.samples.len() - 2, 1.0);
+        }
+        let idx = self
+            .samples
+            .partition_point(|sm| sm.s_m <= s)
+            .clamp(1, self.samples.len() - 1);
+        let a = &self.samples[idx - 1];
+        let b = &self.samples[idx];
+        let span = (b.s_m - a.s_m).max(1e-6);
+        (idx - 1, ((s - a.s_m) / span).clamp(0.0, 1.0))
     }
 
     /// Interpolated local position (x, rail level relative to the base, z)
     /// and elevation in metres at a distance along the route.
     pub fn local_at(&self, s: f32) -> (Vec2, f32) {
         let (i, f) = self.at(s);
+        let n = self.samples.len();
         let (a, b) = (&self.samples[i], &self.samples[i + 1]);
-        let local = a.local.lerp(b.local, f);
-        let elev = a.elev_m + (b.elev_m - a.elev_m) * f;
+        let span = (b.s_m - a.s_m).max(1e-6);
+        let vec_tangent = |j: usize| -> Vec2 {
+            if n < 2 {
+                return Vec2::ZERO;
+            } else if j == 0 {
+                (self.samples[1].local - self.samples[0].local)
+                    / (self.samples[1].s_m - self.samples[0].s_m).max(1e-6)
+            } else if j + 1 == n {
+                (self.samples[n - 1].local - self.samples[n - 2].local)
+                    / (self.samples[n - 1].s_m - self.samples[n - 2].s_m).max(1e-6)
+            } else {
+                (self.samples[j + 1].local - self.samples[j - 1].local)
+                    / (self.samples[j + 1].s_m - self.samples[j - 1].s_m).max(1e-6)
+            }
+        };
+        let elev_tangent = |j: usize| -> f32 {
+            if n < 2 {
+                return 0.0;
+            } else if j == 0 {
+                ((self.samples[1].elev_m - self.samples[0].elev_m)
+                    / (self.samples[1].s_m - self.samples[0].s_m).max(1e-6)) as f32
+            } else if j + 1 == n {
+                ((self.samples[n - 1].elev_m - self.samples[n - 2].elev_m)
+                    / (self.samples[n - 1].s_m - self.samples[n - 2].s_m).max(1e-6))
+                    as f32
+            } else {
+                ((self.samples[j + 1].elev_m - self.samples[j - 1].elev_m)
+                    / (self.samples[j + 1].s_m - self.samples[j - 1].s_m).max(1e-6))
+                    as f32
+            }
+        };
+        let (u2, u3) = (f * f, f * f * f);
+        let h00 = 2.0 * u3 - 3.0 * u2 + 1.0;
+        let h10 = u3 - 2.0 * u2 + f;
+        let h01 = -2.0 * u3 + 3.0 * u2;
+        let h11 = u3 - u2;
+        let local = a.local * h00
+            + vec_tangent(i) * (span * h10)
+            + b.local * h01
+            + vec_tangent(i + 1) * (span * h11);
+        let elev = a.elev_m * h00
+            + elev_tangent(i) * (span * h10)
+            + b.elev_m * h01
+            + elev_tangent(i + 1) * (span * h11);
         (local, elev - self.base_elev_m)
     }
 
@@ -330,6 +409,25 @@ fn vertical_profile_target(raw: &[f64], step: f64) -> Vec<f64> {
     target
 }
 
+fn interpolate_profile(source_s: &[f64], source: &[f64], target_s: &[f32]) -> Vec<f64> {
+    if source.len() < 2 || source_s.len() != source.len() {
+        return vec![source.first().copied().unwrap_or(0.0); target_s.len()];
+    }
+    let mut source_index = 0usize;
+    target_s
+        .iter()
+        .map(|&s| {
+            let s = f64::from(s);
+            while source_index + 1 < source_s.len() - 1 && source_s[source_index + 1] < s {
+                source_index += 1;
+            }
+            let span = (source_s[source_index + 1] - source_s[source_index]).max(1e-6);
+            let t = ((s - source_s[source_index]) / span).clamp(0.0, 1.0);
+            source[source_index] + (source[source_index + 1] - source[source_index]) * t
+        })
+        .collect()
+}
+
 /// Solve the rail vertical profile: clamp the gradient to the hard limit and
 /// smooth every change of gradient into a vertical curve. The result is a
 /// smooth line: no step in gradient at any sample, link join or chunk edge.
@@ -427,7 +525,17 @@ pub fn build_alignment_with_os(
     plan: &RoutePlan,
     corridor: &CorridorData,
     os_rail: Option<&[super::os::OsLine]>,
+    ground_height: impl FnMut(LatLon) -> Result<f32, String>,
+) -> Result<Alignment, String> {
+    build_alignment_with_os_progress(plan, corridor, os_rail, ground_height, |_, _| {})
+}
+
+pub fn build_alignment_with_os_progress(
+    plan: &RoutePlan,
+    corridor: &CorridorData,
+    os_rail: Option<&[super::os::OsLine]>,
     mut ground_height: impl FnMut(LatLon) -> Result<f32, String>,
+    mut progress: impl FnMut(usize, usize),
 ) -> Result<Alignment, String> {
     // Automatic junction detection on the corridor rail ways, then turnout
     // geometry on the driven route. Without rail ways (tests) the plan is
@@ -452,7 +560,18 @@ pub fn build_alignment_with_os(
             Some(points) => points,
             None => plan.points.clone(),
         };
-    let route_points: Vec<LatLon> = if live.is_empty() {
+    // Network Rail route geometry is already the fitted centreline of its
+    // links. Do not rewrite it with OSM junction/turnout heuristics and do not
+    // resample it coarser: every fitted route vertex is kept as an alignment
+    // vertex, so track, ballast, rails, train and camera share one line.
+    let nwr_route = !corridor.nwr_routed_way_ids.is_empty()
+        || !corridor.nwr_switches.is_empty()
+        || corridor
+            .rail
+            .ways
+            .iter()
+            .any(|w| w.tags.way_id <= -2_000_000);
+    let route_points: Vec<LatLon> = if nwr_route || live.is_empty() {
         base_points
     } else {
         let mut detection = super::junction::detect(&live);
@@ -468,19 +587,67 @@ pub fn build_alignment_with_os(
         }
         super::turnout::apply_detection_to_route(&base_points, &detection)
     };
-    let (points, _, total) = resample_polyline(&route_points, ALIGN_STEP_M)?;
+    let (points, s_vals, total) = if nwr_route {
+        let origin = route_points[0];
+        let locals: Vec<Vec2> = route_points.iter().map(|p| to_local(origin, *p)).collect();
+        // Smooth the whole continuous NWR route as one run, across ordinary
+        // link joins and switch nodes alike. Resampling with the shared
+        // spline gives one tangent-continuous centre line for the rails,
+        // the train path, terrain and features.
+        let smooth = super::builder::resample_rail_line(&locals, 2.0);
+        let mut smooth_points: Vec<LatLon> = Vec::new();
+        if smooth.len() >= 2 {
+            for (p, _, _) in &smooth {
+                smooth_points.push(from_local(origin, *p));
+            }
+        } else {
+            smooth_points = route_points.clone();
+        }
+        let out_locals: Vec<Vec2> = smooth_points.iter().map(|p| to_local(origin, *p)).collect();
+        let mut s_vals = Vec::with_capacity(smooth_points.len());
+        let mut acc = 0.0f32;
+        s_vals.push(0.0);
+        for w in out_locals.windows(2) {
+            acc += w[0].distance(w[1]);
+            s_vals.push(acc);
+        }
+        let total = acc as f64;
+        (smooth_points, s_vals, total)
+    } else {
+        let (points, _, total) = resample_polyline(&route_points, ALIGN_STEP_M)?;
+        let n = points.len();
+        let step = total / (n - 1) as f64;
+        let s_vals: Vec<f32> = (0..n).map(|i| (i as f64 * step) as f32).collect();
+        (points, s_vals, total)
+    };
     let step = total / (points.len() - 1) as f64;
     let n = points.len();
     let origin = points[0];
     let locals: Vec<Vec2> = points.iter().map(|p| to_local(origin, *p)).collect();
 
-    // Robust ground height at each sample: a median over several points
-    // across the track bed, not one DEM pixel. Trees and buildings are
-    // surface spikes in GLO-30; the median and the along-route filter keep
-    // them from lifting the railway. The Track Model has no elevation, so
-    // the DEM is the only elevation source for the Open World profile.
-    let mut raw_g: Vec<f64> = Vec::with_capacity(n);
-    for i in 0..n {
+    // The rail profile needs ground data along the full route, but track
+    // geometry can be much denser than the DEM. Sample robust cross-sections
+    // at 100 m intervals, then interpolate before solving the full-resolution
+    // profile so the track remains smooth without millions of DEM lookups.
+    let mut ground_indices = vec![0usize];
+    let mut next_ground_s = PROFILE_GROUND_SAMPLE_STEP_M;
+    for (i, &s) in s_vals.iter().enumerate().take(n.saturating_sub(1)).skip(1) {
+        if f64::from(s) >= next_ground_s {
+            ground_indices.push(i);
+            next_ground_s += PROFILE_GROUND_SAMPLE_STEP_M;
+        }
+    }
+    if ground_indices.last().copied() != Some(n - 1) {
+        ground_indices.push(n - 1);
+    }
+    let ground_s: Vec<f64> = ground_indices
+        .iter()
+        .map(|&i| f64::from(s_vals[i]))
+        .collect();
+    let ground_total = ground_indices.len();
+    let mut sampled_ground = Vec::with_capacity(ground_total);
+    progress(0, ground_total);
+    for (sample_index, &i) in ground_indices.iter().enumerate() {
         let a = locals[i.saturating_sub(1)];
         let b = locals[(i + 1).min(n - 1)];
         let mut tangent = b - a;
@@ -494,9 +661,16 @@ pub fn build_alignment_with_os(
             let q = from_local(origin, locals[i] + right * off as f32);
             samples.push(ground_height(q)? as f64);
         }
-        raw_g.push(robust_cross_section(samples));
+        sampled_ground.push(robust_cross_section(samples));
+        let done = sample_index + 1;
+        if done % 16 == 0 || done == ground_total {
+            progress(done, ground_total);
+        }
     }
-    let target = vertical_profile_target(&raw_g, step);
+    let raw_g = interpolate_profile(&ground_s, &sampled_ground, &s_vals);
+    let ground_step = total / (ground_total - 1) as f64;
+    let sampled_target = vertical_profile_target(&sampled_ground, ground_step);
+    let target = interpolate_profile(&ground_s, &sampled_target, &s_vals);
     let mut elev = solve_vertical_profile(&target, step);
     // Bridges and tunnels from the OSM tags of the ways on the route: the
     // rail runs straight from end to end of the structure instead of
@@ -541,7 +715,7 @@ pub fn build_alignment_with_os(
     for i in 0..n {
         let a = i.saturating_sub(1);
         let b = (i + 1).min(n - 1);
-        let ds = ((b - a) as f64 * step).max(1e-6) as f32;
+        let ds = (s_vals[b] - s_vals[a]).abs().max(1e-6);
         curvature[i] = wrap_angle(heading[b] - heading[a]) / ds;
     }
     let cs = curvature.clone();
@@ -557,12 +731,13 @@ pub fn build_alignment_with_os(
         // uses the same segment grades so its rail top matches the profile.
         let grade_percent = if n >= 2 {
             let a = i.min(n - 2);
-            ((elev[a + 1] - elev[a]) / step * 100.0) as f32
+            let ds = (s_vals[a + 1] - s_vals[a]).abs().max(1e-4) as f64;
+            ((elev[a + 1] - elev[a]) / ds * 100.0) as f32
         } else {
             0.0
         };
         samples.push(AlignSample {
-            s_m: (i as f64 * step) as f32,
+            s_m: s_vals[i],
             pos: points[i],
             local: locals[i],
             elev_m: elev[i] as f32,
@@ -595,10 +770,15 @@ pub fn build_alignment_with_os(
     stations.dedup_by(|a, b| (a.1 - b.1).abs() < 250.0);
 
     let road_crossings = resolve_road_crossings(corridor, &samples, &raw_g, &mut ground_height);
+    let ground_profile_m: Vec<f32> = raw_g
+        .iter()
+        .map(|h| (*h - base_elev_m as f64) as f32)
+        .collect();
 
     Ok(Alignment {
         origin,
         base_elev_m,
+        ground_profile_m,
         length_m: total as f32,
         samples,
         stations,
@@ -622,11 +802,31 @@ fn resolve_road_crossings(
 ) -> Vec<RoadCrossing> {
     use super::clearance;
     let mut out = Vec::new();
-    if samples.len() < 2 {
+    if samples.len() < 2 || corridor.roads.is_empty() {
         return out;
     }
     let origin = samples[0].pos;
     let base = samples[0].elev_m;
+    const CROSSING_CELL_M: f32 = 100.0;
+    let cell = |p: Vec2| {
+        (
+            (p.x / CROSSING_CELL_M).floor() as i32,
+            (p.y / CROSSING_CELL_M).floor() as i32,
+        )
+    };
+    let mut rail_segments: HashMap<(i32, i32), Vec<usize>> = HashMap::new();
+    for (index, pair) in samples.windows(2).enumerate() {
+        let (a, b) = (pair[0].local, pair[1].local);
+        let (min_x, max_x) = (a.x.min(b.x), a.x.max(b.x));
+        let (min_y, max_y) = (a.y.min(b.y), a.y.max(b.y));
+        let (min_cell_x, min_cell_y) = cell(Vec2::new(min_x, min_y));
+        let (max_cell_x, max_cell_y) = cell(Vec2::new(max_x, max_y));
+        for x in min_cell_x..=max_cell_x {
+            for y in min_cell_y..=max_cell_y {
+                rail_segments.entry((x, y)).or_default().push(index);
+            }
+        }
+    }
     for road in &corridor.roads {
         if road.points.len() < 2 {
             continue;
@@ -642,8 +842,22 @@ fn resolve_road_crossings(
                 continue;
             }
             let dir = r / rl;
-            for (wi, w) in samples.windows(2).enumerate() {
-                let (p0, p1) = (&w[0], &w[1]);
+            let (min_x, max_x) = (a.x.min(b.x), a.x.max(b.x));
+            let (min_y, max_y) = (a.y.min(b.y), a.y.max(b.y));
+            let (min_cell_x, min_cell_y) = cell(Vec2::new(min_x, min_y));
+            let (max_cell_x, max_cell_y) = cell(Vec2::new(max_x, max_y));
+            let mut candidates = Vec::new();
+            for x in min_cell_x..=max_cell_x {
+                for y in min_cell_y..=max_cell_y {
+                    if let Some(indices) = rail_segments.get(&(x, y)) {
+                        candidates.extend_from_slice(indices);
+                    }
+                }
+            }
+            candidates.sort_unstable();
+            candidates.dedup();
+            for wi in candidates {
+                let (p0, p1) = (&samples[wi], &samples[wi + 1]);
                 let t = p1.local - p0.local;
                 let denom = r.perp_dot(t);
                 if denom.abs() < 1e-9 {
@@ -655,7 +869,6 @@ fn resolve_road_crossings(
                 if (-0.001..=1.001).contains(&u) && (-0.001..=1.001).contains(&v) {
                     let pos = a + r * u;
                     let s = p0.s_m + (p1.s_m - p0.s_m) * v.clamp(0.0, 1.0);
-                    let _ = wi;
                     hits.push((s, pos, dir));
                 }
             }
@@ -722,8 +935,13 @@ fn resolve_road_crossings(
                 RoadCrossingKind::AtGrade
             };
             let side_speed = dir.dot(right).abs().max(0.1);
-            let mut half_span_m =
-                ((clearance::clearance_half_width() + 2.0) / side_speed).clamp(4.0, 80.0);
+            // On a skew the deck and its abutments are wider than the road
+            // centre line, so the span must reach past the clearance zone by
+            // the projected deck half-width as well as the road margin.
+            let skew_extra = (hw + clearance::ROAD_PARAPET_THICK_M + 0.4) * dir.dot(tangent).abs();
+            let mut half_span_m = ((clearance::clearance_half_width() + 2.0 + skew_extra)
+                / side_speed)
+                .clamp(4.0, 80.0);
             // The span must clear every live track centre line beside the
             // driven line too: parallel tracks, loops and sidings at the
             // crossing keep their ballast and their clearance under it. A
@@ -1136,6 +1354,20 @@ pub fn track_from_alignment(
         stations,
         start_heading,
     )?;
+    let verts: Vec<(f32, Vec3, f32, f32, f32)> = alignment
+        .samples
+        .iter()
+        .map(|sm| {
+            (
+                sm.s_m,
+                Vec3::new(sm.local.x, sm.elev_m - alignment.base_elev_m, sm.local.y),
+                sm.heading,
+                sm.curvature,
+                sm.grade_percent,
+            )
+        })
+        .collect();
+    track.use_alignment_polyline(&verts);
     track.electrified = alignment.electrified;
     track.max_line_voltage = if alignment.electrified { 25_000.0 } else { 0.0 };
     Ok(track)

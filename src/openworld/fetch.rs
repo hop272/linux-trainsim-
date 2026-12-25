@@ -28,12 +28,34 @@ pub const USER_AGENT: &str =
 /// often says "at capacity" (HTTP 502) on a second request in a row; the
 /// Russian mirror answers in about four seconds and is steady; the kumi
 /// mirror answers with an HTML page; the French mirror often times out.
-pub const OVERPASS_ENDPOINTS: [&str; 4] = [
+pub const OVERPASS_ENDPOINTS: &[&str] = &[
+    // Fastest answering, checked 24 Dec
+    "https://overpass.osm.lat/api/interpreter",
+    "https://z.overpass-api.de/api/interpreter",
     "https://overpass-api.de/api/interpreter",
-    "https://maps.mail.ru/osm/tools/overpass/api/interpreter",
-    "https://overpass.kumi.systems/api/interpreter",
     "https://overpass.openstreetmap.fr/api/interpreter",
+    "https://overpass.atownsend.org.uk/api/interpreter",
+    // Dresel regional instances
+    "https://ovp.dresel.systems/api-sa/interpreter",
+    "https://ovp.dresel.systems/api-ca/interpreter",
+    "https://ovp.dresel.systems/api-af/interpreter",
+    "https://ovp.dresel.systems/api-oc/interpreter",
+    "https://ovp.dresel.systems/api-na/interpreter",
+    "https://ovp.dresel.systems/api/interpreter",
+    "https://ovp.dresel.systems/api-as/interpreter",
+    // Europe
+    "https://overpass-ber.bbbike.org/v1.0/osm-001/api/interpreter",
+    "https://ethiopia.overpass.openplaceguide.org/api/interpreter",
+    // Slow
+    "https://overpass.maprva.org/api/interpreter",
+    // Down on 24 Dec, kept as last hope
+    "https://overpass.private.coffee/api/interpreter",
+    "https://maps.vk.com/osm/tools/overpass/api/interpreter",
+    "https://maps.mail.ru/osm/tools/overpass/api/interpreter",
+    "https://lz4.overpass-api.de/api/interpreter",
+    "https://overpass.osm.ch/api/interpreter",
 ];
+
 pub const NOMINATIM_URL: &str = "https://nominatim.openstreetmap.org/search";
 
 /// Limits for one Overpass request. Small rail tiles stay fast; the full
@@ -161,13 +183,14 @@ impl NetClient {
                             }
                         }
                     }
-                    // OS railway_stations is another station source. Add it
-                    // when the player has installed the OS data.
-                    if let Some(Ok(store)) = crate::openworld::os::OsStore::open_if_present() {
-                        if let Ok(stations) =
-                            store.stations_in(Bbox::new(-90.0, -180.0, 90.0, 180.0))
-                        {
-                            loaded.insert_stations(&stations);
+                    // OS Open Zoomstack is off for Open World: never read its station layer.
+                    if crate::openworld::world::OPENWORLD_USE_OS {
+                        if let Some(Ok(store)) = crate::openworld::os::OsStore::open_if_present() {
+                            if let Ok(stations) =
+                                store.stations_in(Bbox::new(-90.0, -180.0, 90.0, 180.0))
+                            {
+                                loaded.insert_stations(&stations);
+                            }
                         }
                     }
                     if let Ok(mut idx) = index.lock() {
@@ -484,6 +507,29 @@ pub fn fetch_rail_for_auto(bbox: Bbox, purpose: FetchPurpose) -> (Result<RailDat
 }
 
 fn fetch_rail(bbox: Bbox, _purpose: FetchPurpose) -> (Result<RailData, String>, bool) {
+    let proof_started = std::time::Instant::now();
+    let start = format!("{:.4},{:.4}", bbox.south, bbox.west);
+    let end = format!("{:.4},{:.4}", bbox.north, bbox.east);
+    let result = fetch_rail_inner(bbox, _purpose);
+    super::proof_load(
+        "map.rail_fetch",
+        &start,
+        &end,
+        proof_started,
+        match &result.0 {
+            Ok(data) => Ok(format!(
+                "cached={} ways={} stations={}",
+                result.1,
+                data.ways.len(),
+                data.stations.len()
+            )),
+            Err(error) => Err(format!("source=OpenStreetMap Overpass error={error}")),
+        },
+    );
+    result
+}
+
+fn fetch_rail_inner(bbox: Bbox, _purpose: FetchPurpose) -> (Result<RailData, String>, bool) {
     if let Ok(file) = std::env::var("OW_PROOF_CORRIDOR_FILE") {
         if let Ok(body) = std::fs::read_to_string(&file) {
             if let Ok(mut data) = parse_overpass_rail(&body, bbox) {
@@ -546,7 +592,7 @@ pub(crate) fn http_post_overpass(query: &str) -> Result<String, String> {
 /// Only a JSON body with a non-empty `elements` list counts as success.
 /// Some public mirrors answer 200 with an HTML error page, and an empty
 /// answer for our queries is a sign of an unhealthy mirror.
-fn validate_overpass_reply(text: &str) -> Result<(), String> {
+pub(crate) fn validate_overpass_reply(text: &str) -> Result<(), String> {
     let value: serde_json::Value = serde_json::from_str(text)
         .map_err(|_| "reply was not Overpass JSON (an HTML page?)".to_string())?;
     let empty = value
@@ -759,7 +805,7 @@ where
                 if debug {
                     eprintln!("[http] {endpoint} round {round}: {reason}, {secs:.2} s");
                 }
-                failures.push(format!("{host}: {reason}"));
+                failures.push(format!("{endpoint}: {reason}"));
                 let tail = match next_host {
                     Some(next) => format!("Trying {next}..."),
                     None => "No more mirrors.".to_string(),
@@ -782,6 +828,14 @@ where
 }
 
 /// Backoff before the next attempt: 2 s, then 5 s.
+/// Plain player-facing message for a failed map fetch. It names the map
+/// source and keeps the exact error so the player knows what is missing.
+pub fn map_source_error(error: &str) -> String {
+    format!(
+        "Could not load map data from OpenStreetMap: {error}. Check your internet connection and try again."
+    )
+}
+
 pub fn backoff_delay(attempt: usize) -> Duration {
     Duration::from_secs(match attempt {
         0 => 2,
@@ -962,6 +1016,9 @@ fn stations_cache_key(bbox: Bbox) -> String {
 }
 
 fn append_os_stations(data: &mut RailData, bbox: Bbox) {
+    if !crate::openworld::world::OPENWORLD_USE_OS {
+        return;
+    }
     if let Some(Ok(store)) = crate::openworld::os::OsStore::open_if_present() {
         if let Ok(stations) = store.stations_in(bbox) {
             data.stations.extend(stations);
@@ -970,6 +1027,26 @@ fn append_os_stations(data: &mut RailData, bbox: Bbox) {
 }
 
 fn fetch_stations(bbox: Bbox) -> (Result<RailData, String>, bool) {
+    let proof_started = std::time::Instant::now();
+    let result = fetch_stations_inner(bbox);
+    super::proof_load(
+        "map.station_seed",
+        &format!("{:.4},{:.4}", bbox.south, bbox.west),
+        &format!("{:.4},{:.4}", bbox.north, bbox.east),
+        proof_started,
+        match &result.0 {
+            Ok(data) => Ok(format!(
+                "cached={} stations={}",
+                result.1,
+                data.stations.len()
+            )),
+            Err(error) => Err(format!("source=OpenStreetMap Overpass error={error}")),
+        },
+    );
+    result
+}
+
+fn fetch_stations_inner(bbox: Bbox) -> (Result<RailData, String>, bool) {
     let key = stations_cache_key(bbox);
     if let Some(body) = cache_read("stations", &key) {
         if let Ok(mut data) = parse_overpass_rail(&body, bbox) {
@@ -1009,6 +1086,25 @@ pub fn nominatim_url(query: &str) -> String {
 }
 
 fn fetch_search(query: &str) -> (Result<Vec<SearchResult>, String>, bool) {
+    let proof_started = std::time::Instant::now();
+    let result = fetch_search_inner(query);
+    super::proof_load(
+        "map.search",
+        query,
+        query,
+        proof_started,
+        match &result.0 {
+            Ok(results) => Ok(format!("cached={} results={}", result.1, results.len())),
+            Err(error) => Err(format!(
+                "source=Nominatim url={} error={error}",
+                nominatim_url(query)
+            )),
+        },
+    );
+    result
+}
+
+fn fetch_search_inner(query: &str) -> (Result<Vec<SearchResult>, String>, bool) {
     let key = search_cache_key(query);
     if let Some(body) = cache_read("search", &key) {
         if let Ok(results) = parse_nominatim(&body) {

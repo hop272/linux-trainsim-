@@ -9,8 +9,103 @@ use std::sync::Arc;
 
 use crate::openworld::basemap::Basemap;
 use crate::openworld::graph::RoutePlan;
-use crate::openworld::map_data::{Bbox, RailData, SearchResult};
+use crate::openworld::map_data::{Bbox, RailData, RailWay, SearchResult};
 use crate::openworld::{LatLon, PlacePoint};
+
+pub type PreviewKey = (i64, i64, i64, i64, i64);
+
+pub struct PreviewJob {
+    pub key: PreviewKey,
+    pub from: LatLon,
+    pub to: LatLon,
+    pub start_name: String,
+    pub end_name: String,
+    pub rail: RailData,
+}
+
+pub struct PreviewResult {
+    pub key: PreviewKey,
+    pub result: Result<RoutePlan, String>,
+    pub elapsed_ms: f32,
+    pub ways: usize,
+}
+
+/// Menu route preview planner. Planning runs on a worker thread so the map
+/// and menu stay responsive while a long route is worked out.
+#[derive(Resource)]
+pub struct PreviewPlanner {
+    tx: std::sync::mpsc::Sender<PreviewJob>,
+    rx: std::sync::Mutex<std::sync::mpsc::Receiver<PreviewResult>>,
+}
+
+impl FromWorld for PreviewPlanner {
+    fn from_world(_world: &mut World) -> Self {
+        let (tx, job_rx) = std::sync::mpsc::channel::<PreviewJob>();
+        let (result_tx, result_rx) = std::sync::mpsc::channel::<PreviewResult>();
+        let _ = std::thread::Builder::new()
+            .name("ow-preview-plan".to_string())
+            .spawn(move || {
+                for job in job_rx {
+                    let started = std::time::Instant::now();
+                    let ways = job.rail.ways.len();
+                    let result = crate::openworld::nwr::plan_preview_route(
+                        job.from,
+                        job.to,
+                        &job.start_name,
+                        &job.end_name,
+                        &job.rail,
+                    );
+                    crate::openworld::proof_load(
+                        "route.plan",
+                        &format!(
+                            "{}, {:.5},{:.5}",
+                            job.start_name, job.from.lat, job.from.lon
+                        ),
+                        &format!("{}, {:.5},{:.5}", job.end_name, job.to.lat, job.to.lon),
+                        started,
+                        match &result {
+                            Ok(plan) => Ok(format!(
+                                "source=NWR-or-OSM length_km={:.2} ways_in_tiles={}",
+                                plan.length_m / 1000.0,
+                                ways
+                            )),
+                            Err(error) => Err(format!("source=NWR-or-OSM error={error}")),
+                        },
+                    );
+                    let out = PreviewResult {
+                        key: job.key,
+                        result,
+                        elapsed_ms: started.elapsed().as_secs_f32() * 1000.0,
+                        ways,
+                    };
+                    if result_tx.send(out).is_err() {
+                        break;
+                    }
+                }
+            });
+        Self {
+            tx,
+            rx: std::sync::Mutex::new(result_rx),
+        }
+    }
+}
+
+impl PreviewPlanner {
+    pub fn submit(&self, job: PreviewJob) {
+        let _ = self.tx.send(job);
+    }
+
+    pub fn poll(&self) -> Vec<PreviewResult> {
+        let Ok(rx) = self.rx.lock() else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        while let Ok(result) = rx.try_recv() {
+            out.push(result);
+        }
+        out
+    }
+}
 
 pub const MAP_W: usize = 1024;
 pub const MAP_H: usize = 640;
@@ -184,6 +279,11 @@ pub struct OpenWorldUi {
     pub search_note: String,
     /// Rail data for the map overlay and preview.
     pub rail: RailData,
+    /// Fitted NWR rail ways near the map view, loaded off the UI thread.
+    pub nwr_ways: Arc<Vec<RailWay>>,
+    pub nwr_ways_key: Option<(i64, i64, i64, i64)>,
+    pub nwr_ways_rx:
+        Option<std::sync::Mutex<std::sync::mpsc::Receiver<((i64, i64, i64, i64), Vec<RailWay>)>>>,
     /// Spatial index for stations and track, rebuilt when `rail` changes.
     pub rail_index: crate::openworld::map_data::RailIndex,
     /// View area for which station-only seed data was already requested.
@@ -229,6 +329,9 @@ impl Default for OpenWorldUi {
             search_error: String::new(),
             search_note: String::new(),
             rail: RailData::default(),
+            nwr_ways: Arc::new(Vec::new()),
+            nwr_ways_key: None,
+            nwr_ways_rx: None,
             rail_index: crate::openworld::map_data::RailIndex::new(),
             stations_area: None,
             rail_loading: false,
@@ -343,6 +446,10 @@ const RAIL_CASING: [u8; 3] = [8, 14, 20];
 /// A tunnel line is darker and dashed.
 const RAIL_TUNNEL: [u8; 3] = [52, 60, 74];
 const ROUTE: [u8; 3] = [70, 210, 255];
+/// Maximum screen-space deviation, in pixels, allowed when the route
+/// polyline is simplified before drawing. A pixel tolerance keeps a curved
+/// line accurate at every zoom while a straight run collapses to its ends.
+const ROUTE_SCREEN_TOL_PX: f32 = 0.05;
 const PIN_START: [u8; 3] = [80, 230, 120];
 const PIN_END: [u8; 3] = [255, 90, 80];
 const MARKER: [u8; 3] = [255, 240, 120];
@@ -571,6 +678,75 @@ fn project(view: &View, p: (f32, f32)) -> (f32, f32) {
     )
 }
 
+/// Screen-space points of a route, simplified within `ROUTE_SCREEN_TOL_PX`.
+/// The tolerance is in pixels, so the same rule adapts to every zoom: a
+/// tight curve keeps dense samples, while a straight stretch stays cheap.
+fn route_screen_points(points: &[LatLon], view: &View) -> Vec<(f32, f32)> {
+    let pts: Vec<(f32, f32)> = points
+        .iter()
+        .map(|p| project(view, (p.lon as f32, p.lat as f32)))
+        .collect();
+    simplify_screen_polyline(&pts, ROUTE_SCREEN_TOL_PX)
+}
+
+/// Ramer-Douglas-Peucker simplification in screen pixels. Endpoints are
+/// always kept; a point is kept only when it lies farther than `tol` from
+/// the chord between the surrounding kept points.
+fn simplify_screen_polyline(points: &[(f32, f32)], tol: f32) -> Vec<(f32, f32)> {
+    if points.len() <= 2 || tol <= 0.0 {
+        return points.to_vec();
+    }
+    let n = points.len();
+    let mut keep = vec![false; n];
+    keep[0] = true;
+    keep[n - 1] = true;
+    let mut stack = vec![(0usize, n - 1)];
+    let tol2 = tol * tol;
+    while let Some((a, b)) = stack.pop() {
+        if b <= a + 1 {
+            continue;
+        }
+        let (ax, ay) = points[a];
+        let (bx, by) = points[b];
+        let dx = bx - ax;
+        let dy = by - ay;
+        let len2 = dx * dx + dy * dy;
+        let mut best = usize::MAX;
+        let mut best_d2 = tol2;
+        for (i, &(px, py)) in points.iter().enumerate().take(b).skip(a + 1) {
+            let t = if len2 > 1e-12 {
+                (((px - ax) * dx + (py - ay) * dy) / len2).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let ex = px - (ax + dx * t);
+            let ey = py - (ay + dy * t);
+            let d2 = ex * ex + ey * ey;
+            if d2 > best_d2 {
+                best_d2 = d2;
+                best = i;
+            }
+        }
+        if best != usize::MAX {
+            keep[best] = true;
+            stack.push((a, best));
+            stack.push((best, b));
+        }
+    }
+    points
+        .iter()
+        .zip(keep)
+        .filter_map(|(p, k)| k.then_some(*p))
+        .collect()
+}
+
+/// Inverse of `project`: a map-image pixel to lon/lat through the view.
+fn screen_to_lonlat(view: &View, x: f32, y: f32) -> LatLon {
+    let u = x as f64 / MAP_W as f64;
+    let v = y as f64 / MAP_H as f64;
+    view.lonlat_at_norm(u, v)
+}
+
 fn offscreen_box(points: &[(f32, f32)], margin: f32) -> bool {
     let mut xmin = f32::INFINITY;
     let mut xmax = f32::NEG_INFINITY;
@@ -593,6 +769,9 @@ pub struct MapScene {
     pub view: View,
     pub base: Option<Arc<Basemap>>,
     pub rail: Arc<RailData>,
+    /// Fitted NWR rail ways near the view, drawn with the same source rule
+    /// as the world: NWR links win and ghost OSM ways beside them are hidden.
+    pub nwr_ways: Arc<Vec<RailWay>>,
     /// Route preview: the driven path and the names of its stations.
     pub preview: Option<Arc<RoutePlan>>,
     pub start: Option<LatLon>,
@@ -768,12 +947,13 @@ pub fn paint(scene: &MapScene, out: &mut [u8]) {
     // segments of the same style into one list before drawing.
     let zoom = view.zoom;
     if zoom >= 4.0 {
+        let overlay = crate::openworld::nwr::overlay_rail_data(&scene.rail, &scene.nwr_ways);
         let mut main_segs: Vec<Seg> = Vec::new();
         let mut light_segs: Vec<Seg> = Vec::new();
         let mut grey_segs: Vec<Seg> = Vec::new();
         let mut casing_segs: Vec<Seg> = Vec::new();
         let mut pts: Vec<(f32, f32)> = Vec::new();
-        for way in &scene.rail.ways {
+        for way in &overlay.ways {
             // Shared filter: a line that is not in use is never drawn, even
             // if it reached the scene from another source.
             if !way.tags.is_live() {
@@ -848,9 +1028,11 @@ pub fn paint(scene: &MapScene, out: &mut [u8]) {
     }
     let ms_rail = t_phase.elapsed().as_secs_f32() * 1000.0;
     t_phase = std::time::Instant::now();
-    // Preview route highlight with a dark halo.
+    // Preview route highlight with a dark halo. The route points are the
+    // solved alignment polyline; screen-space simplification drops points
+    // that a straight run does not need while curves keep their shape.
     if let Some(plan) = &scene.preview {
-        let pts: Vec<(f32, f32)> = plan.points.iter().map(|p| proj.at(p.lon, p.lat)).collect();
+        let pts = route_screen_points(&plan.points, &view);
         for pair in pts.windows(2) {
             if seg_on_canvas(pair[0], pair[1], 8.0) {
                 c.line(pair[0], pair[1], [8, 20, 30], 6.0);
@@ -1000,7 +1182,7 @@ pub fn text_size(text: &str, scale: i32) -> (f32, f32) {
     (((n * 6 - 1).max(0) * scale) as f32, (7 * scale) as f32)
 }
 
-fn glyph(ch: char) -> Option<[u8; 7]> {
+pub(crate) fn glyph(ch: char) -> Option<[u8; 7]> {
     // Common accented letters map to their plain capital so place names in
     // any Latin-script country stay readable.
     let up = match ch {
@@ -1192,6 +1374,206 @@ mod tests {
         assert!(bbox.north > bbox.south && bbox.east > bbox.west);
     }
 
+    fn local_point(lat0: f64, lon0: f64, east_m: f64, north_m: f64) -> LatLon {
+        LatLon::new(
+            lat0 + north_m / 110_574.0,
+            lon0 + east_m / (111_320.0 * lat0.to_radians().cos()),
+        )
+    }
+
+    #[test]
+    fn curved_route_stays_within_one_metre_on_the_map_at_1_10k_zoom() {
+        // A 500 m radius curve sampled like coarse source data. The fitted
+        // route is the alignment the world uses; the map must draw that
+        // alignment, not a chord between source points.
+        let (lat0, lon0) = (56.12, -3.94);
+        // The real alignment is a 200 m radius curve. Source points 10 m
+        // apart are what the NWR link fit accepts; the fit resamples them.
+        let arc = |t: f64| local_point(lat0, lon0, 200.0 * t.sin(), 200.0 * (1.0 - t.cos()));
+        let source: Vec<LatLon> = (0..=31).map(|i| arc(i as f64 * 0.05)).collect();
+        let truth: Vec<LatLon> = (0..=600).map(|i| arc(i as f64 * 0.0001)).collect();
+        let fitted = crate::openworld::nwr::fit_plan_points_with_switches(&source, &[]);
+        assert!(
+            fitted.len() > 50,
+            "curve was not resampled: {}",
+            fitted.len()
+        );
+        let mid = arc(0.775);
+        let mut view = View::default();
+        view.zoom = 13.0; // about 1:10 000 on a 1024 px map
+        view.center = lonlat_to_merc(mid.lon, mid.lat);
+        let draw = |points: &[LatLon]| -> f64 {
+            let screen = route_screen_points(points, &view);
+            let drawn: Vec<LatLon> = screen
+                .iter()
+                .map(|&(x, y)| screen_to_lonlat(&view, x, y))
+                .collect();
+            truth
+                .iter()
+                .map(|p| super::super::map_data::distance_to_polyline_m(*p, &drawn))
+                .fold(0.0f64, f64::max)
+        };
+        // A raw draw using only coarse 15 degree source end points cuts
+        // across the curve by several metres, the bug the fit removes.
+        let coarse_arc = |t: f64| local_point(lat0, lon0, 500.0 * t.sin(), 500.0 * (1.0 - t.cos()));
+        let coarse: Vec<LatLon> = (0..=4)
+            .map(|i| coarse_arc((i as f64 * 15.0f64).to_radians()))
+            .collect();
+        let raw_error = draw(&coarse);
+        assert!(
+            raw_error > 1.0,
+            "coarse chord baseline too close: {raw_error} m"
+        );
+        let fitted_error = draw(&fitted);
+        assert!(
+            fitted_error < 1.0,
+            "fitted map route drifts {fitted_error:.3} m from the real curve at 1:10k"
+        );
+    }
+
+    #[test]
+    fn route_simplification_is_adaptive_to_zoom() {
+        let (lat0, lon0) = (56.12, -3.94);
+        let straight: Vec<LatLon> = (0..=1000)
+            .map(|i| local_point(lat0, lon0, i as f64 * 10.0, 0.0))
+            .collect();
+        let mut view = View::default();
+        view.center = lonlat_to_merc(lon0, lat0);
+        for zoom in [10.0, 13.0, 16.0] {
+            view.zoom = zoom;
+            assert_eq!(
+                route_screen_points(&straight, &view).len(),
+                2,
+                "straight run must stay two points at zoom {zoom}"
+            );
+        }
+        let curve: Vec<LatLon> = (0..=2000)
+            .map(|i| {
+                let t = i as f64 * 30.0 / 2000.0;
+                local_point(lat0, lon0, 400.0 * t.sin(), 400.0 * (1.0 - t.cos()))
+            })
+            .collect();
+        view.zoom = 10.0;
+        let low = route_screen_points(&curve, &view).len();
+        view.zoom = 16.0;
+        let high = route_screen_points(&curve, &view).len();
+        assert!(
+            high > low,
+            "a curve needs more samples at high zoom: {low} vs {high}"
+        );
+    }
+
+    #[test]
+    fn line_without_a_live_track_is_not_drawn() {
+        let json = r#"{"elements":[
+            {"type":"way","id":1,"tags":{"railway":"rail","usage":"main"},
+             "geometry":[{"lat":56.100,"lon":-3.920},{"lat":56.100,"lon":-3.900}]},
+            {"type":"way","id":2,"tags":{"railway":"dismantled"},
+             "geometry":[{"lat":56.110,"lon":-3.920},{"lat":56.110,"lon":-3.900}]},
+            {"type":"way","id":3,"tags":{"railway":"rail","abandoned:railway":"rail"},
+             "geometry":[{"lat":56.120,"lon":-3.920},{"lat":56.120,"lon":-3.900}]}
+        ]}"#;
+        let bbox = Bbox::new(56.0, -4.0, 56.2, -3.8);
+        let data = crate::openworld::fetch::parse_overpass_rail(json, bbox).unwrap();
+        assert_eq!(data.ways.len(), 1, "only the live line is source data");
+        assert_eq!(data.ways[0].tags.way_id, 1);
+        let mut view = View::default();
+        view.zoom = 15.0;
+        view.center = lonlat_to_merc(-3.910, 56.100);
+        let mut out = vec![0u8; MAP_W * MAP_H * 4];
+        let scene = MapScene {
+            view,
+            base: None,
+            rail: Arc::new(data),
+            nwr_ways: Arc::new(Vec::new()),
+            preview: None,
+            start: None,
+            end: None,
+            marker: None,
+        };
+        paint(&scene, &mut out);
+        let px = |lat: f64, lon: f64| -> [u8; 3] {
+            let (u, v) = view.norm_at_lonlat(LatLon::new(lat, lon));
+            let x = (u * MAP_W as f32).round() as usize;
+            let y = (v * MAP_H as f32).round() as usize;
+            let i = (y.min(MAP_H - 1) * MAP_W + x.min(MAP_W - 1)) * 4;
+            [out[i], out[i + 1], out[i + 2]]
+        };
+        // The live OSM line is drawn in its main-line colour.
+        assert_eq!(px(56.100, -3.910), RAIL_MAIN);
+        // The dismantled line and the line with an abandoned railway key are
+        // not drawn: the bare background is still there.
+        assert_eq!(px(56.110, -3.910), SEA);
+        assert_eq!(px(56.120, -3.910), SEA);
+        assert!(
+            out.chunks(4)
+                .all(|p| p[..3] != RAIL_GREY[..] && p[..3] != RAIL_TUNNEL[..])
+        );
+    }
+
+    #[test]
+    fn map_overlay_keeps_nwr_and_real_osm_but_drops_ghost_osm() {
+        let json = r#"{"elements":[
+            {"type":"way","id":1,"tags":{"railway":"rail","usage":"main"},
+             "geometry":[{"lat":56.1000,"lon":-3.9200},{"lat":56.1000,"lon":-3.9000}]},
+            {"type":"way","id":2,"tags":{"railway":"rail","usage":"main"},
+             "geometry":[{"lat":56.1300,"lon":-3.9200},{"lat":56.1300,"lon":-3.9000}]}
+        ]}"#;
+        let bbox = Bbox::new(56.0, -4.0, 56.2, -3.8);
+        let osm = crate::openworld::fetch::parse_overpass_rail(json, bbox).unwrap();
+        // NWR link follows almost the same line as OSM way 1 (a ghost).
+        let nwr = vec![RailWay {
+            tags: crate::openworld::map_data::RailTags {
+                railway: "rail".to_string(),
+                usage: "main".to_string(),
+                way_id: -2_000_001,
+                ..Default::default()
+            },
+            points: vec![
+                LatLon::new(56.10002, -3.9200),
+                LatLon::new(56.10002, -3.9000),
+            ],
+        }];
+        let combined = crate::openworld::nwr::overlay_rail_data(&osm, &nwr);
+        let ids: Vec<i64> = combined.ways.iter().map(|w| w.tags.way_id).collect();
+        assert!(ids.contains(&-2_000_001), "NWR link must show: {ids:?}");
+        assert!(ids.contains(&2), "far OSM line must show: {ids:?}");
+        assert!(
+            !ids.contains(&1),
+            "ghost OSM line beside NWR must be dropped: {ids:?}"
+        );
+        let mut view = View::default();
+        view.zoom = 13.5;
+        view.center = lonlat_to_merc(-3.910, 56.115);
+        let mut out = vec![0u8; MAP_W * MAP_H * 4];
+        let scene = MapScene {
+            view,
+            base: None,
+            rail: Arc::new(osm),
+            nwr_ways: Arc::new(nwr),
+            preview: None,
+            start: None,
+            end: None,
+            marker: None,
+        };
+        paint(&scene, &mut out);
+        let has = |lat: f64, lon: f64, colour: [u8; 3]| -> bool {
+            let (u, v) = view.norm_at_lonlat(LatLon::new(lat, lon));
+            let x = (u * MAP_W as f32).round() as i32;
+            let y = (v * MAP_H as f32).round() as i32;
+            (-2..=2).any(|dy| {
+                (-2..=2).any(|dx| {
+                    let xx = (x + dx).clamp(0, MAP_W as i32 - 1) as usize;
+                    let yy = (y + dy).clamp(0, MAP_H as i32 - 1) as usize;
+                    let i = (yy * MAP_W + xx) * 4;
+                    out[i..i + 3] == colour
+                })
+            })
+        };
+        assert!(has(56.100, -3.910, RAIL_MAIN), "NWR line must paint");
+        assert!(has(56.130, -3.910, RAIL_MAIN), "far OSM line must paint");
+    }
+
     #[test]
     fn painter_draws_sea_and_land() {
         let ui = OpenWorldUi::default();
@@ -1200,6 +1582,7 @@ mod tests {
             view: ui.view,
             base: None,
             rail: Arc::new(ui.rail.clone()),
+            nwr_ways: Arc::new(Vec::new()),
             preview: None,
             start: ui.start.as_ref().map(|s| s.snapped),
             end: ui.end.as_ref().map(|s| s.snapped),

@@ -1,7 +1,8 @@
 //! Proof-shot harness for the Open World renderer.
 //!
 //! Set `OW_AUTO_DIR` to a folder and start the game. The harness plans the
-//! Stirling to Dunblane route from live OpenStreetMap data, loads it, drives
+//! Stirling to Dunblane route from local Network Rail data when available,
+//! with live OpenStreetMap as a fallback, loads it, drives
 //! the camera through a fixed set of proof views and writes one PNG per view
 //! into `OW_AUTO_DIR`, then exits. It is off unless `OW_AUTO_DIR` is set.
 
@@ -9,10 +10,10 @@ use bevy::prelude::*;
 use bevy::render::view::window::screenshot::{Screenshot, save_to_disk};
 
 use super::fetch::{self, FetchPurpose, NetClient};
-use super::graph::plan_route;
+use super::graph::{RoutePlan, plan_route};
 use super::map::{OpenWorldUi, PickTarget, PreviewState, map_timing};
 use super::map_data::Bbox;
-use super::world::OwData;
+use super::world::{CHUNK_LEN_M, OwData};
 use super::{LatLon, PlacePoint, SessionKind};
 use crate::camera::{CameraMode, CameraRig};
 use crate::openworld::ui::{MapBasemap, MapPainter, start_search};
@@ -106,6 +107,7 @@ pub struct AutoShots {
     to: LatLon,
     from_name: String,
     to_name: String,
+    route_plan: Option<std::sync::Mutex<std::sync::mpsc::Receiver<Result<RoutePlan, String>>>>,
     // Frame-time measurement (logged every `TIME_EVERY` frames and at the end).
     last_frame: Option<std::time::Instant>,
     time_sum_ms: f64,
@@ -135,6 +137,8 @@ pub struct AutoShots {
     perf_prev: Option<std::time::Instant>,
     perf_times: Vec<f64>,
     perf_speed: f32,
+    /// `OW_PERF_CAMERA=chase`: pose the moving train in chase view, else cab.
+    perf_chase: bool,
     /// Optional proof screenshots during a drive-perf run (seconds, folder).
     perf_shot_at: Vec<f32>,
     perf_shot_dir: String,
@@ -334,6 +338,9 @@ impl AutoShots {
             perf_seconds,
             perf_kmh,
             perf_start_s,
+            perf_chase: std::env::var("OW_PERF_CAMERA")
+                .map(|v| v.trim().eq_ignore_ascii_case("chase"))
+                .unwrap_or(false),
             perf_shot_at,
             perf_shot_dir,
             ..default()
@@ -878,12 +885,91 @@ pub fn auto_start(
     mut next: ResMut<NextState<crate::AppState>>,
     state: Res<State<crate::AppState>>,
 ) {
-    if !auto.active || auto.started || *state.get() != crate::AppState::Menu {
+    if !auto.active || *state.get() != crate::AppState::Menu {
         return;
     }
-    auto.started = true;
+    if !auto.started {
+        auto.started = true;
+        let from = auto.from;
+        let to = auto.to;
+        let from_name = auto.from_name.clone();
+        let to_name = auto.to_name.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        auto.route_plan = Some(std::sync::Mutex::new(rx));
+        let spawned = std::thread::Builder::new()
+            .name("ow-auto-route-plan".into())
+            .spawn(move || {
+                let _ = tx.send(plan_auto_route(from, to, &from_name, &to_name));
+            });
+        if let Err(error) = spawned {
+            auto.route_plan = None;
+            error!("Open World auto: could not start route planning worker: {error}");
+        }
+        return;
+    }
+    let received = {
+        let Some(receiver) = auto.route_plan.as_ref() else {
+            return;
+        };
+        match receiver.lock() {
+            Ok(receiver) => Ok(receiver.try_recv()),
+            Err(error) => Err(error.to_string()),
+        }
+    };
+    let plan = match received {
+        Ok(Ok(Ok(plan))) => plan,
+        Ok(Err(std::sync::mpsc::TryRecvError::Empty)) => return,
+        Ok(Err(std::sync::mpsc::TryRecvError::Disconnected)) => {
+            auto.route_plan = None;
+            error!("Open World auto: route planning worker stopped without a result");
+            return;
+        }
+        Ok(Ok(Err(error))) => {
+            auto.route_plan = None;
+            error!("Open World auto: route planning failed: {error}");
+            return;
+        }
+        Err(error) => {
+            auto.route_plan = None;
+            error!("Open World auto: could not receive route plan: {error}");
+            return;
+        }
+    };
+    auto.route_plan = None;
     let from = auto.from;
     let to = auto.to;
+    let from_name = auto.from_name.clone();
+    let to_name = auto.to_name.clone();
+    info!(
+        "Open World auto: plan {:.2} km, {} station(s), start snap {:.2} m, end snap {:.2} m",
+        plan.length_m / 1000.0,
+        plan.stations.len(),
+        plan.start_snap_m,
+        plan.end_snap_m
+    );
+    ui.start = Some(PlacePoint {
+        picked: from,
+        snapped: plan.start,
+        name: from_name,
+        snap_m: plan.start_snap_m,
+    });
+    ui.end = Some(PlacePoint {
+        picked: to,
+        snapped: plan.end,
+        name: to_name,
+        snap_m: plan.end_snap_m,
+    });
+    ui.preview = PreviewState::Ready(plan);
+    *kind = SessionKind::OpenWorld;
+    next.set(crate::AppState::Loading);
+}
+
+fn plan_auto_route(
+    from: LatLon,
+    to: LatLon,
+    from_name: &str,
+    to_name: &str,
+) -> Result<RoutePlan, String> {
     // Tight corridor box around both end points, with a margin that fits
     // long and short lines in any country (a fixed pad would be far too big
     // for a dense city and too small for a long rural line).
@@ -897,50 +983,46 @@ pub fn auto_start(
         from.lat.max(to.lat) + pad_lat,
         from.lon.max(to.lon) + pad_lon,
     );
-    let (rail, cached) = fetch::fetch_rail_for_auto(bbox, FetchPurpose::Preview);
-    let rail = match rail {
-        Ok(r) => r,
-        Err(e) => {
-            error!("Open World auto: rail fetch failed: {e}");
-            return;
+    let nwr_plan = super::nwr::find_nwr_zip().and_then(|path| {
+        let started = std::time::Instant::now();
+        match super::nwr::plan_route_indexed(
+            &path,
+            from,
+            to,
+            from_name,
+            to_name,
+            Vec::new(),
+            None,
+        ) {
+            Ok(indexed) => {
+                info!(
+                    "Open World auto: route planned from NWR index in {:.2} s, read {} of {} links, {:.2} km",
+                    started.elapsed().as_secs_f32(),
+                    indexed.links_loaded,
+                    indexed.links_total,
+                    indexed.total_length_m / 1000.0
+                );
+                Some(indexed.plan)
+            }
+            Err(error) => {
+                warn!("Open World auto: NWR route plan failed: {error}");
+                None
+            }
         }
-    };
-    info!(
-        "Open World auto: rail data from {}",
-        if cached { "cache" } else { "network" }
-    );
-    let plan = match plan_route(&rail, from, to, &auto.from_name, &auto.to_name) {
-        Ok(p) => p,
-        Err(e) => {
-            error!(
-                "Open World auto: plan failed: {}",
-                e.message(&auto.from_name, &auto.to_name)
-            );
-            return;
-        }
-    };
-    info!(
-        "Open World auto: plan {:.2} km, {} station(s), start snap {:.2} m, end snap {:.2} m",
-        plan.length_m / 1000.0,
-        plan.stations.len(),
-        plan.start_snap_m,
-        plan.end_snap_m
-    );
-    ui.start = Some(PlacePoint {
-        picked: from,
-        snapped: plan.start,
-        name: auto.from_name.clone(),
-        snap_m: plan.start_snap_m,
     });
-    ui.end = Some(PlacePoint {
-        picked: to,
-        snapped: plan.end,
-        name: auto.to_name.clone(),
-        snap_m: plan.end_snap_m,
-    });
-    ui.preview = PreviewState::Ready(plan);
-    *kind = SessionKind::OpenWorld;
-    next.set(crate::AppState::Loading);
+    let plan = if let Some(plan) = nwr_plan {
+        plan
+    } else {
+        let (rail, cached) = fetch::fetch_rail_for_auto(bbox, FetchPurpose::Preview);
+        let rail = rail.map_err(|error| format!("rail fetch failed: {error}"))?;
+        info!(
+            "Open World auto: fallback rail data from {}",
+            if cached { "cache" } else { "network" }
+        );
+        plan_route(&rail, from, to, from_name, to_name)
+            .map_err(|error| format!("route plan failed: {}", error.message(from_name, to_name)))?
+    };
+    Ok(plan)
 }
 
 /// Point the free camera from `eye` at `look`. `CameraRig::free_pitch` is
@@ -1063,6 +1145,15 @@ fn dir_for(name: &str) -> std::path::PathBuf {
     std::path::PathBuf::from(dir).join(format!("{name}.png"))
 }
 
+/// True when every chunk covering `from..=to` along the line is installed.
+/// A shot waits for this, so a teleport to a far point never grabs an empty
+/// frame before the streamer has built the ground and track there.
+fn chunks_installed(data: &OwData, len: f32, from: f32, to: f32) -> bool {
+    let first = (from.max(0.0) / CHUNK_LEN_M).floor() as i32;
+    let last = (to.clamp(0.0, (len - 0.01).max(0.0)) / CHUNK_LEN_M).floor() as i32;
+    (first..=last).all(|i| data.chunks.contains(&i))
+}
+
 /// Playing state: pose the camera per shot, grab the frame, then exit.
 #[allow(clippy::too_many_arguments)]
 pub fn auto_shoot(
@@ -1086,10 +1177,17 @@ pub fn auto_shoot(
             state.s_front = auto
                 .perf_start_s
                 .clamp(1.0, (alignment.length_m - 5.0).max(1.0));
-            let smp = track.sample(state.s_front);
-            let look = track.sample((state.s_front + 140.0).clamp(0.0, alignment.length_m));
-            let eye = smp.position + Vec3::new(0.0, 3.0, 0.0) - smp.right() * 0.62;
-            aim_free(&mut rig, eye, look.position + Vec3::new(0.0, 2.6, 0.0));
+            if auto.perf_chase {
+                rig.mode = CameraMode::Chase;
+                rig.chase_yaw = 0.35;
+                rig.chase_pitch = 0.12;
+                rig.chase_distance = 22.0;
+            } else {
+                let smp = track.sample(state.s_front);
+                let look = track.sample((state.s_front + 140.0).clamp(0.0, alignment.length_m));
+                let eye = smp.position + Vec3::new(0.0, 3.0, 0.0) - smp.right() * 0.62;
+                aim_free(&mut rig, eye, look.position + Vec3::new(0.0, 2.6, 0.0));
+            }
             auto.playing_frames += 1;
             if auto.playing_frames >= 20 {
                 auto.perf_started = true;
@@ -1124,10 +1222,16 @@ pub fn auto_shoot(
                 n, ms, state.s_front, data.stream_ms, data.stream_pieces
             );
             let s = state.s_front.clamp(1.0, (len - 5.0).max(1.0));
-            let smp = track.sample(s);
-            let look = track.sample((s + 140.0).clamp(0.0, len));
-            let eye = smp.position + Vec3::new(0.0, 3.0, 0.0) - smp.right() * 0.62;
-            aim_free(&mut rig, eye, look.position + Vec3::new(0.0, 2.6, 0.0));
+            if !auto.perf_chase {
+                // Driver's eye view just ahead of the train front: 3 m above
+                // rail level, left of the centre line, looking along the
+                // line. Placing it at the train's own s looks into the cab.
+                let eye_s = (s + 30.0).clamp(0.0, len);
+                let smp = track.sample(eye_s);
+                let look = track.sample((eye_s + 140.0).clamp(0.0, len));
+                let eye = smp.position + Vec3::new(0.0, 3.0, 0.0) - smp.right() * 0.62;
+                aim_free(&mut rig, eye, look.position + Vec3::new(0.0, 2.6, 0.0));
+            }
             while auto.perf_shot_next < auto.perf_shot_at.len()
                 && auto.perf_elapsed >= auto.perf_shot_at[auto.perf_shot_next]
             {
@@ -1266,6 +1370,24 @@ pub fn auto_shoot(
         shot.s
     };
     let s = s_raw.clamp(1.0, s_max);
+    // Move the train to the shot position first, then wait for the chunks
+    // the view needs before posing and saving. Waiting here (before the
+    // settle counter) keeps a hide-layer proof run from grabbing the sky
+    // before the ground and track exist.
+    match shot.mode {
+        ShotMode::Driver | ShotMode::Chase | ShotMode::Lineside => {
+            state.s_front = s;
+            let (from, to) = match shot.mode {
+                ShotMode::Driver => (s, s + 150.0),
+                ShotMode::Chase => (s - 60.0, s + 90.0),
+                _ => (s - 30.0, s + 120.0),
+            };
+            if !chunks_installed(&data, alignment.length_m, from, to) {
+                return;
+            }
+        }
+        _ => {}
+    }
     match shot.mode {
         ShotMode::Driver => {
             // Driver's eye view just ahead of the train front: 3 m above rail

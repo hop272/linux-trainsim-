@@ -255,6 +255,13 @@ pub fn update_menu_labels(
                     "Off".to_string()
                 };
             }
+            MenuLabel::OwUseOsm => {
+                text.0 = if settings.use_osm_openworld {
+                    "On".to_string()
+                } else {
+                    "Off (NWR + OS + DEM only)".to_string()
+                };
+            }
             MenuLabel::TimeOfDay => {
                 text.0 = format_time_of_day(settings.time_of_day);
             }
@@ -791,6 +798,17 @@ pub(super) fn apply_action(action: MenuAction, ctx: &mut ActionCtx) {
         }
         MenuAction::ToggleAws => {
             settings.aws_enabled = !settings.aws_enabled;
+        }
+        MenuAction::ToggleOwOsm => {
+            settings.use_osm_openworld = !settings.use_osm_openworld;
+            info!(
+                "Settings: Use OSM in Open World = {}",
+                if settings.use_osm_openworld {
+                    "On"
+                } else {
+                    "Off"
+                }
+            );
         }
         MenuAction::TimeStep(step) => {
             settings.time_of_day = (settings.time_of_day

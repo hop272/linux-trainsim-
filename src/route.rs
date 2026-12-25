@@ -14,6 +14,19 @@ use std::path::PathBuf;
 pub const RAIL_TOP_ABOVE_PIN_M: f32 = 0.325;
 
 pub const ROUTE_RON: &str = include_str!("../assets/route.ron");
+
+/// Minimal straight line used only when the default route data cannot be
+/// loaded, so the game still starts and reports the bad resource.
+pub const FALLBACK_ROUTE_RON: &str = r#"(
+    name: "Fallback test line",
+    description: "Short straight fallback used when the route data could not be loaded.",
+    speed_limit_kmh: 40.0,
+    speed_limits: [],
+    stations: [],
+    segments: [
+        (name: "Fallback", length_m: 500.0, curve: Straight, grade_percent: 0.0),
+    ],
+)"#;
 pub const PENNINE_RON: &str = include_str!("../assets/routes/pennine.ron");
 pub const NORTHLINE_RON: &str = include_str!("../assets/routes/northline.ron");
 
@@ -448,6 +461,10 @@ pub struct TrackPath {
     /// before converting local coordinates to f32.
     pub world_origin_precise: [f64; 2],
     steps: Vec<TrackSample>,
+    /// Explicit alignment vertices `(s, TrackSample)` in travel order. When
+    /// present, `sample` interpolates these vertices directly, so the train,
+    /// camera, ballast and rails all share the one fitted alignment line.
+    polyline: Vec<(f32, TrackSample)>,
     /// Exact straight/arc pieces in travel order, used to evaluate the path
     /// analytically at any distance like the OpenRails `Traveller`.
     pub(crate) pieces: Vec<ExactPiece>,
@@ -459,6 +476,64 @@ impl TrackPath {
     /// Build the track from the route file in the repository.
     pub fn load_default() -> Result<Self, String> {
         Self::from_ron(ROUTE_RON)
+    }
+
+    /// Load route data from a file path, naming the path in the error.
+    pub fn load_from_path(path: &std::path::Path) -> Result<Self, String> {
+        let text = std::fs::read_to_string(path)
+            .map_err(|error| format!("{}: {error}", path.display()))?;
+        Self::from_ron(&text).map_err(|error| format!("{}: {error}", path.display()))
+    }
+
+    /// Load from a file, warning with its path and returning the short built-in
+    /// straight fallback when the file is missing or invalid.
+    pub fn load_or_fallback(path: &std::path::Path) -> Self {
+        match Self::load_from_path(path) {
+            Ok(track) => track,
+            Err(error) => {
+                crate::content::missing_resource(
+                    "Routes",
+                    path,
+                    &format!(
+                        "cannot load route ({error}); using the built-in straight fallback line"
+                    ),
+                );
+                Self::fallback()
+            }
+        }
+    }
+
+    /// Short built-in straight line, used when route data cannot be loaded.
+    pub fn fallback() -> Self {
+        Self::from_ron(FALLBACK_ROUTE_RON).unwrap_or_else(|_| Self::empty_fallback())
+    }
+
+    fn empty_fallback() -> Self {
+        // The fallback RON above is a compile-time constant and always parses;
+        // this guard keeps the loader panic-free even if that ever changes.
+        Self {
+            name: "Fallback".to_string(),
+            description: String::new(),
+            length: 1.0,
+            step_len: 1.0,
+            default_limit_kmh: 40.0,
+            speed_limits: Vec::new(),
+            electrified: false,
+            max_line_voltage: 0.0,
+            stations: Vec::new(),
+            switches: Vec::new(),
+            signals: Vec::new(),
+            trains_ahead: Vec::new(),
+            world_anchor: None,
+            world_path: Vec::new(),
+            world_origin: [0.0, 0.0],
+            world_origin_precise: [0.0, 0.0],
+            steps: Vec::new(),
+            polyline: Vec::new(),
+            pieces: Vec::new(),
+            segment_ends: Vec::new(),
+            segment_names: Vec::new(),
+        }
     }
 
     /// Parse RON route data and bake it into evenly spaced samples, with
@@ -870,6 +945,7 @@ impl TrackPath {
             signals,
             trains_ahead: Vec::new(),
             steps,
+            polyline: Vec::new(),
             pieces,
             world_anchor: None,
             world_path: Vec::new(),
@@ -878,6 +954,113 @@ impl TrackPath {
             segment_ends,
             segment_names,
         })
+    }
+
+    /// Make the train/camera path follow an explicit alignment polyline
+    /// exactly: `(s_m, position, heading, curvature, grade_percent)` at each
+    /// fitted alignment vertex. This is the one source of truth for Open World
+    /// track geometry; no curvature integration or uniform resampling is used
+    /// between vertices.
+    pub fn use_alignment_polyline(&mut self, verts: &[(f32, Vec3, f32, f32, f32)]) {
+        if verts.len() < 2 {
+            return;
+        }
+        let mut line: Vec<(f32, TrackSample)> = Vec::with_capacity(verts.len());
+        for &(s, position, heading, curvature, grade_percent) in verts {
+            line.push((
+                s,
+                TrackSample {
+                    position,
+                    heading,
+                    grade_percent,
+                    curvature,
+                    cant_m: 0.0,
+                },
+            ));
+        }
+        line.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let total = line.last().map(|v| v.0).unwrap_or(0.0).max(0.0);
+        self.length = total;
+        self.polyline = line;
+        let sample_count = ((total / SAMPLE_SPACING_M).ceil() as usize).max(1);
+        self.step_len = total / sample_count as f32;
+        let mut steps = Vec::with_capacity(sample_count + 1);
+        for i in 0..=sample_count {
+            let s = (i as f32 * self.step_len).min(total);
+            steps.push(Self::sample_polyline(&self.polyline, s));
+        }
+        self.steps = steps;
+        // Exact arc pieces are intentionally empty: the alignment polyline is
+        // the authoritative path.
+        self.pieces.clear();
+    }
+
+    fn sample_polyline(line: &[(f32, TrackSample)], s: f32) -> TrackSample {
+        let last = line.len() - 1;
+        let total = line[last].0;
+        if !s.is_finite() || s <= line[0].0 {
+            return line[0].1;
+        }
+        if s >= total {
+            return line[last].1;
+        }
+        let n = line.len();
+        let idx = line.partition_point(|v| v.0 <= s).clamp(1, n - 1);
+        let (sa, a) = line[idx - 1];
+        let (sb, b) = line[idx];
+        let span = (sb - sa).max(1e-6);
+        let f = ((s - sa) / span).clamp(0.0, 1.0);
+        let tangent = |j: usize| -> Vec3 {
+            if n < 2 {
+                Vec3::ZERO
+            } else if j == 0 {
+                (line[1].1.position - line[0].1.position) / (line[1].0 - line[0].0).max(1e-6)
+            } else if j + 1 == n {
+                (line[n - 1].1.position - line[n - 2].1.position)
+                    / (line[n - 1].0 - line[n - 2].0).max(1e-6)
+            } else {
+                (line[j + 1].1.position - line[j - 1].1.position)
+                    / (line[j + 1].0 - line[j - 1].0).max(1e-6)
+            }
+        };
+        let (u2, u3) = (f * f, f * f * f);
+        let h00 = 2.0 * u3 - 3.0 * u2 + 1.0;
+        let h10 = u3 - 2.0 * u2 + f;
+        let h01 = -2.0 * u3 + 3.0 * u2;
+        let h11 = u3 - u2;
+        let position = a.position * h00
+            + tangent(idx - 1) * (span * h10)
+            + b.position * h01
+            + tangent(idx) * (span * h11);
+        let dh00 = 6.0 * u2 - 6.0 * f;
+        let dh10 = 3.0 * u2 - 4.0 * f + 1.0;
+        let dh01 = -6.0 * u2 + 6.0 * f;
+        let dh11 = 3.0 * u2 - 2.0 * f;
+        let dp = (a.position * dh00
+            + tangent(idx - 1) * (span * dh10)
+            + b.position * dh01
+            + tangent(idx) * (span * dh11))
+            / span;
+        let horizontal = (dp.x * dp.x + dp.z * dp.z).sqrt().max(1e-6);
+        // Heading comes from the smoothed alignment heading field, linear
+        // between its short samples. This avoids small curvature spikes that
+        // a derivative of a C1 position spline has at every control point.
+        let mut dh = b.heading - a.heading;
+        while dh > std::f32::consts::PI {
+            dh -= std::f32::consts::TAU;
+        }
+        while dh < -std::f32::consts::PI {
+            dh += std::f32::consts::TAU;
+        }
+        let heading = a.heading + dh * f;
+        let grade_percent = (dp.y / horizontal * 100.0).clamp(-20.0, 20.0);
+        TrackSample {
+            position,
+            heading,
+            grade_percent,
+            curvature: a.curvature + (b.curvature - a.curvature) * f,
+            cant_m: 0.0,
+        }
     }
 
     /// Rebuild the baked centre line from exact OpenRails track pieces.
@@ -1239,6 +1422,9 @@ impl TrackPath {
     /// `Traveller.SetLocation`: position and heading change smoothly with
     /// distance instead of following a 2 m chord polyline.
     pub fn sample(&self, s: f32) -> TrackSample {
+        if !self.polyline.is_empty() {
+            return Self::sample_polyline(&self.polyline, s);
+        }
         if !self.pieces.is_empty() {
             return self.sample_exact(s as f64);
         }
@@ -1386,6 +1572,39 @@ fn advance(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn missing_route_file_warns_and_uses_fallback() {
+        let dir = std::env::temp_dir().join(format!("lts_route_missing_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let missing = dir.join("absent-route.ron");
+        let track = TrackPath::load_or_fallback(&missing);
+        assert!(track.length > 0.0, "fallback route has a length");
+        let lines = crate::content::lines();
+        assert!(
+            lines.iter().any(|line| {
+                line.contains(&missing.display().to_string())
+                    && line.contains("built-in straight fallback line")
+            }),
+            "missing route warning: {lines:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn present_route_file_and_fallback_route_load() {
+        let dir = std::env::temp_dir().join(format!("lts_route_present_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("present-route.ron");
+        std::fs::write(&path, FALLBACK_ROUTE_RON).unwrap();
+        let track = TrackPath::load_from_path(&path).expect("present route loads");
+        assert!(track.length > 0.0);
+        let fallback = TrackPath::fallback();
+        assert!(fallback.length > 0.0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn embedded_route_is_valid() {

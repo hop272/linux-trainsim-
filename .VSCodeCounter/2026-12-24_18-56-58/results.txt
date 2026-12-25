@@ -1,0 +1,178 @@
+Date : 2026-12-24 18:56:58
+Directory : /home/struan/Documents/linux-trainsim-
+Total : 128 files,  91546 codes, 7263 comments, 4858 blanks, all 103667 lines
+
+Languages
++--------------+------------+------------+------------+------------+------------+
+| language     | files      | code       | comment    | blank      | total      |
++--------------+------------+------------+------------+------------+------------+
+| Rust         |        102 |     86,705 |      7,131 |      4,077 |     97,913 |
+| Markdown     |         13 |      3,283 |          0 |        631 |      3,914 |
+| Python       |          4 |      1,118 |         86 |        131 |      1,335 |
+| WGSL         |          1 |        242 |         27 |         12 |        281 |
+| Shell Script |          1 |         84 |         14 |          1 |         99 |
+| Assembly     |          2 |         68 |          0 |          2 |         70 |
+| TOML         |          1 |         42 |          5 |          4 |         51 |
+| JSON         |          4 |          4 |          0 |          0 |          4 |
++--------------+------------+------------+------------+------------+------------+
+
+Directories
++-------------------------------------------------------------------------------------------+------------+------------+------------+------------+------------+
+| path                                                                                      | files      | code       | comment    | blank      | total      |
++-------------------------------------------------------------------------------------------+------------+------------+------------+------------+------------+
+| .                                                                                         |        128 |     91,546 |      7,263 |      4,858 |    103,667 |
+| . (Files)                                                                                 |          8 |      3,000 |          5 |        629 |      3,634 |
+| assets                                                                                    |         10 |        940 |         48 |         68 |      1,056 |
+| assets (Files)                                                                            |          2 |        174 |          0 |          2 |        176 |
+| assets/openrails                                                                          |          3 |         96 |          0 |          3 |         99 |
+| assets/openrails/SampleLine                                                               |          3 |         96 |          0 |          3 |         99 |
+| assets/openworld                                                                          |          1 |         17 |          0 |          1 |         18 |
+| assets/routes                                                                             |          2 |        106 |          0 |          2 |        108 |
+| assets/shaders                                                                            |          1 |        242 |         27 |         12 |        281 |
+| assets/sounds                                                                             |          1 |        305 |         21 |         48 |        374 |
+| src                                                                                       |        106 |     86,709 |      7,131 |      4,077 |     97,917 |
+| src (Files)                                                                               |         39 |     24,582 |      1,747 |      1,227 |     27,556 |
+| src/openrails                                                                             |         24 |     15,496 |      1,258 |        708 |     17,462 |
+| src/openworld                                                                             |         36 |     43,632 |      3,703 |      1,912 |     49,247 |
+| src/openworld (Files)                                                                     |         32 |     43,628 |      3,703 |      1,912 |     49,243 |
+| src/openworld/testdata                                                                    |          4 |          4 |          0 |          0 |          4 |
+| src/physics                                                                               |          7 |      2,999 |        423 |        230 |      3,652 |
+| tools                                                                                     |          4 |        897 |         79 |         84 |      1,060 |
+| tools (Files)                                                                             |          3 |        758 |         62 |         61 |        881 |
+| tools/openworld                                                                           |          1 |        139 |         17 |         23 |        179 |
++-------------------------------------------------------------------------------------------+------------+------------+------------+------------+------------+
+
+Files
++-------------------------------------------------------------------------------------------+--------------+------------+------------+------------+------------+
+| filename                                                                                  | language     | code       | comment    | blank      | total      |
++-------------------------------------------------------------------------------------------+--------------+------------+------------+------------+------------+
+| /home/struan/Documents/linux-trainsim-/AGENTS.md                                          | Markdown     |         26 |          0 |          9 |         35 |
+| /home/struan/Documents/linux-trainsim-/CREDITS.md                                         | Markdown     |        168 |          0 |         29 |        197 |
+| /home/struan/Documents/linux-trainsim-/Cargo.toml                                         | TOML         |         42 |          5 |          4 |         51 |
+| /home/struan/Documents/linux-trainsim-/OPEN_WORLD.md                                      | Markdown     |        424 |          0 |         26 |        450 |
+| /home/struan/Documents/linux-trainsim-/OPEN_WORLD_PLAN.md                                 | Markdown     |      1,073 |          0 |        363 |      1,436 |
+| /home/struan/Documents/linux-trainsim-/README.md                                          | Markdown     |        440 |          0 |         75 |        515 |
+| /home/struan/Documents/linux-trainsim-/RENDERER_PLAN.md                                   | Markdown     |        792 |          0 |        108 |        900 |
+| /home/struan/Documents/linux-trainsim-/THIRD_PARTY.md                                     | Markdown     |         35 |          0 |         15 |         50 |
+| /home/struan/Documents/linux-trainsim-/assets/openrails/SampleLine/sample.s               | Assembly     |         35 |          0 |          1 |         36 |
+| /home/struan/Documents/linux-trainsim-/assets/openrails/SampleLine/sample_tree.s          | Assembly     |         33 |          0 |          1 |         34 |
+| /home/struan/Documents/linux-trainsim-/assets/openrails/SampleLine/terrain.ron            | Markdown     |         28 |          0 |          1 |         29 |
+| /home/struan/Documents/linux-trainsim-/assets/openworld/areas.ron                         | Markdown     |         17 |          0 |          1 |         18 |
+| /home/struan/Documents/linux-trainsim-/assets/route.ron                                   | Markdown     |         74 |          0 |          1 |         75 |
+| /home/struan/Documents/linux-trainsim-/assets/routes/northline.ron                        | Markdown     |         76 |          0 |          1 |         77 |
+| /home/struan/Documents/linux-trainsim-/assets/routes/pennine.ron                          | Markdown     |         30 |          0 |          1 |         31 |
+| /home/struan/Documents/linux-trainsim-/assets/shaders/ow_rt.wgsl                          | WGSL         |        242 |         27 |         12 |        281 |
+| /home/struan/Documents/linux-trainsim-/assets/sounds/generate.py                          | Python       |        305 |         21 |         48 |        374 |
+| /home/struan/Documents/linux-trainsim-/assets/trains.ron                                  | Markdown     |        100 |          0 |          1 |        101 |
+| /home/struan/Documents/linux-trainsim-/src/audio.rs                                       | Rust         |        603 |         35 |         40 |        678 |
+| /home/struan/Documents/linux-trainsim-/src/cab.rs                                         | Rust         |        362 |         23 |         20 |        405 |
+| /home/struan/Documents/linux-trainsim-/src/cabview.rs                                     | Rust         |      1,245 |         37 |         49 |      1,331 |
+| /home/struan/Documents/linux-trainsim-/src/camera.rs                                      | Rust         |        635 |         79 |         48 |        762 |
+| /home/struan/Documents/linux-trainsim-/src/content.rs                                     | Rust         |        146 |         20 |         23 |        189 |
+| /home/struan/Documents/linux-trainsim-/src/drive.rs                                       | Rust         |        185 |         35 |         22 |        242 |
+| /home/struan/Documents/linux-trainsim-/src/environment.rs                                 | Rust         |        687 |         66 |         40 |        793 |
+| /home/struan/Documents/linux-trainsim-/src/graphics.rs                                    | Rust         |        434 |         32 |         24 |        490 |
+| /home/struan/Documents/linux-trainsim-/src/hud.rs                                         | Rust         |        742 |         38 |         45 |        825 |
+| /home/struan/Documents/linux-trainsim-/src/main.rs                                        | Rust         |      1,114 |         51 |         37 |      1,202 |
+| /home/struan/Documents/linux-trainsim-/src/menu.rs                                        | Rust         |        723 |         51 |         57 |        831 |
+| /home/struan/Documents/linux-trainsim-/src/menu_actions.rs                                | Rust         |      1,388 |         36 |         26 |      1,450 |
+| /home/struan/Documents/linux-trainsim-/src/menu_combo.rs                                  | Rust         |        384 |         39 |         36 |        459 |
+| /home/struan/Documents/linux-trainsim-/src/menu_pause.rs                                  | Rust         |        749 |         17 |         24 |        790 |
+| /home/struan/Documents/linux-trainsim-/src/menu_settings_ui.rs                            | Rust         |        784 |         12 |         26 |        822 |
+| /home/struan/Documents/linux-trainsim-/src/menu_tests.rs                                  | Rust         |        431 |         29 |         30 |        490 |
+| /home/struan/Documents/linux-trainsim-/src/menu_ui.rs                                     | Rust         |        607 |         18 |         23 |        648 |
+| /home/struan/Documents/linux-trainsim-/src/openrails/ace.rs                               | Rust         |        622 |         36 |         15 |        673 |
+| /home/struan/Documents/linux-trainsim-/src/openrails/binary.rs                            | Rust         |        595 |         16 |         27 |        638 |
+| /home/struan/Documents/linux-trainsim-/src/openrails/cvf.rs                               | Rust         |        867 |         47 |         43 |        957 |
+| /home/struan/Documents/linux-trainsim-/src/openrails/frame.rs                             | Rust         |         33 |         12 |          4 |         49 |
+| /home/struan/Documents/linux-trainsim-/src/openrails/mod.rs                               | Rust         |        737 |         65 |         48 |        850 |
+| /home/struan/Documents/linux-trainsim-/src/openrails/png.rs                               | Rust         |        203 |          7 |          5 |        215 |
+| /home/struan/Documents/linux-trainsim-/src/openrails/route_sky.rs                         | Rust         |      1,292 |        114 |         66 |      1,472 |
+| /home/struan/Documents/linux-trainsim-/src/openrails/shapes.rs                            | Rust         |        752 |         69 |         43 |        864 |
+| /home/struan/Documents/linux-trainsim-/src/openrails/shapes_tests.rs                      | Rust         |        585 |         27 |         28 |        640 |
+| /home/struan/Documents/linux-trainsim-/src/openrails/simisa.rs                            | Rust         |        413 |         32 |         29 |        474 |
+| /home/struan/Documents/linux-trainsim-/src/openrails/smooth_tests.rs                      | Rust         |        170 |          7 |          5 |        182 |
+| /home/struan/Documents/linux-trainsim-/src/openrails/sms.rs                               | Rust         |        850 |         25 |         52 |        927 |
+| /home/struan/Documents/linux-trainsim-/src/openrails/tests.rs                             | Rust         |        890 |         45 |         47 |        982 |
+| /home/struan/Documents/linux-trainsim-/src/openrails/texfind.rs                           | Rust         |        159 |         25 |          8 |        192 |
+| /home/struan/Documents/linux-trainsim-/src/openrails/topology.rs                          | Rust         |        701 |        103 |         30 |        834 |
+| /home/struan/Documents/linux-trainsim-/src/openrails/track.rs                             | Rust         |        659 |         86 |         18 |        763 |
+| /home/struan/Documents/linux-trainsim-/src/openrails/trains.rs                            | Rust         |      1,128 |         45 |         45 |      1,218 |
+| /home/struan/Documents/linux-trainsim-/src/openrails/world_data.rs                        | Rust         |      1,890 |        212 |        106 |      2,208 |
+| /home/struan/Documents/linux-trainsim-/src/openrails/world_openrails.rs                   | Rust         |          5 |          2 |          1 |          8 |
+| /home/struan/Documents/linux-trainsim-/src/openrails/world_openrails_p1.rs                | Rust         |        334 |         22 |          8 |        364 |
+| /home/struan/Documents/linux-trainsim-/src/openrails/world_openrails_p2.rs                | Rust         |        630 |         65 |         20 |        715 |
+| /home/struan/Documents/linux-trainsim-/src/openrails/world_openrails_p3.rs                | Rust         |        789 |         90 |         24 |        903 |
+| /home/struan/Documents/linux-trainsim-/src/openrails/world_openrails_p4.rs                | Rust         |        640 |         58 |         16 |        714 |
+| /home/struan/Documents/linux-trainsim-/src/openrails/world_openrails_p5.rs                | Rust         |        552 |         48 |         20 |        620 |
+| /home/struan/Documents/linux-trainsim-/src/openworld/auto.rs                              | Rust         |      1,451 |        115 |         23 |      1,589 |
+| /home/struan/Documents/linux-trainsim-/src/openworld/basemap.rs                           | Rust         |        192 |         12 |         17 |        221 |
+| /home/struan/Documents/linux-trainsim-/src/openworld/builder.rs                           | Rust         |      7,935 |        560 |        191 |      8,686 |
+| /home/struan/Documents/linux-trainsim-/src/openworld/clearance.rs                         | Rust         |        246 |         65 |         19 |        330 |
+| /home/struan/Documents/linux-trainsim-/src/openworld/conditions.rs                        | Rust         |        577 |         67 |         33 |        677 |
+| /home/struan/Documents/linux-trainsim-/src/openworld/corridor.rs                          | Rust         |      1,333 |         92 |         83 |      1,508 |
+| /home/struan/Documents/linux-trainsim-/src/openworld/corridor_stream.rs                   | Rust         |        655 |         60 |         41 |        756 |
+| /home/struan/Documents/linux-trainsim-/src/openworld/dem.rs                               | Rust         |        436 |         59 |         37 |        532 |
+| /home/struan/Documents/linux-trainsim-/src/openworld/fetch.rs                             | Rust         |      1,080 |         96 |         64 |      1,240 |
+| /home/struan/Documents/linux-trainsim-/src/openworld/graph.rs                             | Rust         |      1,006 |         83 |         40 |      1,129 |
+| /home/struan/Documents/linux-trainsim-/src/openworld/junction.rs                          | Rust         |        592 |        114 |         51 |        757 |
+| /home/struan/Documents/linux-trainsim-/src/openworld/map.rs                               | Rust         |      1,104 |         79 |         60 |      1,243 |
+| /home/struan/Documents/linux-trainsim-/src/openworld/map_data.rs                          | Rust         |      1,098 |        143 |         76 |      1,317 |
+| /home/struan/Documents/linux-trainsim-/src/openworld/materials.rs                         | Rust         |        558 |         59 |         40 |        657 |
+| /home/struan/Documents/linux-trainsim-/src/openworld/mesh.rs                              | Rust         |      1,335 |         76 |         46 |      1,457 |
+| /home/struan/Documents/linux-trainsim-/src/openworld/mod.rs                               | Rust         |        173 |         32 |         19 |        224 |
+| /home/struan/Documents/linux-trainsim-/src/openworld/nwr.rs                               | Rust         |      2,664 |        171 |        148 |      2,983 |
+| /home/struan/Documents/linux-trainsim-/src/openworld/os.rs                                | Rust         |      1,997 |        106 |        113 |      2,216 |
+| /home/struan/Documents/linux-trainsim-/src/openworld/os_tests.rs                          | Rust         |        536 |         23 |         33 |        592 |
+| /home/struan/Documents/linux-trainsim-/src/openworld/route_build.rs                       | Rust         |      1,123 |        183 |         41 |      1,347 |
+| /home/struan/Documents/linux-trainsim-/src/openworld/rt.rs                                | Rust         |      1,039 |         85 |         50 |      1,174 |
+| /home/struan/Documents/linux-trainsim-/src/openworld/sky.rs                               | Rust         |        574 |         82 |         28 |        684 |
+| /home/struan/Documents/linux-trainsim-/src/openworld/testdata/ow_rail_dead_branch.json    | JSON         |          1 |          0 |          0 |          1 |
+| /home/struan/Documents/linux-trainsim-/src/openworld/testdata/ow_rail_luzern.json         | JSON         |          1 |          0 |          0 |          1 |
+| /home/struan/Documents/linux-trainsim-/src/openworld/testdata/ow_rail_perth_stirling.json | JSON         |          1 |          0 |          0 |          1 |
+| /home/struan/Documents/linux-trainsim-/src/openworld/testdata/ow_rail_structures.json     | JSON         |          1 |          0 |          0 |          1 |
+| /home/struan/Documents/linux-trainsim-/src/openworld/tests.rs                             | Rust         |      2,347 |        182 |         87 |      2,616 |
+| /home/struan/Documents/linux-trainsim-/src/openworld/textures.rs                          | Rust         |        372 |         31 |         23 |        426 |
+| /home/struan/Documents/linux-trainsim-/src/openworld/track_align.rs                       | Rust         |        521 |         53 |         27 |        601 |
+| /home/struan/Documents/linux-trainsim-/src/openworld/track_look.rs                        | Rust         |        780 |         85 |         34 |        899 |
+| /home/struan/Documents/linux-trainsim-/src/openworld/turnout.rs                           | Rust         |      1,169 |        136 |         65 |      1,370 |
+| /home/struan/Documents/linux-trainsim-/src/openworld/turnout_world.rs                     | Rust         |        746 |        103 |         44 |        893 |
+| /home/struan/Documents/linux-trainsim-/src/openworld/ui.rs                                | Rust         |      1,677 |         90 |         51 |      1,818 |
+| /home/struan/Documents/linux-trainsim-/src/openworld/water.rs                             | Rust         |        172 |         37 |         12 |        221 |
+| /home/struan/Documents/linux-trainsim-/src/openworld/weather.rs                           | Rust         |      2,284 |        264 |        128 |      2,676 |
+| /home/struan/Documents/linux-trainsim-/src/openworld/world.rs                             | Rust         |      5,856 |        360 |        188 |      6,404 |
+| /home/struan/Documents/linux-trainsim-/src/physics/brakes.rs                              | Rust         |        298 |         58 |         28 |        384 |
+| /home/struan/Documents/linux-trainsim-/src/physics/couplers.rs                            | Rust         |        301 |         47 |         22 |        370 |
+| /home/struan/Documents/linux-trainsim-/src/physics/forces.rs                              | Rust         |        358 |         37 |         23 |        418 |
+| /home/struan/Documents/linux-trainsim-/src/physics/mod.rs                                 | Rust         |        463 |         53 |         47 |        563 |
+| /home/struan/Documents/linux-trainsim-/src/physics/placement.rs                           | Rust         |        542 |         65 |         30 |        637 |
+| /home/struan/Documents/linux-trainsim-/src/physics/sim.rs                                 | Rust         |        729 |         94 |         53 |        876 |
+| /home/struan/Documents/linux-trainsim-/src/physics/traction.rs                            | Rust         |        308 |         69 |         27 |        404 |
+| /home/struan/Documents/linux-trainsim-/src/route.rs                                       | Rust         |      1,559 |        198 |         91 |      1,848 |
+| /home/struan/Documents/linux-trainsim-/src/save.rs                                        | Rust         |        479 |         49 |         33 |        561 |
+| /home/struan/Documents/linux-trainsim-/src/settings.rs                                    | Rust         |        710 |        105 |         71 |        886 |
+| /home/struan/Documents/linux-trainsim-/src/shape_parts.rs                                 | Rust         |        300 |         30 |         14 |        344 |
+| /home/struan/Documents/linux-trainsim-/src/signals.rs                                     | Rust         |        528 |         45 |         27 |        600 |
+| /home/struan/Documents/linux-trainsim-/src/sound_engine.rs                                | Rust         |      1,477 |         39 |         71 |      1,587 |
+| /home/struan/Documents/linux-trainsim-/src/terrain_overlay.rs                             | Rust         |         74 |         18 |          7 |         99 |
+| /home/struan/Documents/linux-trainsim-/src/texture_util.rs                                | Rust         |        103 |         15 |          7 |        125 |
+| /home/struan/Documents/linux-trainsim-/src/train.rs                                       | Rust         |        621 |         78 |         46 |        745 |
+| /home/struan/Documents/linux-trainsim-/src/train_build_a.rs                               | Rust         |      1,187 |         67 |         15 |      1,269 |
+| /home/struan/Documents/linux-trainsim-/src/train_build_b.rs                               | Rust         |      1,123 |         60 |         19 |      1,202 |
+| /home/struan/Documents/linux-trainsim-/src/train_mesh.rs                                  | Rust         |        208 |          9 |          8 |        225 |
+| /home/struan/Documents/linux-trainsim-/src/train_parts.rs                                 | Rust         |      1,187 |         68 |         26 |      1,281 |
+| /home/struan/Documents/linux-trainsim-/src/train_shape.rs                                 | Rust         |        726 |         76 |         26 |        828 |
+| /home/struan/Documents/linux-trainsim-/src/train_tests.rs                                 | Rust         |        176 |          2 |         12 |        190 |
+| /home/struan/Documents/linux-trainsim-/src/trains.rs                                      | Rust         |        524 |         56 |         27 |        607 |
+| /home/struan/Documents/linux-trainsim-/src/ui_theme.rs                                    | Rust         |         44 |         11 |          7 |         62 |
+| /home/struan/Documents/linux-trainsim-/src/upscale.rs                                     | Rust         |        433 |         61 |         40 |        534 |
+| /home/struan/Documents/linux-trainsim-/src/world.rs                                       | Rust         |      1,058 |        103 |         65 |      1,226 |
+| /home/struan/Documents/linux-trainsim-/src/world_build.rs                                 | Rust         |        674 |         24 |         25 |        723 |
+| /home/struan/Documents/linux-trainsim-/src/world_tests.rs                                 | Rust         |         60 |          2 |          4 |         66 |
+| /home/struan/Documents/linux-trainsim-/src/world_util.rs                                  | Rust         |        112 |         13 |         16 |        141 |
+| /home/struan/Documents/linux-trainsim-/tools/openworld/build_basemap.py                   | Python       |        139 |         17 |         23 |        179 |
+| /home/struan/Documents/linux-trainsim-/tools/openworld_proof.py                           | Python       |        570 |         48 |         47 |        665 |
+| /home/struan/Documents/linux-trainsim-/tools/proof_display.sh                             | Shell Script |         84 |         14 |          1 |         99 |
+| /home/struan/Documents/linux-trainsim-/tools/test_openworld_proof.py                      | Python       |        104 |          0 |         13 |        117 |
+| Total                                                                                     |              |     91,546 |      7,263 |      4,858 |    103,667 |
++-------------------------------------------------------------------------------------------+--------------+------------+------------+------------+------------+

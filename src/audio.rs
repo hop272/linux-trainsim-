@@ -14,7 +14,7 @@ use bevy::{
     prelude::*,
 };
 use std::f32::consts::TAU;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use crate::{
@@ -143,6 +143,46 @@ fn load_sound_file(name: &str) -> Option<Vec<u8>> {
     None
 }
 
+/// Check one explicit folder for a sound file. Used by the loader and by the
+/// missing-resource tests.
+fn load_sound_from_folder(folder: &Path, name: &str) -> Result<Vec<u8>, String> {
+    let path = folder.join(name);
+    let bytes = std::fs::read(&path).map_err(|error| format!("{}: {error}", path.display()))?;
+    if !wav_is_playable(&bytes) {
+        return Err(format!("{}: not a playable WAV file", path.display()));
+    }
+    Ok(bytes)
+}
+
+/// Load all eight sounds from one folder. A missing or unreadable WAV logs a
+/// warning naming its path and uses the generated fallback for that sound.
+/// Returns the sources and how many came from files.
+pub fn load_sounds_from_folder(folder: &Path) -> ([AudioSource; 8], usize) {
+    let generated = generate_sounds();
+    let mut out: Vec<AudioSource> = Vec::with_capacity(8);
+    let mut from_files = 0usize;
+    for (index, source) in generated.into_iter().enumerate() {
+        match load_sound_from_folder(folder, SOUND_FILES[index]) {
+            Ok(bytes) => {
+                from_files += 1;
+                out.push(source_from_bytes(bytes));
+            }
+            Err(reason) => {
+                crate::content::missing_resource(
+                    "Audio",
+                    folder.join(SOUND_FILES[index]),
+                    &format!("sound {reason}; using generated fallback sound"),
+                );
+                out.push(source);
+            }
+        }
+    }
+    let sources: [AudioSource; 8] = out
+        .try_into()
+        .unwrap_or_else(|_| unreachable!("there are eight sounds"));
+    (sources, from_files)
+}
+
 fn source_from_bytes(bytes: Vec<u8>) -> AudioSource {
     AudioSource {
         bytes: Arc::from(bytes),
@@ -161,7 +201,21 @@ pub fn load_sounds() -> ([AudioSource; 8], usize) {
                 from_files += 1;
                 out.push(source_from_bytes(bytes));
             }
-            None => out.push(source),
+            None => {
+                let path = candidate_sound_paths(SOUND_FILES[index])
+                    .into_iter()
+                    .next()
+                    .unwrap_or_else(|| PathBuf::from(SOUND_FILES[index]));
+                crate::content::missing_resource(
+                    "Audio",
+                    path,
+                    &format!(
+                        "ready-made sound {} missing or unreadable; using generated fallback sound",
+                        SOUND_FILES[index]
+                    ),
+                );
+                out.push(source);
+            }
         }
     }
     let sources: [AudioSource; 8] = out
@@ -662,6 +716,34 @@ mod tests {
                 .unwrap_or(0);
             assert!((18_000..=28_000).contains(&peak), "{name}: peak {peak}");
         }
+    }
+
+    #[test]
+    fn missing_sound_folder_warns_and_uses_generated_fallback() {
+        let dir = std::env::temp_dir().join(format!("lts_audio_missing_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (sounds, from_files) = load_sounds_from_folder(&dir);
+        assert_eq!(sounds.len(), 8);
+        assert_eq!(from_files, 0);
+        let missing = dir.join("horn.wav");
+        let lines = crate::content::lines();
+        assert!(
+            lines.iter().any(|line| {
+                line.contains(&missing.display().to_string())
+                    && line.contains("generated fallback sound")
+            }),
+            "missing sound warning: {lines:?}"
+        );
+        let generated = generate_sounds();
+        assert!(wav_is_playable(&generated[4].bytes));
+    }
+
+    #[test]
+    fn present_sound_folder_still_loads_files() {
+        let folder = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("assets/sounds");
+        let (sounds, from_files) = load_sounds_from_folder(&folder);
+        assert_eq!(sounds.len(), 8);
+        assert_eq!(from_files, 8);
     }
 
     #[test]

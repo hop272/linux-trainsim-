@@ -33,6 +33,8 @@ use crate::openworld::turnout::{self, Turnout, choose_turnout_spec};
 pub struct WorldCurve {
     /// Local metres (x east, y north), in the alignment frame.
     pub points: Vec<Vec2>,
+    /// Use class for colour tint: 0 main, 1 siding/yard, 2 disused.
+    pub look: u8,
 }
 
 /// A stretch of a raw OSM way replaced by a turnout curve.
@@ -452,6 +454,7 @@ fn plan_junction(
 
     for (branch_idx, t) in &matched {
         let arm = &junction.branches[*branch_idx];
+        let look = tags_of(arm.way_id).map(look_for).unwrap_or(0);
         let route_uses = route_on
             && usage
                 .map(|(inc, out)| *branch_idx == inc || *branch_idx == out)
@@ -460,7 +463,7 @@ fn plan_junction(
         if end >= 1 && !route_uses {
             let points = t.branch_line[..=end].to_vec();
             if polyline_length(&points) > 0.5 {
-                plan.curves.push(WorldCurve { points });
+                plan.curves.push(WorldCurve { points, look });
             }
         }
         plan.branch_turnouts += 1;
@@ -501,7 +504,13 @@ fn plan_junction(
             let main_line = &matched[0].1.main_line;
             if let Some(points) = slice_between(main_line, start, end) {
                 if polyline_length(&points) > 0.5 {
-                    plan.curves.push(WorldCurve { points });
+                    let main_look = tags_of(junction.branches[start_arm].way_id)
+                        .map(look_for)
+                        .unwrap_or(0);
+                    plan.curves.push(WorldCurve {
+                        points,
+                        look: main_look,
+                    });
                     plan.missing_main += 1;
                 }
             }
@@ -538,6 +547,25 @@ pub fn plan_skipping(ways: &[RailWay], origin: LatLon, route: &[Vec2], skip: &[V
             skip.iter().all(|s| s.distance(xy) > 2.0)
         });
     }
+    plan_detection(&detection, ways, origin, route)
+}
+
+/// Plan only junctions that are real mapped switch nodes. A junction without
+/// switch data is not a turnout and gets no synthetic connector curve.
+pub fn plan_with_switches(
+    ways: &[RailWay],
+    origin: LatLon,
+    route: &[Vec2],
+    skip: &[Vec2],
+    switches: &[Vec2],
+) -> WorldPlan {
+    let mut detection = detect(ways);
+    detection.junctions.retain(|j| {
+        let xy = to_local(origin, j.node);
+        let skipped = skip.iter().any(|s| s.distance(xy) <= 2.0);
+        let real_switch = switches.iter().any(|s| s.distance(xy) <= 4.0);
+        !skipped && real_switch
+    });
     plan_detection(&detection, ways, origin, route)
 }
 
@@ -674,6 +702,23 @@ mod tests {
         (-15..=15)
             .map(|i| Vec2::new(i as f32 * 20.0, 0.0))
             .collect()
+    }
+
+    #[test]
+    fn only_a_real_switch_node_gets_a_turnout_curve() {
+        let ways = y_junction("siding", "industrial");
+        let route = main_route();
+        let origin = base();
+        let plain = plan_with_switches(&ways, origin, &route, &[], &[]);
+        assert!(
+            plain.curves.is_empty() && plain.trims.is_empty(),
+            "a plain shared node with no switch data must not invent rails or trims"
+        );
+        let real = plan_with_switches(&ways, origin, &route, &[], &[Vec2::new(0.0, 0.0)]);
+        assert!(
+            !real.curves.is_empty(),
+            "a mapped switch node still builds its real turnout curve"
+        );
     }
 
     #[test]

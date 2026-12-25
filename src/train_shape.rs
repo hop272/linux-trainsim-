@@ -433,9 +433,14 @@ fn push_shape_parts(
                     })
                 }
                 Ok(None) => {
-                    content::problem(
+                    let texture_path = roots
+                        .first()
+                        .map(|root| root.join(texture))
+                        .unwrap_or_else(|| PathBuf::from(texture));
+                    content::missing_resource(
                         "Trains",
-                        format!(
+                        texture_path,
+                        &format!(
                             "vehicle shape {shape_name}: texture {texture} not found; using placeholder pattern"
                         ),
                     );
@@ -451,9 +456,14 @@ fn push_shape_parts(
                     })
                 }
                 Err(reason) => {
-                    content::problem(
+                    let texture_path = roots
+                        .first()
+                        .map(|root| root.join(texture))
+                        .unwrap_or_else(|| PathBuf::from(texture));
+                    content::missing_resource(
                         "Trains",
-                        format!(
+                        texture_path,
+                        &format!(
                             "vehicle shape {shape_name}: texture {texture} failed ({reason}); using placeholder pattern"
                         ),
                     );
@@ -635,16 +645,18 @@ pub(super) fn build_vehicle_shape(
         Ok(shape) if shape.triangle_count() > 0 => shape,
         Ok(_) => {
             let reason = "shape has no triangles".to_string();
-            content::problem(
+            content::missing_resource(
                 "Trains",
-                format!("vehicle shape {shape_name}: {reason}; using box fallback"),
+                folder.join(shape_name),
+                &format!("vehicle shape {shape_name}: {reason}; using box fallback"),
             );
             return Err(reason);
         }
         Err(reason) => {
-            content::problem(
+            content::missing_resource(
                 "Trains",
-                format!(
+                folder.join(shape_name),
+                &format!(
                     "vehicle shape {shape_name} in {}: {reason}; using box fallback",
                     folder.display()
                 ),
@@ -710,9 +722,10 @@ pub(super) fn build_vehicle_shape(
         false,
         Some(&part_map),
     ) {
-        content::problem(
+        content::missing_resource(
             "Trains",
-            format!("vehicle shape {shape_name}: {reason}; using box fallback"),
+            folder.join(shape_name),
+            &format!("vehicle shape {shape_name}: {reason}; using box fallback"),
         );
         return Err(reason);
     }

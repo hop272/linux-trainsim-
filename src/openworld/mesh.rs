@@ -16,6 +16,7 @@ use super::route_build::{
     AlignStructureKind, Alignment, RoadCrossingKind, TUNNEL_BORE_APEX, TUNNEL_BORE_HALF_W,
     TUNNEL_ROOF_COVER_M, from_local,
 };
+use super::track_look::RAIL_TOP_ABOVE_BED_M;
 use super::world::{
     BALLAST_DEPTH_M, BALLAST_HALF_W, CONTACT_WIRE_HEIGHT_M, MESSENGER_WIRE_HEIGHT_M, OwFeatures,
     RAIL_HALF_SPACING_M, SLEEPER_LEN_M, SLEEPER_SPACING_M, TERRAIN_HALF_WIDTH_M,
@@ -247,33 +248,53 @@ pub(crate) fn nearest_s(alignment: &Alignment, p: Vec2) -> f32 {
     best.1
 }
 
-/// Ground height from the DEM with a ring filter. The Copernicus surface
-/// model includes buildings and tree canopy, which stand 10 to 30 m over
-/// the streets in a city. Nine samples on a 100 m ring plus the centre are
-/// taken and the second lowest is used, so roofs and canopy are dropped
-/// while hills, valleys and cuttings stay.
-fn ring_ground(dem: &mut DemCache, lat: f64, lon: f64) -> Option<f32> {
-    let c = dem.height(lat, lon).ok()?;
+/// Ground height from the real DEM as a smooth local mean. The Copernicus
+/// surface model includes roofs and tree canopy, so samples far above the
+/// local mean are down-weighted. A symmetric weighted mean keeps a uniform
+/// slope exact and is continuous from point to point, so hills stay smooth
+/// instead of becoming flat plates or terraces.
+fn local_ground(dem: &mut DemCache, lat: f64, lon: f64) -> Option<f32> {
     let (mx, mz) = super::route_build::metres_per_deg(lat);
-    let r = 100.0f64;
-    // Sixteen samples on the ring: a denser ring finds a street or a clearing
-    // between the trees and roofs more often than eight samples do.
-    let mut v = [0.0f32; 17];
-    v[0] = c;
-    let mut k = 1usize;
-    for j in 0..16 {
-        let a = j as f64 * std::f64::consts::TAU / 16.0;
-        let la = lat + a.cos() * r / mz.max(1.0);
-        let lo = lon + a.sin() * r / mx.max(1.0);
-        if let Ok(h) = dem.height(la, lo) {
-            v[k] = h;
-            k += 1;
+    let center = dem.height(lat, lon).ok()?;
+    let mut pts: Vec<(f64, f64)> = Vec::with_capacity(25);
+    let mut base: Vec<f64> = Vec::with_capacity(25);
+    pts.push((center as f64, 2.0));
+    base.push(2.0);
+    for (radius, count, weight) in [(45.0f64, 8usize, 1.0f64), (85.0f64, 16usize, 0.7f64)] {
+        for j in 0..count {
+            let a = j as f64 * std::f64::consts::TAU / count as f64;
+            let dz = a.cos() * radius;
+            let dx = a.sin() * radius;
+            let la = lat + dz / mz.max(1.0);
+            let lo = lon + dx / mx.max(1.0);
+            if let Ok(h) = dem.height(la, lo) {
+                pts.push((h as f64, weight));
+                base.push(weight);
+            }
         }
     }
-    v[..k].sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-    // The second lowest sample: a street between tall buildings stands a
-    // third to half of a ring below the roofs around it.
-    Some(v[1.min(k - 1)])
+    let mut weights = base.clone();
+    let mut mean = center as f64;
+    for pass in 0..3 {
+        let mut sum = 0.0f64;
+        let mut weight_sum = 0.0f64;
+        for (&(h, _), &w) in pts.iter().zip(weights.iter()) {
+            sum += h * w;
+            weight_sum += w;
+        }
+        if weight_sum <= 0.0 {
+            return Some(center);
+        }
+        mean = sum / weight_sum;
+        if pass == 2 {
+            break;
+        }
+        for (i, &(h, _)) in pts.iter().enumerate() {
+            let over = ((h - mean).abs() - 6.0).max(0.0);
+            weights[i] = base[i] / (1.0 + (over / 8.0).powi(2));
+        }
+    }
+    Some(mean as f32)
 }
 
 /// Ground height from the DEM, smoothed. The ring filter above is noisy:
@@ -339,31 +360,108 @@ fn proof_ground(lat: f64, lon: f64) -> Option<f32> {
 }
 
 pub(crate) fn dem_ground(dem: &mut DemCache, lat: f64, lon: f64) -> Option<f32> {
-    if let Some(h) = proof_ground(lat, lon) {
-        return Some(h);
+    let ground = if let Some(h) = proof_ground(lat, lon) {
+        Some(h)
+    } else {
+        local_ground(dem, lat, lon)
+    };
+    if let Some(h) = ground {
+        dem.remember_ground(lat, lon, h);
+        DEM_HITS.with(|c| c.set(c.get() + 1));
     }
-    let (mx, mz) = super::route_build::metres_per_deg(lat);
-    let mut sum = 0.0f32;
-    let mut n = 0u32;
-    for (dx, dy) in [(0.0f64, 0.0f64), (70.0, 0.0), (35.0, 60.0)] {
-        let la = lat + dy / mz.max(1.0);
-        let lo = lon + dx / mx.max(1.0);
-        if let Some(h) = ring_ground(dem, la, lo) {
-            sum += h;
-            n += 1;
-        }
+    ground
+}
+
+/// Natural ground height relative to the alignment datum. A valid DEM value
+/// wins. If the DEM is missing or failed, use the last good natural ground
+/// along the route, blended toward nearby known real ground at the edge of
+/// the data. Never use the rail height: fallback ground then becomes a flat
+/// sheet in the air above the town.
+thread_local! {
+    static GROUND_FALLBACKS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static DEM_HITS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Reset the count of ground lookups that had to use fallback heights.
+pub(crate) fn reset_ground_fallbacks() {
+    GROUND_FALLBACKS.with(|c| c.set(0));
+    DEM_HITS.with(|c| c.set(0));
+}
+
+/// Number of ground lookups in the current build that used a fallback height
+/// because the real DEM height was not available.
+pub(crate) fn ground_fallbacks() -> u64 {
+    GROUND_FALLBACKS.with(|c| c.get())
+}
+
+/// Number of ground lookups in the current build that got a real DEM height.
+pub(crate) fn dem_hits() -> u64 {
+    DEM_HITS.with(|c| c.get())
+}
+
+/// Real DEM ground height relative to the alignment datum, with no fallback.
+/// Returns `None` when the DEM height at this point is not available.
+pub(crate) fn real_ground(alignment: &Alignment, dem: &mut DemCache, p: Vec2) -> Option<f32> {
+    let ll = from_local(alignment.origin, p);
+    dem_ground(dem, ll.lat, ll.lon).map(|h| h - alignment.base_elev_m)
+}
+
+fn raw_ground_at(
+    alignment: &Alignment,
+    dem: &mut DemCache,
+    p: Vec2,
+    ll: super::LatLon,
+    sample_i: Option<usize>,
+) -> f32 {
+    if let Some(h) = dem_ground(dem, ll.lat, ll.lon) {
+        return h - alignment.base_elev_m;
     }
-    (n > 0).then_some(sum / n as f32)
+    GROUND_FALLBACKS.with(|c| c.set(c.get() + 1));
+    let fb = if alignment.ground_profile_m.is_empty() {
+        0.0
+    } else {
+        let i = sample_i.unwrap_or_else(|| {
+            alignment
+                .samples
+                .iter()
+                .enumerate()
+                .min_by(|a, b| {
+                    p.distance_squared(a.1.local)
+                        .total_cmp(&p.distance_squared(b.1.local))
+                })
+                .map(|(i, _)| i)
+                .unwrap_or(0)
+        });
+        alignment
+            .ground_profile_m
+            .get(i)
+            .or_else(|| alignment.ground_profile_m.last())
+            .copied()
+            .unwrap_or(0.0)
+    };
+    const BLEND_M: f32 = 400.0;
+    if let Some((edge_h, dist)) = dem.known_ground_near(ll.lat, ll.lon, BLEND_M) {
+        let edge = edge_h - alignment.base_elev_m;
+        let t = (1.0 - dist / BLEND_M).clamp(0.0, 1.0);
+        let w = t * t * (3.0 - 2.0 * t);
+        return fb + (edge - fb) * w;
+    }
+    fb
+}
+
+/// Natural ground relative to the alignment datum, with fallback when the DEM
+/// is missing. Flowing water and other features use this so they follow real
+/// terrain rather than the rail bench.
+pub(crate) fn natural_ground(alignment: &Alignment, dem: &mut DemCache, p: Vec2) -> f32 {
+    let ll = from_local(alignment.origin, p);
+    raw_ground_at(alignment, dem, p, ll, None)
 }
 
 pub(crate) fn terrain_height(alignment: &Alignment, dem: &mut DemCache, p: Vec2) -> f32 {
     let ll = from_local(alignment.origin, p);
-    let raw = dem_ground(dem, ll.lat, ll.lon)
-        .map(|h| h - alignment.base_elev_m)
-        .unwrap_or(0.0);
     let n = alignment.samples.len();
     if n == 0 {
-        return raw;
+        return raw_ground_at(alignment, dem, p, ll, None);
     }
     // Distance to the nearest point on the rail alignment, and the rail
     // height there. Coarse scan, then a refine around the best sample.
@@ -388,7 +486,14 @@ pub(crate) fn terrain_height(alignment: &Alignment, dem: &mut DemCache, p: Vec2)
             best_i = k;
         }
     }
-    let mut best = (best_d2.sqrt(), 0.0f32, alignment.samples[best_i].s_m);
+    // Start from the nearest sample's own rail height. Starting at 0.0 left
+    // every point whose nearest spot is a sample on the datum, giving deep
+    // alternating pits and cliffs beside the line.
+    let mut best = (
+        best_d2.sqrt(),
+        alignment.samples[best_i].elev_m - alignment.base_elev_m,
+        alignment.samples[best_i].s_m,
+    );
     for (a, b) in [
         (best_i.saturating_sub(1), best_i),
         (best_i, (best_i + 1).min(n - 1)),
@@ -420,6 +525,7 @@ pub(crate) fn terrain_height(alignment: &Alignment, dem: &mut DemCache, p: Vec2)
         }
     }
     let (d, rail, s) = best;
+    let raw = raw_ground_at(alignment, dem, p, ll, Some(best_i));
     // Structures from the OSM tags. On a bridge the ground stays as the DEM
     // says, so the deck spans the valley and no embankment cone fills it. A
     // tunnel keeps the natural hill, and where the hill is lower than the
@@ -427,8 +533,8 @@ pub(crate) fn terrain_height(alignment: &Alignment, dem: &mut DemCache, p: Vec2)
     // never shows and the track stays hidden. A cutting or an embankment has
     // steep sides from the trackbed up or down to the natural ground. The
     // open approaches to a tunnel are cut steeply back to the portal face.
-    let mut slope_div = 4.0f32;
-    let mut min_width = 26.0f32;
+    let mut slope_div = 1.6f32;
+    let mut min_width = 8.0f32;
     let mut flat_half = 3.4f32;
     if let Some(st) = alignment.structure_at(s) {
         match st.kind {
@@ -481,12 +587,14 @@ pub(crate) fn terrain_height(alignment: &Alignment, dem: &mut DemCache, p: Vec2)
         }
     }
     // Top of the trackbed soil, just below the ballast.
-    let bed = rail - BALLAST_DEPTH_M - 0.55;
+    let bed = rail - RAIL_TOP_ABOVE_BED_M;
     let delta = raw - bed;
     // The ground leaves the trackbed at a steep side slope for a cutting or
-    // an embankment (about 1:0.9 down and 1:0.8 up) and with a gentle slope
-    // of at most 1:4, over at least 26 m, everywhere else.
-    let width = (delta.abs() * slope_div).clamp(min_width, 220.0);
+    // an embankment (about 1:0.9 down and 1:0.8 up), and at about 1:1.6
+    // everywhere else. The width is set by the real height difference, with
+    // no fixed cutoff radius, so the bench stays close to the corridor and
+    // never forms a flat sheet or terrace across the town beside the line.
+    let width = (delta.abs() * slope_div).max(min_width);
     let t = ((d - flat_half) / width).clamp(0.0, 1.0);
     let smooth = t * t * (3.0 - 2.0 * t);
     let mut y = bed + delta * smooth;
@@ -499,7 +607,7 @@ pub(crate) fn terrain_height(alignment: &Alignment, dem: &mut DemCache, p: Vec2)
         }
         let rel = p - cr.pos;
         let along = rel.dot(cr.dir).abs();
-        if along <= cr.half_span_m || along > cr.half_span_m + 180.0 {
+        if along <= cr.half_span_m {
             continue;
         }
         let across = (rel - cr.dir * rel.dot(cr.dir)).length();
@@ -526,7 +634,7 @@ pub(crate) fn terrain_height(alignment: &Alignment, dem: &mut DemCache, p: Vec2)
         }
         let rel = p - cr.pos;
         let along = rel.dot(cr.dir).abs();
-        if along <= cr.half_span_m || along > cr.half_span_m + 220.0 {
+        if along <= cr.half_span_m {
             continue;
         }
         let across = (rel - cr.dir * rel.dot(cr.dir)).length();
@@ -652,7 +760,7 @@ pub fn build_chunk_meshes(
             let x = smp.position.x + right.x * off;
             let z = smp.position.z + right.z * off;
             let mut y = terrain_height(alignment, dem, Vec2::new(x, z));
-            let rail_bottom = smp.position.y - BALLAST_DEPTH_M - 0.55;
+            let rail_bottom = smp.position.y - RAIL_TOP_ABOVE_BED_M;
             let blend = (off.abs() / 16.0).clamp(0.0, 1.0);
             let blend = blend * blend * (3.0 - 2.0 * blend);
             y = rail_bottom + (y - rail_bottom) * blend;

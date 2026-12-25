@@ -117,6 +117,9 @@ pub struct Settings {
     pub selected_activity: usize,
     /// Folder that holds OpenRails / MSTS content to load.
     pub openrails_folder: String,
+    /// Use OpenStreetMap features in the Open World world and terrain.
+    /// The map and station search always use OSM. Default on.
+    pub use_osm_openworld: bool,
     /// Explore Route or the Timetable stub.
     pub drive_mode: DriveMode,
     /// Explore Route start point as a fraction (0.0 to 1.0) of the line.
@@ -454,6 +457,7 @@ impl Default for Settings {
             selected_train: 0,
             selected_activity: 0,
             openrails_folder: String::new(),
+            use_osm_openworld: true,
             drive_mode: DriveMode::Explore,
             explore_start: 0.0,
             explore_reverse: false,
@@ -521,19 +525,35 @@ impl Settings {
     }
 
     pub fn load() -> Self {
-        let path = Self::config_path();
-        match std::fs::read_to_string(&path) {
+        Self::load_from(&Self::config_path())
+    }
+
+    /// Read settings from `path`. A missing, unreadable or invalid file gives
+    /// one warning naming the path and falls back to the default settings.
+    pub fn load_from(path: &std::path::Path) -> Self {
+        match std::fs::read_to_string(path) {
             Ok(text) => match ron::from_str::<Settings>(&text) {
                 Ok(mut settings) => {
                     settings.sanitize();
                     settings
                 }
                 Err(error) => {
-                    warn!("Ignoring invalid settings file {}: {error}", path.display());
+                    crate::content::missing_resource(
+                        "Settings",
+                        path,
+                        &format!("invalid config ({error}); using default settings"),
+                    );
                     Settings::default()
                 }
             },
-            Err(_) => Settings::default(),
+            Err(error) => {
+                crate::content::missing_resource(
+                    "Settings",
+                    path,
+                    &format!("cannot read config ({error}); using default settings"),
+                );
+                Settings::default()
+            }
         }
     }
 
@@ -632,6 +652,46 @@ pub fn gameplay_active(state: Res<State<AppState>>, paused: Res<Paused>) -> bool
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn missing_and_present_settings_files_warn_and_load() {
+        let dir = std::env::temp_dir().join(format!("lts_settings_missing_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let missing = dir.join("absent-settings.ron");
+        let fallback = Settings::load_from(&missing);
+        assert_eq!(fallback.selected_route, Settings::default().selected_route);
+        let lines = crate::content::lines();
+        assert!(
+            lines.iter().any(|line| {
+                line.contains(&missing.display().to_string())
+                    && line.contains("using default settings")
+            }),
+            "missing settings warning: {lines:?}"
+        );
+        let present = dir.join("present-settings.ron");
+        std::fs::write(
+            &present,
+            "(quality: High, selected_route: 2, master_volume: 0.5)\n",
+        )
+        .unwrap();
+        let loaded = Settings::load_from(&present);
+        assert_eq!(loaded.selected_route, 2);
+        assert!((loaded.master_volume - 0.5).abs() < 1e-6);
+        let invalid = dir.join("invalid-settings.ron");
+        std::fs::write(&invalid, "not ron at all").unwrap();
+        let fallback = Settings::load_from(&invalid);
+        assert_eq!(fallback.selected_route, Settings::default().selected_route);
+        let lines = crate::content::lines();
+        assert!(
+            lines.iter().any(|line| {
+                line.contains(&invalid.display().to_string())
+                    && line.contains("using default settings")
+            }),
+            "invalid settings warning: {lines:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn quality_cycles_through_all_levels() {

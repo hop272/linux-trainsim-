@@ -42,11 +42,16 @@ pub const BED_JOIN_MAX_M: f32 = BALLAST_HALF_W * 2.0 + BED_GAP_HALF_M * 2.0;
 /// Centres closer than this are the same line, not two tracks.
 pub const MIN_TRACK_SPACING_M: f32 = 1.8;
 /// Rail top above the flat trackbed ground (bed + ballast + rail).
-pub const RAIL_TOP_ABOVE_BED_M: f32 = BALLAST_DEPTH_M + 0.55;
+pub const RAIL_TOP_ABOVE_BED_M: f32 = BALLAST_DEPTH_M + BALLAST_SHOULDER_DROP_M;
 /// Half width of a rail head.
 pub const RAIL_HALF_W_M: f32 = 0.036;
 /// Depth of the rail web below the rail head.
 pub const RAIL_WEB_DEPTH_M: f32 = 0.16;
+/// Rail section: head depth, web half width, foot half width and foot depth.
+pub const RAIL_HEAD_DEPTH_M: f32 = 0.045;
+pub const RAIL_WEB_HALF_W_M: f32 = 0.014;
+pub const RAIL_FOOT_HALF_W_M: f32 = 0.075;
+pub const RAIL_FOOT_DEPTH_M: f32 = 0.025;
 /// Sleeper top is this far below the rail top.
 pub const SLEEPER_TOP_DROP_M: f32 = 0.18;
 /// Sleeper half height and half width.
@@ -71,7 +76,8 @@ pub struct TrackLook {
     pub rail_web_colour: [f32; 4],
 }
 
-/// The only track look in Open World.
+/// Clean main-line look. Every track uses the same surfaces, section, sizes
+/// and spacing; only the colour tint varies with use.
 pub const TRACK_LOOK: TrackLook = TrackLook {
     ballast: Surface::Ballast,
     sleeper: Surface::Sleeper,
@@ -82,6 +88,29 @@ pub const TRACK_LOOK: TrackLook = TrackLook {
     rail_head_colour: WHITE,
     rail_web_colour: [0.30, 0.28, 0.27, 1.0],
 };
+
+/// Track look by use class: 0 = clean main line, 1 = rusty little-used
+/// siding or yard, 2 = disused and overgrown. All classes keep the same
+/// complete ballast, sleeper and rail section; only tint changes.
+pub const fn look_for_class(class: u8) -> TrackLook {
+    match class {
+        1 => TrackLook {
+            ballast_colour: [0.72, 0.65, 0.56, 1.0],
+            sleeper_colour: [0.68, 0.58, 0.46, 1.0],
+            rail_head_colour: [0.56, 0.40, 0.32, 1.0],
+            rail_web_colour: [0.42, 0.31, 0.27, 1.0],
+            ..TRACK_LOOK
+        },
+        2 => TrackLook {
+            ballast_colour: [0.62, 0.64, 0.50, 1.0],
+            sleeper_colour: [0.52, 0.45, 0.36, 1.0],
+            rail_head_colour: [0.48, 0.34, 0.27, 1.0],
+            rail_web_colour: [0.35, 0.28, 0.24, 1.0],
+            ..TRACK_LOOK
+        },
+        _ => TRACK_LOOK,
+    }
+}
 
 /// One cross-section of a track bed: rail top centre, right vector and the
 /// arc length along the track path. `edge_l`/`edge_r` are the ballast top
@@ -103,6 +132,8 @@ pub struct TrackBedSample {
     /// False where this path lies inside an existing track bed: rails are
     /// drawn, but ballast and sleepers are not, so no double layer shows.
     pub bed: bool,
+    /// Use class for the colour tint: 0 main, 1 siding, 2 disused.
+    pub look: u8,
 }
 
 impl TrackBedSample {
@@ -119,6 +150,7 @@ impl TrackBedSample {
             join_l: false,
             join_r: false,
             bed: true,
+            look: 0,
         }
     }
 }
@@ -137,27 +169,44 @@ pub fn sleeper_shade_at(x: f32, z: f32) -> f32 {
 /// Emit the ballast bed, shoulders, rails, rail webs and sleepers for one
 /// contiguous run of track samples. This is the only code that builds track.
 pub fn emit_track_bed(chunk: &mut PhotoChunk, samples: &[TrackBedSample]) {
-    emit_track_bed_inner(chunk, samples, true);
+    emit_track_bed_inner(chunk, samples, true, false, false);
+}
+
+/// Emit a track bed pair with explicit real corridor-end sleeper clipping.
+/// Chunk seams are never clipped here; whole pairs cross them unbroken.
+pub fn emit_track_bed_ends(
+    chunk: &mut PhotoChunk,
+    samples: &[TrackBedSample],
+    clip_start: bool,
+    clip_end: bool,
+) {
+    emit_track_bed_inner(chunk, samples, true, clip_start, clip_end);
 }
 
 /// Emit the same track bed and rails without the short plain-line sleepers.
 /// Used inside a turnout where the long bearer layer replaces the sleepers.
 pub fn emit_track_bed_no_sleepers(chunk: &mut PhotoChunk, samples: &[TrackBedSample]) {
-    emit_track_bed_inner(chunk, samples, false);
+    emit_track_bed_inner(chunk, samples, false, false, false);
 }
 
-fn emit_track_bed_inner(chunk: &mut PhotoChunk, samples: &[TrackBedSample], with_sleepers: bool) {
+fn emit_track_bed_inner(
+    chunk: &mut PhotoChunk,
+    samples: &[TrackBedSample],
+    with_sleepers: bool,
+    clip_start: bool,
+    clip_end: bool,
+) {
     if samples.len() < 2 {
         return;
     }
     let hide_ballast = super::builder::proof_hidden("ballast");
     let hide_sleepers = !with_sleepers || super::builder::proof_hidden("sleepers");
     let hide_rails = super::builder::proof_hidden("rails");
-    let look = TRACK_LOOK;
     let drop = Vec3::new(0.0, -BALLAST_DEPTH_M, 0.0);
     for pair in samples.windows(2) {
         let a = pair[0];
         let b = pair[1];
+        let look = look_for_class(a.look);
         let (pp, pr, ps) = (a.p, a.right, a.arc);
         let (p, right, s) = (b.p, b.right, b.arc);
         if (p - pp).length() < 0.01 && (s - ps).abs() < 1e-4 {
@@ -267,31 +316,57 @@ fn emit_track_bed_inner(chunk: &mut PhotoChunk, samples: &[TrackBedSample], with
             }
         }
 
-        // Rails: polished head and rusty web, at the one real gauge offset.
+        // Rails: polished head on a full rail section (head, web and foot)
+        // at the one real gauge offset. Every strip shares the centre line
+        // tangent, so the rails stay parallel through curves.
         let railv = |lateral: f32, arc: f32| track_uv(lateral, arc, RAIL_UV_TILE_M);
         if !hide_rails {
+            let w = RAIL_HALF_W_M;
+            let ww = RAIL_WEB_HALF_W_M;
+            let fw = RAIL_FOOT_HALF_W_M;
+            let hd = -RAIL_HEAD_DEPTH_M;
+            let web_bot = -(RAIL_WEB_DEPTH_M - RAIL_FOOT_DEPTH_M);
+            let foot_bot = -RAIL_WEB_DEPTH_M;
             for side in [-RAIL_HALF_SPACING_M, RAIL_HALF_SPACING_M] {
-                let r0 = pr * side;
-                let r1 = right * side;
-                let w = RAIL_HALF_W_M;
-                let rt0 = pp + r0 + pr * -w;
-                let rt1 = pp + r0 + pr * w;
-                let nt0 = p + r1 + right * -w;
-                let nt1 = p + r1 + right * w;
-                let rail_drop = Vec3::new(0.0, -RAIL_WEB_DEPTH_M, 0.0);
-                chunk.solid(look.rail_head).quad(
-                    [rt0, nt0, nt1, rt1],
+                let world =
+                    |r: Vec3, lat: f32, y: f32| -> Vec3 { Vec3::new(r.x * lat, y, r.z * lat) };
+                let rt0 = pp + pr * side;
+                let nt0 = p + right * side;
+                let seg3 = p - pp;
+                let mut up = seg3
+                    .cross((pr + right).normalize_or_zero())
+                    .normalize_or_zero();
+                if up.y < 0.0 {
+                    up = -up;
+                }
+                if up == Vec3::ZERO {
+                    up = Vec3::Y;
+                }
+                chunk.solid(look.rail_head).quad_n(
+                    [
+                        rt0 + world(pr, -w, 0.0),
+                        rt0 + world(pr, w, 0.0),
+                        nt0 + world(right, w, 0.0),
+                        nt0 + world(right, -w, 0.0),
+                    ],
                     [
                         railv(side - w, ps),
-                        railv(side - w, s),
-                        railv(side + w, s),
                         railv(side + w, ps),
+                        railv(side + w, s),
+                        railv(side - w, s),
                     ],
+                    up,
                     look.rail_head_colour,
                 );
                 let web = chunk.solid(look.rail_web);
+                // Head sides (full head depth, not a paper-thin top strip).
                 web.quad(
-                    [nt0 + rail_drop, rt0 + rail_drop, rt0, nt0],
+                    [
+                        nt0 + world(right, -w, hd),
+                        rt0 + world(pr, -w, hd),
+                        rt0 + world(pr, -w, 0.0),
+                        nt0 + world(right, -w, 0.0),
+                    ],
                     [
                         railv(side - w, ps),
                         railv(side - w, s),
@@ -301,7 +376,12 @@ fn emit_track_bed_inner(chunk: &mut PhotoChunk, samples: &[TrackBedSample], with
                     look.rail_web_colour,
                 );
                 web.quad(
-                    [rt1 + rail_drop, nt1 + rail_drop, nt1, rt1],
+                    [
+                        rt0 + world(pr, w, hd),
+                        nt0 + world(right, w, hd),
+                        nt0 + world(right, w, 0.0),
+                        rt0 + world(pr, w, 0.0),
+                    ],
                     [
                         railv(side + w, ps),
                         railv(side + w, s),
@@ -310,7 +390,125 @@ fn emit_track_bed_inner(chunk: &mut PhotoChunk, samples: &[TrackBedSample], with
                     ],
                     look.rail_web_colour,
                 );
+                // Head underside shoulders down to the thinner web.
+                for sgn in [-1.0f32, 1.0] {
+                    let outer = sgn * w;
+                    let inner = sgn * ww;
+                    web.quad_n(
+                        [
+                            rt0 + world(pr, outer, hd),
+                            rt0 + world(pr, inner, hd),
+                            nt0 + world(right, inner, hd),
+                            nt0 + world(right, outer, hd),
+                        ],
+                        [
+                            railv(side + outer, ps),
+                            railv(side + inner, ps),
+                            railv(side + inner, s),
+                            railv(side + outer, s),
+                        ],
+                        Vec3::NEG_Y,
+                        look.rail_web_colour,
+                    );
+                    // Web sides from head underside to foot top.
+                    let lo_lat = sgn * ww;
+                    if sgn < 0.0 {
+                        web.quad(
+                            [
+                                nt0 + world(right, lo_lat, web_bot),
+                                rt0 + world(pr, lo_lat, web_bot),
+                                rt0 + world(pr, lo_lat, hd),
+                                nt0 + world(right, lo_lat, hd),
+                            ],
+                            [
+                                railv(side + lo_lat, ps),
+                                railv(side + lo_lat, s),
+                                railv(side + lo_lat, s),
+                                railv(side + lo_lat, ps),
+                            ],
+                            look.rail_web_colour,
+                        );
+                    } else {
+                        web.quad(
+                            [
+                                rt0 + world(pr, lo_lat, web_bot),
+                                nt0 + world(right, lo_lat, web_bot),
+                                nt0 + world(right, lo_lat, hd),
+                                rt0 + world(pr, lo_lat, hd),
+                            ],
+                            [
+                                railv(side + lo_lat, ps),
+                                railv(side + lo_lat, s),
+                                railv(side + lo_lat, s),
+                                railv(side + lo_lat, ps),
+                            ],
+                            look.rail_web_colour,
+                        );
+                    }
+                    // Foot top from web out to the wide foot edge.
+                    let f_out = sgn * fw;
+                    let f_in = sgn * ww;
+                    web.quad_n(
+                        [
+                            rt0 + world(pr, f_out, web_bot),
+                            rt0 + world(pr, f_in, web_bot),
+                            nt0 + world(right, f_in, web_bot),
+                            nt0 + world(right, f_out, web_bot),
+                        ],
+                        [
+                            railv(side + f_out, ps),
+                            railv(side + f_in, ps),
+                            railv(side + f_in, s),
+                            railv(side + f_out, s),
+                        ],
+                        up,
+                        look.rail_web_colour,
+                    );
+                    // Foot outer side down to the sleeper / bed.
+                    if sgn < 0.0 {
+                        web.quad(
+                            [
+                                nt0 + world(right, f_out, foot_bot),
+                                rt0 + world(pr, f_out, foot_bot),
+                                rt0 + world(pr, f_out, web_bot),
+                                nt0 + world(right, f_out, web_bot),
+                            ],
+                            [
+                                railv(side + f_out, ps),
+                                railv(side + f_out, s),
+                                railv(side + f_out, s),
+                                railv(side + f_out, ps),
+                            ],
+                            look.rail_web_colour,
+                        );
+                    } else {
+                        web.quad(
+                            [
+                                rt0 + world(pr, f_out, foot_bot),
+                                nt0 + world(right, f_out, foot_bot),
+                                nt0 + world(right, f_out, web_bot),
+                                rt0 + world(pr, f_out, web_bot),
+                            ],
+                            [
+                                railv(side + f_out, ps),
+                                railv(side + f_out, s),
+                                railv(side + f_out, s),
+                                railv(side + f_out, ps),
+                            ],
+                            look.rail_web_colour,
+                        );
+                    }
+                }
             }
+        }
+
+        if !hide_rails {
+            bevy::log::trace!(
+                "track rails: segment {:.2}-{:.2} m emits both rails at +/-{:.4} m",
+                ps,
+                s,
+                RAIL_HALF_SPACING_M
+            );
         }
 
         super::builder::set_proof_tag("sleeper");
@@ -318,8 +516,16 @@ fn emit_track_bed_inner(chunk: &mut PhotoChunk, samples: &[TrackBedSample], with
             // Sleepers: the same timber block, spacing and shade rule everywhere.
             let seg = s - ps;
             if seg > 1e-4 {
-                let delta = Vec3::new(p.x - pp.x, 0.0, p.z - pp.z);
-                let yaw = delta.x.atan2(delta.z);
+                // Sleeper angle: square to the averaged smooth tangent, not
+                // to one straight chord, so sleepers turn smoothly through a
+                // curve instead of stepping at every segment.
+                let avg_right = (pr + right).normalize_or_zero();
+                let tangent = Vec2::new(avg_right.z, -avg_right.x);
+                let yaw = if tangent.length_squared() > 1e-6 {
+                    tangent.x.atan2(tangent.y)
+                } else {
+                    (p.x - pp.x).atan2(p.z - pp.z)
+                };
                 // Lay sleepers on one global arc-length grid. A small
                 // tolerance at pair boundaries makes sure a sleeper exactly
                 // on a boundary is laid once and never skipped, so no dark
@@ -332,6 +538,12 @@ fn emit_track_bed_inner(chunk: &mut PhotoChunk, samples: &[TrackBedSample], with
                         break;
                     }
                     if d < ps - EPS {
+                        k += 1;
+                        continue;
+                    }
+                    if (clip_start && d - SLEEPER_HALF_W_M < ps - EPS)
+                        || (clip_end && d + SLEEPER_HALF_W_M > s + EPS)
+                    {
                         k += 1;
                         continue;
                     }
@@ -367,7 +579,7 @@ pub fn emit_track_end_cap(chunk: &mut PhotoChunk, s: TrackBedSample, dir: Vec3, 
         return;
     }
     super::builder::set_proof_tag("ballast");
-    let look = TRACK_LOOK;
+    let look = look_for_class(s.look);
     let drop = Vec3::new(0.0, -BALLAST_DEPTH_M, 0.0);
     let q = s.p + drop;
     let d = Vec3::new(dir.x, 0.0, dir.z).normalize_or_zero();
@@ -402,9 +614,10 @@ mod tests {
     use super::*;
 
     fn straight() -> Vec<TrackBedSample> {
+        // Project convention: north heading has right vector (-1, 0, 0).
         vec![
-            TrackBedSample::plain(Vec3::new(0.0, 10.0, 0.0), Vec3::X, 0.0),
-            TrackBedSample::plain(Vec3::new(0.0, 10.0, 10.0), Vec3::X, 10.0),
+            TrackBedSample::plain(Vec3::new(0.0, 10.0, 0.0), Vec3::NEG_X, 0.0),
+            TrackBedSample::plain(Vec3::new(0.0, 10.0, 10.0), Vec3::NEG_X, 10.0),
         ]
     }
 
@@ -415,6 +628,45 @@ mod tests {
             .find(|(s, _)| *s == surface)
             .unwrap_or_else(|| panic!("missing surface {surface:?}"))
             .1
+    }
+
+    #[test]
+    fn siding_and_disused_keep_same_bed_with_rusty_tint() {
+        let mut main = PhotoChunk::default();
+        emit_track_bed(&mut main, &straight());
+        for class in [1u8, 2] {
+            let mut bed = straight();
+            for sample in &mut bed {
+                sample.look = class;
+            }
+            let mut other = PhotoChunk::default();
+            emit_track_bed(&mut other, &bed);
+            for surface in [
+                Surface::Ballast,
+                Surface::Sleeper,
+                Surface::RailSteel,
+                Surface::MastSteel,
+            ] {
+                let a = mesh(&main, surface);
+                let b = mesh(&other, surface);
+                // Same complete bed, same section and same sizes as the main line.
+                assert_eq!(
+                    a.positions, b.positions,
+                    "class {class} {surface:?} geometry"
+                );
+                assert_eq!(a.indices, b.indices, "class {class} {surface:?} indices");
+                assert!(
+                    a.colors
+                        .iter()
+                        .zip(&b.colors)
+                        .all(|(x, y)| (x[0] - y[0]).abs() > 1e-4),
+                    "class {class} {surface:?} must be tinted rustier than the clean main line"
+                );
+            }
+            let surfaces: Vec<Surface> = other.solid.iter().map(|(s, _)| *s).collect();
+            assert!(!surfaces.contains(&Surface::Gravel));
+            assert!(!surfaces.contains(&Surface::RustClad));
+        }
     }
 
     #[test]
@@ -662,6 +914,51 @@ mod tests {
             assert_eq!(a.1.positions, b.1.positions);
             assert_eq!(a.1.uvs, b.1.uvs);
             assert_eq!(a.1.colors, b.1.colors);
+        }
+    }
+    #[test]
+    fn rail_heads_face_up_and_each_segment_emits_two_rails() {
+        for samples in [
+            straight(),
+            vec![
+                TrackBedSample::plain(Vec3::new(10.0, 10.0, 0.0), Vec3::NEG_X, 0.0),
+                TrackBedSample::plain(Vec3::new(10.0, 10.0, 10.0), Vec3::NEG_X, 10.0),
+            ],
+        ] {
+            let mut chunk = PhotoChunk::default();
+            emit_track_bed(&mut chunk, &samples);
+            let head = mesh(&chunk, Surface::RailSteel);
+            // Each segment emits two rail head quads: 8 vertices.
+            assert_eq!(head.positions.len(), (samples.len() - 1) * 8);
+            for rail in head.positions.chunks_exact(4) {
+                let a = Vec3::from_array(rail[0]);
+                let b = Vec3::from_array(rail[1]);
+                let c = Vec3::from_array(rail[2]);
+                let n = (b - a).cross(c - a).normalize_or_zero();
+                assert!(
+                    n.y > 0.9,
+                    "rail head top must face up (visible from above), got normal {n:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn real_track_ends_keep_sleepers_inside_the_bed() {
+        let mut chunk = PhotoChunk::default();
+        let a = TrackBedSample::plain(Vec3::new(0.0, 10.0, 0.0), Vec3::X, 0.0);
+        let b = TrackBedSample::plain(Vec3::new(0.0, 10.0, 5.0), Vec3::X, 5.0);
+        let c = TrackBedSample::plain(Vec3::new(0.0, 10.0, 10.0), Vec3::X, 10.0);
+        emit_track_bed_ends(&mut chunk, &[a, b], true, false);
+        emit_track_bed_ends(&mut chunk, &[b, c], false, true);
+        let sleepers = mesh(&chunk, Surface::Sleeper);
+        assert!(!sleepers.boxes.is_empty());
+        for (lo, hi) in &sleepers.boxes {
+            let half = SLEEPER_HALF_W_M;
+            assert!(
+                lo.z >= -half + 0.01 && hi.z <= 10.0 + half - 0.01,
+                "sleeper overhangs the real bed end: {lo:?} {hi:?}"
+            );
         }
     }
 }

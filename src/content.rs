@@ -128,6 +128,19 @@ pub fn problem(section: &str, text: impl AsRef<str>) {
     }
 }
 
+/// Log one clear warning for a missing or unreadable resource: the path and
+/// the fallback that keeps the game running. Loaders use this instead of
+/// silently falling back, so the log and the content report name the file.
+pub fn missing_resource(section: &str, path: impl AsRef<std::path::Path>, fallback: &str) {
+    problem(
+        section,
+        format!(
+            "missing or unreadable resource {}; {fallback}",
+            path.as_ref().display()
+        ),
+    );
+}
+
 /// Copy of all report lines, with a marker for dropped lines.
 pub fn lines() -> Vec<String> {
     match state().lock() {
@@ -144,6 +157,18 @@ pub fn text() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn missing_resource_names_path_and_fallback() {
+        let path = std::path::Path::new("/tmp/missing-resource-test/model.s");
+        missing_resource("Shapes", path, "using box fallback");
+        let lines = lines();
+        assert!(lines.iter().any(|line| {
+            line.contains("Shapes: missing or unreadable resource")
+                && line.contains("/tmp/missing-resource-test/model.s")
+                && line.contains("using box fallback")
+        }));
+    }
 
     #[test]
     fn adds_lists_and_clears_sections() {

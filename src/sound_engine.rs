@@ -336,6 +336,18 @@ impl<'a> Loader<'a> {
                     present += 1;
                 } else {
                     self.missing_refs += 1;
+                    let missing_path = wav_dirs
+                        .first()
+                        .map(|dir| dir.join(&name))
+                        .unwrap_or_else(|| PathBuf::from(&name));
+                    crate::content::missing_resource(
+                        "Audio",
+                        missing_path,
+                        &format!(
+                            "SMS {} references WAV {name} that is missing or unreadable; that sound stream stays silent",
+                            sms_path.display()
+                        ),
+                    );
                 }
                 resolved.insert(key, usable);
             }
@@ -422,11 +434,12 @@ pub fn setup_sms_audio(
         let center_offset = state.train.vehicle_center_offset(vehicle_index);
         for sms_ref in &vehicle.sound_sms {
             let Some(sms_path) = join_ci(&sound_dir, sms_ref) else {
-                crate::content::problem(
+                crate::content::missing_resource(
                     "Audio",
-                    format!(
-                        "missing SMS {} for vehicle {} ({})",
-                        sms_ref, vehicle_index, vehicle.label
+                    sound_dir.join(sms_ref),
+                    &format!(
+                        "SMS for vehicle {} ({}) missing; no SMS audio for this vehicle, built-in sounds continue",
+                        vehicle_index, vehicle.label
                     ),
                 );
                 continue;
@@ -450,9 +463,13 @@ pub fn setup_sms_audio(
                         label,
                     ));
                 }
-                Err(error) => crate::content::problem(
+                Err(error) => crate::content::missing_resource(
                     "Audio",
-                    format!("SMS {} skipped: {error}", sms_path.display()),
+                    &sms_path,
+                    &format!(
+                        "SMS for vehicle {} ({}) cannot be read ({error}); built-in sounds continue",
+                        vehicle_index, vehicle.label
+                    ),
                 ),
             }
         }
@@ -510,8 +527,18 @@ pub fn setup_sms_audio(
             ws_files.sort();
             let mut world_sounds: Vec<WorldSound> = Vec::new();
             for ws in &ws_files {
-                let Ok(text) = openrails::read_text(ws) else {
-                    continue;
+                let text = match openrails::read_text(ws) {
+                    Ok(text) => text,
+                    Err(error) => {
+                        crate::content::missing_resource(
+                            "Audio",
+                            ws,
+                            &format!(
+                                "world sound script unreadable ({error}); its sounds are skipped"
+                            ),
+                        );
+                        continue;
+                    }
                 };
                 world_sounds.extend(sms::parse_world_sounds(&text));
             }
@@ -523,9 +550,13 @@ pub fn setup_sms_audio(
                         resolve_in_dirs(std::slice::from_ref(&route_sound_dir), &sound.file_name)
                             .and_then(|sms_path| loader.load_asset(&sms_path, &extra_dirs).ok());
                     if asset.is_none() {
-                        crate::content::problem(
+                        crate::content::missing_resource(
                             "Audio",
-                            format!("world sound SMS {} not found", sound.file_name),
+                            route_sound_dir.join(&sound.file_name),
+                            &format!(
+                                "world sound SMS {} missing or unreadable; that world sound is skipped",
+                                sound.file_name
+                            ),
                         );
                     }
                     world_assets.insert(key, asset);

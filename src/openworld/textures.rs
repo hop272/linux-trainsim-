@@ -254,8 +254,20 @@ pub fn bleed_transparent_rgb(data: &mut [u8], w: u32, h: u32, passes: usize) {
 pub fn finish_ow_texture_mips(
     textures: Res<OwTextures>,
     mut images: ResMut<Assets<Image>>,
+    state: Option<Res<State<crate::settings::AppState>>>,
     mut bled: Local<bool>,
+    mut trim_next: Local<bool>,
 ) {
+    // The extraction that takes the CPU image data runs after Update, so trim
+    // the allocator on the following frame once the buffers are really free.
+    if *trim_next {
+        *trim_next = false;
+        super::memory::trim_heap();
+    }
+    // Keep the CPU copy until driving starts. The mip pass during loading can
+    // then modify and upload the images exactly as before, and the extra
+    // extract-and-drop step does not add to the loading screen's first frame.
+    let playing = state.is_some_and(|s| *s.get() == crate::settings::AppState::Playing);
     // Leaf and grass cards always get their colour bled once, with or
     // without mips. The flag stops a second pass in later frames: touching
     // the image again would mark it changed and re-upload it every frame.
@@ -310,6 +322,28 @@ pub fn finish_ow_texture_mips(
         if let ImageSampler::Descriptor(d) = &mut image.sampler {
             d.mipmap_filter = ImageFilterMode::Linear;
             d.anisotropy_clamp = 16;
+        }
+    }
+    if playing {
+        // The mip chain is complete and loading is over: let the renderer take
+        // the CPU pixel buffer with the GPU upload. The material only reads the
+        // GPU copy, so keeping 120 MiB of RGBA8 data in the main world buys
+        // nothing once driving starts.
+        let mut released = false;
+        for handle in &textures.all {
+            let Some(mut image) = images.get_mut(handle) else {
+                continue;
+            };
+            if image.data.is_some()
+                && image.texture_descriptor.mip_level_count > 1
+                && image.asset_usage != RenderAssetUsages::RENDER_WORLD
+            {
+                image.asset_usage = RenderAssetUsages::RENDER_WORLD;
+                released = true;
+            }
+        }
+        if released {
+            *trim_next = true;
         }
     }
 }

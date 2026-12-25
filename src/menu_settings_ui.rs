@@ -265,6 +265,13 @@ pub(super) fn build_settings(
                             MenuAction::CycleWeather(-1),
                             MenuAction::CycleWeather(1),
                         );
+                        setting_row(
+                            left,
+                            "Use OSM in Open World",
+                            MenuLabel::OwUseOsm,
+                            MenuAction::ToggleOwOsm,
+                            MenuAction::ToggleOwOsm,
+                        );
 
                         // OpenRails content folder: picked with the browser.
                         left.spawn(Node {

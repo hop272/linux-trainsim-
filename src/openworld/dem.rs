@@ -286,10 +286,18 @@ pub fn decode_tile(
     Ok(out)
 }
 
+/// Plain player-facing message for a failed ground height fetch. It names
+/// the ground height source and the exact URL that failed.
+pub fn dem_source_error(error: &str) -> String {
+    format!(
+        "Could not load ground heights from Copernicus DEM ({DEM_BUCKET}): {error}. Check your internet connection and try again."
+    )
+}
+
 fn http_range(url: &str, start: u64, end: u64) -> Result<Vec<u8>, String> {
     let agent = ureq::AgentBuilder::new()
-        .timeout_connect(Duration::from_secs(15))
-        .timeout(Duration::from_secs(90))
+        .timeout_connect(Duration::from_secs(3))
+        .timeout(Duration::from_secs(8))
         .user_agent(DEM_USER_AGENT)
         .build();
     let range = format!("bytes={start}-{end}");
@@ -297,16 +305,16 @@ fn http_range(url: &str, start: u64, end: u64) -> Result<Vec<u8>, String> {
         .get(url)
         .set("Range", &range)
         .call()
-        .map_err(|e| format!("DEM download failed: {e}"))?;
+        .map_err(|e| format!("Copernicus DEM download failed for {url}: {e}"))?;
     let mut bytes = Vec::new();
     reply
         .into_reader()
         .take(64 * 1024 * 1024)
         .read_to_end(&mut bytes)
-        .map_err(|e| format!("DEM download read failed: {e}"))?;
+        .map_err(|e| format!("Copernicus DEM download read failed for {url}: {e}"))?;
     if bytes.len() as u64 != end - start + 1 {
         return Err(format!(
-            "DEM server sent {} bytes for range {start}-{end}",
+            "Copernicus DEM server sent {} bytes for range {start}-{end} from {url}",
             bytes.len()
         ));
     }
@@ -324,6 +332,9 @@ pub struct DemTile {
     /// Decoded sub-tiles by index. A vector, not a map: `pixel()` looks
     /// here on every bilinear tap and an array index is much cheaper.
     loaded: Vec<Option<Vec<f32>>>,
+    /// Sub-tiles whose download failed in this build. Keeps a missing DEM
+    /// source from retrying a slow request for every terrain vertex.
+    failed: Vec<bool>,
 }
 
 impl DemTile {
@@ -341,7 +352,8 @@ impl DemTile {
             let _ = fs::write(&head_path, &bytes);
             bytes
         };
-        let header = parse_header(&head)?;
+        let header = parse_header(&head)
+            .map_err(|e| format!("Copernicus DEM tile {url} is not usable: {e}"))?;
         let subtiles = header.tile_count();
         Ok(DemTile {
             north,
@@ -350,6 +362,7 @@ impl DemTile {
             cache,
             url,
             loaded: vec![None; subtiles],
+            failed: vec![false; subtiles],
         })
     }
 
@@ -374,9 +387,24 @@ impl DemTile {
                     let (a, b) = self
                         .subtile_range(index)
                         .ok_or("DEM sub-tile index out of range")?;
-                    let bytes = http_range(&self.url, a, b)?;
-                    let _ = fs::write(&path, &bytes);
-                    bytes
+                    if self.failed.get(index).copied().unwrap_or(false) {
+                        return Err(format!(
+                            "Copernicus DEM sub-tile {index} is not cached and the last download failed for {}",
+                            self.url
+                        ));
+                    }
+                    match http_range(&self.url, a, b) {
+                        Ok(bytes) => {
+                            let _ = fs::write(&path, &bytes);
+                            bytes
+                        }
+                        Err(error) => {
+                            if let Some(slot) = self.failed.get_mut(index) {
+                                *slot = true;
+                            }
+                            return Err(error);
+                        }
+                    }
                 }
             };
             let h = &self.header;
@@ -384,6 +412,26 @@ impl DemTile {
             self.loaded[index] = Some(values);
         }
         Ok(self.loaded[index].as_ref().unwrap())
+    }
+
+    /// Drop decoded sub-tiles that do not touch a latitude/longitude box.
+    fn clear_outside(&mut self, south: f64, west: f64, north: f64, east: f64) {
+        let h = &self.header;
+        let x_of = |lon: f64| ((lon - h.west) / h.scale_x).clamp(0.0, h.width as f64 - 1.0);
+        let y_of = |lat: f64| ((h.north - lat) / h.scale_y).clamp(0.0, h.height as f64 - 1.0);
+        let xa = x_of(west) as usize / h.tile_w as usize;
+        let xb = x_of(east) as usize / h.tile_w as usize;
+        let ya = y_of(north) as usize / h.tile_h as usize;
+        let yb = y_of(south) as usize / h.tile_h as usize;
+        let txs = h.tiles_x();
+        let (x0, x1) = (xa.min(xb), xa.max(xb));
+        let (y0, y1) = (ya.min(yb), ya.max(yb));
+        for (i, slot) in self.loaded.iter_mut().enumerate() {
+            let (tx, ty) = (i % txs, i / txs);
+            if tx < x0 || tx > x1 || ty < y0 || ty > y1 {
+                *slot = None;
+            }
+        }
     }
 
     /// Height at one raster column and row of the full tile (0, 0 = north
@@ -406,12 +454,35 @@ impl DemTile {
 /// All DEM tiles loaded in this session, shared by the map and the world
 /// builder. The cache folder keeps only the header and the sub-tiles that
 /// were really needed.
+/// Cell size for the last-good ground map, about 67 m at mid latitudes.
+const KNOWN_GROUND_CELL_DEG: f64 = 0.0006;
+
 pub struct DemCache {
     root: PathBuf,
     tiles: HashMap<(i32, i32), DemTile>,
+    /// Tiles whose open failed in this build, with the last error.
+    failed_tiles: HashMap<(i32, i32), String>,
+    /// Last good natural ground heights on a coarse cell map. A missing DEM
+    /// lookup uses these nearby heights so fallback ground blends into real
+    /// terrain at the edge of the data.
+    known_ground: HashMap<(i64, i64), f32>,
 }
 
 impl DemCache {
+    /// Bytes held by open DEM tiles and their decoded sub-tiles.
+    pub fn memory_bytes(&self) -> usize {
+        let mut bytes = 0usize;
+        for tile in self.tiles.values() {
+            bytes += tile.header.offsets.capacity() * std::mem::size_of::<u64>();
+            bytes += tile.header.counts.capacity() * std::mem::size_of::<u64>();
+            bytes += tile.loaded.capacity() * std::mem::size_of::<Option<Vec<f32>>>();
+            for sub in tile.loaded.iter().flatten() {
+                bytes += sub.capacity() * std::mem::size_of::<f32>();
+            }
+        }
+        bytes
+    }
+
     pub fn new() -> Self {
         Self::with_root(data_dir())
     }
@@ -420,6 +491,8 @@ impl DemCache {
         Self {
             root,
             tiles: HashMap::new(),
+            failed_tiles: HashMap::new(),
+            known_ground: HashMap::new(),
         }
     }
 
@@ -430,24 +503,130 @@ impl DemCache {
     }
 
     fn tile_mut(&mut self, north: i32, west: i32) -> Result<&mut DemTile, String> {
-        if !self.tiles.contains_key(&(north, west)) {
-            let tile = DemTile::open(&self.root, north, west)?;
-            self.tiles.insert((north, west), tile);
+        self.tile_for_height(north, west)
+    }
+
+    /// Forget transient DEM download failures so the next build gets one
+    /// fresh attempt per missing tile or sub-tile.
+    pub fn clear_failures(&mut self) {
+        self.failed_tiles.clear();
+        for tile in self.tiles.values_mut() {
+            tile.failed.fill(false);
         }
-        Ok(self.tiles.get_mut(&(north, west)).unwrap())
+    }
+
+    /// Remember one good natural ground height for fallback blending.
+    pub fn remember_ground(&mut self, lat: f64, lon: f64, height: f32) {
+        let key = (
+            (lat / KNOWN_GROUND_CELL_DEG).floor() as i64,
+            (lon / KNOWN_GROUND_CELL_DEG).floor() as i64,
+        );
+        self.known_ground.entry(key).or_insert(height);
+    }
+
+    /// Last good natural ground near a point: local plane height and distance
+    /// to the nearest known cell, within `within_m` metres. A plane keeps the
+    /// real hillside slope through a missing DEM sample instead of clamping
+    /// the fallback to one flat height.
+    pub fn known_ground_near(&self, lat: f64, lon: f64, within_m: f32) -> Option<(f32, f32)> {
+        let (mx, mz) = super::route_build::metres_per_deg(lat);
+        let cell_m = KNOWN_GROUND_CELL_DEG * mz.max(1.0);
+        let reach = (within_m as f64 / cell_m).ceil() as i64 + 1;
+        let cx = (lon / KNOWN_GROUND_CELL_DEG).floor() as i64;
+        let cy = (lat / KNOWN_GROUND_CELL_DEG).floor() as i64;
+        let mut pts: Vec<(f64, f64, f64, f64)> = Vec::new();
+        let mut sum = 0.0f64;
+        let mut weight = 0.0f64;
+        let mut nearest = f32::INFINITY;
+        for dz in -reach..=reach {
+            for dx in -reach..=reach {
+                let Some(h) = self.known_ground.get(&(cy + dz, cx + dx)) else {
+                    continue;
+                };
+                let clat = (cy + dz) as f64 * KNOWN_GROUND_CELL_DEG;
+                let clon = (cx + dx) as f64 * KNOWN_GROUND_CELL_DEG;
+                let dy = (lat - clat) * mz;
+                let dxm = (lon - clon) * mx;
+                let d = (dxm * dxm + dy * dy).sqrt();
+                if d > within_m as f64 {
+                    continue;
+                }
+                let w = 1.0 / (d + 10.0).powi(2);
+                pts.push((dxm, dy, *h as f64, w));
+                sum += *h as f64 * w;
+                weight += w;
+                nearest = nearest.min(d as f32);
+            }
+        }
+        if weight <= 0.0 {
+            return None;
+        }
+        let mean = (sum / weight) as f32;
+        if pts.len() < 3 {
+            return Some((mean, nearest));
+        }
+        // Weighted least squares plane h = c + ax + bz. Its value at the
+        // missing point (x = z = 0) is c, which follows the nearby slope.
+        let (mut s0, mut sx, mut sy, mut sxx, mut sxy, mut syy) =
+            (0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64);
+        let (mut sh, mut sxh, mut syh) = (0.0f64, 0.0f64, 0.0f64);
+        for &(x, z, h, w) in &pts {
+            s0 += w;
+            sx += w * x;
+            sy += w * z;
+            sxx += w * x * x;
+            sxy += w * x * z;
+            syy += w * z * z;
+            sh += w * h;
+            sxh += w * x * h;
+            syh += w * z * h;
+        }
+        let det =
+            s0 * (sxx * syy - sxy * sxy) - sx * (sx * syy - sxy * sy) + sy * (sx * sxy - sxx * sy);
+        if det.abs() < 1e-12 {
+            return Some((mean, nearest));
+        }
+        let det_c = sh * (sxx * syy - sxy * sxy) - sx * (sxh * syy - sxy * syh)
+            + sy * (sxh * sxy - sxx * syh);
+        let c = (det_c / det) as f32;
+        if c.is_finite() {
+            Some((c, nearest))
+        } else {
+            Some((mean, nearest))
+        }
     }
 
     /// One tile lookup without the header clone: `height` is called tens of
     /// thousands of times per chunk, and cloning the header (two vectors)
     /// cost more than the height lookup itself.
     fn tile_for_height(&mut self, north: i32, west: i32) -> Result<&mut DemTile, String> {
-        if self.tiles.contains_key(&(north, west)) {
-            Ok(self.tiles.get_mut(&(north, west)).unwrap())
-        } else {
-            let tile = DemTile::open(&self.root, north, west)?;
-            self.tiles.insert((north, west), tile);
-            Ok(self.tiles.get_mut(&(north, west)).unwrap())
+        let key = (north, west);
+        if self.tiles.contains_key(&key) {
+            return Ok(self.tiles.get_mut(&key).unwrap());
         }
+        if let Some(error) = self.failed_tiles.get(&key) {
+            return Err(error.clone());
+        }
+        match DemTile::open(&self.root, north, west) {
+            Ok(tile) => {
+                self.tiles.insert(key, tile);
+                Ok(self.tiles.get_mut(&key).unwrap())
+            }
+            Err(error) => {
+                self.failed_tiles.insert(key, error.clone());
+                Err(error)
+            }
+        }
+    }
+
+    /// Last error recorded for the DEM tile at a latitude and longitude.
+    pub fn last_error(&self, lat: f64, lon: f64) -> Option<String> {
+        let key = Self::tile_key(lat, lon);
+        self.failed_tiles.get(&key).cloned().or_else(|| {
+            self.tiles
+                .get(&key)
+                .map(|tile| format!("Copernicus DEM tile {} has no height here", tile.url))
+        })
     }
 
     /// Bilinear ground height in metres at a latitude and longitude.
@@ -516,6 +695,40 @@ impl DemCache {
             }
         }
         Ok(count)
+    }
+
+    /// Release DEM tiles and decoded sub-tiles outside a latitude/longitude
+    /// box (south, west, north, east), keeping only the loaded chunks' ground.
+    pub fn retain_bbox(&mut self, south: f64, west: f64, north: f64, east: f64) {
+        let drop_keys: Vec<(i32, i32)> = self
+            .tiles
+            .keys()
+            .copied()
+            .filter(|(tn, tw)| {
+                let tile_north = *tn as f64 + 1.0;
+                let tile_east = *tw as f64 + 1.0;
+                !(tile_north > south
+                    && (*tn as f64) < north
+                    && tile_east > west
+                    && (*tw as f64) < east)
+            })
+            .collect();
+        for key in drop_keys {
+            self.tiles.remove(&key);
+        }
+        for tile in self.tiles.values_mut() {
+            tile.clear_outside(south, west, north, east);
+        }
+        let cell = |v: f64| (v / KNOWN_GROUND_CELL_DEG).floor() as i64;
+        let (s, w, n, e) = (south - 0.01, west - 0.01, north + 0.01, east + 0.01);
+        self.known_ground.retain(|(cy, cx), _| {
+            let lat = *cy as f64 * KNOWN_GROUND_CELL_DEG;
+            let lon = *cx as f64 * KNOWN_GROUND_CELL_DEG;
+            lat >= cell(s) as f64 * KNOWN_GROUND_CELL_DEG
+                && lat <= cell(n) as f64 * KNOWN_GROUND_CELL_DEG
+                && lon >= cell(w) as f64 * KNOWN_GROUND_CELL_DEG
+                && lon <= cell(e) as f64 * KNOWN_GROUND_CELL_DEG
+        });
     }
 
     /// Number of 1 degree tiles open in memory.

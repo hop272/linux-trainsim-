@@ -405,10 +405,11 @@ fn parse_control(node: &Node) -> CabControl {
                 values.push(control.min + (control.max - control.min) * f);
             }
         }
-        if values.len() < positions.len() && !values.is_empty() {
-            let last = *values.last().unwrap();
-            while values.len() < positions.len() {
-                values.push(last);
+        if values.len() < positions.len() {
+            if let Some(&last) = values.last() {
+                while values.len() < positions.len() {
+                    values.push(last);
+                }
             }
         }
         if positions.len() < values.len() {
@@ -453,7 +454,19 @@ fn default_control() -> CabControl {
 /// Read a `.cvf` file. Returns a reason when the file cannot be read or has
 /// no view point.
 pub fn load(path: &Path) -> Result<CabDefinition, String> {
-    let text = openrails::read_text(path)?;
+    let text = match openrails::read_text(path) {
+        Ok(text) => text,
+        Err(error) => {
+            crate::content::missing_resource(
+                "Trains",
+                path,
+                &format!(
+                    "cab view file unreadable ({error}); caller uses the built-in fallback cab"
+                ),
+            );
+            return Err(error);
+        }
+    };
     let nodes = openrails::parse_text(&text);
     let root = Node {
         name: String::new(),
@@ -948,6 +961,14 @@ Tr_CabViewFile (
         std::fs::create_dir_all(&dir).unwrap();
         let missing = dir.join("missing.cvf");
         assert!(load(&missing).is_err());
+        let lines = crate::content::lines();
+        assert!(
+            lines.iter().any(|line| {
+                line.contains(&missing.display().to_string())
+                    && line.contains("built-in fallback cab")
+            }),
+            "missing cvf warning: {lines:?}"
+        );
         let empty = dir.join("empty.cvf");
         std::fs::write(&empty, "nothing here").unwrap();
         assert!(load(&empty).is_err());

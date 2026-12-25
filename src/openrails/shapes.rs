@@ -834,9 +834,33 @@ pub fn load_shape(folder: &Path, shape_name: &str) -> Result<ShapeData, String> 
 
 /// Load and parse a shape found under one of `roots`.
 pub fn load_shape_in(roots: &[PathBuf], shape_name: &str) -> Result<ShapeData, String> {
-    let path = find_shape_in(roots, shape_name)
-        .ok_or_else(|| format!("shape file {shape_name} not found"))?;
-    let bytes = std::fs::read(&path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    let Some(path) = find_shape_in(roots, shape_name) else {
+        let missing = roots
+            .first()
+            .map(|root| root.join(shape_name))
+            .unwrap_or_else(|| PathBuf::from(shape_name));
+        crate::content::missing_resource(
+            "Shapes",
+            missing,
+            &format!(
+                "shape file {shape_name} not found; caller uses a box or placeholder fallback"
+            ),
+        );
+        return Err(format!("shape file {shape_name} not found"));
+    };
+    let bytes = match std::fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            crate::content::missing_resource(
+                "Shapes",
+                &path,
+                &format!(
+                    "cannot read shape file ({error}); caller uses a box or placeholder fallback"
+                ),
+            );
+            return Err(format!("cannot read {}: {error}", path.display()));
+        }
+    };
     parse_shape_bytes(&bytes, shape_name)
 }
 

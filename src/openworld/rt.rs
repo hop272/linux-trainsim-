@@ -35,6 +35,7 @@ use bevy::render::renderer::{RenderContext, RenderDevice, RenderQueue};
 use bevy::render::texture::GpuImage;
 use bevy::render::{Extract, ExtractSchedule, Render, RenderApp};
 use bevy::window::PrimaryWindow;
+use std::sync::Arc;
 
 use super::SessionKind;
 use super::builder::{PhotoChunk, PhotoMesh, Receiver};
@@ -51,6 +52,10 @@ pub const REBUILD_DIST_M: f32 = 180.0;
 pub const RECEIVER_RANGE_M: f32 = 450.0;
 /// Upper limit on receivers passed to the shader per frame.
 pub const MAX_RECEIVERS: usize = 320;
+/// Upper limit on triangles in the BVH, nearest chunks to the camera first.
+pub const MAX_RT_TRIS: usize = 400_000;
+/// Upper limit on source triangles kept per installed chunk for the BVH.
+pub const MAX_RT_SOURCE_TRIS_PER_CHUNK: usize = 200_000;
 /// Water receivers are always kept up to this count.
 pub const WATER_CAP: usize = 160;
 /// Glass receivers are kept within this distance of the camera.
@@ -127,10 +132,10 @@ pub struct OwRtAtlas {
 #[derive(Resource, Default)]
 pub struct OwRtScene {
     pub version: u64,
-    /// Flat node array (two vec4 per node).
-    pub nodes: Vec<[f32; 4]>,
-    /// Flat triangle array (three vec4 per triangle).
-    pub tris: Vec<[f32; 4]>,
+    /// Flat node array (two vec4 per node), shared with the render world.
+    pub nodes: Arc<Vec<[f32; 4]>>,
+    /// Flat triangle array (three vec4 per triangle), shared with the render world.
+    pub tris: Arc<Vec<[f32; 4]>>,
     /// Flat receiver array (four vec4 per receiver).
     pub receivers: Vec<[f32; 4]>,
     /// Active flag per atlas tile (1 = trace, 0 = skip).
@@ -158,8 +163,8 @@ pub struct OwRtScene {
 #[derive(Resource, Default)]
 pub struct OwRtFrame {
     pub version: u64,
-    pub nodes: Vec<[f32; 4]>,
-    pub tris: Vec<[f32; 4]>,
+    pub nodes: Arc<Vec<[f32; 4]>>,
+    pub tris: Arc<Vec<[f32; 4]>>,
     pub receivers: Vec<[f32; 4]>,
     pub tiles: Vec<f32>,
     pub active_tiles: u32,
@@ -297,10 +302,16 @@ fn tri_centroid(t: &RtTri) -> Vec3 {
 /// (two vec4 per node) and the flat triangle array (three vec4 per triangle,
 /// reordered so leaf ranges are contiguous).
 pub fn build_bvh(tris: &[RtTri]) -> (Vec<[f32; 4]>, Vec<[f32; 4]>) {
-    let mut work: Vec<RtTri> = tris.to_vec();
-    let mut nodes: Vec<[f32; 4]> = Vec::with_capacity(tris.len());
-    let mut flat: Vec<[f32; 4]> = Vec::with_capacity(tris.len() * 6);
-    if tris.is_empty() {
+    build_bvh_owned(tris.to_vec())
+}
+
+/// Same as `build_bvh`, but consumes the source vector instead of cloning it.
+/// The caller takes triangles out of the saved chunk arrays into this vector,
+/// so cloning it would double the transient BVH rebuild buffer.
+pub fn build_bvh_owned(mut work: Vec<RtTri>) -> (Vec<[f32; 4]>, Vec<[f32; 4]>) {
+    let mut nodes: Vec<[f32; 4]> = Vec::with_capacity(work.len());
+    let mut flat: Vec<[f32; 4]> = Vec::with_capacity(work.len() * 6);
+    if work.is_empty() {
         return (nodes, flat);
     }
     fn build(
@@ -507,19 +518,56 @@ pub fn update_ow_rt(
     let chunks_changed = keys != scene.last_chunks;
     let moved = cam_pos.distance(scene.last_pos) > REBUILD_DIST_M;
     if !scene.built || chunks_changed || moved {
+        // The GPU storage binding for the triangle array is limited to
+        // 128 MB (6 vec4 per triangle, 96 bytes each). A dense junction can
+        // hold over a million triangles per chunk, so pick the chunks nearest
+        // the camera first and stop at the cap. Without this a city throat
+        // with four active chunks fails validation at startup.
         let total: usize = data.rt_tris.values().map(|v| v.len()).sum();
-        let mut all: Vec<RtTri> = Vec::with_capacity(total);
-        for k in &keys {
+        let mut order: Vec<(f32, i32)> = keys
+            .iter()
+            .filter_map(|k| {
+                let tris = data.rt_tris.get(k)?;
+                if tris.is_empty() {
+                    return None;
+                }
+                let mut c = Vec3::ZERO;
+                let n = tris.len().min(4096);
+                for t in tris.iter().step_by((tris.len() / n).max(1)) {
+                    c += (t.a + t.b + t.c) / 3.0;
+                }
+                let c = c / (n as f32).max(1.0);
+                Some((c.distance(cam_pos), *k))
+            })
+            .collect();
+        order.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let mut all: Vec<RtTri> = Vec::with_capacity(total.min(MAX_RT_TRIS));
+        let mut used_chunks = 0usize;
+        for (_, k) in &order {
+            if all.len() >= MAX_RT_TRIS {
+                break;
+            }
             if let Some(v) = data.rt_tris.get(k) {
-                all.extend_from_slice(v);
+                let take = v.len().min(MAX_RT_TRIS - all.len());
+                all.extend_from_slice(&v[..take]);
+                used_chunks += 1;
             }
         }
-        let (nodes, flat) = build_bvh(&all);
+        if all.len() < total {
+            info!(
+                "Open World RT BVH: capped at {} of {} triangles ({} of {} chunk(s))",
+                all.len(),
+                total,
+                used_chunks,
+                keys.len()
+            );
+        }
+        let (nodes, flat) = build_bvh_owned(all);
         scene.version += 1;
         scene.node_count = (nodes.len() / 2) as u32;
         scene.tri_count = flat.len() as u32 / 3;
-        scene.nodes = nodes;
-        scene.tris = flat;
+        scene.nodes = Arc::new(nodes);
+        scene.tris = Arc::new(flat);
         scene.last_chunks = keys;
         scene.last_pos = cam_pos;
         scene.built = true;
@@ -642,8 +690,8 @@ pub fn extract_ow_rt(
     }
     if frame.version != main_scene.version {
         frame.version = main_scene.version;
-        frame.nodes = main_scene.nodes.clone();
-        frame.tris = main_scene.tris.clone();
+        frame.nodes = Arc::clone(&main_scene.nodes);
+        frame.tris = Arc::clone(&main_scene.tris);
         frame.tri_count = main_scene.tri_count;
         frame.node_count = main_scene.node_count;
     }
@@ -1032,6 +1080,14 @@ pub fn note_rt_failure(gpu: &mut OwRtGpu, err: &str) {
     }
 }
 
+/// Publish the render-world mesh slab bytes for the Open World memory report.
+fn sample_render_mesh_slabs(allocator: Res<bevy::render::mesh::allocator::MeshAllocator>) {
+    super::memory::RENDER_MESH_BYTES.store(
+        allocator.slabs_size() as usize,
+        std::sync::atomic::Ordering::Relaxed,
+    );
+}
+
 /// Register the main-world systems and the render-world pass.
 pub fn ow_rt_plugins(app: &mut App) {
     let cfg = RtConfig::from_env();
@@ -1043,6 +1099,7 @@ pub fn ow_rt_plugins(app: &mut App) {
         return;
     };
     render_app
+        .add_systems(Render, sample_render_mesh_slabs)
         .init_resource::<OwRtGpu>()
         .init_resource::<OwRtFrame>()
         .init_resource::<OwRtScene>()
