@@ -624,6 +624,22 @@ pub struct OwPlatform {
     pub radius: f32,
 }
 
+/// A named railway station beside the route. It carries the name board,
+/// station building and canopy; the platform geometry comes from its mapped
+/// platform ways, or is laid along the track when the source has none.
+#[derive(Debug, Clone)]
+pub struct OwStation {
+    pub name: String,
+    pub pos: Vec2,
+    pub kind: String,
+    pub s: f32,
+    pub radius: f32,
+    /// True when mapped platform geometry already sits at this station.
+    pub has_platform: bool,
+    /// Half the platform length along the track, metres.
+    pub platform_half_len: f32,
+}
+
 /// Another railway line near the train: a loop, a siding, a branch, a
 /// preserved or light line, or another main line. The planned route is
 /// built as the drivable track and is not repeated here.
@@ -703,6 +719,8 @@ pub struct OwFeatures {
     pub hedges: Vec<Vec<Vec2>>,
     hedge_ranges: Vec<(f32, f32)>,
     pub platforms: Vec<OwPlatform>,
+    /// Named stations beside the route.
+    pub stations: Vec<OwStation>,
     pub masts: Vec<Vec2>,
     mast_s: Vec<f32>,
     pub signals: Vec<Vec2>,
@@ -783,6 +801,14 @@ impl OwFeatures {
                 .any(|x| x.s == p.s && x.radius == p.radius)
             {
                 self.platforms.push(p);
+            }
+        }
+        for st in other.stations {
+            if !self.stations.iter().any(|x| {
+                (x.pos.distance(st.pos) < 120.0 || (x.s - st.s).abs() < 120.0)
+                    && (x.name == st.name || x.name.is_empty() || st.name.is_empty())
+            }) {
+                self.stations.push(st);
             }
         }
         let mut rails: Vec<OwRail> = self.rails.drain(..).chain(other.rails).collect();
@@ -873,7 +899,7 @@ impl OwFeatures {
         }
     }
 
-    fn retain_s_window(&mut self, lo: f32, hi: f32) -> bool {
+    pub(crate) fn retain_s_window(&mut self, lo: f32, hi: f32) -> bool {
         let before = self.feature_count();
         self.buildings
             .retain(|feature| s_in_window(feature.s, feature.radius, lo, hi));
@@ -888,6 +914,8 @@ impl OwFeatures {
         self.trees
             .retain(|feature| s_in_window(feature.s, 0.0, lo, hi));
         self.platforms
+            .retain(|feature| s_in_window(feature.s, feature.radius, lo, hi));
+        self.stations
             .retain(|feature| s_in_window(feature.s, feature.radius, lo, hi));
         self.rails
             .retain(|feature| s_in_window(feature.s, feature.radius, lo, hi));
@@ -918,6 +946,7 @@ impl OwFeatures {
             + self.trees.len()
             + self.hedges.len()
             + self.platforms.len()
+            + self.stations.len()
             + self.masts.len()
             + self.signals.len()
             + self.rails.len()
@@ -941,6 +970,7 @@ impl OwFeatures {
             + vec_bytes(&self.hedges)
             + vec_bytes(&self.hedge_ranges)
             + vec_bytes(&self.platforms)
+            + vec_bytes(&self.stations)
             + vec_bytes(&self.masts)
             + vec_bytes(&self.mast_s)
             + vec_bytes(&self.signals)
@@ -972,6 +1002,9 @@ impl OwFeatures {
         }
         for p in &self.platforms {
             bytes += vec_bytes(&p.outline);
+        }
+        for st in &self.stations {
+            bytes += string_bytes(&st.name) + string_bytes(&st.kind);
         }
         for h in &self.hedges {
             bytes += vec_bytes(h);
@@ -4702,6 +4735,69 @@ fn project_features_indexed(
             s: nearest_s_index(route_index, c),
             radius,
         });
+    }
+
+    // Stations beside the route: every named station in the source is kept
+    // whole, with its building, canopy and name board. A station without
+    // mapped platform geometry gets a platform beside the track in the
+    // chunk builder.
+    for st in &corridor.rail.stations {
+        let pos = local(st.pos);
+        if !route_index.is_near(pos, 320.0) {
+            continue;
+        }
+        let s = nearest_s_index(route_index, pos);
+        if out
+            .stations
+            .iter()
+            .any(|x| x.name == st.name && (x.s - s).abs() < 180.0 || x.pos.distance(pos) < 80.0)
+        {
+            continue;
+        }
+        let (mut min_s, mut max_s) = (f32::INFINITY, f32::NEG_INFINITY);
+        for pf in &out.platforms {
+            let nearest = pf
+                .outline
+                .iter()
+                .map(|p| p.distance(pos))
+                .fold(f32::INFINITY, f32::min);
+            if nearest <= 110.0 {
+                for p in &pf.outline {
+                    let ps = nearest_s_index(route_index, *p);
+                    min_s = min_s.min(ps);
+                    max_s = max_s.max(ps);
+                }
+            }
+        }
+        let has_platform = min_s.is_finite();
+        let platform_half_len = if has_platform {
+            ((max_s - min_s) * 0.5).clamp(20.0, 130.0)
+        } else {
+            60.0
+        };
+        let radius = platform_half_len + 16.0;
+        out.stations.push(OwStation {
+            name: st.name.clone(),
+            pos,
+            kind: st.kind.clone(),
+            s,
+            radius,
+            has_platform,
+            platform_half_len,
+        });
+    }
+    if !out.stations.is_empty() {
+        info!(
+            "Open World stations: {}",
+            out.stations
+                .iter()
+                .map(|st| format!(
+                    "{} at s={:.0} m (platform data {})",
+                    st.name, st.s, st.has_platform
+                ))
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
     }
 
     // Rail nodes: masts and signals next to the line.

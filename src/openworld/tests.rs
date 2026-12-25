@@ -414,6 +414,215 @@ fn corridor_parses_every_feature_kind() {
     assert_eq!(d.trees[0].height_m, Some(12.0));
 }
 
+fn station_test_alignment(
+    pts: &[(f64, f64)],
+) -> (
+    super::route_build::Alignment,
+    crate::route::TrackPath,
+    super::dem::DemCache,
+) {
+    use super::graph::RoutePlan;
+    use super::route_build::{build_alignment, track_from_alignment};
+    let points: Vec<LatLon> = pts
+        .iter()
+        .map(|(lat, lon)| LatLon::new(*lat, *lon))
+        .collect();
+    let length_m = points.windows(2).map(|w| haversine_m(w[0], w[1])).sum();
+    let plan = RoutePlan {
+        start: points[0],
+        end: *points.last().unwrap(),
+        points,
+        length_m,
+        stations: Vec::new(),
+        start_snap_m: 0.0,
+        end_snap_m: 0.0,
+        electrified: true,
+        electrified_fraction: 1.0,
+        gauge_assumed: false,
+        maxspeed_kmh: None,
+        tracks_max: 1,
+        warnings: Vec::new(),
+        way_count: 1,
+    };
+    let corridor = super::corridor::CorridorData::default();
+    let alignment = build_alignment(&plan, &corridor, |_| Ok(100.0)).expect("alignment");
+    let track = track_from_alignment(&alignment, "station test", "station test").expect("track");
+    (alignment, track, super::dem::DemCache::new())
+}
+
+fn station_world_check(
+    alignment: &super::route_build::Alignment,
+    features: &super::world::OwFeatures,
+    track: &crate::route::TrackPath,
+    dem: &mut super::dem::DemCache,
+    name: &str,
+) {
+    use super::materials::{Surface, Surface as SF};
+    let st = features
+        .stations
+        .iter()
+        .find(|st| st.name == name)
+        .unwrap_or_else(|| panic!("station {name} must reach the world features"));
+    let s0 = (st.s / super::world::CHUNK_LEN_M).floor() * super::world::CHUNK_LEN_M;
+    let chunk = super::builder::build_photo_chunk(
+        alignment,
+        features,
+        dem,
+        track,
+        s0,
+        s0 + super::world::CHUNK_LEN_M,
+        crate::settings::Quality::Low,
+    );
+    let has = |surface: Surface| {
+        chunk
+            .solid
+            .iter()
+            .any(|(s, m)| *s == surface && !m.positions.is_empty())
+    };
+    assert!(
+        has(SF::PlatformTop),
+        "{name}: station platform must be built"
+    );
+    assert!(has(SF::FlatRoof), "{name}: platform canopy must be built");
+    assert!(
+        has(SF::SlateRoof) || has(SF::TileRoof) || has(SF::FlatRoof),
+        "{name}: station building roof must be built"
+    );
+    assert!(
+        chunk.station_labels.iter().any(|l| l.name == name),
+        "{name}: station name label must be built"
+    );
+    for label in &chunk.station_labels {
+        let smp = track.sample(st.s.clamp(0.0, alignment.length_m));
+        assert!(
+            label.pos.y > smp.position.y + 1.0,
+            "{name}: name label sits above the platform"
+        );
+    }
+    // The station is part of its chunk and is dropped when the train is far.
+    let mut kept = features.clone();
+    assert!(kept.retain_s_window(5000.0, 6000.0));
+    assert!(kept.stations.is_empty(), "stations drop behind the train");
+}
+
+#[test]
+fn osm_station_in_source_becomes_a_world_station() {
+    use super::corridor::*;
+    let json = r#"{
+      "elements": [
+        {"type":"way","id":1,"tags":{"railway":"rail","gauge":"1435","electrified":"contact_line","usage":"main"},
+         "geometry":[{"lat":56.10,"lon":-3.95},{"lat":56.11,"lon":-3.95}]},
+        {"type":"way","id":2,"tags":{"railway":"platform","ref":"1","name":"Stirling"},
+         "geometry":[{"lat":56.10,"lon":-3.951},{"lat":56.10,"lon":-3.949},{"lat":56.101,"lon":-3.949},{"lat":56.101,"lon":-3.951},{"lat":56.10,"lon":-3.951}]},
+        {"type":"node","id":3,"lat":56.1005,"lon":-3.95,"tags":{"railway":"station","name":"Stirling"}}
+      ]}"#;
+    let bbox = Bbox::new(56.09, -3.96, 56.12, -3.94);
+    let corridor = parse_overpass_corridor(json, bbox).expect("corridor");
+    let (alignment, track, mut dem) = station_test_alignment(&[(56.099, -3.95), (56.111, -3.95)]);
+    let features = super::world::project_features(&alignment, &corridor, &mut dem);
+    let st = features
+        .stations
+        .iter()
+        .find(|st| st.name == "Stirling")
+        .expect("OSM station reaches the world");
+    assert!(st.has_platform, "mapped platform belongs to the station");
+    station_world_check(&alignment, &features, &track, &mut dem, "Stirling");
+}
+
+#[test]
+fn os_station_in_source_becomes_a_world_station_without_platform_data() {
+    use super::corridor::CorridorData;
+    use super::os::{OsCorridor, OsLine, OsStation, apply_os_to_corridor};
+    let os = OsCorridor {
+        rail: vec![OsLine {
+            points: vec![LatLon::new(56.10, -3.95), LatLon::new(56.11, -3.95)],
+            name: "Line".into(),
+            class: "rail".into(),
+        }],
+        stations: vec![OsStation {
+            name: "OS Halt".into(),
+            pos: LatLon::new(56.1045, -3.95015),
+        }],
+        ..Default::default()
+    };
+    let mut corridor = CorridorData::default();
+    apply_os_to_corridor(&mut corridor, &os);
+    let (alignment, track, mut dem) = station_test_alignment(&[(56.099, -3.95), (56.111, -3.95)]);
+    let features = super::world::project_features(&alignment, &corridor, &mut dem);
+    let st = features
+        .stations
+        .iter()
+        .find(|st| st.name == "OS Halt")
+        .expect("OS station reaches the world");
+    assert!(
+        !st.has_platform,
+        "OS station point has no platform geometry"
+    );
+    station_world_check(&alignment, &features, &track, &mut dem, "OS Halt");
+}
+
+#[test]
+fn os_station_keeps_osm_stations_as_gap_fill() {
+    use super::corridor::CorridorData;
+    use super::map_data::Station;
+    use super::os::{OsCorridor, OsStation, apply_os_to_corridor};
+    let mut corridor = CorridorData::default();
+    corridor.rail.stations.push(Station {
+        name: "OSM Halt".into(),
+        pos: LatLon::new(56.1045, -3.95),
+        kind: "station".into(),
+    });
+    let os = OsCorridor {
+        stations: vec![OsStation {
+            name: "OS Halt".into(),
+            pos: LatLon::new(56.1045, -3.95),
+        }],
+        ..Default::default()
+    };
+    apply_os_to_corridor(&mut corridor, &os);
+    let names: Vec<&str> = corridor
+        .rail
+        .stations
+        .iter()
+        .map(|s| s.name.as_str())
+        .collect();
+    assert_eq!(names.first(), Some(&"OS Halt"), "OS comes before OSM");
+    assert!(names.contains(&"OSM Halt"), "OSM gap station is kept");
+}
+
+#[test]
+fn nwr_station_in_source_becomes_a_world_station() {
+    use super::corridor::CorridorData;
+    use super::map_data::{RailTags, RailWay, Station};
+    let corridor = CorridorData {
+        rail: super::map_data::RailData {
+            ways: vec![RailWay {
+                tags: RailTags {
+                    railway: "rail".into(),
+                    gauge_mm: Some(1435.0),
+                    electrified: "contact_line".into(),
+                    usage: "main".into(),
+                    way_id: -3_000_001,
+                    ..Default::default()
+                },
+                points: vec![LatLon::new(56.10, -3.95), LatLon::new(56.11, -3.95)],
+            }],
+            stations: vec![Station {
+                name: "NWR Halt".into(),
+                pos: LatLon::new(56.1045, -3.9501),
+                kind: "station".into(),
+            }],
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let (alignment, track, mut dem) = station_test_alignment(&[(56.099, -3.95), (56.111, -3.95)]);
+    let features = super::world::project_features(&alignment, &corridor, &mut dem);
+    assert_eq!(features.route_source, "NWR");
+    assert!(features.stations.iter().any(|st| st.name == "NWR Halt"));
+    station_world_check(&alignment, &features, &track, &mut dem, "NWR Halt");
+}
+
 #[test]
 fn corridor_query_asks_for_all_the_world_layers() {
     let bbox = Bbox::new(56.11, -3.99, 56.20, -3.92);

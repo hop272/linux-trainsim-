@@ -1165,7 +1165,7 @@ pub fn text_size(text: &str, scale: i32) -> (f32, f32) {
     (((n * 6 - 1).max(0) * scale) as f32, (7 * scale) as f32)
 }
 
-fn glyph(ch: char) -> Option<[u8; 7]> {
+pub(crate) fn glyph(ch: char) -> Option<[u8; 7]> {
     // Common accented letters map to their plain capital so place names in
     // any Latin-script country stay readable.
     let up = match ch {

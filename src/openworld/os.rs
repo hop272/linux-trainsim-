@@ -2194,7 +2194,18 @@ pub fn apply_os_to_corridor(corridor: &mut CorridorData, os: &OsCorridor) -> Str
         }
     }
     if !os.stations.is_empty() {
-        corridor.rail.stations = os.station_list();
+        // OS stations come ahead of OSM stations; keep any OSM station that
+        // the OS layer does not cover, as a gap fill.
+        let mut merged = os.station_list();
+        for st in corridor.rail.stations.drain(..) {
+            if !merged
+                .iter()
+                .any(|s| s.name == st.name && super::map_data::haversine_m(s.pos, st.pos) < 180.0)
+            {
+                merged.push(st);
+            }
+        }
+        corridor.rail.stations = merged;
     }
     if !os.buildings.is_empty() {
         // OS building polygons carry no height tags; use a general low-rise

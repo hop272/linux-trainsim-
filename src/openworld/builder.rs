@@ -263,6 +263,15 @@ pub struct PhotoChunk {
     pub obstacles: Vec<(Vec3, Vec3)>,
     /// Number of trees placed in this chunk (mapped and woodland scatter).
     pub tree_count: usize,
+    /// Floating station name labels for this chunk (world space text).
+    pub station_labels: Vec<StationLabel>,
+}
+
+/// One station name shown above its platform in world space.
+#[derive(Debug, Clone)]
+pub struct StationLabel {
+    pub name: String,
+    pub pos: Vec3,
 }
 
 impl PhotoChunk {
@@ -2954,6 +2963,11 @@ fn build_other_rails(
     }
 }
 
+fn platform_y(alignment: &Alignment, track: &TrackPath, p: Vec2) -> f32 {
+    let s = nearest_s_continuous(alignment, p).clamp(0.0, alignment.length_m);
+    track.sample(s).position.y
+}
+
 fn build_platforms(
     chunk: &mut PhotoChunk,
     alignment: &Alignment,
@@ -2969,22 +2983,24 @@ fn build_platforms(
         }
         let s_ref = pf.s.clamp(0.0, alignment.length_m);
         let shift = frame_shift(alignment, track, s_ref);
-        // Platform top sits at rail level, so the platform and track meet
-        // cleanly and neither floats above the other.
-        let y_top = track.sample(s_ref).position.y;
+        // Platform top follows the rail height under each vertex, so the
+        // platform meets the rail at the same height along the whole length.
         if pf.area && pf.outline.len() >= 3 {
             let pts: Vec<Vec2> = pf.outline.iter().map(|p| *p + shift).collect();
+            let ys: Vec<f32> = pf
+                .outline
+                .iter()
+                .map(|p| platform_y(alignment, track, *p))
+                .collect();
             let tris = triangulate(&pf.outline);
             for tri in tris {
-                let a = pts[tri[0] as usize];
-                let b = pts[tri[1] as usize];
-                let c = pts[tri[2] as usize];
+                let (ia, ib, ic) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
+                let (a, b, c) = (pts[ia], pts[ib], pts[ic]);
                 let (va, vb, vc) = (
-                    Vec3::new(a.x, y_top, a.y),
-                    Vec3::new(b.x, y_top, b.y),
-                    Vec3::new(c.x, y_top, c.y),
+                    Vec3::new(a.x, ys[ia], a.y),
+                    Vec3::new(b.x, ys[ib], b.y),
+                    Vec3::new(c.x, ys[ic], c.y),
                 );
-                // Face up regardless of the triangulation winding.
                 let mut n = (vb - va).cross(vc - va);
                 if n.y < 0.0 {
                     chunk.solid(Surface::PlatformTop).tri_n(
@@ -3014,20 +3030,20 @@ fn build_platforms(
                         WHITE,
                     );
                 }
+                let _ = n;
             }
             let n = pts.len();
             for i in 0..n {
-                let a = pts[i];
-                let b = pts[(i + 1) % n];
+                let j = (i + 1) % n;
+                let (a, b) = (pts[i], pts[j]);
+                let (ya, yb) = (ys[i], ys[j]);
                 let len = a.distance(b);
-                let y_low = y_top - 0.9;
-                let out = Vec3::new(b.y - a.y, 0.0, -(b.x - a.x)).normalize_or_zero();
                 chunk.solid(Surface::PlatformTop).quad(
                     [
-                        Vec3::new(a.x, y_low, a.y),
-                        Vec3::new(a.x, y_top, a.y),
-                        Vec3::new(b.x, y_top, b.y),
-                        Vec3::new(b.x, y_low, b.y),
+                        Vec3::new(a.x, ya - 0.9, a.y),
+                        Vec3::new(a.x, ya, a.y),
+                        Vec3::new(b.x, yb, b.y),
+                        Vec3::new(b.x, yb - 0.9, b.y),
                     ],
                     [
                         Vec2::new(0.0, 0.0),
@@ -3037,47 +3053,45 @@ fn build_platforms(
                     ],
                     WHITE,
                 );
-                let _ = out;
             }
         } else if pf.outline.len() >= 2 {
             for pair in pf.outline.windows(2) {
-                let a = pair[0] + shift;
-                let b = pair[1] + shift;
+                let (a_plain, b_plain) = (pair[0], pair[1]);
+                let a = a_plain + shift;
+                let b = b_plain + shift;
                 let dir = (b - a).normalize_or_zero();
                 if dir == Vec2::ZERO {
                     continue;
                 }
                 let nrm = Vec2::new(-dir.y, dir.x);
                 let hw = 1.6;
-                let y_low = y_top - 0.9;
+                let ya = platform_y(alignment, track, a_plain);
+                let yb = platform_y(alignment, track, b_plain);
                 let a0 = a + nrm * hw;
                 let a1 = a - nrm * hw;
                 let b0 = b + nrm * hw;
                 let b1 = b - nrm * hw;
                 let len = a.distance(b);
-                let y_surf = y_top + 0.08;
+                let y_surf_a = ya + 0.08;
+                let y_surf_b = yb + 0.08;
                 let uv = |p: Vec2| Vec2::new(p.x, p.y) / 2.0;
                 chunk.solid(Surface::PlatformEdge).quad(
                     [
-                        Vec3::new(a0.x, y_surf, a0.y),
-                        Vec3::new(a1.x, y_surf, a1.y),
-                        Vec3::new(b1.x, y_surf, b1.y),
-                        Vec3::new(b0.x, y_surf, b0.y),
+                        Vec3::new(a0.x, y_surf_a, a0.y),
+                        Vec3::new(a1.x, y_surf_a, a1.y),
+                        Vec3::new(b1.x, y_surf_b, b1.y),
+                        Vec3::new(b0.x, y_surf_b, b0.y),
                     ],
                     [uv(a0), uv(a1), uv(b1), uv(b0)],
                     WHITE,
                 );
-                for (p, q) in [(a0, b0), (a1, b1)] {
-                    let n_out = Vec3::new(q.x - p.x, 0.0, q.y - p.y)
-                        .cross(Vec3::Y)
-                        .normalize_or_zero();
-                    let _ = n_out;
+                for (p, q, yp, yq) in [(a0, b0, ya, yb), (a1, b1, ya, yb)] {
                     chunk.solid(Surface::PlatformTop).quad(
                         [
-                            Vec3::new(p.x, y_low, p.y),
-                            Vec3::new(p.x, y_surf, p.y),
-                            Vec3::new(q.x, y_surf, q.y),
-                            Vec3::new(q.x, y_low, q.y),
+                            Vec3::new(p.x, yp - 0.9, p.y),
+                            Vec3::new(p.x, yp + 0.08, p.y),
+                            Vec3::new(q.x, yq + 0.08, q.y),
+                            Vec3::new(q.x, yq - 0.9, q.y),
                         ],
                         [
                             Vec2::new(0.0, 0.0),
@@ -3089,27 +3103,426 @@ fn build_platforms(
                     );
                 }
                 // White safety line 0.45 m in from the platform edge.
-                let (e0, e1) = if side_of_track(alignment, track, a) > 0.0 {
-                    (a0, b0)
+                let (e0, e1, ye0, ye1) = if side_of_track(alignment, track, a_plain) > 0.0 {
+                    (a0, b0, ya, yb)
                 } else {
-                    (a1, b1)
+                    (a1, b1, ya, yb)
                 };
                 let to_mid = ((a + b) * 0.5 - e0).normalize_or_zero() * 0.45;
                 let l0 = e0 + to_mid;
                 let l1 = e1 + to_mid;
                 chunk.solid(Surface::PlatformLine).quad(
                     [
-                        Vec3::new(l0.x, y_surf + 0.006, l0.y),
-                        Vec3::new(l1.x, y_surf + 0.006, l1.y),
-                        Vec3::new(l1.x, y_surf + 0.006, l1.y),
-                        Vec3::new(l0.x, y_surf + 0.006, l0.y),
+                        Vec3::new(l0.x, ye0 + 0.086, l0.y),
+                        Vec3::new(l1.x, ye1 + 0.086, l1.y),
+                        Vec3::new(l1.x, ye1 + 0.086, l1.y),
+                        Vec3::new(l0.x, ye0 + 0.086, l0.y),
                     ],
                     [Vec2::ZERO; 4],
                     WHITE,
                 );
-                let _ = dir;
             }
         }
+    }
+}
+
+/// A platform built along the route for a station whose source has only the
+/// station point. It follows the track curve and the rail height, and its
+/// outer wall reaches the local ground.
+#[allow(clippy::too_many_arguments)]
+fn emit_generated_platform(
+    chunk: &mut PhotoChunk,
+    alignment: &Alignment,
+    dem: &mut DemCache,
+    track: &TrackPath,
+    s_lo: f32,
+    s_hi: f32,
+    side: f32,
+    shift: Vec2,
+) {
+    let inner = 2.45f32;
+    let outer = 5.85f32;
+    let step = 4.0f32;
+    let n = (((s_hi - s_lo) / step).ceil() as usize).max(1);
+    let mut rings: Vec<(Vec2, Vec2, f32, f32, f32)> = Vec::with_capacity(n + 1);
+    // (inner point, outer point, rail y, outer wall foot y, s)
+    for k in 0..=n {
+        let s = s_lo + (s_hi - s_lo) * k as f32 / n as f32;
+        let smp = track.sample(s.clamp(0.0, alignment.length_m));
+        let r = Vec2::new(smp.right().x, smp.right().z) * side;
+        let c = Vec2::new(smp.position.x, smp.position.z);
+        let pi = c + r * inner;
+        let po = c + r * outer;
+        let y = smp.position.y;
+        let foot = terrain_height(alignment, dem, po - shift).min(y - 0.25);
+        rings.push((pi, po, y, foot, s));
+    }
+    for pair in rings.windows(2) {
+        let (ia, oa, ya, fa, _sa) = pair[0];
+        let (ib, ob, yb, fb, _sb) = pair[1];
+        let len = ia.distance(ib);
+        let uv = |p: Vec2| Vec2::new(p.x, p.y) / 2.0;
+        // Top slab.
+        chunk.solid(Surface::PlatformTop).quad_n(
+            [
+                Vec3::new(ia.x, ya, ia.y),
+                Vec3::new(oa.x, ya, oa.y),
+                Vec3::new(ob.x, yb, ob.y),
+                Vec3::new(ib.x, yb, ib.y),
+            ],
+            [uv(ia), uv(oa), uv(ob), uv(ib)],
+            Vec3::Y,
+            WHITE,
+        );
+        // White edge coping beside the rail.
+        let edge_out = ia + (oa - ia).normalize_or_zero() * 0.42;
+        let ib_edge = ib + (ob - ib).normalize_or_zero() * 0.42;
+        chunk.solid(Surface::PlatformEdge).quad_n(
+            [
+                Vec3::new(ia.x, ya + 0.012, ia.y),
+                Vec3::new(edge_out.x, ya + 0.012, edge_out.y),
+                Vec3::new(ib_edge.x, yb + 0.012, ib_edge.y),
+                Vec3::new(ib.x, yb + 0.012, ib.y),
+            ],
+            [Vec2::ZERO; 4],
+            Vec3::Y,
+            WHITE,
+        );
+        // Safety line.
+        let line_in = ia + (oa - ia).normalize_or_zero() * 0.90;
+        let line_out = ia + (oa - ia).normalize_or_zero() * 0.98;
+        let ib_line_in = ib + (ob - ib).normalize_or_zero() * 0.90;
+        let ib_line_out = ib + (ob - ib).normalize_or_zero() * 0.98;
+        chunk.solid(Surface::PlatformLine).quad_n(
+            [
+                Vec3::new(line_in.x, ya + 0.02, line_in.y),
+                Vec3::new(line_out.x, ya + 0.02, line_out.y),
+                Vec3::new(ib_line_out.x, yb + 0.02, ib_line_out.y),
+                Vec3::new(ib_line_in.x, yb + 0.02, ib_line_in.y),
+            ],
+            [Vec2::ZERO; 4],
+            Vec3::Y,
+            WHITE,
+        );
+        // Outer wall down to local ground.
+        let nrm_out = Vec3::new((oa - ia).y, 0.0, -(oa - ia).x).normalize_or_zero() * side;
+        chunk.solid(Surface::PlatformTop).quad_n(
+            [
+                Vec3::new(oa.x, fa, oa.y),
+                Vec3::new(oa.x, ya, oa.y),
+                Vec3::new(ob.x, yb, ob.y),
+                Vec3::new(ob.x, fb, ob.y),
+            ],
+            [
+                Vec2::new(0.0, 0.0),
+                Vec2::new(0.0, 0.45),
+                Vec2::new(len / 2.0, 0.45),
+                Vec2::new(len / 2.0, 0.0),
+            ],
+            nrm_out,
+            WHITE,
+        );
+        // Wall under the platform edge, so the open side is closed.
+        chunk.solid(Surface::PlatformTop).quad_n(
+            [
+                Vec3::new(ia.x, fa, ia.y),
+                Vec3::new(ia.x, ya, ia.y),
+                Vec3::new(ib.x, yb, ib.y),
+                Vec3::new(ib.x, fb, ib.y),
+            ],
+            [Vec2::ZERO; 4],
+            -nrm_out,
+            WHITE,
+        );
+    }
+    // End walls.
+    for (ring, sign) in [(rings[0], -1.0f32), (*rings.last().unwrap(), 1.0f32)] {
+        let (pi, po, y, foot, _) = ring;
+        let end_dir = (po - pi).perp() * sign;
+        let nrm = Vec3::new(end_dir.x, 0.0, end_dir.y).normalize_or_zero();
+        chunk.solid(Surface::PlatformTop).quad_n(
+            [
+                Vec3::new(pi.x, foot, pi.y),
+                Vec3::new(pi.x, y, pi.y),
+                Vec3::new(po.x, y, po.y),
+                Vec3::new(po.x, foot, po.y),
+            ],
+            [Vec2::ZERO; 4],
+            nrm,
+            WHITE,
+        );
+    }
+}
+
+/// True when another railway line lies beside the route at this station on
+/// the chosen side. A station between two tracks gets platforms on both.
+fn other_track_on_side(
+    alignment: &Alignment,
+    features: &OwFeatures,
+    track: &TrackPath,
+    s_center: f32,
+    side: f32,
+) -> bool {
+    for rail in &features.rails {
+        if rail.points.len() < 2 {
+            continue;
+        }
+        for p in &rail.points {
+            let (rs, rd) = nearest_sd(alignment, *p);
+            if (rs - s_center).abs() > 35.0 || !(2.6..=9.5).contains(&rd) {
+                continue;
+            }
+            let smp = track.sample(rs.clamp(0.0, alignment.length_m));
+            let right = Vec2::new(smp.right().x, smp.right().z);
+            let c = Vec2::new(smp.position.x, smp.position.z);
+            if (*p - c).dot(right) * side > 0.0 {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Build station objects beside the track: generated platforms where the
+/// source has none, a platform canopy, a station building where no mapped
+/// station building exists, and a name board. The name is spawned as world
+/// text through `station_labels`.
+#[allow(clippy::too_many_arguments)]
+fn build_stations(
+    chunk: &mut PhotoChunk,
+    alignment: &Alignment,
+    features: &OwFeatures,
+    dem: &mut DemCache,
+    track: &TrackPath,
+    s0: f32,
+    s1: f32,
+) {
+    let in_chunk = |s: f32, radius: f32| s + radius >= s0 - 1.0 && s - radius <= s1 + 1.0;
+    for st in &features.stations {
+        if !in_chunk(st.s, st.radius + 20.0) {
+            continue;
+        }
+        let s_center = st.s.clamp(0.0, alignment.length_m);
+        let smp = track.sample(s_center);
+        let right3 = smp.right();
+        let right = Vec2::new(right3.x, right3.z);
+        let dir = Vec2::new(smp.heading.sin(), smp.heading.cos());
+        let center = Vec2::new(smp.position.x, smp.position.z);
+        let shift = frame_shift(alignment, track, s_center);
+        let half = st
+            .platform_half_len
+            .max(16.0)
+            .min((alignment.length_m * 0.45).max(16.0));
+        let s_lo = (s_center - half).max(0.0);
+        let s_hi = (s_center + half).min(alignment.length_m);
+        let mut side = if side_of_track(alignment, track, st.pos) >= 0.0 {
+            1.0
+        } else {
+            -1.0
+        };
+        if (st.pos - center).length() < 1.2 {
+            // Station node on the centre line: use the side of a mapped
+            // platform if one belongs to the station.
+            for pf in &features.platforms {
+                if pf.s + pf.radius >= s_center - 160.0 && pf.s - pf.radius <= s_center + 160.0 {
+                    let c = centroid(&pf.outline);
+                    let lateral = (c - center).dot(right);
+                    if lateral.abs() > 1.5 {
+                        side = if lateral >= 0.0 { 1.0 } else { -1.0 };
+                        break;
+                    }
+                }
+            }
+        }
+        // A station with no mapped platforms gets a platform on its side,
+        // and a second one when another track runs along the far side.
+        if !st.has_platform && s_hi > s_lo + 4.0 {
+            emit_generated_platform(chunk, alignment, dem, track, s_lo, s_hi, side, shift);
+            if other_track_on_side(alignment, features, track, s_center, -side) {
+                emit_generated_platform(chunk, alignment, dem, track, s_lo, s_hi, -side, shift);
+            }
+        }
+        let platform_offset = if st.has_platform { 4.4 } else { 4.0 };
+        let platform_pos = center + right * side * platform_offset;
+        // Canopy over the middle of the platform.
+        let cab_lo = (s_center - 14.0).max(0.0);
+        let cab_hi = (s_center + 14.0).min(alignment.length_m);
+        if cab_hi > cab_lo + 4.0 {
+            let cn = ((cab_hi - cab_lo) / 3.5).ceil() as usize;
+            let in_off = platform_offset - 1.45;
+            let out_off = platform_offset + 1.55;
+            let mut prev: Option<(Vec2, Vec2, f32)> = None;
+            for k in 0..=cn {
+                let s = cab_lo + (cab_hi - cab_lo) * k as f32 / cn as f32;
+                let sm = track.sample(s.clamp(0.0, alignment.length_m));
+                let rr = Vec2::new(sm.right().x, sm.right().z) * side;
+                let cc = Vec2::new(sm.position.x, sm.position.z);
+                let pi = cc + rr * in_off;
+                let po = cc + rr * out_off;
+                let y = sm.position.y + 3.35;
+                if let Some((pi0, po0, y0)) = prev {
+                    let tint = [0.82, 0.84, 0.88, 1.0];
+                    chunk.solid(Surface::FlatRoof).quad_n(
+                        [
+                            Vec3::new(pi0.x, y0, pi0.y),
+                            Vec3::new(po0.x, y0, po0.y),
+                            Vec3::new(po.x, y, po.y),
+                            Vec3::new(pi.x, y, pi.y),
+                        ],
+                        [Vec2::ZERO; 4],
+                        Vec3::Y,
+                        tint,
+                    );
+                    // Underside seen from the platform.
+                    chunk.solid(Surface::FlatRoof).quad_n(
+                        [
+                            Vec3::new(pi.x, y - 0.08, pi.y),
+                            Vec3::new(po.x, y - 0.08, po.y),
+                            Vec3::new(po0.x, y0 - 0.08, po0.y),
+                            Vec3::new(pi0.x, y0 - 0.08, pi0.y),
+                        ],
+                        [Vec2::ZERO; 4],
+                        Vec3::NEG_Y,
+                        [0.62, 0.64, 0.68, 1.0],
+                    );
+                }
+                prev = Some((pi, po, y));
+            }
+            // Columns on the outer edge at each end and the middle.
+            for s in [cab_lo + 1.0, s_center, cab_hi - 1.0] {
+                let sm = track.sample(s.clamp(0.0, alignment.length_m));
+                let rr = Vec2::new(sm.right().x, sm.right().z);
+                let cc = Vec2::new(sm.position.x, sm.position.z);
+                let cp = cc + rr * side * out_off;
+                let top = sm.position.y + 3.35;
+                let foot = terrain_height(alignment, dem, cp - shift).min(top - 1.0);
+                chunk.solid(Surface::MastSteel).box_yaw(
+                    Vec3::new(cp.x, (top + foot) * 0.5, cp.y),
+                    Vec3::new(0.11, (top - foot) * 0.5, 0.11),
+                    0.0,
+                    1.0,
+                    WHITE,
+                );
+            }
+        }
+        // A basic station building where the mapped data has no station
+        // building footprint at this station.
+        let has_building = features.buildings.iter().any(|b| {
+            matches!(
+                b.kind.as_str(),
+                "station" | "train_station" | "transportation"
+            ) && (b.s - s_center).abs() <= st.radius + 40.0
+                && b.outline.iter().any(|p| {
+                    let (ps, pd) = nearest_sd(alignment, *p);
+                    (ps - s_center).abs() < 70.0 && pd < 60.0
+                })
+        });
+        if !has_building && !proof_hidden("buildings") {
+            let u = dir;
+            let v = Vec2::new(-u.y, u.x);
+            let bcenter = center + right * side * 11.8;
+            let (hu, hv) = (6.2f32, 3.6f32);
+            let outline: Vec<Vec2> = [
+                bcenter - u * hu - v * hv,
+                bcenter + u * hu - v * hv,
+                bcenter + u * hu + v * hv,
+                bcenter - u * hu + v * hv,
+            ]
+            .into_iter()
+            .map(|p| p - shift)
+            .collect();
+            let ground = outline
+                .iter()
+                .map(|p| terrain_height(alignment, dem, *p))
+                .fold(f32::NEG_INFINITY, f32::max);
+            let building = super::world::OwBuilding {
+                outline,
+                height: 4.7,
+                kind: "station".to_string(),
+                roof: 1.6,
+                roof_shape: "gabled".to_string(),
+                wall_colour: Some([205, 184, 150]),
+                roof_colour: Some([92, 97, 108]),
+                levels: 1,
+                name: st.name.clone(),
+                shed: false,
+                shop: false,
+                s: s_center,
+                radius: 9.0,
+            };
+            add_building(chunk, alignment, dem, track, &building, ground);
+        }
+        // Name board on the platform, with letters built as small quads so
+        // the station name is readable in world space from both sides.
+        let board_center = platform_pos + right * side * 0.6;
+        let board_y = smp.position.y + 2.1;
+        let chars: Vec<char> = st.name.chars().take(32).collect();
+        let px = 0.16f32;
+        let text_w = ((chars.len() * 6).saturating_sub(1)) as f32 * px;
+        let bw = (text_w + 0.7).clamp(3.2, 9.0);
+        let bh = 0.62f32;
+        let p0 = board_center - dir * bw / 2.0;
+        let p1 = board_center + dir * bw / 2.0;
+        chunk.solid(Surface::FrameWhite).quad_two_sided(
+            [
+                Vec3::new(p0.x, board_y - bh, p0.y),
+                Vec3::new(p1.x, board_y - bh, p1.y),
+                Vec3::new(p1.x, board_y + bh, p1.y),
+                Vec3::new(p0.x, board_y + bh, p0.y),
+            ],
+            [Vec2::ZERO; 4],
+            [0.055, 0.075, 0.12, 1.0],
+        );
+        for (ci, ch) in chars.iter().enumerate() {
+            let Some(rows) = super::map::glyph(*ch) else {
+                continue;
+            };
+            for (row, bits) in rows.iter().enumerate() {
+                for col in 0..5 {
+                    if bits & (0x10 >> col) == 0 {
+                        continue;
+                    }
+                    // Column along the track, row measured from the board centre.
+                    let along = (ci as f32 * 6.0 + col as f32) * px - text_w * 0.5 + px * 0.5;
+                    let up = (3.0 - row as f32) * px;
+                    let half = px * 0.46;
+                    let base = board_center + dir * along;
+                    let y = board_y + up;
+                    let n = right * side;
+                    for shift in [-0.12f32, 0.12f32] {
+                        let c = base + n * shift;
+                        let a = c - dir * half;
+                        let b = c + dir * half;
+                        chunk.solid(Surface::PlatformLine).quad_two_sided(
+                            [
+                                Vec3::new(a.x, y - half, a.y),
+                                Vec3::new(b.x, y - half, b.y),
+                                Vec3::new(b.x, y + half, b.y),
+                                Vec3::new(a.x, y + half, a.y),
+                            ],
+                            [Vec2::ZERO; 4],
+                            WHITE,
+                        );
+                    }
+                }
+            }
+        }
+        for ps in [p0, p1] {
+            let foot = terrain_height(alignment, dem, ps - shift).min(board_y);
+            chunk.solid(Surface::MastSteel).box_yaw(
+                Vec3::new(ps.x, (board_y + foot) * 0.5, ps.y),
+                Vec3::new(0.06, (board_y - foot) * 0.5, 0.06),
+                0.0,
+                1.0,
+                WHITE,
+            );
+        }
+        // Metadata for tests and chunk checks: the name is drawn as mesh
+        // lettering on the board above (no screen-space overlay).
+        chunk.station_labels.push(StationLabel {
+            name: st.name.clone(),
+            pos: Vec3::new(board_center.x, board_y, board_center.y),
+        });
     }
 }
 
@@ -7167,6 +7580,7 @@ pub fn build_photo_chunk(
         );
     }
     build_platforms(&mut chunk, alignment, features, track, s0, s1);
+    build_stations(&mut chunk, alignment, features, dem, track, s0, s1);
     if !proof_hidden("buildings") {
         for (b, pad) in chunk_buildings.iter().zip(pads.iter()) {
             add_building(&mut chunk, alignment, dem, track, b, pad.y);
