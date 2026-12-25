@@ -1032,7 +1032,8 @@ fn build_terrain(
     pads: &[BuildingPad],
     waters: &[WaterBed],
 ) {
-    let step = 6.25f32;
+    const STEP: f32 = 3.125;
+    let step = STEP;
     // Columns along the line: the uniform grid plus a pair of columns just
     // in front of and just inside every tunnel portal in reach. The thin
     // strip between a portal column pair is left open over the bore opening
@@ -1059,9 +1060,10 @@ fn build_terrain(
     cols_s.sort_by(f32::total_cmp);
     cols_s.dedup_by(|a, b| (*a - *b).abs() < 0.005);
     let cols = cols_s.len();
-    // Rows across the line: the uniform grid plus a pair of rows at the
-    // portal opening edge, so the strip left open at a portal matches the
-    // bore opening and the tunnel cover bridges the bore roof cleanly.
+    // Rows across the line: the same uniform grid for every chunk, plus a
+    // fixed pair of rows at the portal opening edge. Keeping these rows in
+    // every chunk makes the shared edge of two neighbouring chunks use the
+    // exact same row positions and heights, portal or not.
     let opening_half = BORE_HALF_W + 1.4;
     let uniform_rows = ((2.0 * TERRAIN_HALF_WIDTH_M) / step).ceil() as usize + 1;
     let mut row_off: Vec<f32> = (0..uniform_rows)
@@ -1070,11 +1072,8 @@ fn build_terrain(
                 + 2.0 * TERRAIN_HALF_WIDTH_M * r as f32 / (uniform_rows - 1) as f32
         })
         .collect();
-    let has_portal = !portals.is_empty();
-    if has_portal {
-        row_off.push(-opening_half);
-        row_off.push(opening_half);
-    }
+    row_off.push(-opening_half);
+    row_off.push(opening_half);
     row_off.sort_by(f32::total_cmp);
     row_off.dedup_by(|a, b| (*a - *b).abs() < 0.01);
     let rows = row_off.len();
@@ -1181,10 +1180,103 @@ fn build_terrain(
             chunk.ground.indices.extend_from_slice(&[a, b, d, b, e, d]);
         }
     }
+    close_terrain_ground(chunk, cols, rows);
     build_rail_ground_ribbons(
         chunk, alignment, features, dem, track, s0, s1, pads, waters, &cols_s, &row_off, &weights,
         &grid,
     );
+}
+
+/// Close the terrain grid into a solid sheet: add a deep perimeter skirt and
+/// a downward underside so a chunk never shows an open edge or a void under a
+/// steep cut. Neighbouring chunks still share the exact same top edge heights.
+fn close_terrain_ground(chunk: &mut PhotoChunk, cols: usize, rows: usize) {
+    if cols < 2 || rows < 2 || chunk.ground.positions.len() < cols * rows {
+        return;
+    }
+    const SKIRT_DEPTH: f32 = 3.0;
+    let mut ring: Vec<usize> = Vec::with_capacity(2 * (cols + rows));
+    for c in 0..cols {
+        ring.push(c * rows);
+    }
+    for r in 1..rows {
+        ring.push((cols - 1) * rows + r);
+    }
+    for c in (0..cols - 1).rev() {
+        ring.push(c * rows + rows - 1);
+    }
+    for r in (1..rows - 1).rev() {
+        ring.push(r);
+    }
+    let count = ring.len();
+    if count < 3 {
+        return;
+    }
+    let mut centre = Vec3::ZERO;
+    let mut min_bottom = f32::INFINITY;
+    for &i in &ring {
+        let p = Vec3::from(chunk.ground.positions[i]);
+        centre += p;
+        min_bottom = min_bottom.min(p.y - SKIRT_DEPTH);
+    }
+    centre /= count as f32;
+    // Side wall: top perimeter vertex to a vertex well below it.
+    let mut bottom = Vec::with_capacity(count);
+    for &i in &ring {
+        let p = Vec3::from(chunk.ground.positions[i]);
+        let colour = chunk.ground.colors[i];
+        let idx = chunk.ground.vertex(
+            Vec3::new(p.x, p.y - SKIRT_DEPTH, p.z),
+            Vec3::NEG_Y,
+            Vec2::new(p.x, p.z),
+            colour,
+        );
+        bottom.push(idx);
+    }
+    for k in 0..count {
+        let ka = ring[k];
+        let kb = ring[(k + 1) % count];
+        let pa = Vec3::from(chunk.ground.positions[ka]);
+        let pb = Vec3::from(chunk.ground.positions[kb]);
+        let pba = Vec3::from(chunk.ground.positions[bottom[k] as usize]);
+        let pbb = Vec3::from(chunk.ground.positions[bottom[(k + 1) % count] as usize]);
+        let mid = (pa + pb) * 0.5;
+        let outward = Vec3::new(mid.x - centre.x, 0.0, mid.z - centre.z).normalize_or_zero();
+        let colour = chunk.ground.colors[ka];
+        let mut pts = [pa, pb, pbb, pba];
+        let mut uvs = [
+            Vec2::new(pa.x, pa.z),
+            Vec2::new(pb.x, pb.z),
+            Vec2::new(pbb.x, pbb.z),
+            Vec2::new(pba.x, pba.z),
+        ];
+        let n = (pts[1] - pts[0]).cross(pts[3] - pts[0]);
+        if n.dot(outward) < 0.0 {
+            pts.reverse();
+            uvs.reverse();
+        }
+        chunk.ground.quad(pts, uvs, colour);
+    }
+    // Underside cap: a fan below the skirt that closes the bottom of the sheet.
+    let under_y = min_bottom - SKIRT_DEPTH;
+    let under = chunk.ground.vertex(
+        Vec3::new(centre.x, under_y, centre.z),
+        Vec3::NEG_Y,
+        Vec2::new(centre.x, centre.z),
+        chunk.ground.colors[ring[0]],
+    );
+    for k in 0..count {
+        let mut a = bottom[k];
+        let mut b = bottom[(k + 1) % count];
+        let pa = Vec3::from(chunk.ground.positions[a as usize]);
+        let pb = Vec3::from(chunk.ground.positions[b as usize]);
+        let pu = Vec3::from(chunk.ground.positions[under as usize]);
+        let n = (pb - pa).cross(pu - pa);
+        if n.y > 0.0 {
+            std::mem::swap(&mut a, &mut b);
+        }
+        chunk.ground.indices.extend_from_slice(&[a, b, under]);
+    }
 }
 
 /// Terrain surface weights at route coordinates (s, lateral offset), taken
@@ -1372,6 +1464,19 @@ fn build_rail_ground_ribbons(
                 .unwrap_or(natural);
             let blend = ((natural - bed).abs() * 1.8 + 2.4).max(3.6).min(80.0);
             let outer = 3.6 + blend + 1.0;
+            // A strip wider than the terrain grid cannot be matched to the
+            // coarse surface at its edge. Leave those rails to the grid instead
+            // of building a raised strip or cut face over ground it has no
+            // samples for.
+            let lat_here = route_profile_at(alignment, *p).1;
+            if lat_here + outer > TERRAIN_HALF_WIDTH_M - 2.0 {
+                if samples.len() >= 2 {
+                    runs.push(std::mem::take(&mut samples));
+                } else {
+                    samples.clear();
+                }
+                continue;
+            }
             samples.push((*p, *right, *arc, Vec2::ZERO, Vec2::ZERO, outer));
         }
         if samples.len() >= 2 {
@@ -1399,6 +1504,7 @@ fn build_rail_ground_ribbons(
             let nr = row_fracs.len();
             let nc = samples.len();
             let mut pos: Vec<Vec3> = Vec::with_capacity(nc * nr);
+            let mut bottoms: Vec<f32> = Vec::with_capacity(nc * nr);
             let mut wts: Vec<[f32; 4]> = Vec::with_capacity(nc * nr);
             let mut shifts: Vec<Vec2> = Vec::with_capacity(nc);
             for (p, right, _arc, _a, _b, outer) in &samples {
@@ -1437,6 +1543,9 @@ fn build_rail_ground_ribbons(
                     let edge = f.abs() >= 0.999;
                     let y = ribbon_vertex_y(y, coarse, edge);
                     pos.push(Vec3::new(qp.x, y, qp.y));
+                    // Bottom of the closed strip shell goes below the coarse
+                    // ground, so no cut side or end can show a void under it.
+                    bottoms.push(coarse - 1.0);
                     // Use the same coarse terrain weights as the ground around the
                     // strip, interpolated at this point's route coordinates. This
                     // keeps the surface blend identical, so no separate green or
@@ -1486,37 +1595,76 @@ fn build_rail_ground_ribbons(
                     chunk.ground.indices.extend_from_slice(&[a, b, d, b, e, d]);
                 }
             }
-            // Small vertical skirt at both outer edges hides any hairline gap
-            // between this refined strip and the coarser ground triangles.
-            for (edge_r, sgn) in [(0usize, -1.0f32), (nr - 1, 1.0)] {
-                let skirt_base = chunk.ground.positions.len() as u32;
-                for c in 0..nc {
-                    let idx = c * nr + edge_r;
+            // Closed shell: bottom layer below the coarse ground, side walls on
+            // all four edges and a bottom face. A refined cut face then has no
+            // open side or underside anywhere.
+            let bottom_base = chunk.ground.positions.len() as u32;
+            for c in 0..nc {
+                for rr in 0..nr {
+                    let idx = c * nr + rr;
                     let p = pos[idx];
                     chunk.ground.vertex(
-                        p - Vec3::Y * 0.6,
-                        normals[idx],
+                        Vec3::new(p.x, bottoms[idx], p.z),
+                        Vec3::NEG_Y,
                         Vec2::new(p.x, p.z),
                         wts[idx],
                     );
                 }
-                for c in 0..nc - 1 {
-                    let top_a = base_idx + (c * nr + edge_r) as u32;
-                    let top_b = base_idx + ((c + 1) * nr + edge_r) as u32;
-                    let bot_a = skirt_base + c as u32;
-                    let bot_b = skirt_base + c as u32 + 1;
-                    if sgn < 0.0 {
-                        chunk
-                            .ground
-                            .indices
-                            .extend_from_slice(&[top_a, top_b, bot_b, top_a, bot_b, bot_a]);
-                    } else {
-                        chunk
-                            .ground
-                            .indices
-                            .extend_from_slice(&[top_a, bot_b, top_b, top_a, bot_a, bot_b]);
-                    }
+            }
+            for c in 0..nc - 1 {
+                for rr in 0..nr - 1 {
+                    let a = bottom_base + (c * nr + rr) as u32;
+                    let b = a + 1;
+                    let d = bottom_base + ((c + 1) * nr + rr) as u32;
+                    let e = d + 1;
+                    // Reverse winding so the bottom faces downward.
+                    chunk.ground.indices.extend_from_slice(&[a, d, b, b, d, e]);
                 }
+            }
+            let mut ring: Vec<(usize, usize)> = Vec::with_capacity(2 * (nc + nr));
+            for c in 0..nc {
+                ring.push((c, 0));
+            }
+            for rr in 1..nr {
+                ring.push((nc - 1, rr));
+            }
+            for c in (0..nc - 1).rev() {
+                ring.push((c, nr - 1));
+            }
+            for rr in (1..nr - 1).rev() {
+                ring.push((0, rr));
+            }
+            let mut centre = Vec3::ZERO;
+            for &(c, rr) in &ring {
+                centre += pos[c * nr + rr];
+            }
+            centre /= ring.len().max(1) as f32;
+            for k in 0..ring.len() {
+                let (ca, ra) = ring[k];
+                let (cb, rb) = ring[(k + 1) % ring.len()];
+                let ia = ca * nr + ra;
+                let ib = cb * nr + rb;
+                let pa = pos[ia];
+                let pb = pos[ib];
+                let pba = Vec3::new(pa.x, bottoms[ia], pa.z);
+                let pbb = Vec3::new(pb.x, bottoms[ib], pb.z);
+                let mid = (pa + pb) * 0.5;
+                let outward =
+                    Vec3::new(mid.x - centre.x, 0.0, mid.z - centre.z).normalize_or_zero();
+                let colour = wts[ia];
+                let mut pts = [pa, pb, pbb, pba];
+                let mut uvs = [
+                    Vec2::new(pa.x, pa.z),
+                    Vec2::new(pb.x, pb.z),
+                    Vec2::new(pbb.x, pbb.z),
+                    Vec2::new(pba.x, pba.z),
+                ];
+                let n = (pts[1] - pts[0]).cross(pts[3] - pts[0]);
+                if n.dot(outward) < 0.0 {
+                    pts.reverse();
+                    uvs.reverse();
+                }
+                chunk.ground.quad(pts, uvs, colour);
             }
         }
     }
@@ -8439,7 +8587,11 @@ mod tests {
     /// Write a small synthetic DEM tile around the test alignment. With
     /// `corrupt_east` the east half of the southern sub-tile row is damaged,
     /// so some real DEM heights exist and some lookups fail.
-    fn write_test_dem(root: &std::path::Path, corrupt_east: bool) {
+    fn write_test_dem_with(
+        root: &std::path::Path,
+        corrupt_east: bool,
+        height: &dyn Fn(usize, usize) -> f32,
+    ) {
         use super::super::dem::tile_name;
         use std::io::Write;
         let tile_dir = root.join("dem").join(tile_name(56, -4));
@@ -8456,7 +8608,7 @@ mod tests {
                 for lx in 0..tw {
                     let row = ty * th + ly;
                     let col = tx * tw + lx;
-                    vals.push(20.0f32 + row as f32 * 3.0 + col as f32 * 0.2);
+                    vals.push(height(col as usize, row as usize));
                 }
             }
             let raw: Vec<u8> = vals.iter().flat_map(|v| v.to_be_bytes()).collect();
@@ -8531,6 +8683,30 @@ mod tests {
             head[c..c + 4].copy_from_slice(&1u32.to_le_bytes());
         }
         std::fs::write(tile_dir.join("head.bin"), head).expect("test DEM header");
+    }
+
+    fn write_test_dem(root: &std::path::Path, corrupt_east: bool) {
+        write_test_dem_with(root, corrupt_east, &|col, row| {
+            20.0 + row as f32 * 3.0 + col as f32 * 0.2
+        });
+    }
+
+    /// Smooth synthetic hill around the straight test alignment. The tile
+    /// spans 64 pixels at 0.0002 degrees; the hill rises 70 m over 90 m.
+    fn write_test_dem_hill(root: &std::path::Path) {
+        const NORTH: f64 = 56.132;
+        const WEST: f64 = -3.946;
+        const SCALE: f64 = 0.0002;
+        let (mx, mz) = super::super::route_build::metres_per_deg(56.125);
+        write_test_dem_with(root, false, &|col, row| {
+            let lat = NORTH - (row as f64 + 0.5) * SCALE;
+            let lon = WEST + (col as f64 + 0.5) * SCALE;
+            let x = (lon + 3.94) * mx;
+            let z = (lat - 56.12) * mz;
+            let r2 = (x - 120.0).powi(2) / (2.0 * 90.0 * 90.0)
+                + (z - 60.0).powi(2) / (2.0 * 90.0 * 90.0);
+            (170.0 + 70.0 * (-r2).exp()) as f32
+        });
     }
 
     fn ribbon_outline() -> Vec<Vec2> {
@@ -10971,5 +11147,254 @@ mod tests {
         // Sleepers: 0.65 m spacing at the mid-curve.
         let sleepers = mesh_of(&chunk, Surface::Sleeper).expect("sleepers");
         assert!(sleepers.boxes.len() > 20, "sleepers emitted on curve");
+    }
+
+    #[test]
+    fn neighbouring_chunks_agree_on_their_shared_ground_edge() {
+        let (alignment, track, _dem, _features) = sample_alignment();
+        let root = test_dem_root("hill-edge");
+        write_test_dem_hill(&root);
+        let mut dem = DemCache::with_root(root.clone());
+        let seam_s = 60.0f32;
+        let a = build_photo_chunk(
+            &alignment,
+            &OwFeatures::default(),
+            &mut dem,
+            &track,
+            0.0,
+            seam_s,
+            Quality::Low,
+        );
+        let b = build_photo_chunk(
+            &alignment,
+            &OwFeatures::default(),
+            &mut dem,
+            &track,
+            seam_s,
+            120.0,
+            Quality::Low,
+        );
+        let seam_z = track.sample(seam_s).position.z;
+        let edge_heights = |chunk: &PhotoChunk| -> std::collections::BTreeMap<i64, f32> {
+            let mut out = std::collections::BTreeMap::new();
+            for p in &chunk.ground.positions {
+                if (p[2] - seam_z).abs() < 0.05 && p[0].abs() <= TERRAIN_HALF_WIDTH_M + 0.5 {
+                    let key = (p[0] * 1000.0).round() as i64;
+                    let y = out.entry(key).or_insert(f32::NEG_INFINITY);
+                    *y = y.max(p[1]);
+                }
+            }
+            out
+        };
+        let ea = edge_heights(&a);
+        let eb = edge_heights(&b);
+        assert!(
+            ea.len() > 40 && eb.len() > 40,
+            "shared ground edge has enough samples: {} and {}",
+            ea.len(),
+            eb.len()
+        );
+        assert_eq!(ea.len(), eb.len(), "both chunks use the same edge rows");
+        let mut worst = 0.0f32;
+        for (x, ya) in &ea {
+            let yb = eb.get(x).expect("matching edge vertex in the next chunk");
+            worst = worst.max((ya - yb).abs());
+        }
+        assert!(worst < 1e-3, "ground edge step between chunks: {worst} m");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn synthetic_hill_through_the_builder_is_a_smooth_slope_not_plates() {
+        let (alignment, track, _dem, _features) = sample_alignment();
+        let root = test_dem_root("hill-smooth");
+        write_test_dem_hill(&root);
+        let mut dem = DemCache::with_root(root.clone());
+        let chunk = build_photo_chunk(
+            &alignment,
+            &OwFeatures::default(),
+            &mut dem,
+            &track,
+            0.0,
+            120.0,
+            Quality::Low,
+        );
+        // One terrain grid column through the hill, away from the track bench.
+        let spacing = 120.0f32 / 39.0;
+        let s_col = spacing * 20.0;
+        let z_col = track.sample(s_col).position.z;
+        let mut row: Vec<(f32, f32)> = chunk
+            .ground
+            .positions
+            .iter()
+            .filter(|p| (p[2] - z_col).abs() < 0.2 && p[0] > 55.0 && p[0] < 235.0)
+            .map(|p| (p[0], p[1]))
+            .collect();
+        row.sort_by(|a, b| a.0.total_cmp(&b.0));
+        assert!(
+            row.len() > 45,
+            "ground is sampled finely enough: {} vertices",
+            row.len()
+        );
+        let mut max_dx = 0.0f32;
+        for w in row.windows(2) {
+            max_dx = max_dx.max(w[1].0 - w[0].0);
+        }
+        assert!(max_dx < 4.0, "terrain grid step is too coarse: {max_dx} m");
+        let ymin = row.iter().map(|p| p.1).fold(f32::INFINITY, f32::min);
+        let ymax = row.iter().map(|p| p.1).fold(f32::NEG_INFINITY, f32::max);
+        assert!(ymax - ymin > 12.0, "hill keeps its height: {ymin}..{ymax}");
+        // On the far flank, clear of the track cutting and the hilltop, every
+        // step descends and the slope changes smoothly, not in flat plates.
+        let peak = row
+            .iter()
+            .enumerate()
+            .max_by(|a, b| a.1.1.total_cmp(&b.1.1))
+            .map(|(i, _)| i)
+            .expect("hill peak");
+        let peak_x = row[peak].0;
+        assert!(
+            (100.0..215.0).contains(&peak_x),
+            "synthetic hill peak is inside the sampled row: {peak_x}"
+        );
+        let mut slopes = Vec::new();
+        for w in row.windows(2) {
+            if w[0].0 >= peak_x + 8.0 && w[1].0 <= 232.0 {
+                let dx = w[1].0 - w[0].0;
+                slopes.push((w[1].1 - w[0].1) / dx.max(1e-4));
+            }
+        }
+        assert!(slopes.len() > 8, "hill flank samples: {}", slopes.len());
+        assert!(
+            slopes.iter().all(|s| *s < -0.005),
+            "hill flank must fall smoothly without flat steps: {slopes:?}"
+        );
+        let max_jump = slopes
+            .windows(2)
+            .map(|w| (w[1] - w[0]).abs())
+            .fold(0.0f32, f32::max);
+        assert!(max_jump < 0.12, "slope jumps between plates: {max_jump}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn cut_face_ground_is_closed_with_no_open_hole() {
+        let (alignment, track, _dem, _features) = sample_alignment();
+        let root = test_dem_root("cut-closed");
+        write_test_dem_hill(&root);
+        let mut dem = DemCache::with_root(root.clone());
+        let chunk = build_photo_chunk(
+            &alignment,
+            &OwFeatures::default(),
+            &mut dem,
+            &track,
+            0.0,
+            120.0,
+            Quality::Low,
+        );
+        let ys = chunk.ground.positions.iter().take(40 * 163).map(|p| p[1]);
+        let ymin = ys.clone().fold(f32::INFINITY, f32::min);
+        let ymax = ys.fold(f32::NEG_INFINITY, f32::max);
+        assert!(ymax - ymin > 10.0, "the test chunk has a real cutting face");
+        // Weld vertices by position; a closed ground mesh has every edge in
+        // exactly two triangles, so no cut side or underside is left open.
+        let mut weld: std::collections::HashMap<(i64, i64, i64), u32> =
+            std::collections::HashMap::new();
+        let mut remap = Vec::with_capacity(chunk.ground.positions.len());
+        for p in &chunk.ground.positions {
+            let key = (
+                (p[0] * 1000.0).round() as i64,
+                (p[1] * 1000.0).round() as i64,
+                (p[2] * 1000.0).round() as i64,
+            );
+            let next = weld.len() as u32;
+            remap.push(*weld.entry(key).or_insert(next));
+        }
+        let mut edges: std::collections::HashMap<(u32, u32), u32> =
+            std::collections::HashMap::new();
+        for tri in chunk.ground.indices.chunks(3) {
+            if tri.len() < 3 {
+                continue;
+            }
+            let a = remap[tri[0] as usize];
+            let b = remap[tri[1] as usize];
+            let c = remap[tri[2] as usize];
+            if a == b || b == c || a == c {
+                continue;
+            }
+            for (u, v) in [(a, b), (b, c), (c, a)] {
+                let key = if u < v { (u, v) } else { (v, u) };
+                *edges.entry(key).or_insert(0) += 1;
+            }
+        }
+        assert!(edges.len() > 1000, "cut mesh has triangles");
+        let open = edges.values().filter(|c| **c != 2).count();
+        assert_eq!(open, 0, "ground has {open} open edges around the cut");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn missing_dem_sample_keeps_the_real_hillside_slope_not_a_flat_plate() {
+        let (mut alignment, track, _dem, _features) = sample_alignment();
+        alignment.ground_profile_m.fill(10.0);
+        let bad_root = std::env::temp_dir().join(format!(
+            "lts-job15-missing-dem-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::write(&bad_root, b"not a folder").expect("blocking file");
+        let mut dem = DemCache::with_root(bad_root.clone());
+        let base = alignment.base_elev_m;
+        // Known real ground west of the missing area, on a real cross slope.
+        for xi in 0..=8 {
+            let x = -100.0 + xi as f32 * 25.0;
+            for zi in -3..=8 {
+                let z = zi as f32 * 30.0;
+                let p = Vec2::new(x, z);
+                let ll = super::super::route_build::from_local(alignment.origin, p);
+                dem.remember_ground(ll.lat, ll.lon, base + (-20.0 + 0.30 * x));
+            }
+        }
+        let chunk = build_photo_chunk(
+            &alignment,
+            &OwFeatures::default(),
+            &mut dem,
+            &track,
+            0.0,
+            120.0,
+            Quality::Low,
+        );
+        let spacing = 120.0f32 / 39.0;
+        let z_col = track.sample(spacing * 20.0).position.z;
+        let mut row: Vec<(f32, f32)> = chunk
+            .ground
+            .positions
+            .iter()
+            .filter(|p| (p[2] - z_col).abs() < 0.2 && p[0] > 135.0 && p[0] < 235.0)
+            .map(|p| (p[0], p[1]))
+            .collect();
+        row.sort_by(|a, b| a.0.total_cmp(&b.0));
+        assert!(row.len() > 10, "missing-DEM ground vertices: {}", row.len());
+        let n = row.len() as f32;
+        let mx = row.iter().map(|p| p.0).sum::<f32>() / n;
+        let my = row.iter().map(|p| p.1).sum::<f32>() / n;
+        let (mut sxx, mut sxy) = (0.0f32, 0.0f32);
+        for (x, y) in &row {
+            sxx += (*x - mx) * (*x - mx);
+            sxy += (*x - mx) * (*y - my);
+        }
+        let slope = sxy / sxx.max(1e-6);
+        let ymin = row.iter().map(|p| p.1).fold(f32::INFINITY, f32::min);
+        let ymax = row.iter().map(|p| p.1).fold(f32::NEG_INFINITY, f32::max);
+        assert!(
+            slope > 0.06 && ymax - ymin > 4.0,
+            "missing DEM fallback became a flat plate: slope {slope}, range {}..{}",
+            ymin,
+            ymax
+        );
+        let _ = std::fs::remove_file(&bad_root);
     }
 }

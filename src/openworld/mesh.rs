@@ -248,33 +248,53 @@ pub(crate) fn nearest_s(alignment: &Alignment, p: Vec2) -> f32 {
     best.1
 }
 
-/// Ground height from the DEM with a ring filter. The Copernicus surface
-/// model includes buildings and tree canopy, which stand 10 to 30 m over
-/// the streets in a city. Nine samples on a 100 m ring plus the centre are
-/// taken and the second lowest is used, so roofs and canopy are dropped
-/// while hills, valleys and cuttings stay.
-fn ring_ground(dem: &mut DemCache, lat: f64, lon: f64) -> Option<f32> {
-    let c = dem.height(lat, lon).ok()?;
+/// Ground height from the real DEM as a smooth local mean. The Copernicus
+/// surface model includes roofs and tree canopy, so samples far above the
+/// local mean are down-weighted. A symmetric weighted mean keeps a uniform
+/// slope exact and is continuous from point to point, so hills stay smooth
+/// instead of becoming flat plates or terraces.
+fn local_ground(dem: &mut DemCache, lat: f64, lon: f64) -> Option<f32> {
     let (mx, mz) = super::route_build::metres_per_deg(lat);
-    let r = 100.0f64;
-    // Sixteen samples on the ring: a denser ring finds a street or a clearing
-    // between the trees and roofs more often than eight samples do.
-    let mut v = [0.0f32; 17];
-    v[0] = c;
-    let mut k = 1usize;
-    for j in 0..16 {
-        let a = j as f64 * std::f64::consts::TAU / 16.0;
-        let la = lat + a.cos() * r / mz.max(1.0);
-        let lo = lon + a.sin() * r / mx.max(1.0);
-        if let Ok(h) = dem.height(la, lo) {
-            v[k] = h;
-            k += 1;
+    let center = dem.height(lat, lon).ok()?;
+    let mut pts: Vec<(f64, f64)> = Vec::with_capacity(25);
+    let mut base: Vec<f64> = Vec::with_capacity(25);
+    pts.push((center as f64, 2.0));
+    base.push(2.0);
+    for (radius, count, weight) in [(45.0f64, 8usize, 1.0f64), (85.0f64, 16usize, 0.7f64)] {
+        for j in 0..count {
+            let a = j as f64 * std::f64::consts::TAU / count as f64;
+            let dz = a.cos() * radius;
+            let dx = a.sin() * radius;
+            let la = lat + dz / mz.max(1.0);
+            let lo = lon + dx / mx.max(1.0);
+            if let Ok(h) = dem.height(la, lo) {
+                pts.push((h as f64, weight));
+                base.push(weight);
+            }
         }
     }
-    v[..k].sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-    // The second lowest sample: a street between tall buildings stands a
-    // third to half of a ring below the roofs around it.
-    Some(v[1.min(k - 1)])
+    let mut weights = base.clone();
+    let mut mean = center as f64;
+    for pass in 0..3 {
+        let mut sum = 0.0f64;
+        let mut weight_sum = 0.0f64;
+        for (&(h, _), &w) in pts.iter().zip(weights.iter()) {
+            sum += h * w;
+            weight_sum += w;
+        }
+        if weight_sum <= 0.0 {
+            return Some(center);
+        }
+        mean = sum / weight_sum;
+        if pass == 2 {
+            break;
+        }
+        for (i, &(h, _)) in pts.iter().enumerate() {
+            let over = ((h - mean).abs() - 6.0).max(0.0);
+            weights[i] = base[i] / (1.0 + (over / 8.0).powi(2));
+        }
+    }
+    Some(mean as f32)
 }
 
 /// Ground height from the DEM, smoothed. The ring filter above is noisy:
@@ -343,18 +363,7 @@ pub(crate) fn dem_ground(dem: &mut DemCache, lat: f64, lon: f64) -> Option<f32> 
     let ground = if let Some(h) = proof_ground(lat, lon) {
         Some(h)
     } else {
-        let (mx, mz) = super::route_build::metres_per_deg(lat);
-        let mut sum = 0.0f32;
-        let mut n = 0u32;
-        for (dx, dy) in [(0.0f64, 0.0f64), (70.0, 0.0), (35.0, 60.0)] {
-            let la = lat + dy / mz.max(1.0);
-            let lo = lon + dx / mx.max(1.0);
-            if let Some(h) = ring_ground(dem, la, lo) {
-                sum += h;
-                n += 1;
-            }
-        }
-        (n > 0).then_some(sum / n as f32)
+        local_ground(dem, lat, lon)
     };
     if let Some(h) = ground {
         dem.remember_ground(lat, lon, h);
@@ -477,7 +486,14 @@ pub(crate) fn terrain_height(alignment: &Alignment, dem: &mut DemCache, p: Vec2)
             best_i = k;
         }
     }
-    let mut best = (best_d2.sqrt(), 0.0f32, alignment.samples[best_i].s_m);
+    // Start from the nearest sample's own rail height. Starting at 0.0 left
+    // every point whose nearest spot is a sample on the datum, giving deep
+    // alternating pits and cliffs beside the line.
+    let mut best = (
+        best_d2.sqrt(),
+        alignment.samples[best_i].elev_m - alignment.base_elev_m,
+        alignment.samples[best_i].s_m,
+    );
     for (a, b) in [
         (best_i.saturating_sub(1), best_i),
         (best_i, (best_i + 1).min(n - 1)),

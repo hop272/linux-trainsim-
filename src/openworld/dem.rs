@@ -514,16 +514,19 @@ impl DemCache {
         self.known_ground.entry(key).or_insert(height);
     }
 
-    /// Last good natural ground near a point: weighted height and distance to
-    /// the nearest known cell, within `within_m` metres.
+    /// Last good natural ground near a point: local plane height and distance
+    /// to the nearest known cell, within `within_m` metres. A plane keeps the
+    /// real hillside slope through a missing DEM sample instead of clamping
+    /// the fallback to one flat height.
     pub fn known_ground_near(&self, lat: f64, lon: f64, within_m: f32) -> Option<(f32, f32)> {
         let (mx, mz) = super::route_build::metres_per_deg(lat);
         let cell_m = KNOWN_GROUND_CELL_DEG * mz.max(1.0);
         let reach = (within_m as f64 / cell_m).ceil() as i64 + 1;
         let cx = (lon / KNOWN_GROUND_CELL_DEG).floor() as i64;
         let cy = (lat / KNOWN_GROUND_CELL_DEG).floor() as i64;
-        let mut sum = 0.0f32;
-        let mut weight = 0.0f32;
+        let mut pts: Vec<(f64, f64, f64, f64)> = Vec::new();
+        let mut sum = 0.0f64;
+        let mut weight = 0.0f64;
         let mut nearest = f32::INFINITY;
         for dz in -reach..=reach {
             for dx in -reach..=reach {
@@ -532,19 +535,55 @@ impl DemCache {
                 };
                 let clat = (cy + dz) as f64 * KNOWN_GROUND_CELL_DEG;
                 let clon = (cx + dx) as f64 * KNOWN_GROUND_CELL_DEG;
-                let dy = ((lat - clat) * mz) as f32;
-                let dxm = ((lon - clon) * mx) as f32;
+                let dy = (lat - clat) * mz;
+                let dxm = (lon - clon) * mx;
                 let d = (dxm * dxm + dy * dy).sqrt();
-                if d > within_m {
+                if d > within_m as f64 {
                     continue;
                 }
                 let w = 1.0 / (d + 10.0).powi(2);
-                sum += *h * w;
+                pts.push((dxm, dy, *h as f64, w));
+                sum += *h as f64 * w;
                 weight += w;
-                nearest = nearest.min(d);
+                nearest = nearest.min(d as f32);
             }
         }
-        (weight > 0.0).then_some((sum / weight, nearest))
+        if weight <= 0.0 {
+            return None;
+        }
+        let mean = (sum / weight) as f32;
+        if pts.len() < 3 {
+            return Some((mean, nearest));
+        }
+        // Weighted least squares plane h = c + ax + bz. Its value at the
+        // missing point (x = z = 0) is c, which follows the nearby slope.
+        let (mut s0, mut sx, mut sy, mut sxx, mut sxy, mut syy) =
+            (0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64);
+        let (mut sh, mut sxh, mut syh) = (0.0f64, 0.0f64, 0.0f64);
+        for &(x, z, h, w) in &pts {
+            s0 += w;
+            sx += w * x;
+            sy += w * z;
+            sxx += w * x * x;
+            sxy += w * x * z;
+            syy += w * z * z;
+            sh += w * h;
+            sxh += w * x * h;
+            syh += w * z * h;
+        }
+        let det =
+            s0 * (sxx * syy - sxy * sxy) - sx * (sx * syy - sxy * sy) + sy * (sx * sxy - sxx * sy);
+        if det.abs() < 1e-12 {
+            return Some((mean, nearest));
+        }
+        let det_c = sh * (sxx * syy - sxy * sxy) - sx * (sxh * syy - sxy * syh)
+            + sy * (sxh * sxy - sxx * syh);
+        let c = (det_c / det) as f32;
+        if c.is_finite() {
+            Some((c, nearest))
+        } else {
+            Some((mean, nearest))
+        }
     }
 
     /// One tile lookup without the header clone: `height` is called tens of
