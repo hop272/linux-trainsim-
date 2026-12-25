@@ -359,12 +359,11 @@ pub(crate) fn dem_ground(dem: &mut DemCache, lat: f64, lon: f64) -> Option<f32> 
 
 pub(crate) fn terrain_height(alignment: &Alignment, dem: &mut DemCache, p: Vec2) -> f32 {
     let ll = from_local(alignment.origin, p);
-    let raw = dem_ground(dem, ll.lat, ll.lon)
-        .map(|h| h - alignment.base_elev_m)
-        .unwrap_or(0.0);
     let n = alignment.samples.len();
     if n == 0 {
-        return raw;
+        return dem_ground(dem, ll.lat, ll.lon)
+            .map(|h| h - alignment.base_elev_m)
+            .unwrap_or(0.0);
     }
     // Distance to the nearest point on the rail alignment, and the rail
     // height there. Coarse scan, then a refine around the best sample.
@@ -421,6 +420,12 @@ pub(crate) fn terrain_height(alignment: &Alignment, dem: &mut DemCache, p: Vec2)
         }
     }
     let (d, rail, s) = best;
+    // If the DEM source is missing or slow, draw the ground at the best
+    // height known: the rail bed under this point. The track then sits on
+    // the ground instead of above a hole or below a floating plain.
+    let raw = dem_ground(dem, ll.lat, ll.lon)
+        .map(|h| h - alignment.base_elev_m)
+        .unwrap_or(rail - RAIL_TOP_ABOVE_BED_M);
     // Structures from the OSM tags. On a bridge the ground stays as the DEM
     // says, so the deck spans the valley and no embankment cone fills it. A
     // tunnel keeps the natural hill, and where the hill is lower than the

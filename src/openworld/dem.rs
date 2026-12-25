@@ -288,8 +288,8 @@ pub fn decode_tile(
 
 fn http_range(url: &str, start: u64, end: u64) -> Result<Vec<u8>, String> {
     let agent = ureq::AgentBuilder::new()
-        .timeout_connect(Duration::from_secs(15))
-        .timeout(Duration::from_secs(90))
+        .timeout_connect(Duration::from_secs(3))
+        .timeout(Duration::from_secs(8))
         .user_agent(DEM_USER_AGENT)
         .build();
     let range = format!("bytes={start}-{end}");
@@ -324,6 +324,9 @@ pub struct DemTile {
     /// Decoded sub-tiles by index. A vector, not a map: `pixel()` looks
     /// here on every bilinear tap and an array index is much cheaper.
     loaded: Vec<Option<Vec<f32>>>,
+    /// Sub-tiles whose download failed in this build. Keeps a missing DEM
+    /// source from retrying a slow request for every terrain vertex.
+    failed: Vec<bool>,
 }
 
 impl DemTile {
@@ -350,6 +353,7 @@ impl DemTile {
             cache,
             url,
             loaded: vec![None; subtiles],
+            failed: vec![false; subtiles],
         })
     }
 
@@ -374,9 +378,23 @@ impl DemTile {
                     let (a, b) = self
                         .subtile_range(index)
                         .ok_or("DEM sub-tile index out of range")?;
-                    let bytes = http_range(&self.url, a, b)?;
-                    let _ = fs::write(&path, &bytes);
-                    bytes
+                    if self.failed.get(index).copied().unwrap_or(false) {
+                        return Err(
+                            "DEM sub-tile is not cached and the last download failed".into()
+                        );
+                    }
+                    match http_range(&self.url, a, b) {
+                        Ok(bytes) => {
+                            let _ = fs::write(&path, &bytes);
+                            bytes
+                        }
+                        Err(error) => {
+                            if let Some(slot) = self.failed.get_mut(index) {
+                                *slot = true;
+                            }
+                            return Err(error);
+                        }
+                    }
                 }
             };
             let h = &self.header;
@@ -429,6 +447,8 @@ impl DemTile {
 pub struct DemCache {
     root: PathBuf,
     tiles: HashMap<(i32, i32), DemTile>,
+    /// Tiles whose open failed in this build, with the last error.
+    failed_tiles: HashMap<(i32, i32), String>,
 }
 
 impl DemCache {
@@ -454,6 +474,7 @@ impl DemCache {
         Self {
             root,
             tiles: HashMap::new(),
+            failed_tiles: HashMap::new(),
         }
     }
 
@@ -464,23 +485,38 @@ impl DemCache {
     }
 
     fn tile_mut(&mut self, north: i32, west: i32) -> Result<&mut DemTile, String> {
-        if !self.tiles.contains_key(&(north, west)) {
-            let tile = DemTile::open(&self.root, north, west)?;
-            self.tiles.insert((north, west), tile);
+        self.tile_for_height(north, west)
+    }
+
+    /// Forget transient DEM download failures so the next build gets one
+    /// fresh attempt per missing tile or sub-tile.
+    pub fn clear_failures(&mut self) {
+        self.failed_tiles.clear();
+        for tile in self.tiles.values_mut() {
+            tile.failed.fill(false);
         }
-        Ok(self.tiles.get_mut(&(north, west)).unwrap())
     }
 
     /// One tile lookup without the header clone: `height` is called tens of
     /// thousands of times per chunk, and cloning the header (two vectors)
     /// cost more than the height lookup itself.
     fn tile_for_height(&mut self, north: i32, west: i32) -> Result<&mut DemTile, String> {
-        if self.tiles.contains_key(&(north, west)) {
-            Ok(self.tiles.get_mut(&(north, west)).unwrap())
-        } else {
-            let tile = DemTile::open(&self.root, north, west)?;
-            self.tiles.insert((north, west), tile);
-            Ok(self.tiles.get_mut(&(north, west)).unwrap())
+        let key = (north, west);
+        if self.tiles.contains_key(&key) {
+            return Ok(self.tiles.get_mut(&key).unwrap());
+        }
+        if let Some(error) = self.failed_tiles.get(&key) {
+            return Err(error.clone());
+        }
+        match DemTile::open(&self.root, north, west) {
+            Ok(tile) => {
+                self.tiles.insert(key, tile);
+                Ok(self.tiles.get_mut(&key).unwrap())
+            }
+            Err(error) => {
+                self.failed_tiles.insert(key, error.clone());
+                Err(error)
+            }
         }
     }
 

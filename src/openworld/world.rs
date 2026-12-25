@@ -18,6 +18,7 @@ use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 use super::builder::{Receiver as RtReceiver, build_photo_chunk};
 use super::clearance;
@@ -1453,6 +1454,13 @@ pub struct OwData {
     /// Clear text from a failed or panicking chunk worker, shown instead of
     /// hanging the loading screen.
     pub chunk_error: Option<String>,
+    /// When each chunk first had to wait for a slow or missing map source.
+    chunk_wait: HashMap<i32, Instant>,
+    /// Start of the first-window wait for OS map data.
+    startup_os_started: Option<Instant>,
+    /// Consecutive route extension failures, and the next retry time.
+    extension_failures: u32,
+    extension_retry_at: Option<Instant>,
     /// Old chunk entities kept on screen until their rebuilt replacement is
     /// installed, so a map update never blanks a visible chunk.
     stale_chunks: std::collections::HashMap<i32, Vec<Entity>>,
@@ -1515,6 +1523,10 @@ impl Default for OwData {
             initial_indices: HashSet::new(),
             initial_total: 0,
             chunk_error: None,
+            chunk_wait: HashMap::new(),
+            startup_os_started: None,
+            extension_failures: 0,
+            extension_retry_at: None,
             stream_ms: 0.0,
             stream_pieces: 0,
             feature_revision: 0,
@@ -1527,6 +1539,7 @@ pub struct CorridorFetcher {
     rx: Mutex<Receiver<Result<CorridorFetchOutcome, (i32, String)>>>,
     join: Option<JoinHandle<()>>,
     remaining: usize,
+    indices: Vec<i32>,
 }
 
 /// Snapshot needed by a fetch worker to project features into the local
@@ -1586,6 +1599,7 @@ struct NwrFetcher {
     rx: Mutex<Receiver<Result<NwrFetchOutcome, (Vec<i32>, String)>>>,
     join: Option<JoinHandle<()>>,
     remaining: usize,
+    indices: Vec<i32>,
 }
 
 struct OsFetcher {
@@ -1644,6 +1658,7 @@ impl NwrFetcher {
             ),
         };
         let (tx, rx) = mpsc::channel();
+        let error_indices = indices.clone();
         let join = std::thread::Builder::new()
             .name("ow-nwr-read".into())
             .spawn(move || {
@@ -1680,7 +1695,7 @@ impl NwrFetcher {
                         }));
                     }
                     Err(error) => {
-                        let _ = tx.send(Err((indices, error)));
+                        let _ = tx.send(Err((error_indices, error)));
                     }
                 }
             })
@@ -1689,6 +1704,7 @@ impl NwrFetcher {
             rx: Mutex::new(rx),
             join: Some(join),
             remaining: 1,
+            indices,
         })
     }
 }
@@ -1804,6 +1820,7 @@ impl CorridorFetcher {
             return None;
         }
         let count = remaining.len();
+        let indices: Vec<i32> = remaining.iter().map(|spec| spec.index).collect();
         let (tx, rx) = mpsc::channel();
         let join = std::thread::Builder::new()
             .name("ow-corridor-fetch".into())
@@ -1868,6 +1885,7 @@ impl CorridorFetcher {
             rx: Mutex::new(rx),
             join: Some(join),
             remaining: count,
+            indices,
         })
     }
 }
@@ -1902,9 +1920,20 @@ const INSTALL_BUDGET_MS: u64 = 2;
 /// render thread rather than draw a hole. Normal play prefetches long before.
 const URGENT_BEHIND_M: f32 = 80.0;
 const URGENT_AHEAD_M: f32 = 180.0;
+/// A chunk never waits longer than this for a slow or missing map source.
+/// After the limit it builds with the data known now and rebuilds when more
+/// source data arrives.
+const SOURCE_WAIT_LIMIT: Duration = Duration::from_secs(6);
+/// Wait before a failed route extension is tried again.
+const EXTENSION_RETRY_DELAY: Duration = Duration::from_millis(1500);
+/// After this many extension failures, build a direct fallback stretch so the
+/// line never stops under the train.
+const EXTENSION_FALLBACK_AFTER: u32 = 2;
 
 struct ChunkInputs {
-    track: TrackPath,
+    /// Shared with the render thread so a route extension rebuilds the track
+    /// path the workers use as well as the one the train rides.
+    track: Arc<std::sync::RwLock<TrackPath>>,
     quality: Quality,
     /// Root of the DEM cache each worker reads. Production uses the user
     /// data folder; tests use a private folder with a small known ground.
@@ -1998,6 +2027,7 @@ struct ChunkInstall {
 
 pub struct ChunkStreamer {
     queue: Option<Arc<ChunkQueue>>,
+    shared_track: Arc<std::sync::RwLock<TrackPath>>,
     rx: Mutex<Receiver<Result<BuiltChunk, (i32, String)>>>,
     workers: Vec<JoinHandle<()>>,
     /// Jobs sent to the builder but not returned yet.
@@ -2064,11 +2094,30 @@ fn build_chunk_worker(
             Err(payload) => {
                 let msg = panic_text(payload);
                 bevy::log::error!(
-                    "Open World chunk worker panic in chunk {idx} (s {:.0}-{:.0} m): {msg}; the worker thread stays alive",
+                    "Open World chunk worker panic in chunk {idx} (s {:.0}-{:.0} m): {msg}; building the chunk without map features so the line stays drawn",
                     idx as f32 * CHUNK_LEN_M,
                     (idx as f32 + 1.0) * CHUNK_LEN_M
                 );
-                done.send(Err((idx, msg)))
+                // Never leave a hole in the line because one feature failed.
+                // Build the same chunk with no map features: track, ballast,
+                // sleepers and ground still come from the alignment and DEM.
+                let fallback_job = ChunkJob {
+                    idx,
+                    alignment: job.alignment.clone(),
+                    features: Arc::new(OwFeatures::default()),
+                };
+                let fallback = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    build_chunk_off_thread(&inputs, &mut dem, &fallback_job)
+                }));
+                match fallback {
+                    Ok(built) => {
+                        bevy::log::warn!(
+                            "Open World chunk {idx}: fallback chunk built with track and ground only"
+                        );
+                        done.send(Ok(built))
+                    }
+                    Err(_) => done.send(Err((idx, msg))),
+                }
             }
         };
         if sent.is_err() {
@@ -2078,6 +2127,7 @@ fn build_chunk_worker(
 }
 
 fn spawn_chunk_pool(inputs: Arc<ChunkInputs>) -> ChunkStreamer {
+    let shared_track = inputs.track.clone();
     let queue = Arc::new(ChunkQueue::new());
     let (res_tx, res_rx) = mpsc::channel::<Result<BuiltChunk, (i32, String)>>();
     let worker_count = std::thread::available_parallelism()
@@ -2103,6 +2153,7 @@ fn spawn_chunk_pool(inputs: Arc<ChunkInputs>) -> ChunkStreamer {
     drop(res_tx);
     ChunkStreamer {
         queue: Some(queue),
+        shared_track,
         rx: Mutex::new(res_rx),
         workers,
         pending: HashSet::new(),
@@ -2162,11 +2213,17 @@ fn build_chunk_off_thread(inputs: &ChunkInputs, dem: &mut DemCache, job: &ChunkJ
         };
     }
     let started = std::time::Instant::now();
+    dem.clear_failures();
+    let track = inputs
+        .track
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
     let mut chunk = build_photo_chunk(
         &job.alignment,
         &job.features,
         dem,
-        &inputs.track,
+        &track,
         s0,
         s1,
         inputs.quality,
@@ -2445,7 +2502,6 @@ fn step_install(
         let pick = stream
             .ready
             .keys()
-            .filter(|idx| data.corridor_ready_chunks.contains(idx))
             .min_by(|a, b| {
                 let da = ((**a as f32 + 0.5) * CHUNK_LEN_M - centre).abs();
                 let db = ((**b as f32 + 0.5) * CHUNK_LEN_M - centre).abs();
@@ -2457,13 +2513,6 @@ fn step_install(
                 stream.installing = Some(built.into_install());
             }
         }
-    }
-    if stream
-        .installing
-        .as_ref()
-        .is_some_and(|install| !data.corridor_ready_chunks.contains(&install.idx))
-    {
-        return 0;
     }
     let Some(inst) = stream.installing.as_mut() else {
         return 0;
@@ -2675,6 +2724,19 @@ fn corridor_chunk_ready(data: &OwData, idx: i32) -> bool {
         return false;
     }
     data.corridor_ready_chunks.contains(&idx)
+}
+
+/// A chunk can build when its map sources are ready, or when a source is
+/// missing or too slow and the wait limit has passed. In the second case the
+/// chunk still draws track and ground with the best data known now, and is
+/// rebuilt if the source arrives later.
+fn chunk_buildable(data: &OwData, idx: i32) -> bool {
+    if corridor_chunk_ready(data, idx) {
+        return true;
+    }
+    data.chunk_wait
+        .get(&idx)
+        .is_some_and(|since| since.elapsed() >= SOURCE_WAIT_LIMIT)
 }
 
 fn invalidate_chunk(data: &mut OwData, idx: i32) {
@@ -3401,13 +3463,20 @@ fn prepare_openworld(
         os_ref.map(|os| os.rail.as_slice())
     };
     let profile_started = std::time::Instant::now();
+    let mut startup_last_h: Option<f32> = None;
     let alignment = route_build::build_alignment_with_os_progress(
         &start_plan,
         &corridor,
         os_snap,
         |p| {
-            let h = super::mesh::dem_ground(&mut dem, p.lat, p.lon)
-                .ok_or_else(|| format!("DEM height at {:.5}, {:.5}", p.lat, p.lon))?;
+            // If the DEM source is missing, keep the last good height so the
+            // route and its flat ground still build. Never fail the session
+            // for a slow or absent height source.
+            let h = match super::mesh::dem_ground(&mut dem, p.lat, p.lon) {
+                Some(h) => h,
+                None => startup_last_h.unwrap_or(0.0),
+            };
+            startup_last_h = Some(h);
             Ok(os_ref.and_then(|os| os.steady_height(p, h)).unwrap_or(h))
         },
         |done, total| {
@@ -5753,13 +5822,17 @@ pub fn setup_openworld(
     data.initial_scenery = (0, 0, 0, 0);
     data.stale_chunks.clear();
     data.pending_despawns.clear();
+    data.chunk_wait.clear();
+    data.startup_os_started = None;
+    data.extension_failures = 0;
+    data.extension_retry_at = None;
     data.feature_revision = data.feature_revision.wrapping_add(1);
 
     // Start a small worker pool and queue the initial chunks behind the
     // loading screen. The same pool code runs in the full-load test.
     data.projection = Some(projection.clone());
     let inputs = Arc::new(ChunkInputs {
-        track: track.clone(),
+        track: Arc::new(std::sync::RwLock::new(track.clone())),
         quality: settings.quality,
         dem_root: super::data_dir(),
     });
@@ -5782,6 +5855,11 @@ pub fn setup_openworld(
     } else {
         data.initial_indices = initial.iter().copied().collect();
         data.initial_total = initial.len();
+        for &idx in &initial {
+            if !corridor_chunk_ready(&data, idx) {
+                data.chunk_wait.entry(idx).or_insert_with(Instant::now);
+            }
+        }
         // If OS maps are installed but the startup OS read did not run, read
         // each first-window OS chunk before building the first frame. The
         // loading screen waits for the OS features so buildings, roads and
@@ -5796,6 +5874,7 @@ pub fn setup_openworld(
             data.os_fetcher = OsFetcher::spawn(specs, Some(projection.clone()));
             if data.os_fetcher.is_some() {
                 data.startup_os_pending = true;
+                data.startup_os_started = Some(Instant::now());
                 info!(
                     "Open World OS: waiting for {} first-window OS chunk(s) before queueing initial chunks",
                     initial.len()
@@ -6250,6 +6329,7 @@ fn poll_os_fetcher(data: &mut OwData) -> (bool, bool) {
     let mut got = Vec::new();
     let mut failed = Vec::new();
     let mut finished = false;
+    let mut disconnected = false;
     if let Some(fetcher) = data.os_fetcher.as_ref() {
         if let Ok(rx) = fetcher.rx.lock() {
             loop {
@@ -6257,7 +6337,10 @@ fn poll_os_fetcher(data: &mut OwData) -> (bool, bool) {
                     Ok(Ok(outcome)) => got.push(outcome),
                     Ok(Err(error)) => failed.push(error),
                     Err(std::sync::mpsc::TryRecvError::Empty) => break,
-                    Err(std::sync::mpsc::TryRecvError::Disconnected) => break,
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        disconnected = true;
+                        break;
+                    }
                 }
             }
         }
@@ -6265,11 +6348,19 @@ fn poll_os_fetcher(data: &mut OwData) -> (bool, bool) {
     if got.is_empty() && failed.is_empty() && data.os_fetcher.is_none() {
         return (false, true);
     }
+    let mut stopped_early = false;
     if let Some(fetcher) = data.os_fetcher.as_mut() {
         fetcher.remaining = fetcher
             .remaining
             .saturating_sub(got.len().saturating_add(failed.len()));
-        finished = fetcher.remaining == 0;
+        finished = fetcher.remaining == 0 || disconnected;
+        stopped_early = disconnected && fetcher.remaining > 0;
+    }
+    if stopped_early {
+        if let Some(fetcher) = data.os_fetcher.as_ref() {
+            data.os_fetched.extend(fetcher.indices.iter().copied());
+            warn!("Open World OS read worker stopped early; using the map data known now");
+        }
     }
     let mut applied = false;
     for outcome in got {
@@ -6343,6 +6434,7 @@ fn build_alignment_window(
     overlap_points: &[LatLon],
     stretch_points: &[LatLon],
     dem_root: &std::path::Path,
+    fallback_elev_m: f32,
 ) -> Result<Alignment, String> {
     let mut combined = overlap_points.to_vec();
     for p in stretch_points {
@@ -6392,16 +6484,82 @@ fn build_alignment_window(
     // geometry, non-NWR routes have no corridor data for the new stretch yet.
     corridor.nwr_routed_way_ids = vec![-2_000_000];
     let mut dem = DemCache::with_root(dem_root.to_path_buf());
+    let mut last_h = fallback_elev_m;
     route_build::build_alignment_with_os_progress(
         &sub,
         &corridor,
         None,
         |p| {
-            super::mesh::dem_ground(&mut dem, p.lat, p.lon)
-                .ok_or_else(|| format!("DEM height at {:.5}, {:.5}", p.lat, p.lon))
+            // The extension must never fail for a missing or slow DEM tile.
+            // Where ground is unknown, carry the last good height (seeded
+            // from the built alignment end) so the line keeps its profile.
+            if let Some(h) = super::mesh::dem_ground(&mut dem, p.lat, p.lon) {
+                last_h = h;
+            }
+            Ok(last_h)
         },
         |_, _| {},
     )
+}
+
+/// Point on the great circle from `from` to `to` at fraction `t`, clamped.
+fn slerp_latlon(from: LatLon, to: LatLon, t: f64) -> LatLon {
+    let t = t.clamp(0.0, 1.0);
+    let p1 = from.lat.to_radians();
+    let l1 = from.lon.to_radians();
+    let p2 = to.lat.to_radians();
+    let l2 = to.lon.to_radians();
+    let dp = p2 - p1;
+    let dl = l2 - l1;
+    let a = (dp * 0.5).sin().powi(2) + p1.cos() * p2.cos() * (dl * 0.5).sin().powi(2);
+    let d = 2.0 * a.sqrt().clamp(-1.0, 1.0).asin();
+    if d.abs() < 1e-9 {
+        return to;
+    }
+    let h = d.sin();
+    let wa = ((1.0 - t) * d).sin() / h;
+    let wb = (t * d).sin() / h;
+    let x = wa * p1.cos() * l1.cos() + wb * p2.cos() * l2.cos();
+    let y = wa * p1.cos() * l1.sin() + wb * p2.cos() * l2.sin();
+    let z = wa * p1.sin() + wb * p2.sin();
+    LatLon::new(
+        z.atan2((x * x + y * y).sqrt()).to_degrees(),
+        y.atan2(x).to_degrees(),
+    )
+}
+
+/// Direct fallback stretch toward the route destination, used only when the
+/// normal planner keeps failing. It keeps track under the train instead of
+/// ending the world at the last planned point.
+fn fallback_stretch(from: LatLon, to: LatLon, max_len: f32) -> (Vec<LatLon>, bool) {
+    let total = haversine_m(from, to);
+    if total < 1.0 {
+        return (Vec::new(), true);
+    }
+    let run = total.min(f64::from(max_len));
+    let n = ((run / 50.0).ceil() as usize).max(1);
+    let mut points = Vec::with_capacity(n);
+    for i in 1..=n {
+        let t = (i as f64 / n as f64) * run / total;
+        let p = slerp_latlon(from, to, t);
+        if points
+            .last()
+            .map(|last: &LatLon| haversine_m(*last, p) > 0.05)
+            .unwrap_or(true)
+        {
+            points.push(p);
+        }
+    }
+    let reached = run + 0.5 >= total;
+    (points, reached)
+}
+
+fn finish_route_extension(data: &mut OwData) {
+    data.route_complete = true;
+    if let Some(cont) = data.route_continuation.as_mut() {
+        cont.complete = true;
+        cont.remaining_plan.clear();
+    }
 }
 
 enum ExtendSource {
@@ -6422,6 +6580,9 @@ struct ExtendJob {
     overlap_len: f32,
     source: ExtendSource,
     dem_root: PathBuf,
+    fallback_elev_m: f32,
+    new_remaining_plan: Vec<LatLon>,
+    plan_complete: bool,
 }
 
 struct ExtensionResult {
@@ -6429,6 +6590,8 @@ struct ExtensionResult {
     overlap_len: f32,
     way_ids: Vec<i64>,
     reached_end: bool,
+    remaining_plan: Vec<LatLon>,
+    complete: bool,
 }
 
 fn run_extension(job: ExtendJob) -> Result<ExtensionResult, String> {
@@ -6454,12 +6617,19 @@ fn run_extension(job: ExtendJob) -> Result<ExtensionResult, String> {
             reached_end,
         } => (points, Vec::new(), reached_end),
     };
-    let window = build_alignment_window(&job.overlap_points, &stretch_points, &job.dem_root)?;
+    let window = build_alignment_window(
+        &job.overlap_points,
+        &stretch_points,
+        &job.dem_root,
+        job.fallback_elev_m,
+    )?;
     Ok(ExtensionResult {
         window,
         overlap_len: job.overlap_len,
         way_ids,
         reached_end,
+        remaining_plan: job.new_remaining_plan,
+        complete: job.plan_complete || reached_end,
     })
 }
 
@@ -6469,6 +6639,11 @@ fn maybe_spawn_extension(data: &mut OwData, centre_s: f32) {
     if data.align_extend.is_some() || data.route_complete {
         return;
     }
+    if let Some(at) = data.extension_retry_at {
+        if Instant::now() < at {
+            return;
+        }
+    }
     let Some(alignment) = data.alignment.as_ref() else {
         return;
     };
@@ -6476,12 +6651,21 @@ fn maybe_spawn_extension(data: &mut OwData, centre_s: f32) {
     if old_len - centre_s > EXTEND_TRIGGER_M {
         return;
     }
-    let Some(cont) = data.route_continuation.as_mut() else {
-        data.route_complete = true;
+    let Some((destination, nwr_indexed, remaining_plan, cont_complete)) =
+        data.route_continuation.as_ref().map(|cont| {
+            (
+                cont.destination,
+                cont.nwr_indexed,
+                cont.remaining_plan.clone(),
+                cont.complete,
+            )
+        })
+    else {
+        finish_route_extension(data);
         return;
     };
-    if cont.complete {
-        data.route_complete = true;
+    if cont_complete {
+        finish_route_extension(data);
         return;
     }
     let start_s = (old_len - EXTEND_OVERLAP_M).max(0.0);
@@ -6501,25 +6685,57 @@ fn maybe_spawn_extension(data: &mut OwData, centre_s: f32) {
     let Some(&from) = overlap_points.last() else {
         return;
     };
-    let nwr_indexed = cont.nwr_indexed;
-    let destination = cont.destination;
-    let source = if nwr_indexed {
-        let Some(path) = data.nwr_path.clone() else {
-            data.route_complete = true;
-            cont.complete = true;
+    let (_, old_elev) = alignment.local_at(old_len);
+    let fallback_elev_m = old_elev + alignment.base_elev_m;
+    let use_fallback = data.extension_failures >= EXTENSION_FALLBACK_AFTER;
+    let mut new_remaining_plan = Vec::new();
+    let mut plan_complete = false;
+    let source = if use_fallback {
+        let (points, reached) = fallback_stretch(from, destination, EXTEND_M);
+        if points.is_empty() {
+            finish_route_extension(data);
             return;
-        };
-        ExtendSource::Nwr {
-            path,
-            from,
-            destination,
-            route_name: data.route_name_track.clone(),
+        }
+        plan_complete = reached;
+        if !reached {
+            new_remaining_plan = points.last().copied().into_iter().collect();
+        }
+        warn!(
+            "Open World route extension: using direct fallback stretch toward the destination after {} failure(s)",
+            data.extension_failures
+        );
+        ExtendSource::Plan {
+            points,
+            reached_end: reached,
+        }
+    } else if nwr_indexed {
+        match data.nwr_path.clone() {
+            Some(path) => ExtendSource::Nwr {
+                path,
+                from,
+                destination,
+                route_name: data.route_name_track.clone(),
+            },
+            None => {
+                let (points, reached) = fallback_stretch(from, destination, EXTEND_M);
+                if points.is_empty() {
+                    finish_route_extension(data);
+                    return;
+                }
+                plan_complete = reached;
+                if !reached {
+                    new_remaining_plan = points.last().copied().into_iter().collect();
+                }
+                ExtendSource::Plan {
+                    points,
+                    reached_end: reached,
+                }
+            }
         }
     } else {
-        let mut remaining = std::mem::take(&mut cont.remaining_plan);
+        let remaining = remaining_plan;
         if remaining.len() < 2 {
-            data.route_complete = true;
-            cont.complete = true;
+            finish_route_extension(data);
             return;
         }
         let mut stretch = vec![remaining[0]];
@@ -6534,26 +6750,26 @@ fn maybe_spawn_extension(data: &mut OwData, centre_s: f32) {
             }
         }
         let reached = idx >= remaining.len() || plan_tail_length(&remaining[idx - 1..]) < 2.0;
-        // Drop plan points behind the new end; keep only the next stretch.
-        cont.remaining_plan = if reached {
+        new_remaining_plan = if reached {
             Vec::new()
         } else {
             remaining[idx - 1..].to_vec()
         };
-        remaining.clear();
-        if reached {
-            cont.complete = true;
-        }
+        plan_complete = reached;
         ExtendSource::Plan {
             points: stretch,
             reached_end: reached,
         }
     };
+    let retrying = data.extension_failures > 0;
     let job = ExtendJob {
         overlap_points,
         overlap_len,
         source,
         dem_root: super::data_dir(),
+        fallback_elev_m,
+        new_remaining_plan,
+        plan_complete,
     };
     let (tx, rx) = mpsc::channel();
     let spawned = std::thread::Builder::new()
@@ -6573,11 +6789,14 @@ fn maybe_spawn_extension(data: &mut OwData, centre_s: f32) {
                 "plan tail"
             }
         );
+        let _ = retrying;
         data.align_extend = Some(Mutex::new(rx));
         data.alignment_extension_started = Some(std::time::Instant::now());
+        data.extension_retry_at = None;
     } else {
-        error!("Open World: could not start route extension worker");
-        data.route_complete = true;
+        error!("Open World: could not start route extension worker; retrying");
+        data.extension_failures = data.extension_failures.saturating_add(1);
+        data.extension_retry_at = Some(Instant::now() + EXTENSION_RETRY_DELAY);
     }
 }
 
@@ -6608,14 +6827,16 @@ fn poll_alignment_extension(data: &mut OwData, track: &mut TrackPath) {
     let ext = match result {
         Ok(ext) => ext,
         Err(error) => {
-            error!("Open World route extension failed: {error}; keeping built alignment");
-            data.route_complete = true;
-            if let Some(cont) = data.route_continuation.as_mut() {
-                cont.complete = true;
-            }
+            warn!(
+                "Open World route extension failed: {error}; keeping the built line and retrying"
+            );
+            data.extension_failures = data.extension_failures.saturating_add(1);
+            data.extension_retry_at = Some(Instant::now() + EXTENSION_RETRY_DELAY);
             return;
         }
     };
+    data.extension_failures = 0;
+    data.extension_retry_at = None;
     let Some(mut alignment) = data.alignment.take() else {
         return;
     };
@@ -6650,6 +6871,9 @@ fn poll_alignment_extension(data: &mut OwData, track: &mut TrackPath) {
     }
     if added == 0 {
         data.alignment = Some(alignment);
+        warn!("Open World route extension added no new points; retrying");
+        data.extension_failures = data.extension_failures.saturating_add(1);
+        data.extension_retry_at = Some(Instant::now() + EXTENSION_RETRY_DELAY);
         return;
     }
     alignment.length_m = alignment.samples.last().map(|s| s.s_m).unwrap_or(old_len);
@@ -6681,12 +6905,15 @@ fn poll_alignment_extension(data: &mut OwData, track: &mut TrackPath) {
         }
     }
     let new_len = alignment.length_m;
-    if ext.reached_end {
-        data.route_complete = true;
-        if let Some(cont) = data.route_continuation.as_mut() {
+    if let Some(cont) = data.route_continuation.as_mut() {
+        cont.remaining_plan = ext.remaining_plan.clone();
+        if ext.complete {
             cont.complete = true;
             cont.remaining_plan.clear();
         }
+    }
+    if ext.complete || ext.reached_end {
+        data.route_complete = true;
     }
     let new_index = Arc::new(LocalSegmentIndex::from_alignment(&alignment));
     let new_alignment_arc = Arc::new(alignment.clone());
@@ -6700,7 +6927,16 @@ fn poll_alignment_extension(data: &mut OwData, track: &mut TrackPath) {
         total_m / 1000.0
     );
     match route_build::track_from_alignment(&alignment, &data.route_name_track, &description) {
-        Ok(new_track) => *track = new_track,
+        Ok(new_track) => {
+            *track = new_track;
+            // Chunk workers must build the extension with the same track
+            // path the train rides, not the pre-extension one.
+            if let Some(stream) = data.stream.as_mut() {
+                if let Ok(mut shared) = stream.shared_track.write() {
+                    *shared = (*track).clone();
+                }
+            }
+        }
         Err(error) => error!("Open World: could not rebuild track after extension: {error}"),
     }
     data.alignment = Some(alignment);
@@ -6727,6 +6963,7 @@ fn poll_corridor_fetch_loading(data: &mut OwData, chunks: &Query<(Entity, &OwChu
     let mut failed: Vec<(i32, String)> = Vec::new();
     let mut finished = false;
     let mut received = 0usize;
+    let mut disconnected = false;
     if let Some(fetcher) = data.corridor_fetch.as_ref() {
         if let Ok(rx) = fetcher.rx.lock() {
             loop {
@@ -6740,14 +6977,28 @@ fn poll_corridor_fetch_loading(data: &mut OwData, chunks: &Query<(Entity, &OwChu
                         failed.push(error);
                     }
                     Err(std::sync::mpsc::TryRecvError::Empty) => break,
-                    Err(std::sync::mpsc::TryRecvError::Disconnected) => break,
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        disconnected = true;
+                        break;
+                    }
                 }
             }
         }
     }
+    let mut stopped_early = false;
     if let Some(fetcher) = data.corridor_fetch.as_mut() {
         fetcher.remaining = fetcher.remaining.saturating_sub(received);
-        finished = fetcher.remaining == 0 || !failed.is_empty();
+        finished = fetcher.remaining == 0 || !failed.is_empty() || disconnected;
+        stopped_early = disconnected && fetcher.remaining > 0;
+    }
+    if stopped_early {
+        let indices = data
+            .corridor_fetch
+            .as_ref()
+            .map(|fetcher| fetcher.indices.clone())
+            .unwrap_or_default();
+        data.corridor_fetched.extend(indices);
+        warn!("Open World OSM read worker stopped early; using the map data known now");
     }
     let mut refreshed: Vec<(i32, i32)> = Vec::new();
     for outcome in got {
@@ -6802,12 +7053,27 @@ pub fn stream_initial_openworld(
         return;
     };
     poll_corridor_fetch_loading(&mut data, &chunks);
+    let initial_waits: Vec<i32> = data.initial_indices.iter().copied().collect();
+    for idx in initial_waits {
+        if !corridor_chunk_ready(&data, idx) {
+            data.chunk_wait.entry(idx).or_insert_with(Instant::now);
+        }
+    }
     if data.startup_os_pending {
         // Hold the first chunks until their OS data is applied, so buildings,
         // roads, woodland and stations are in the first frame the player sees.
         let (_applied, finished) = poll_os_fetcher(&mut data);
-        if finished {
+        let timed_out = data
+            .startup_os_started
+            .is_some_and(|started| started.elapsed() >= SOURCE_WAIT_LIMIT);
+        if finished || timed_out {
+            if timed_out && !finished {
+                warn!(
+                    "Open World OS startup data is slow; building the first window with the map data known now"
+                );
+            }
             data.startup_os_pending = false;
+            data.startup_os_started = None;
             let initial: Vec<i32> = data.initial_indices.iter().copied().collect();
             if let Some(alignment) = data.alignment.as_ref().map(|a| Arc::new(a.clone())) {
                 let features = data.features.clone();
@@ -6830,9 +7096,14 @@ pub fn stream_initial_openworld(
         if !initial.is_empty() {
             if let Some(alignment) = data.alignment.as_ref().map(|a| Arc::new(a.clone())) {
                 for idx in &initial {
-                    stream.pending.remove(idx);
-                    stream.stale.insert(*idx);
+                    let was_pending = stream.pending.remove(idx);
                     stream.ready.remove(idx);
+                    // Mark stale only a result that is really still in
+                    // flight. A chunk already sitting in `ready` has no old
+                    // result left to discard, so the rebuilt one must land.
+                    if was_pending {
+                        stream.stale.insert(*idx);
+                    }
                 }
                 data.initial_queued = false;
                 let features = data.features.clone();
@@ -6842,8 +7113,7 @@ pub fn stream_initial_openworld(
         }
     }
     for done in drain_chunk_results(&mut data, &mut stream) {
-        if corridor_chunk_ready(&data, done.idx)
-            && data.initial_indices.contains(&done.idx)
+        if data.initial_indices.contains(&done.idx)
             && !data.chunks.contains(&done.idx)
             && !stream.ready.contains_key(&done.idx)
             && !stream
@@ -6899,6 +7169,7 @@ pub fn stream_openworld(
         let mut failed = Vec::new();
         let mut finished = false;
         let mut received = 0usize;
+        let mut disconnected = false;
         if let Some(fetcher) = data.nwr_fetcher.as_ref() {
             if let Ok(rx) = fetcher.rx.lock() {
                 loop {
@@ -6912,14 +7183,28 @@ pub fn stream_openworld(
                             failed.push(error);
                         }
                         Err(std::sync::mpsc::TryRecvError::Empty) => break,
-                        Err(std::sync::mpsc::TryRecvError::Disconnected) => break,
+                        Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                            disconnected = true;
+                            break;
+                        }
                     }
                 }
             }
         }
+        let mut stopped_early = false;
         if let Some(fetcher) = data.nwr_fetcher.as_mut() {
             fetcher.remaining = fetcher.remaining.saturating_sub(received);
-            finished = fetcher.remaining == 0;
+            finished = fetcher.remaining == 0 || disconnected;
+            stopped_early = disconnected && fetcher.remaining > 0;
+        }
+        if stopped_early {
+            let indices = data
+                .nwr_fetcher
+                .as_ref()
+                .map(|fetcher| fetcher.indices.clone())
+                .unwrap_or_default();
+            data.nwr_fetched.extend(indices);
+            warn!("Open World NWR read worker stopped early; using OS and cached rail");
         }
         for outcome in got {
             let refresh = outcome
@@ -6964,6 +7249,7 @@ pub fn stream_openworld(
         let mut failed: Vec<(i32, String)> = Vec::new();
         let mut finished = false;
         let mut received = 0usize;
+        let mut disconnected = false;
         if let Some(fetcher) = data.corridor_fetch.as_ref() {
             if let Ok(rx) = fetcher.rx.lock() {
                 loop {
@@ -6977,14 +7263,28 @@ pub fn stream_openworld(
                             failed.push(error);
                         }
                         Err(std::sync::mpsc::TryRecvError::Empty) => break,
-                        Err(std::sync::mpsc::TryRecvError::Disconnected) => break,
+                        Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                            disconnected = true;
+                            break;
+                        }
                     }
                 }
             }
         }
+        let mut stopped_early = false;
         if let Some(fetcher) = data.corridor_fetch.as_mut() {
             fetcher.remaining = fetcher.remaining.saturating_sub(received);
-            finished = fetcher.remaining == 0 || !failed.is_empty();
+            finished = fetcher.remaining == 0 || !failed.is_empty() || disconnected;
+            stopped_early = disconnected && fetcher.remaining > 0;
+        }
+        if stopped_early {
+            let indices = data
+                .corridor_fetch
+                .as_ref()
+                .map(|fetcher| fetcher.indices.clone())
+                .unwrap_or_default();
+            data.corridor_fetched.extend(indices);
+            warn!("Open World OSM read worker stopped early; using the map data known now");
         }
         let mut refreshed: Vec<(i32, i32)> = Vec::new();
         for outcome in got {
@@ -7025,6 +7325,7 @@ pub fn stream_openworld(
         let mut got = Vec::new();
         let mut failed = Vec::new();
         let mut finished = false;
+        let mut disconnected = false;
         if let Some(fetcher) = data.os_fetcher.as_ref() {
             if let Ok(rx) = fetcher.rx.lock() {
                 loop {
@@ -7032,16 +7333,30 @@ pub fn stream_openworld(
                         Ok(Ok(outcome)) => got.push(outcome),
                         Ok(Err(error)) => failed.push(error),
                         Err(std::sync::mpsc::TryRecvError::Empty) => break,
-                        Err(std::sync::mpsc::TryRecvError::Disconnected) => break,
+                        Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                            disconnected = true;
+                            break;
+                        }
                     }
                 }
             }
         }
+        let mut stopped_early = false;
         if let Some(fetcher) = data.os_fetcher.as_mut() {
             fetcher.remaining = fetcher
                 .remaining
                 .saturating_sub(got.len().saturating_add(failed.len()));
-            finished = fetcher.remaining == 0;
+            finished = fetcher.remaining == 0 || disconnected;
+            stopped_early = disconnected && fetcher.remaining > 0;
+        }
+        if stopped_early {
+            let indices = data
+                .os_fetcher
+                .as_ref()
+                .map(|fetcher| fetcher.indices.clone())
+                .unwrap_or_default();
+            data.os_fetched.extend(indices);
+            warn!("Open World OS read worker stopped early; using the map data known now");
         }
         let mut refreshed = Vec::new();
         for outcome in got {
@@ -7129,6 +7444,13 @@ pub fn stream_openworld(
     stream.last_dir = dir;
     let (ahead_m, behind_m) = range_limits(speed);
     let (lo, hi) = chunk_range_dir(centre, ahead_m, behind_m, dir);
+    let wait_now = Instant::now();
+    for idx in lo..=hi.min(max_idx) {
+        if !corridor_chunk_ready(&data, idx) {
+            data.chunk_wait.entry(idx).or_insert(wait_now);
+        }
+    }
+    data.chunk_wait.retain(|idx, _| in_keep(*idx, lo, hi));
     prune_chunks(&mut commands, &mut data, &chunks, lo, hi);
     if Arc::make_mut(&mut data.features).retain_s_window(
         (lo as f32 * CHUNK_LEN_M).max(0.0),
@@ -7259,7 +7581,6 @@ pub fn stream_openworld(
     for done in drain_chunk_results(&mut data, &mut stream) {
         if !in_keep(done.idx, lo, hi)
             || data.chunks.contains(&done.idx)
-            || !corridor_chunk_ready(&data, done.idx)
             || stream.ready.contains_key(&done.idx)
             || stream
                 .installing
@@ -7291,7 +7612,7 @@ pub fn stream_openworld(
     let urgent_lo = ((centre - URGENT_BEHIND_M).max(0.0) / CHUNK_LEN_M).floor() as i32;
     let urgent_hi = ((centre + URGENT_AHEAD_M) / CHUNK_LEN_M).ceil() as i32;
     for idx in urgent_lo..=urgent_hi.min(max_idx) {
-        if idx < 0 || data.chunks.contains(&idx) || !corridor_chunk_ready(&data, idx) {
+        if idx < 0 || data.chunks.contains(&idx) || !chunk_buildable(&data, idx) {
             continue;
         }
         if stream.installing.as_ref().is_some_and(|i| i.idx == idx) {
@@ -7357,7 +7678,7 @@ pub fn stream_openworld(
         for idx in lo..=hi.min(max_idx) {
             if idx < 0
                 || data.chunks.contains(&idx)
-                || !corridor_chunk_ready(&data, idx)
+                || !chunk_buildable(&data, idx)
                 || stream.pending.contains(&idx)
                 || stream.ready.contains_key(&idx)
                 || stream.installing.as_ref().is_some_and(|i| i.idx == idx)
@@ -7443,6 +7764,10 @@ pub fn cleanup_openworld(mut data: ResMut<OwData>) {
     data.corridors = None;
     data.chunks.clear();
     data.chunk_error = None;
+    data.chunk_wait.clear();
+    data.startup_os_started = None;
+    data.extension_failures = 0;
+    data.extension_retry_at = None;
     data.receivers.clear();
     data.rt_tris.clear();
     data.cam_boxes.clear();
@@ -7974,7 +8299,7 @@ mod stream_tests {
         ));
         write_fake_dem_cache(&dem_root);
         let inputs = ChunkInputs {
-            track: track.clone(),
+            track: Arc::new(std::sync::RwLock::new(track.clone())),
             quality: Quality::Low,
             dem_root: dem_root.clone(),
         };
@@ -7995,6 +8320,7 @@ mod stream_tests {
             rx: Mutex::new(rx),
             join: None,
             remaining: 1,
+            indices: vec![idx],
         });
         refresh_corridor_ready_chunks(&mut data);
         assert!(!corridor_chunk_ready(&data, idx));
@@ -8163,13 +8489,15 @@ mod stream_tests {
                 LatLon::new(start.lat, init_end.lon + (full_end.lon - init_end.lon) * f)
             })
             .collect();
-        let window = build_alignment_window(&overlap, &stretch, &dem_root).expect("window");
+        let window = build_alignment_window(&overlap, &stretch, &dem_root, 100.0).expect("window");
         let (tx, rx) = mpsc::channel();
         tx.send(Ok(ExtensionResult {
             window,
             overlap_len,
             way_ids: Vec::new(),
             reached_end: false,
+            remaining_plan: Vec::new(),
+            complete: false,
         }))
         .expect("send extension");
         data.align_extend = Some(Mutex::new(rx));
@@ -8232,7 +8560,7 @@ mod stream_tests {
         );
         let before = scenery_counts_for_chunk(&data.features, s0, s1);
         let inputs = ChunkInputs {
-            track: track.clone(),
+            track: Arc::new(std::sync::RwLock::new(track.clone())),
             quality: Quality::Low,
             dem_root: dem_root.clone(),
         };
@@ -8554,7 +8882,7 @@ mod stream_tests {
             "the real load has 3 initial chunks: the current 500 m chunk and the 1100 m lookahead window"
         );
         let inputs = Arc::new(ChunkInputs {
-            track,
+            track: Arc::new(std::sync::RwLock::new(track.clone())),
             quality: Quality::Low,
             dem_root: dem_root.clone(),
         });
@@ -9080,6 +9408,389 @@ mod stream_tests {
         for p in off {
             assert!((dist_to_polyline(p, &route) - DEFAULT_TRACK_CENTRE_M).abs() < 1e-3);
         }
+    }
+
+    #[test]
+    fn route_extension_with_missing_dem_still_builds_and_never_ends_the_line() {
+        use super::super::route_build::{
+            build_alignment_with_os, from_local, track_from_alignment,
+        };
+        let bad_root = std::env::temp_dir().join(format!(
+            "lts-job11-missing-dem-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::write(&bad_root, b"not a folder").expect("blocking file");
+        let start = LatLon::new(56.01, -3.5);
+        let end = from_local(start, Vec2::new(0.0, 3000.0));
+        let mut overlap = Vec::new();
+        for k in 0..=5 {
+            let t = k as f64 / 5.0;
+            overlap.push(LatLon::new(
+                start.lat + (end.lat - start.lat) * t * 0.05,
+                start.lon + (end.lon - start.lon) * t * 0.05,
+            ));
+        }
+        let stretch: Vec<LatLon> = (1..=20)
+            .map(|k| {
+                let f = k as f64 / 20.0;
+                LatLon::new(
+                    start.lat + (end.lat - start.lat) * (0.05 + 0.95 * f),
+                    start.lon + (end.lon - start.lon) * (0.05 + 0.95 * f),
+                )
+            })
+            .collect();
+        let stretch_len = stretch.len();
+        let window = build_alignment_window(&overlap, &stretch, &bad_root, 42.0)
+            .expect("missing DEM must still build the extension window");
+        assert!(window.length_m > 1500.0);
+        assert!(window.samples.iter().all(|sm| sm.elev_m.is_finite()));
+        assert!((window.base_elev_m - 42.0).abs() < 2.0);
+        let _ = std::fs::remove_file(&bad_root);
+
+        // A failed extension attempt must keep the route alive and retry
+        // instead of hiding the rest of the line forever.
+        let mut data = OwData::default();
+        let (tx, rx) = mpsc::channel();
+        tx.send(Err("DEM missing".to_string()))
+            .expect("send failure");
+        data.align_extend = Some(Mutex::new(rx));
+        let plan = super::super::graph::RoutePlan {
+            start,
+            end,
+            points: vec![start, end],
+            length_m: haversine_m(start, end),
+            stations: Vec::new(),
+            start_snap_m: 0.0,
+            end_snap_m: 0.0,
+            electrified: false,
+            electrified_fraction: 0.0,
+            gauge_assumed: false,
+            maxspeed_kmh: None,
+            tracks_max: 1,
+            warnings: Vec::new(),
+            way_count: 0,
+        };
+        let alignment = build_alignment_with_os(
+            &plan,
+            &super::super::corridor::CorridorData::default(),
+            None,
+            |_| Ok(42.0),
+        )
+        .expect("start alignment");
+        let mut track = track_from_alignment(&alignment, "test", "test").expect("track");
+        data.alignment = Some(alignment);
+        data.route_continuation = Some(RouteContinuation {
+            destination: end,
+            nwr_indexed: false,
+            remaining_plan: stretch,
+            total_length_m: haversine_m(start, end),
+            complete: false,
+        });
+        poll_alignment_extension(&mut data, &mut track);
+        assert!(
+            !data.route_complete,
+            "a failed extension must not mark the route complete"
+        );
+        assert_eq!(data.extension_failures, 1);
+        assert!(data.extension_retry_at.is_some());
+        assert!(!data.route_continuation.as_ref().unwrap().complete);
+        assert_eq!(
+            data.route_continuation
+                .as_ref()
+                .unwrap()
+                .remaining_plan
+                .len(),
+            stretch_len,
+            "a failed attempt must keep the remaining plan intact"
+        );
+    }
+
+    #[test]
+    fn drive_past_old_alignment_end_keeps_installing_chunks_with_track_and_ground() {
+        use super::super::corridor::CorridorData;
+        use super::super::graph::RoutePlan;
+        use super::super::route_build::{
+            build_alignment_with_os, from_local, track_from_alignment,
+        };
+        use PieceKind as PK;
+        use Surface as SF;
+        use std::collections::BTreeMap;
+        use std::time::{Duration, Instant};
+        let start = LatLon::new(56.01, -3.5);
+        let initial_end = from_local(start, Vec2::new(0.0, 1000.0));
+        let destination = from_local(start, Vec2::new(0.0, 7500.0));
+        let points: Vec<LatLon> = (0..=75)
+            .map(|k| from_local(start, Vec2::new(0.0, k as f32 * 100.0)))
+            .collect();
+        let plan = RoutePlan {
+            start,
+            end: initial_end,
+            points: vec![start, initial_end],
+            length_m: haversine_m(start, initial_end),
+            stations: Vec::new(),
+            start_snap_m: 0.0,
+            end_snap_m: 0.0,
+            electrified: false,
+            electrified_fraction: 0.0,
+            gauge_assumed: false,
+            maxspeed_kmh: None,
+            tracks_max: 1,
+            warnings: Vec::new(),
+            way_count: 0,
+        };
+        let dem_root = std::env::temp_dir().join(format!(
+            "lts-job11-drive-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        write_fake_dem_cache(&dem_root);
+        let alignment =
+            build_alignment_with_os(&plan, &CorridorData::default(), None, |_| Ok(30.0))
+                .expect("start alignment");
+        let old_len = alignment.length_m;
+        assert!(old_len >= 950.0 && old_len <= 1050.0);
+        let mut track = track_from_alignment(&alignment, "test", "test").expect("track");
+        let mut data = OwData::default();
+        data.alignment = Some(alignment.clone());
+        data.route_continuation = Some(RouteContinuation {
+            destination,
+            nwr_indexed: false,
+            remaining_plan: points.iter().copied().skip(10).collect(),
+            total_length_m: haversine_m(start, destination),
+            complete: false,
+        });
+        let features = Arc::new(OwFeatures::default());
+        let new_pool = |track: &TrackPath| {
+            spawn_chunk_pool(Arc::new(ChunkInputs {
+                track: Arc::new(std::sync::RwLock::new(track.clone())),
+                quality: Quality::Low,
+                dem_root: dem_root.clone(),
+            }))
+        };
+        let mut stream = new_pool(&track);
+        let mut installed: BTreeMap<i32, ()> = BTreeMap::new();
+        let mut centre = 0.0f32;
+        let mut extensions = 0usize;
+        while centre <= 5400.0 {
+            let alignment = data.alignment.clone().expect("alignment");
+            let max_idx = (alignment.length_m / CHUNK_LEN_M).ceil() as i32;
+            let (lo, hi) = chunk_range(centre);
+            for idx in lo.max(0)..=hi.min(max_idx) {
+                let s0 = idx as f32 * CHUNK_LEN_M;
+                if installed.contains_key(&idx) || (s0 + CHUNK_LEN_M).min(alignment.length_m) <= s0
+                {
+                    continue;
+                }
+                if stream.pending.contains(&idx) {
+                    continue;
+                }
+                let alignment_arc = Arc::new(alignment.clone());
+                assert!(
+                    queue_chunk(&mut stream, idx, &alignment_arc, &features),
+                    "chunk {idx} queued at centre {centre:.0}"
+                );
+            }
+            let started = Instant::now();
+            while !stream.pending.is_empty() {
+                for done in drain_chunk_results(&mut data, &mut stream) {
+                    let has = |surface: SF| {
+                        done.pieces
+                            .iter()
+                            .any(|p| matches!(p.kind, PK::Surface(s) if s == surface))
+                    };
+                    assert!(
+                        has(SF::Ballast),
+                        "chunk {} at centre {centre:.0} has ballast",
+                        done.idx
+                    );
+                    assert!(
+                        done.pieces
+                            .iter()
+                            .any(|p| matches!(p.kind, PK::Surface(SF::Sleeper))),
+                        "chunk {} at centre {centre:.0} has sleepers",
+                        done.idx
+                    );
+                    assert!(
+                        has(SF::RailSteel),
+                        "chunk {} at centre {centre:.0} has rail",
+                        done.idx
+                    );
+                    assert!(
+                        done.pieces.iter().any(|p| matches!(p.kind, PK::Ground)),
+                        "chunk {} at centre {centre:.0} has ground surface",
+                        done.idx
+                    );
+                    installed.insert(done.idx, ());
+                }
+                assert!(
+                    started.elapsed() < Duration::from_secs(30),
+                    "chunk build timed out at centre {centre:.0}: pending {:?}, error {:?}",
+                    stream.pending,
+                    data.chunk_error
+                );
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let alignment_len = data.alignment.as_ref().unwrap().length_m;
+            if alignment_len - centre <= EXTEND_TRIGGER_M && alignment_len < 7000.0 {
+                let alignment = data.alignment.clone().unwrap();
+                let old_len = alignment.length_m;
+                let start_s = (old_len - EXTEND_OVERLAP_M).max(0.0);
+                let overlap: Vec<LatLon> = alignment
+                    .samples
+                    .iter()
+                    .filter(|sm| sm.s_m >= start_s - 0.01)
+                    .map(|sm| sm.pos)
+                    .collect();
+                let overlap_first = alignment
+                    .samples
+                    .iter()
+                    .find(|sm| sm.s_m >= start_s - 0.01)
+                    .map(|sm| sm.s_m)
+                    .unwrap_or(old_len);
+                let overlap_len = (old_len - overlap_first).max(0.0);
+                let from = *overlap.last().unwrap();
+                let remaining = data
+                    .route_continuation
+                    .as_ref()
+                    .unwrap()
+                    .remaining_plan
+                    .clone();
+                let mut stretch = Vec::new();
+                let mut acc = 0.0;
+                let mut last = from;
+                let mut cut = 0usize;
+                for (i, p) in remaining.iter().enumerate() {
+                    if haversine_m(last, *p) < 0.05 {
+                        continue;
+                    }
+                    acc += haversine_m(last, *p);
+                    stretch.push(*p);
+                    last = *p;
+                    cut = i + 1;
+                    if acc >= f64::from(EXTEND_M) {
+                        break;
+                    }
+                }
+                let window = build_alignment_window(&overlap, &stretch, &dem_root, 30.0)
+                    .expect("extension window with fake DEM");
+                let tail: Vec<LatLon> = remaining
+                    .iter()
+                    .copied()
+                    .skip(cut.saturating_sub(1))
+                    .collect();
+                let (tx, rx) = mpsc::channel();
+                tx.send(Ok(ExtensionResult {
+                    window,
+                    overlap_len,
+                    way_ids: Vec::new(),
+                    reached_end: false,
+                    complete: false,
+                    remaining_plan: tail,
+                }))
+                .expect("send extension");
+                data.align_extend = Some(Mutex::new(rx));
+                data.stream = Some(stream);
+                poll_alignment_extension(&mut data, &mut track);
+                stream = data.stream.take().expect("stream back");
+                let shared_len = stream.shared_track.read().expect("shared track").length;
+                assert!(
+                    shared_len > old_len + 500.0,
+                    "worker track path extends with the alignment: {shared_len:.0} vs old {old_len:.0}"
+                );
+                let grown = data.alignment.as_ref().unwrap().length_m;
+                assert!(
+                    grown > old_len + 500.0,
+                    "extension grows past old end {old_len:.0} -> {grown:.0}"
+                );
+                extensions += 1;
+            }
+            centre += 50.0;
+        }
+        assert!(extensions >= 2, "drive crosses at least two extensions");
+        let final_len = data.alignment.as_ref().unwrap().length_m;
+        assert!(
+            final_len > old_len + 3500.0,
+            "line extended well past old end"
+        );
+        let old_last = (old_len / CHUNK_LEN_M).floor() as i32;
+        assert!(
+            installed.keys().any(|idx| *idx >= old_last + 4),
+            "chunks install past the old alignment end: {:?}",
+            installed.keys().collect::<Vec<_>>()
+        );
+        for idx in 0..=old_last + 3 {
+            assert!(installed.contains_key(&idx), "chunk {idx} installed");
+        }
+        drop(data);
+        let _ = std::fs::remove_dir_all(&dem_root);
+    }
+
+    #[test]
+    fn slow_or_disconnected_sources_do_not_block_chunk_installs() {
+        let mut data = OwData::default();
+        let spec = CorridorChunkSpec {
+            index: 0,
+            s0: 0.0,
+            s1: 500.0,
+            bbox: super::super::map_data::Bbox::around(
+                LatLon::new(56.0, -3.0),
+                LatLon::new(56.01, -3.0),
+                0.02,
+            ),
+        };
+        data.nwr_specs = vec![spec.clone()];
+        data.os_specs = vec![spec.clone()];
+        data.corridor_specs = vec![spec];
+        data.chunk_wait.insert(0, Instant::now());
+        assert!(
+            !chunk_buildable(&data, 0),
+            "chunk waits while sources are within the wait limit"
+        );
+        data.chunk_wait.insert(
+            0,
+            Instant::now() - SOURCE_WAIT_LIMIT - Duration::from_millis(50),
+        );
+        assert!(
+            chunk_buildable(&data, 0),
+            "chunk builds after the source wait limit with the data known now"
+        );
+        assert!(
+            !corridor_chunk_ready(&data, 0),
+            "slow data still triggers a rebuild when it arrives"
+        );
+        data.nwr_fetched.insert(0);
+        data.os_fetched.insert(0);
+        assert!(
+            chunk_buildable(&data, 0),
+            "a buildable chunk stays buildable when source data arrives"
+        );
+        assert!(
+            !corridor_chunk_ready(&data, 0),
+            "corridor data still needs its ready mark before a rebuild"
+        );
+        data.corridor_ready_chunks.insert(0);
+        assert!(corridor_chunk_ready(&data, 0));
+
+        // Disconnected OS worker marks its chunks fetched instead of waiting
+        // forever for results that will never come.
+        let (tx, rx) = mpsc::channel::<Result<OsFetchOutcome, (i32, String)>>();
+        drop(tx);
+        data.os_fetcher = Some(OsFetcher {
+            rx: Mutex::new(rx),
+            join: None,
+            remaining: 1,
+            indices: vec![7],
+        });
+        let (_applied, finished) = poll_os_fetcher(&mut data);
+        assert!(finished, "a stopped OS worker finishes its fetch");
+        assert!(data.os_fetched.contains(&7));
     }
 }
 
