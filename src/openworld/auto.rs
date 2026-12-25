@@ -1223,8 +1223,12 @@ pub fn auto_shoot(
             );
             let s = state.s_front.clamp(1.0, (len - 5.0).max(1.0));
             if !auto.perf_chase {
-                let smp = track.sample(s);
-                let look = track.sample((s + 140.0).clamp(0.0, len));
+                // Driver's eye view just ahead of the train front: 3 m above
+                // rail level, left of the centre line, looking along the
+                // line. Placing it at the train's own s looks into the cab.
+                let eye_s = (s + 30.0).clamp(0.0, len);
+                let smp = track.sample(eye_s);
+                let look = track.sample((eye_s + 140.0).clamp(0.0, len));
                 let eye = smp.position + Vec3::new(0.0, 3.0, 0.0) - smp.right() * 0.62;
                 aim_free(&mut rig, eye, look.position + Vec3::new(0.0, 2.6, 0.0));
             }
