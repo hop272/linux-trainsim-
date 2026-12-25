@@ -162,6 +162,11 @@ pub struct Alignment {
     /// World origin height: the rail level at the start of the route, the
     /// vertical datum of the track path.
     pub base_elev_m: f32,
+    /// Natural ground height from the DEM along the route, relative to
+    /// `base_elev_m`, one per sample. Used only where a DEM lookup is missing
+    /// or failed, so fallback ground follows real terrain and never the rail
+    /// height.
+    pub ground_profile_m: Vec<f32>,
     pub samples: Vec<AlignSample>,
     pub length_m: f32,
     /// Stations on the corridor that lie within 250 m of the path, in
@@ -765,10 +770,15 @@ pub fn build_alignment_with_os_progress(
     stations.dedup_by(|a, b| (a.1 - b.1).abs() < 250.0);
 
     let road_crossings = resolve_road_crossings(corridor, &samples, &raw_g, &mut ground_height);
+    let ground_profile_m: Vec<f32> = raw_g
+        .iter()
+        .map(|h| (*h - base_elev_m as f64) as f32)
+        .collect();
 
     Ok(Alignment {
         origin,
         base_elev_m,
+        ground_profile_m,
         length_m: total as f32,
         samples,
         stations,

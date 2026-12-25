@@ -340,30 +340,88 @@ fn proof_ground(lat: f64, lon: f64) -> Option<f32> {
 }
 
 pub(crate) fn dem_ground(dem: &mut DemCache, lat: f64, lon: f64) -> Option<f32> {
-    if let Some(h) = proof_ground(lat, lon) {
-        return Some(h);
-    }
-    let (mx, mz) = super::route_build::metres_per_deg(lat);
-    let mut sum = 0.0f32;
-    let mut n = 0u32;
-    for (dx, dy) in [(0.0f64, 0.0f64), (70.0, 0.0), (35.0, 60.0)] {
-        let la = lat + dy / mz.max(1.0);
-        let lo = lon + dx / mx.max(1.0);
-        if let Some(h) = ring_ground(dem, la, lo) {
-            sum += h;
-            n += 1;
+    let ground = if let Some(h) = proof_ground(lat, lon) {
+        Some(h)
+    } else {
+        let (mx, mz) = super::route_build::metres_per_deg(lat);
+        let mut sum = 0.0f32;
+        let mut n = 0u32;
+        for (dx, dy) in [(0.0f64, 0.0f64), (70.0, 0.0), (35.0, 60.0)] {
+            let la = lat + dy / mz.max(1.0);
+            let lo = lon + dx / mx.max(1.0);
+            if let Some(h) = ring_ground(dem, la, lo) {
+                sum += h;
+                n += 1;
+            }
         }
+        (n > 0).then_some(sum / n as f32)
+    };
+    if let Some(h) = ground {
+        dem.remember_ground(lat, lon, h);
     }
-    (n > 0).then_some(sum / n as f32)
+    ground
+}
+
+/// Natural ground height relative to the alignment datum. A valid DEM value
+/// wins. If the DEM is missing or failed, use the last good natural ground
+/// along the route, blended toward nearby known real ground at the edge of
+/// the data. Never use the rail height: fallback ground then becomes a flat
+/// sheet in the air above the town.
+fn raw_ground_at(
+    alignment: &Alignment,
+    dem: &mut DemCache,
+    p: Vec2,
+    ll: super::LatLon,
+    sample_i: Option<usize>,
+) -> f32 {
+    if let Some(h) = dem_ground(dem, ll.lat, ll.lon) {
+        return h - alignment.base_elev_m;
+    }
+    let fb = if alignment.ground_profile_m.is_empty() {
+        0.0
+    } else {
+        let i = sample_i.unwrap_or_else(|| {
+            alignment
+                .samples
+                .iter()
+                .enumerate()
+                .min_by(|a, b| {
+                    p.distance_squared(a.1.local)
+                        .total_cmp(&p.distance_squared(b.1.local))
+                })
+                .map(|(i, _)| i)
+                .unwrap_or(0)
+        });
+        alignment
+            .ground_profile_m
+            .get(i)
+            .or_else(|| alignment.ground_profile_m.last())
+            .copied()
+            .unwrap_or(0.0)
+    };
+    const BLEND_M: f32 = 400.0;
+    if let Some((edge_h, dist)) = dem.known_ground_near(ll.lat, ll.lon, BLEND_M) {
+        let edge = edge_h - alignment.base_elev_m;
+        let t = (1.0 - dist / BLEND_M).clamp(0.0, 1.0);
+        let w = t * t * (3.0 - 2.0 * t);
+        return fb + (edge - fb) * w;
+    }
+    fb
+}
+
+/// Natural ground relative to the alignment datum, with fallback when the DEM
+/// is missing. Flowing water and other features use this so they follow real
+/// terrain rather than the rail bench.
+pub(crate) fn natural_ground(alignment: &Alignment, dem: &mut DemCache, p: Vec2) -> f32 {
+    let ll = from_local(alignment.origin, p);
+    raw_ground_at(alignment, dem, p, ll, None)
 }
 
 pub(crate) fn terrain_height(alignment: &Alignment, dem: &mut DemCache, p: Vec2) -> f32 {
     let ll = from_local(alignment.origin, p);
     let n = alignment.samples.len();
     if n == 0 {
-        return dem_ground(dem, ll.lat, ll.lon)
-            .map(|h| h - alignment.base_elev_m)
-            .unwrap_or(0.0);
+        return raw_ground_at(alignment, dem, p, ll, None);
     }
     // Distance to the nearest point on the rail alignment, and the rail
     // height there. Coarse scan, then a refine around the best sample.
@@ -420,12 +478,7 @@ pub(crate) fn terrain_height(alignment: &Alignment, dem: &mut DemCache, p: Vec2)
         }
     }
     let (d, rail, s) = best;
-    // If the DEM source is missing or slow, draw the ground at the best
-    // height known: the rail bed under this point. The track then sits on
-    // the ground instead of above a hole or below a floating plain.
-    let raw = dem_ground(dem, ll.lat, ll.lon)
-        .map(|h| h - alignment.base_elev_m)
-        .unwrap_or(rail - RAIL_TOP_ABOVE_BED_M);
+    let raw = raw_ground_at(alignment, dem, p, ll, Some(best_i));
     // Structures from the OSM tags. On a bridge the ground stays as the DEM
     // says, so the deck spans the valley and no embankment cone fills it. A
     // tunnel keeps the natural hill, and where the hill is lower than the

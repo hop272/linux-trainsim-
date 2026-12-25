@@ -1539,6 +1539,9 @@ pub struct OwData {
     stale_chunks: std::collections::HashMap<i32, Vec<Entity>>,
     /// Old chunk entities ready to despawn after their replacement commits.
     pending_despawns: Vec<Entity>,
+    /// Pieces of a cancelled partial install, despawned at once so they can
+    /// never sit beside the rebuilt chunk as a second ground surface.
+    orphan_despawns: Vec<Entity>,
     /// Render-thread chunk streaming cost of the last frame (for timing logs).
     pub stream_ms: f32,
     /// Mesh buffers added to the scene in the last frame.
@@ -1592,6 +1595,7 @@ impl Default for OwData {
             cam_boxes: BTreeMap::new(),
             stale_chunks: std::collections::HashMap::new(),
             pending_despawns: Vec::new(),
+            orphan_despawns: Vec::new(),
             stream: None,
             initial_indices: HashSet::new(),
             initial_total: 0,
@@ -2081,6 +2085,7 @@ impl BuiltChunk {
         ChunkInstall {
             idx: self.idx,
             pieces: VecDeque::from(self.pieces),
+            spawned: Vec::new(),
             receivers: self.receivers,
             obstacles: self.obstacles,
             rt_tris: self.rt_tris,
@@ -2092,6 +2097,9 @@ impl BuiltChunk {
 struct ChunkInstall {
     idx: i32,
     pieces: VecDeque<InstallPiece>,
+    /// Entities already spawned for this install, so a cancelled partial
+    /// install can despawn every piece it put in the world.
+    spawned: Vec<Entity>,
     receivers: Vec<RtReceiver>,
     obstacles: Vec<(Vec3, Vec3)>,
     rt_tris: Vec<super::rt::RtTri>,
@@ -2400,95 +2408,99 @@ fn spawn_chunk_piece(
     mats: &OwMaterials,
     idx: i32,
     piece: InstallPiece,
-) {
+) -> Entity {
     let mesh = meshes.add(piece.mesh);
     match piece.kind {
-        PieceKind::Ground => {
-            commands.spawn((
+        PieceKind::Ground => commands
+            .spawn((
                 Mesh3d(mesh),
                 MeshMaterial3d(mats.ground.clone()),
                 Transform::IDENTITY,
                 NotShadowCaster,
                 OwChunk(idx),
                 SessionEntity,
-            ));
-        }
-        PieceKind::Glass => {
-            commands.spawn((
+            ))
+            .id(),
+        PieceKind::Glass => commands
+            .spawn((
                 Mesh3d(mesh),
                 MeshMaterial3d(mats.glass.clone()),
                 Transform::IDENTITY,
                 OwChunk(idx),
                 SessionEntity,
-            ));
-        }
+            ))
+            .id(),
         PieceKind::Surface(surface) => {
             if piece.shadow {
-                commands.spawn((
-                    Mesh3d(mesh),
-                    MeshMaterial3d(mats.surface(surface)),
-                    Transform::IDENTITY,
-                    OwChunk(idx),
-                    SessionEntity,
-                ));
+                commands
+                    .spawn((
+                        Mesh3d(mesh),
+                        MeshMaterial3d(mats.surface(surface)),
+                        Transform::IDENTITY,
+                        OwChunk(idx),
+                        SessionEntity,
+                    ))
+                    .id()
             } else {
-                commands.spawn((
-                    Mesh3d(mesh),
-                    MeshMaterial3d(mats.surface(surface)),
-                    Transform::IDENTITY,
-                    NotShadowCaster,
-                    OwChunk(idx),
-                    SessionEntity,
-                ));
+                commands
+                    .spawn((
+                        Mesh3d(mesh),
+                        MeshMaterial3d(mats.surface(surface)),
+                        Transform::IDENTITY,
+                        NotShadowCaster,
+                        OwChunk(idx),
+                        SessionEntity,
+                    ))
+                    .id()
             }
         }
-        PieceKind::Broad => {
-            commands.spawn((
+        PieceKind::Broad => commands
+            .spawn((
                 Mesh3d(mesh),
                 MeshMaterial3d(mats.foliage_broad.clone()),
                 Transform::IDENTITY,
                 OwChunk(idx),
                 SessionEntity,
-            ));
-        }
-        PieceKind::Conifer => {
-            commands.spawn((
+            ))
+            .id(),
+        PieceKind::Conifer => commands
+            .spawn((
                 Mesh3d(mesh),
                 MeshMaterial3d(mats.foliage_conifer.clone()),
                 Transform::IDENTITY,
                 OwChunk(idx),
                 SessionEntity,
-            ));
-        }
-        PieceKind::Bush => {
-            commands.spawn((
+            ))
+            .id(),
+        PieceKind::Bush => commands
+            .spawn((
                 Mesh3d(mesh),
                 MeshMaterial3d(mats.bush.clone()),
                 Transform::IDENTITY,
                 OwChunk(idx),
                 SessionEntity,
-            ));
-        }
-        PieceKind::Grass => {
-            commands.spawn((
+            ))
+            .id(),
+        PieceKind::Grass => commands
+            .spawn((
                 Mesh3d(mesh),
                 MeshMaterial3d(mats.grass.clone()),
                 Transform::IDENTITY,
                 NotShadowCaster,
                 OwChunk(idx),
                 SessionEntity,
-            ));
-        }
-        PieceKind::Water => {
-            commands.spawn((
+            ))
+            .id(),
+        PieceKind::Water => commands
+            .spawn((
                 Mesh3d(mesh),
                 MeshMaterial3d(mats.water.clone()),
                 Transform::IDENTITY,
                 NotShadowCaster,
                 OwChunk(idx),
                 SessionEntity,
-            ));
-        }
+            ))
+            .id(),
     }
 }
 
@@ -2593,7 +2605,8 @@ fn step_install(
     let started = std::time::Instant::now();
     let mut added = 0usize;
     while let Some(piece) = inst.pieces.pop_front() {
-        spawn_chunk_piece(commands, meshes, mats, inst.idx, piece);
+        let entity = spawn_chunk_piece(commands, meshes, mats, inst.idx, piece);
+        inst.spawned.push(entity);
         added += 1;
         if let Some((max_pieces, budget)) = limit {
             if added >= max_pieces || started.elapsed() >= budget {
@@ -2820,7 +2833,12 @@ fn invalidate_chunk(data: &mut OwData, idx: i32) {
     if let Some(stream) = data.stream.as_mut() {
         stream.ready.remove(&idx);
         if stream.installing.as_ref().is_some_and(|i| i.idx == idx) {
-            stream.installing = None;
+            if let Some(install) = stream.installing.take() {
+                // Pieces already spawned for the cancelled install must go at
+                // once; otherwise they stay beside the rebuilt chunk as a
+                // second ground sheet.
+                data.orphan_despawns.extend(install.spawned);
+            }
         }
         if stream.pending.contains(&idx) {
             stream.stale.insert(idx);
@@ -5907,6 +5925,7 @@ pub fn setup_openworld(
     data.initial_scenery = (0, 0, 0, 0);
     data.stale_chunks.clear();
     data.pending_despawns.clear();
+    data.orphan_despawns.clear();
     data.chunk_wait.clear();
     data.startup_os_started = None;
     data.extension_failures = 0;
@@ -6945,6 +6964,11 @@ fn poll_alignment_extension(data: &mut OwData, track: &mut TrackPath) {
     };
     let blend = 40usize;
     let mut added = 0usize;
+    if alignment.ground_profile_m.len() < alignment.samples.len() {
+        alignment
+            .ground_profile_m
+            .resize(alignment.samples.len(), 0.0);
+    }
     for (k, sm) in ext.window.samples.iter().enumerate().skip(first_new) {
         let mut c = *sm;
         c.s_m = window_start_s + sm.s_m;
@@ -6952,6 +6976,10 @@ fn poll_alignment_extension(data: &mut OwData, track: &mut TrackPath) {
         let w = (1.0 - k as f32 / blend as f32).clamp(0.0, 1.0);
         c.elev_m += delta * w;
         alignment.samples.push(c);
+        let ground = ext.window.ground_profile_m.get(k).copied().unwrap_or(0.0);
+        alignment
+            .ground_profile_m
+            .push(ground + ext.window.base_elev_m - alignment.base_elev_m);
         added += 1;
     }
     if added == 0 {
@@ -7137,6 +7165,9 @@ pub fn stream_initial_openworld(
     let Some(mut stream) = data.stream.take() else {
         return;
     };
+    for entity in data.orphan_despawns.drain(..) {
+        commands.entity(entity).try_despawn();
+    }
     poll_corridor_fetch_loading(&mut data, &chunks);
     let initial_waits: Vec<i32> = data.initial_indices.iter().copied().collect();
     for idx in initial_waits {
@@ -7243,6 +7274,9 @@ pub fn stream_openworld(
     let Some(mats) = mats else {
         return;
     };
+    for entity in data.orphan_despawns.drain(..) {
+        commands.entity(entity).try_despawn();
+    }
     let stream_started = std::time::Instant::now();
     let mut pieces_added = 0usize;
     // Apply any finished route extension and start the next one before the
@@ -7856,6 +7890,7 @@ pub fn cleanup_openworld(mut data: ResMut<OwData>) {
     data.receivers.clear();
     data.rt_tris.clear();
     data.cam_boxes.clear();
+    data.orphan_despawns.clear();
 }
 
 /// Hand the camera blocker boxes of the built chunks to the camera.
@@ -7969,6 +8004,7 @@ mod stream_tests {
         let alignment = Alignment {
             origin,
             base_elev_m: 0.0,
+            ground_profile_m: Vec::new(),
             samples,
             length_m: 2000.0,
             stations: Vec::new(),
@@ -8237,6 +8273,129 @@ mod stream_tests {
             buildings >= 1,
             "the OS building is in the first-window features before any chunk is built"
         );
+    }
+
+    #[test]
+    fn chunk_rebuild_leaves_one_ground_surface_and_cancels_partial_install() {
+        use super::super::corridor::CorridorData;
+        use super::super::graph::RoutePlan;
+        use super::super::route_build::{build_alignment_with_os, track_from_alignment};
+        let start = LatLon::new(56.0, -4.0);
+        let end = LatLon::new(56.01, -4.0);
+        let plan = RoutePlan {
+            start,
+            end,
+            points: vec![start, end],
+            length_m: haversine_m(start, end),
+            stations: Vec::new(),
+            start_snap_m: 0.0,
+            end_snap_m: 0.0,
+            electrified: false,
+            electrified_fraction: 0.0,
+            gauge_assumed: false,
+            maxspeed_kmh: None,
+            tracks_max: 1,
+            warnings: Vec::new(),
+            way_count: 0,
+        };
+        let alignment =
+            build_alignment_with_os(&plan, &CorridorData::default(), None, |_| Ok(30.0))
+                .expect("alignment");
+        let track = track_from_alignment(&alignment, "test", "test").expect("track");
+        let dem_root = std::env::temp_dir().join(format!(
+            "lts-job13-rebuild-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        write_fake_dem_cache(&dem_root);
+        let inputs = ChunkInputs {
+            track: Arc::new(std::sync::RwLock::new(track.clone())),
+            quality: Quality::Low,
+            dem_root: dem_root.clone(),
+        };
+        let alignment = Arc::new(alignment);
+        let features = Arc::new(OwFeatures::default());
+        let job = ChunkJob {
+            idx: 0,
+            alignment: alignment.clone(),
+            features: features.clone(),
+        };
+        let mut worker_dem = DemCache::with_root(dem_root.clone());
+        let old = build_chunk_off_thread(&inputs, &mut worker_dem, &job);
+        let ground_pieces = |built: &BuiltChunk| {
+            built
+                .pieces
+                .iter()
+                .filter(|p| matches!(p.kind, PieceKind::Ground))
+                .count()
+        };
+        assert_eq!(ground_pieces(&old), 1, "old chunk has one ground surface");
+        let mut data = OwData::default();
+        data.chunks.insert(0);
+        let old_entity = Entity::PLACEHOLDER;
+        data.stale_chunks.entry(0).or_default().push(old_entity);
+
+        // A rebuild starts while the old chunk is on screen and a partial
+        // new install has already spawned its ground piece.
+        let partial = build_chunk_off_thread(&inputs, &mut worker_dem, &job).into_install();
+        let (_tx, rx) = mpsc::channel();
+        let mut stream = ChunkStreamer {
+            queue: None,
+            shared_track: Arc::new(std::sync::RwLock::new(track)),
+            rx: Mutex::new(rx),
+            workers: Vec::new(),
+            pending: HashSet::new(),
+            ready: BTreeMap::new(),
+            installing: Some(partial),
+            stale: HashSet::new(),
+            last_dir: 1.0,
+            snapshot: None,
+        };
+        let partial_entity = Entity::PLACEHOLDER;
+        stream
+            .installing
+            .as_mut()
+            .expect("partial install")
+            .spawned
+            .push(partial_entity);
+        data.stream = Some(stream);
+        invalidate_chunk(&mut data, 0);
+        assert!(!data.chunks.contains(&0), "old chunk data is invalidated");
+        assert!(
+            data.orphan_despawns.contains(&partial_entity),
+            "cancelled partial install must despawn its spawned ground piece"
+        );
+        assert_eq!(
+            data.stale_chunks.get(&0).map_or(0, Vec::len),
+            1,
+            "old ground stays until the rebuilt chunk commits"
+        );
+
+        let rebuilt = build_chunk_off_thread(&inputs, &mut worker_dem, &job);
+        assert_eq!(
+            ground_pieces(&rebuilt),
+            1,
+            "rebuilt chunk has one ground surface"
+        );
+        commit_install(&mut data, rebuilt.into_install());
+        assert!(data.chunks.contains(&0));
+        assert!(
+            data.stale_chunks.get(&0).map_or(0, Vec::len) == 0,
+            "old ground is replaced, not kept beside the new ground"
+        );
+        assert_eq!(
+            data.pending_despawns
+                .iter()
+                .filter(|e| **e == old_entity)
+                .count(),
+            1,
+            "old ground is despawned once when the rebuilt chunk commits"
+        );
+        drop(data);
+        let _ = std::fs::remove_dir_all(&dem_root);
     }
 
     #[test]

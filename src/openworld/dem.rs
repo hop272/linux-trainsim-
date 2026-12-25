@@ -444,11 +444,18 @@ impl DemTile {
 /// All DEM tiles loaded in this session, shared by the map and the world
 /// builder. The cache folder keeps only the header and the sub-tiles that
 /// were really needed.
+/// Cell size for the last-good ground map, about 67 m at mid latitudes.
+const KNOWN_GROUND_CELL_DEG: f64 = 0.0006;
+
 pub struct DemCache {
     root: PathBuf,
     tiles: HashMap<(i32, i32), DemTile>,
     /// Tiles whose open failed in this build, with the last error.
     failed_tiles: HashMap<(i32, i32), String>,
+    /// Last good natural ground heights on a coarse cell map. A missing DEM
+    /// lookup uses these nearby heights so fallback ground blends into real
+    /// terrain at the edge of the data.
+    known_ground: HashMap<(i64, i64), f32>,
 }
 
 impl DemCache {
@@ -475,6 +482,7 @@ impl DemCache {
             root,
             tiles: HashMap::new(),
             failed_tiles: HashMap::new(),
+            known_ground: HashMap::new(),
         }
     }
 
@@ -495,6 +503,48 @@ impl DemCache {
         for tile in self.tiles.values_mut() {
             tile.failed.fill(false);
         }
+    }
+
+    /// Remember one good natural ground height for fallback blending.
+    pub fn remember_ground(&mut self, lat: f64, lon: f64, height: f32) {
+        let key = (
+            (lat / KNOWN_GROUND_CELL_DEG).floor() as i64,
+            (lon / KNOWN_GROUND_CELL_DEG).floor() as i64,
+        );
+        self.known_ground.entry(key).or_insert(height);
+    }
+
+    /// Last good natural ground near a point: weighted height and distance to
+    /// the nearest known cell, within `within_m` metres.
+    pub fn known_ground_near(&self, lat: f64, lon: f64, within_m: f32) -> Option<(f32, f32)> {
+        let (mx, mz) = super::route_build::metres_per_deg(lat);
+        let cell_m = KNOWN_GROUND_CELL_DEG * mz.max(1.0);
+        let reach = (within_m as f64 / cell_m).ceil() as i64 + 1;
+        let cx = (lon / KNOWN_GROUND_CELL_DEG).floor() as i64;
+        let cy = (lat / KNOWN_GROUND_CELL_DEG).floor() as i64;
+        let mut sum = 0.0f32;
+        let mut weight = 0.0f32;
+        let mut nearest = f32::INFINITY;
+        for dz in -reach..=reach {
+            for dx in -reach..=reach {
+                let Some(h) = self.known_ground.get(&(cy + dz, cx + dx)) else {
+                    continue;
+                };
+                let clat = (cy + dz) as f64 * KNOWN_GROUND_CELL_DEG;
+                let clon = (cx + dx) as f64 * KNOWN_GROUND_CELL_DEG;
+                let dy = ((lat - clat) * mz) as f32;
+                let dxm = ((lon - clon) * mx) as f32;
+                let d = (dxm * dxm + dy * dy).sqrt();
+                if d > within_m {
+                    continue;
+                }
+                let w = 1.0 / (d + 10.0).powi(2);
+                sum += *h * w;
+                weight += w;
+                nearest = nearest.min(d);
+            }
+        }
+        (weight > 0.0).then_some((sum / weight, nearest))
     }
 
     /// One tile lookup without the header clone: `height` is called tens of
@@ -610,6 +660,16 @@ impl DemCache {
         for tile in self.tiles.values_mut() {
             tile.clear_outside(south, west, north, east);
         }
+        let cell = |v: f64| (v / KNOWN_GROUND_CELL_DEG).floor() as i64;
+        let (s, w, n, e) = (south - 0.01, west - 0.01, north + 0.01, east + 0.01);
+        self.known_ground.retain(|(cy, cx), _| {
+            let lat = *cy as f64 * KNOWN_GROUND_CELL_DEG;
+            let lon = *cx as f64 * KNOWN_GROUND_CELL_DEG;
+            lat >= cell(s) as f64 * KNOWN_GROUND_CELL_DEG
+                && lat <= cell(n) as f64 * KNOWN_GROUND_CELL_DEG
+                && lon >= cell(w) as f64 * KNOWN_GROUND_CELL_DEG
+                && lon <= cell(e) as f64 * KNOWN_GROUND_CELL_DEG
+        });
     }
 
     /// Number of 1 degree tiles open in memory.

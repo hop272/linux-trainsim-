@@ -681,8 +681,7 @@ fn ground_surface(
 /// Flowing water uses this so an artificial rail bench cannot lift a river
 /// above the town beside the line.
 fn natural_ground_at(alignment: &Alignment, dem: &mut DemCache, p: Vec2) -> Option<f32> {
-    let ll = super::route_build::from_local(alignment.origin, p);
-    super::mesh::dem_ground(dem, ll.lat, ll.lon).map(|h| h - alignment.base_elev_m)
+    Some(super::mesh::natural_ground(alignment, dem, p))
 }
 
 thread_local! {
@@ -8018,6 +8017,51 @@ mod tests {
             base.triangles()
         );
         let _ = centre;
+    }
+
+    #[test]
+    fn missing_dem_ground_stays_on_last_good_ground_not_rail_bed() {
+        let (mut alignment, track, _dem, _features) = sample_alignment();
+        // The line runs on an embankment: real ground around the chunk is
+        // 15 m below rail level. A missing DEM rebuild must keep that last
+        // good natural height, not fall back to the rail bed.
+        alignment.ground_profile_m.fill(-15.0);
+        let natural = -15.0f32;
+        let bad_root = std::env::temp_dir().join(format!(
+            "lts-job13-missing-dem-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::write(&bad_root, b"not a folder").expect("blocking file");
+        let mut dem = DemCache::with_root(bad_root.clone());
+        let chunk = build_photo_chunk(
+            &alignment,
+            &OwFeatures::default(),
+            &mut dem,
+            &track,
+            40.0,
+            180.0,
+            Quality::Low,
+        );
+        // The terrain grid reaches out each side of the straight route. Far
+        // from the track the ground must stay at the last good natural height,
+        // not rise to the rail bed fallback.
+        let mut far = 0usize;
+        for p in &chunk.ground.positions {
+            if p[0].abs() > 70.0 {
+                far += 1;
+                assert!(
+                    p[1] <= natural + 1.0,
+                    "missing DEM ground floats above the town: y {} vs natural {natural}",
+                    p[1]
+                );
+            }
+        }
+        assert!(far > 100, "terrain vertices checked: {far}");
+        let _ = std::fs::remove_file(&bad_root);
     }
 
     #[test]
