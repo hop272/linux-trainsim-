@@ -807,7 +807,8 @@ We can deliberately do better without changing any file formats:
 7. **Licences.** No OpenRails GPL code, shaders or tables copied. Read
    OpenRails source only as a format and behaviour reference. Any new
    third-party assets must be licence-cleared and added to `CREDITS.md`
-   and `THIRD_PARTY.md`. Keep the game's own content proprietary.
+   and `THIRD_PARTY_NOTICES.md`. Keep the game's own code and content under
+   the Anti-Capitalist Software License v1.4 (see `LICENSE`).
 8. **Parallel work.** Do not edit `src/cabview.rs`, `src/cab.rs`,
    `src/train_parts.rs`, `src/train_build_a.rs`, `src/train_build_b.rs`
    or `src/train_mesh.rs` while the cab and wheel work is open. Coordinate
@@ -824,10 +825,10 @@ We can deliberately do better without changing any file formats:
 1. **Tree and ground texture assets.** Do we make all tree and detail
    textures ourselves in code/art, or allow licence-cleared CC0 assets
    (for example CC0 model/texture libraries) recorded in `CREDITS.md`?
-   The game is proprietary, so CC0 is legally usable, but it is not
-   self-made. Recommendation: allow CC0 for tree/ground assets with a
-   recorded licence, or budget art time for self-made versions. This
-   decides how fast Job 1 can look good.
+   The game uses the Anti-Capitalist Software License v1.4, which allows
+   CC0 assets, but CC0 is not self-made. Recommendation: allow CC0 for
+   tree/ground assets with a recorded licence, or budget art time for
+   self-made versions. This decides how fast Job 1 can look good.
 2. **Sky on routes with `.env` skies.** Keep the route sky textures always
    (closest to OpenRails), or use our physical sky everywhere and keep
    route skies as an option? Recommendation: keep route `.env` skies as
@@ -855,7 +856,7 @@ We can deliberately do better without changing any file formats:
 ## References used for this plan
 
 - `Cargo.toml` (Bevy 0.20.1, enabled features)
-- `AGENTS.md`, `README.md`, `CREDITS.md`, `THIRD_PARTY.md`
+- `AGENTS.md`, `README.md`, `CREDITS.md`, `THIRD_PARTY_NOTICES.md`
 - `src/main.rs` (app plugins, system order, window)
 - `src/graphics.rs` (procedural PBR textures, sky image, headlights, wet track)
 - `src/camera.rs` (camera views, FOV, cab eye)

@@ -1,3 +1,15 @@
+/target/
 /target
 /Cargo.lock
+localdata/
 localdata/os
+files/
+logs/
+*.log
+.cache/
+__pycache__/
+*.pyc
+proof/
+proof-shots/
+shots/
+.VSCodeCounter/

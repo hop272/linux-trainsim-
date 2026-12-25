@@ -3,7 +3,8 @@ name = "linux-trainsim"
 version = "0.2.0"
 edition = "2024"
 rust-version = "1.97.1"
-description = "A small, open-ended train simulator for Linux, built with Bevy."
+description = "A Linux train simulator in Rust and Bevy, with OpenRails routes and an Open World built from open map data"
+license = "Anti-Capitalist Software License 1.4"
 repository = "https://github.com/hop272/linux-trainsim-"
 publish = false
 

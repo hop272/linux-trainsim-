@@ -449,3 +449,8 @@ software Vulkan proof runs.
   software Vulkan renderer (llvmpipe), not on a graphics card. They show
   the relative cost of the weather changes, not expected frame rates on an
   RX 7600.
+
+## Licence
+
+`linux-trainsim` is released under the Anti-Capitalist Software License
+v1.4. See [LICENSE](LICENSE).
