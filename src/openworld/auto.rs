@@ -13,7 +13,7 @@ use super::fetch::{self, FetchPurpose, NetClient};
 use super::graph::{RoutePlan, plan_route};
 use super::map::{OpenWorldUi, PickTarget, PreviewState, map_timing};
 use super::map_data::Bbox;
-use super::world::OwData;
+use super::world::{CHUNK_LEN_M, OwData};
 use super::{LatLon, PlacePoint, SessionKind};
 use crate::camera::{CameraMode, CameraRig};
 use crate::openworld::ui::{MapBasemap, MapPainter, start_search};
@@ -1140,6 +1140,15 @@ fn dir_for(name: &str) -> std::path::PathBuf {
     std::path::PathBuf::from(dir).join(format!("{name}.png"))
 }
 
+/// True when every chunk covering `from..=to` along the line is installed.
+/// A shot waits for this, so a teleport to a far point never grabs an empty
+/// frame before the streamer has built the ground and track there.
+fn chunks_installed(data: &OwData, len: f32, from: f32, to: f32) -> bool {
+    let first = (from.max(0.0) / CHUNK_LEN_M).floor() as i32;
+    let last = (to.clamp(0.0, (len - 0.01).max(0.0)) / CHUNK_LEN_M).floor() as i32;
+    (first..=last).all(|i| data.chunks.contains(&i))
+}
+
 /// Playing state: pose the camera per shot, grab the frame, then exit.
 #[allow(clippy::too_many_arguments)]
 pub fn auto_shoot(
@@ -1343,6 +1352,24 @@ pub fn auto_shoot(
         shot.s
     };
     let s = s_raw.clamp(1.0, s_max);
+    // Move the train to the shot position first, then wait for the chunks
+    // the view needs before posing and saving. Waiting here (before the
+    // settle counter) keeps a hide-layer proof run from grabbing the sky
+    // before the ground and track exist.
+    match shot.mode {
+        ShotMode::Driver | ShotMode::Chase | ShotMode::Lineside => {
+            state.s_front = s;
+            let (from, to) = match shot.mode {
+                ShotMode::Driver => (s, s + 150.0),
+                ShotMode::Chase => (s - 60.0, s + 90.0),
+                _ => (s - 30.0, s + 120.0),
+            };
+            if !chunks_installed(&data, alignment.length_m, from, to) {
+                return;
+            }
+        }
+        _ => {}
+    }
     match shot.mode {
         ShotMode::Driver => {
             // Driver's eye view just ahead of the train front: 3 m above rail

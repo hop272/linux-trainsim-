@@ -1333,6 +1333,8 @@ pub struct OwData {
     /// Chunks still to install behind the loading screen, and their total.
     pub initial_indices: HashSet<i32>,
     pub initial_total: usize,
+    /// Feature revision used for the queued initial chunks.
+    initial_feature_revision: u64,
     /// Clear text from a failed or panicking chunk worker, shown instead of
     /// hanging the loading screen.
     pub chunk_error: Option<String>,
@@ -1368,6 +1370,7 @@ impl Default for OwData {
             has_os: false,
             startup_os_pending: false,
             initial_queued: false,
+            initial_feature_revision: 0,
             initial_scenery: (0, 0, 0, 0),
             use_osm: true,
             corridor_spec_next_idx: 0,
@@ -5520,6 +5523,7 @@ pub fn setup_openworld(
     data.initial_total = 0;
     data.startup_os_pending = false;
     data.initial_queued = false;
+    data.initial_feature_revision = data.feature_revision;
     data.initial_scenery = (0, 0, 0, 0);
     data.stale_chunks.clear();
     data.pending_despawns.clear();
@@ -5582,6 +5586,7 @@ pub fn setup_openworld(
                 &initial_features,
                 &initial,
             );
+            data.initial_feature_revision = data.feature_revision;
         }
     }
     data.stream = Some(stream);
@@ -6485,6 +6490,69 @@ fn poll_alignment_extension(data: &mut OwData, track: &mut TrackPath) {
     );
 }
 
+/// Apply finished background OSM corridor chunks while the loading screen is
+/// still up. Without this, a route whose only rail source is OpenStreetMap
+/// waits for corridor data that is never polled, so the first chunks cannot
+/// install.
+fn poll_corridor_fetch_loading(data: &mut OwData, chunks: &Query<(Entity, &OwChunk)>) {
+    let mut got: Vec<CorridorFetchOutcome> = Vec::new();
+    let mut failed: Vec<(i32, String)> = Vec::new();
+    let mut finished = false;
+    let mut received = 0usize;
+    if let Some(fetcher) = data.corridor_fetch.as_ref() {
+        if let Ok(rx) = fetcher.rx.lock() {
+            loop {
+                match rx.try_recv() {
+                    Ok(Ok(outcome)) => {
+                        received += 1;
+                        got.push(outcome);
+                    }
+                    Ok(Err(error)) => {
+                        received += 1;
+                        failed.push(error);
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => break,
+                }
+            }
+        }
+    }
+    if let Some(fetcher) = data.corridor_fetch.as_mut() {
+        fetcher.remaining = fetcher.remaining.saturating_sub(received);
+        finished = fetcher.remaining == 0 || !failed.is_empty();
+    }
+    let mut refreshed: Vec<(i32, i32)> = Vec::new();
+    for outcome in got {
+        let s0 = outcome.outcome.spec.s0;
+        let s1 = outcome.outcome.spec.s1;
+        apply_corridor_outcome_full(data, outcome.outcome, outcome.precomputed);
+        let lo = (s0 / CHUNK_LEN_M).floor() as i32;
+        let hi = (((s1 - 1e-3) / CHUNK_LEN_M).floor() as i32).max(lo);
+        refreshed.push((lo, hi));
+    }
+    for (lo, hi) in refreshed {
+        for idx in lo..=hi {
+            for (entity, chunk) in chunks {
+                if chunk.0 == idx {
+                    data.stale_chunks.entry(idx).or_default().push(entity);
+                }
+            }
+            invalidate_chunk(data, idx);
+        }
+    }
+    for (index, error) in failed {
+        data.corridor_fetched.insert(index);
+        warn!(
+            "Open World corridor chunk {index} failed: {error}; continuing with NWR, OS and cache"
+        );
+    }
+    if finished {
+        data.corridor_fetch = None;
+        data.corridor_data_complete = data.corridor_fetched.len() >= data.corridor_specs.len();
+        refresh_corridor_ready_chunks(data);
+    }
+}
+
 /// Install the first chunks behind the loading screen. This runs in the
 /// Preparing state, before `finish_preparing` checks `initial_indices`, so the
 /// loading screen drains the worker results and adds the chunks without
@@ -6494,6 +6562,7 @@ pub fn stream_initial_openworld(
     mut data: ResMut<OwData>,
     mut meshes: ResMut<Assets<Mesh>>,
     mats: Option<Res<OwMaterials>>,
+    chunks: Query<(Entity, &OwChunk)>,
 ) {
     if data.initial_indices.is_empty() && data.initial_total == 0 {
         return;
@@ -6504,6 +6573,7 @@ pub fn stream_initial_openworld(
     let Some(mut stream) = data.stream.take() else {
         return;
     };
+    poll_corridor_fetch_loading(&mut data, &chunks);
     if data.startup_os_pending {
         // Hold the first chunks until their OS data is applied, so buildings,
         // roads, woodland and stations are in the first frame the player sees.
@@ -6514,10 +6584,34 @@ pub fn stream_initial_openworld(
             if let Some(alignment) = data.alignment.as_ref().map(|a| Arc::new(a.clone())) {
                 let features = data.features.clone();
                 queue_initial_chunks(&mut data, &mut stream, &alignment, &features, &initial);
+                data.initial_feature_revision = data.feature_revision;
             }
         }
         data.stream = Some(stream);
         return;
+    }
+    // OSM corridor outcomes can land after the first chunks are queued (pure
+    // OpenStreetMap routes have no startup projection). Rebuild those first
+    // chunks with the newly applied features so sidings and turnouts are in
+    // the first frame, not only in chunks streamed in later.
+    if data.initial_queued
+        && data.initial_feature_revision != data.feature_revision
+        && data.chunks.is_empty()
+    {
+        let initial: Vec<i32> = data.initial_indices.iter().copied().collect();
+        if !initial.is_empty() {
+            if let Some(alignment) = data.alignment.as_ref().map(|a| Arc::new(a.clone())) {
+                for idx in &initial {
+                    stream.pending.remove(idx);
+                    stream.stale.insert(*idx);
+                    stream.ready.remove(idx);
+                }
+                data.initial_queued = false;
+                let features = data.features.clone();
+                queue_initial_chunks(&mut data, &mut stream, &alignment, &features, &initial);
+                data.initial_feature_revision = data.feature_revision;
+            }
+        }
     }
     for done in drain_chunk_results(&mut data, &mut stream) {
         if corridor_chunk_ready(&data, done.idx)
