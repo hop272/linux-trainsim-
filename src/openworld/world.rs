@@ -50,10 +50,13 @@ const EXTEND_TRIGGER_M: f32 = 2200.0;
 /// Install budget while the loading screen is up (larger batches).
 const LOADING_INSTALL_MAX_PIECES: usize = 48;
 const LOADING_INSTALL_BUDGET_MS: u64 = 12;
-/// How far ahead of the train chunks are kept built.
-pub const AHEAD_M: f32 = 2600.0;
+/// How far ahead of the train chunks are kept built. About two 500 m chunks
+/// ahead of the current one, which is enough for the worker pool to finish a
+/// chunk before it comes into view without keeping several extra chunks' mesh
+/// buffers resident.
+pub const AHEAD_M: f32 = 1100.0;
 /// How far behind the train a chunk stays.
-pub const BEHIND_M: f32 = 300.0;
+pub const BEHIND_M: f32 = 200.0;
 /// Half width of the terrain built around the track.
 pub const TERRAIN_HALF_WIDTH_M: f32 = 360.0;
 /// Lateral distance from the track within which OSM features are built.
@@ -1019,52 +1022,18 @@ impl OwData {
     }
 }
 
-/// Log a real memory report after Route ready and again after 10 km.
-#[allow(clippy::too_many_arguments)]
-pub fn log_openworld_memory(
-    kind: Res<SessionKind>,
-    data: Res<OwData>,
-    state: Res<crate::train::TrainState>,
-    meshes: Res<Assets<Mesh>>,
-    images: Res<Assets<Image>>,
-    chunks: Query<&Mesh3d, With<OwChunk>>,
-    textures: Option<Res<super::textures::OwTextures>>,
-    scene: Option<Res<super::rt::OwRtScene>>,
-    atlas: Option<Res<super::rt::OwRtAtlas>>,
-    basemap: Option<Res<super::ui::MapBasemap>>,
-    mut log: ResMut<super::memory::OwMemoryLog>,
-) {
-    if *kind != SessionKind::OpenWorld {
-        return;
-    }
-    log.playing_frames = log.playing_frames.saturating_add(1);
-    let label = if !log.ready_logged {
-        if log.playing_frames < 2 {
-            return;
-        }
-        log.ready_logged = true;
-        Some("Route ready".to_string())
-    } else if !log.ten_km_logged {
-        let align_len = data.alignment.as_ref().map(|a| a.length_m).unwrap_or(0.0);
-        let at_route_end =
-            data.route_complete && align_len > 0.0 && state.s_front >= align_len - 400.0;
-        if state.s_front >= 10_000.0 || at_route_end {
-            log.ten_km_logged = true;
-            if state.s_front >= 10_000.0 {
-                Some(format!("10 km (s {:.0} m)", state.s_front))
-            } else {
-                Some(format!("route end (s {:.0} m)", state.s_front))
-            }
-        } else {
-            None
-        }
-    } else {
-        None
-    };
-    let Some(label) = label else {
-        return;
-    };
-    use super::memory::{arc_vec_bytes, format_bytes, image_bytes, mesh_bytes, vec_bytes};
+/// Collect the real allocated bytes of every tracked Open World holder.
+fn collect_ow_memory_rows(
+    data: &OwData,
+    meshes: &Assets<Mesh>,
+    images: &Assets<Image>,
+    chunks: &Query<&Mesh3d, With<OwChunk>>,
+    textures: Option<&super::textures::OwTextures>,
+    scene: Option<&super::rt::OwRtScene>,
+    atlas: Option<&super::rt::OwRtAtlas>,
+    basemap: Option<&super::ui::MapBasemap>,
+) -> (Vec<(&'static str, usize, String)>, usize) {
+    use super::memory::{arc_vec_bytes, image_bytes, mesh_bytes, vec_bytes};
     let mut rows: Vec<(&'static str, usize, String)> = Vec::new();
     let last_nwr = super::nwr::last_index_bytes();
     rows.push((
@@ -1115,7 +1084,7 @@ pub fn log_openworld_memory(
     let dem = data.dem.as_ref().map(|d| d.memory_bytes()).unwrap_or(0);
     rows.push(("DEM tile cache", dem, String::new()));
     let mut chunk_mesh = 0usize;
-    for handle in &chunks {
+    for handle in chunks {
         if let Some(mesh) = meshes.get(&handle.0) {
             chunk_mesh += mesh_bytes(mesh);
         }
@@ -1129,12 +1098,17 @@ pub fn log_openworld_memory(
             chunk_mesh, stream_mesh
         ),
     ));
+    let render_mesh = super::memory::RENDER_MESH_BYTES.load(std::sync::atomic::Ordering::Relaxed);
+    rows.push((
+        "render-world mesh slabs (GPU vertex/index buffers)",
+        render_mesh,
+        "Bevy mesh slab buffers, sampled in the render world".to_string(),
+    ));
     let mut rt_source = 0usize;
     for tris in data.rt_tris.values() {
         rt_source += vec_bytes(tris);
     }
     let (rt_nodes, rt_tris, rt_chunks) = scene
-        .as_ref()
         .map(|s| {
             (
                 arc_vec_bytes(&s.nodes),
@@ -1152,7 +1126,7 @@ pub fn log_openworld_memory(
         ),
     ));
     let mut tex = 0usize;
-    if let Some(t) = textures.as_ref() {
+    if let Some(t) = textures {
         for handle in &t.all {
             if let Some(img) = images.get(handle) {
                 tex += image_bytes(img);
@@ -1164,7 +1138,7 @@ pub fn log_openworld_memory(
     }
     rows.push(("textures", tex, String::new()));
     let mut water = 0usize;
-    if let Some(a) = atlas.as_ref() {
+    if let Some(a) = atlas {
         if let Some(img) = images.get(&a.reflection) {
             water += image_bytes(img);
         }
@@ -1178,13 +1152,117 @@ pub fn log_openworld_memory(
         String::new(),
     ));
     let base = basemap
-        .as_ref()
         .and_then(|b| b.0.as_ref())
         .map(|b| b.memory_bytes())
         .unwrap_or(0);
     rows.push(("basemap", base, String::new()));
-    let (rss, hwm) = super::memory::rss_bytes();
     let total: usize = rows.iter().map(|(_, b, _)| *b).sum();
+    (rows, total)
+}
+
+/// Log a real memory report after Route ready and again after 10 km.
+#[allow(clippy::too_many_arguments)]
+pub fn log_openworld_memory(
+    kind: Res<SessionKind>,
+    data: Res<OwData>,
+    state: Res<crate::train::TrainState>,
+    meshes: Res<Assets<Mesh>>,
+    images: Res<Assets<Image>>,
+    chunks: Query<&Mesh3d, With<OwChunk>>,
+    textures: Option<Res<super::textures::OwTextures>>,
+    scene: Option<Res<super::rt::OwRtScene>>,
+    atlas: Option<Res<super::rt::OwRtAtlas>>,
+    basemap: Option<Res<super::ui::MapBasemap>>,
+    mut log: ResMut<super::memory::OwMemoryLog>,
+) {
+    if *kind != SessionKind::OpenWorld {
+        return;
+    }
+    // Optional peak breakdown trace: when OW_MEM_TRACE is set, log the holder
+    // rows whenever RSS or peak RSS reaches a new high. This finds the real
+    // peak moment during loading and driving, not only the ready/10 km rows.
+    if std::env::var_os("OW_MEM_TRACE").is_some() {
+        let (rss_now, hwm_now) = super::memory::rss_bytes();
+        let step = 16 * 1024 * 1024u64;
+        if rss_now > log.trace_peak_rss + step || hwm_now > log.trace_peak_hwm + step {
+            let (rows, total) = collect_ow_memory_rows(
+                &data,
+                &meshes,
+                &images,
+                &chunks,
+                textures.as_deref(),
+                scene.as_deref(),
+                atlas.as_deref(),
+                basemap.as_deref(),
+            );
+            use super::memory::format_bytes;
+            let unlisted = (rss_now as usize).saturating_sub(total);
+            info!(
+                "OW mem trace: RSS {}, peak RSS {}, listed holders {} ({}), unlisted {} ({})",
+                format_bytes(rss_now as usize),
+                format_bytes(hwm_now as usize),
+                format_bytes(total),
+                total,
+                format_bytes(unlisted),
+                unlisted
+            );
+            for (name, bytes, note) in rows {
+                if note.is_empty() {
+                    info!(
+                        "OW mem trace:   {name}: {bytes} B ({})",
+                        format_bytes(bytes)
+                    );
+                } else {
+                    info!(
+                        "OW mem trace:   {name}: {bytes} B ({}) - {note}",
+                        format_bytes(bytes)
+                    );
+                }
+            }
+            log.trace_peak_rss = log.trace_peak_rss.max(rss_now);
+            log.trace_peak_hwm = log.trace_peak_hwm.max(hwm_now);
+        }
+    }
+    log.playing_frames = log.playing_frames.saturating_add(1);
+    let label = if !log.ready_logged {
+        if log.playing_frames < 2 {
+            return;
+        }
+        log.ready_logged = true;
+        Some("Route ready".to_string())
+    } else if !log.ten_km_logged {
+        let align_len = data.alignment.as_ref().map(|a| a.length_m).unwrap_or(0.0);
+        let at_route_end =
+            data.route_complete && align_len > 0.0 && state.s_front >= align_len - 400.0;
+        if state.s_front >= 10_000.0 || at_route_end {
+            log.ten_km_logged = true;
+            if state.s_front >= 10_000.0 {
+                Some(format!("10 km (s {:.0} m)", state.s_front))
+            } else {
+                Some(format!("route end (s {:.0} m)", state.s_front))
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let Some(label) = label else {
+        return;
+    };
+    let (rows, total) = collect_ow_memory_rows(
+        &data,
+        &meshes,
+        &images,
+        &chunks,
+        textures.as_deref(),
+        scene.as_deref(),
+        atlas.as_deref(),
+        basemap.as_deref(),
+    );
+    let (rss, hwm) = super::memory::rss_bytes();
+    use super::memory::format_bytes;
+    let unlisted = (rss as usize).saturating_sub(total);
     info!(
         "OW memory [{label}]: RSS {}, peak RSS {}, listed holders {} ({})",
         format_bytes(rss as usize),
@@ -1205,6 +1283,10 @@ pub fn log_openworld_memory(
             );
         }
     }
+    info!(
+        "OW memory [{label}]:   unlisted (renderer baseline, allocator gaps, thread stacks): {unlisted} B ({})",
+        format_bytes(unlisted)
+    );
 }
 
 /// Building, road, tree and platform counts for one chunk span.
@@ -1768,13 +1850,15 @@ pub struct OwChunk(pub i32);
 
 /// Build lookahead in seconds of travel, so fast trains still get chunks early.
 /// At 140 mph (62.6 m/s) 60 s is about 3.8 km.
-const PREFETCH_SECONDS: f32 = 60.0;
+const PREFETCH_SECONDS: f32 = 20.0;
 /// Upper limit on adaptive lookahead, to keep memory bounded.
-const PREFETCH_MAX_M: f32 = 4200.0;
+const PREFETCH_MAX_M: f32 = 1100.0;
 /// Most chunks that may be building or waiting for upload at the same time.
-const MAX_OUTSTANDING_CHUNKS: usize = 6;
+/// Three covers one installing, one finished and one building, which is enough
+/// to prefetch a dense chunk before it enters the kept window.
+const MAX_OUTSTANDING_CHUNKS: usize = 2;
 /// Most jobs queued to the builder pool at once.
-const MAX_PENDING_JOBS: usize = 6;
+const MAX_PENDING_JOBS: usize = 2;
 /// Mesh buffers admitted to the scene per frame (the work is spread over frames).
 const INSTALL_MAX_PIECES: usize = 2;
 /// Time budget for admitting mesh buffers per frame.
@@ -2291,11 +2375,23 @@ fn commit_install(data: &mut OwData, install: ChunkInstall) {
                 "Open World first installed window: {} building(s), {} road(s), {} tree(s) placed, {} platform(s)",
                 b, r, t, p
             );
+            // Loading builds chunks with the default allocator settings so it
+            // stays fast. Once the window is up, switch large transient buffers
+            // to mmap and trim the heap so driving does not accumulate freed
+            // chunk and BVH buffers for the rest of the route.
+            super::memory::tune_allocator();
+            super::memory::trim_heap();
         }
         super::timing(&format!(
             "install: chunk {} committed ({done}/{})",
             install.idx, data.initial_total
         ));
+    }
+    if !in_first_window {
+        // Driving frees large transient buffers around a chunk install; return
+        // them to the OS now instead of carrying them in the allocator heap for
+        // the rest of the route.
+        super::memory::trim_heap();
     }
 }
 
@@ -2361,7 +2457,7 @@ fn step_install(
 }
 
 fn in_keep(idx: i32, lo: i32, hi: i32) -> bool {
-    idx >= lo - 1 && idx <= hi + 2
+    idx >= lo && idx <= hi
 }
 
 fn prune_chunks(
@@ -2393,10 +2489,16 @@ fn prune_chunks(
             }
         }
     }
+    let before = data.chunks.len();
     data.chunks.retain(keep);
     data.receivers.retain(|i, _| keep(i));
     data.rt_tris.retain(|i, _| keep(i));
     data.cam_boxes.retain(|i, _| keep(i));
+    if data.chunks.len() != before {
+        // Hand freed chunk buffers back to the OS now instead of carrying them
+        // in the allocator heap for the rest of the route.
+        super::memory::trim_heap();
+    }
 }
 
 /// Bounding box of the alignment samples covering [s0, s1], plus a 380 m
@@ -5626,7 +5728,9 @@ fn chunk_range_dir(centre_s: f32, ahead_m: f32, behind_m: f32, dir: f32) -> (i32
         (behind_m, ahead_m)
     };
     let lo = ((centre_s - minus).max(0.0) / CHUNK_LEN_M).floor() as i32;
-    let hi = ((centre_s + plus) / CHUNK_LEN_M).ceil() as i32;
+    // The chunk that contains the far edge of the lookahead, not one beyond
+    // it: `ceil` at every non-boundary position built a whole extra chunk.
+    let hi = ((centre_s + plus) / CHUNK_LEN_M).floor() as i32;
     (lo, hi)
 }
 
@@ -7427,15 +7531,18 @@ mod stream_tests {
     fn lookahead_points_in_the_travel_direction() {
         // Forward: long range ahead (larger s), short tail behind.
         let (lo, hi) = chunk_range_dir(1000.0, 2600.0, 300.0, 1.0);
-        assert_eq!((lo, hi), (1, 8));
+        assert_eq!((lo, hi), (1, 7));
         // Reverse: long range toward smaller s, short tail toward larger s.
         let (lo, hi) = chunk_range_dir(1000.0, 2600.0, 300.0, -1.0);
-        assert_eq!((lo, hi), (0, 3));
-        // Chunks just outside the kept range are freed.
+        assert_eq!((lo, hi), (0, 2));
+        // Chunks outside the kept range are freed; there is no extra slack
+        // chunk beyond either end.
+        assert!(in_keep(1, 1, 8));
         assert!(in_keep(8, 1, 8));
-        assert!(in_keep(10, 1, 8));
-        assert!(!in_keep(11, 1, 8));
-        assert!(!in_keep(-2, 0, 3));
+        assert!(!in_keep(0, 1, 8));
+        assert!(!in_keep(9, 1, 8));
+        assert!(!in_keep(-1, 0, 3));
+        assert!(!in_keep(4, 0, 3));
     }
 
     #[test]
@@ -8317,7 +8424,11 @@ mod stream_tests {
                 (s0 + CHUNK_LEN_M).min(alignment.length_m) > s0
             })
             .collect();
-        assert_eq!(initial.len(), 7, "the real load has 7 initial chunks");
+        assert_eq!(
+            initial.len(),
+            3,
+            "the real load has 3 initial chunks: the current 500 m chunk and the 1100 m lookahead window"
+        );
         let inputs = Arc::new(ChunkInputs {
             track,
             quality: Quality::Low,
