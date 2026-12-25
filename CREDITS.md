@@ -1,8 +1,8 @@
 # Credits and licences
 
-linux-trainsim is proprietary software. See [LICENSE](LICENSE) and
-[THIRD_PARTY.md](THIRD_PARTY.md).
-All rights in the game and its source code belong to Struan Mountford.
+linux-trainsim is released under the Anti-Capitalist Software License
+v1.4. See [LICENSE](LICENSE) and [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+Copyright © 2026 Struan (hop272).
 
 Some third-party parts keep their own licences. They are listed below.
 
@@ -72,8 +72,8 @@ is used.
 
 Routes, trains, sounds, textures, shapes and scenery in `assets/` and `src/`
 were made for this project, by hand or by generated code. They are part of
-the proprietary game and belong to Struan Mountford, except where a different
-licence is stated above.
+linux-trainsim, copyright © 2026 Struan (hop272), under the Anti-Capitalist
+Software License v1.4, except where a different licence is stated above.
 
 - **Train models, routes, shapes and scenery**: built in code or written as
   data for this project. Class figures come from public references such as
