@@ -1799,6 +1799,72 @@ fn crossing_alignment_with(
     (alignment, track, c)
 }
 
+fn crossing_geom(pts: &[(f64, f64)]) -> String {
+    pts.iter()
+        .map(|(lat, lon)| format!(r#"{{"lat":{lat},"lon":{lon}}}"#))
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+/// General crossing fixture: one road, the driven rail line, and any number
+/// of extra parallel tracks. All geometry comes from this JSON only.
+fn crossing_corridor_custom(
+    road_pts: &[(f64, f64)],
+    road_tags: &str,
+    extra_tracks: &[&[(f64, f64)]],
+) -> super::corridor::CorridorData {
+    use super::corridor::parse_overpass_corridor;
+    let mut ways = vec![format!(
+        r#"{{"type":"way","id":1,"tags":{{"railway":"rail","gauge":"1435","electrified":"contact_line","usage":"main","tracks":"2","maxspeed":"80"}},"geometry":[{}]}}"#,
+        crossing_geom(&[(56.0, -3.0), (56.01, -3.0)])
+    )];
+    for (i, pts) in extra_tracks.iter().enumerate() {
+        ways.push(format!(
+            r#"{{"type":"way","id":{},"tags":{{"railway":"rail","gauge":"1435","electrified":"contact_line","usage":"main","tracks":"1","maxspeed":"80"}},"geometry":[{}]}}"#,
+            2 + i,
+            crossing_geom(pts)
+        ));
+    }
+    ways.push(format!(
+        r#"{{"type":"way","id":100,"tags":{{"highway":"residential","name":"Test Road"{road_tags}}},"geometry":[{}]}}"#,
+        crossing_geom(road_pts)
+    ));
+    let json = format!(r#"{{"elements":[{}]}}"#, ways.join(","));
+    let bbox = Bbox::new(55.99, -3.02, 56.02, -2.98);
+    parse_overpass_corridor(&json, bbox).expect("custom crossing corridor")
+}
+
+fn crossing_alignment_custom(
+    road_pts: &[(f64, f64)],
+    road_tags: &str,
+    extra_tracks: &[&[(f64, f64)]],
+    ground: impl FnMut(LatLon) -> Result<f32, String>,
+) -> (
+    super::route_build::Alignment,
+    crate::route::TrackPath,
+    super::corridor::CorridorData,
+) {
+    use super::route_build::{build_alignment, track_from_alignment};
+    let c = crossing_corridor_custom(road_pts, road_tags, extra_tracks);
+    let alignment = build_alignment(&crossing_plan(), &c, ground).expect("alignment");
+    let track = track_from_alignment(&alignment, "test", "test").expect("track");
+    (alignment, track, c)
+}
+
+fn concrete_positions(chunk: &super::builder::PhotoChunk) -> Vec<bevy::math::Vec3> {
+    let mut out = Vec::new();
+    for (surf, mesh) in &chunk.solid {
+        if *surf == super::materials::Surface::Concrete {
+            out.extend(
+                mesh.positions
+                    .iter()
+                    .map(|p| bevy::math::Vec3::new(p[0], p[1], p[2])),
+            );
+        }
+    }
+    out
+}
+
 /// A road with `bridge=yes` / a positive layer goes over the railway: the
 /// deck clears the contact wire, the ramps are smooth and parapets and
 /// abutments stand outside the track clearance zone.
@@ -2299,6 +2365,739 @@ fn road_under_rail_by_tunnel_tag_builds_an_underpass() {
         over > cr.rail_y - TRACK_BED_DEPTH_M - 0.05,
         "ground over the underpass stays at track level: {over} vs rail {}",
         cr.rail_y
+    );
+}
+
+/// Road over rail: one deck at road level, real road-class width, parapets on
+/// both edges, abutments at both ends, smooth zero-step ramps and nothing
+/// below the deck over the track.
+#[test]
+fn road_over_rail_has_one_clean_deck_parapets_abutments_and_zero_step_ramps() {
+    use super::builder::{build_photo_chunk, road_profile_y};
+    use super::clearance::*;
+    use super::dem::DemCache;
+    use super::mesh::terrain_height;
+    use super::world::project_features;
+    use crate::settings::Quality;
+    use bevy::math::Vec2;
+
+    let (alignment, track, corridor) =
+        crossing_alignment_with(r#","bridge":"yes","layer":"1""#, |_| Ok(0.0));
+    let cr = alignment
+        .road_crossings
+        .iter()
+        .find(|c| c.kind == super::route_build::RoadCrossingKind::Over)
+        .expect("road over crossing");
+    let mut dem = DemCache::with_root(std::path::PathBuf::from("/tmp/j8_absent_dem"));
+    let features = project_features(&alignment, &corridor, &mut dem);
+    let road = features
+        .roads
+        .iter()
+        .find(|r| r.crossing.is_some())
+        .expect("crossing road");
+    let shift = super::mesh::frame_shift(&alignment, &track, cr.s);
+    let center = cr.pos + shift;
+    let dir = cr.dir;
+    let nrm = Vec2::new(-dir.y, dir.x);
+    let hw = cr.road_half_width;
+    let par_t = ROAD_PARAPET_THICK_M;
+    let deck_hw = hw + par_t + 0.12;
+    let deck_top = cr.rail_y + cr.clearance_m + ROAD_DECK_SLAB_M;
+    let under = deck_top - ROAD_DECK_SLAB_M;
+    let par_top = deck_top + ROAD_PARAPET_HEIGHT_M;
+
+    // Road-class width gives a deck wider than the carriageway plus parapets.
+    assert!(road.width >= 4.0, "residential road width: {}", road.width);
+    assert!(deck_hw * 2.0 >= road.width + 2.0 * par_t);
+
+    // Road profile: level deck, continuous at the span ends, smooth ramps and
+    // a flat join with the ground where each ramp ends.
+    let mut road_y = |along: f32| {
+        let p = cr.pos + dir * along + shift;
+        road_profile_y(&alignment, &mut dem, &[], &[], road, shift, p)
+    };
+    assert!((road_y(0.0) - (deck_top + 0.02)).abs() < 0.05);
+    for a in [-cr.half_span_m + 0.2, cr.half_span_m - 0.2] {
+        assert!(
+            (road_y(a) - (deck_top + 0.02)).abs() < 0.03,
+            "deck is level at {a}: {}",
+            road_y(a)
+        );
+    }
+    for sign in [-1.0f32, 1.0] {
+        let edge = sign * cr.half_span_m;
+        let inside = road_y(edge - sign * 0.01);
+        let outside = road_y(edge + sign * 0.01);
+        assert!(
+            (inside - outside).abs() < 0.01,
+            "no step at span end {edge}: {inside} vs {outside}"
+        );
+        let foot = road_y(sign * (cr.half_span_m + 360.0));
+        let beyond = road_y(sign * (cr.half_span_m + 380.0));
+        assert!(
+            (foot - beyond).abs() < 0.01,
+            "ramp joins flat ground at {sign}: {foot} vs {beyond}"
+        );
+    }
+    let mut prev = road_y(-(cr.half_span_m + 380.0));
+    let mut along = -(cr.half_span_m + 379.5);
+    let end = cr.half_span_m + 380.0;
+    while along <= end {
+        let y = road_y(along);
+        let step = (y - prev).abs();
+        assert!(
+            step <= ROAD_RAMP_GRADE * 0.5 + 0.03,
+            "ramp has no vertical step at {along}: {step}"
+        );
+        prev = y;
+        along += 0.5;
+    }
+
+    let chunk = build_photo_chunk(
+        &alignment,
+        &features,
+        &mut dem,
+        &track,
+        cr.s - 80.0,
+        cr.s + 80.0,
+        Quality::Medium,
+    );
+    let smp = track.sample(cr.s);
+    let rail_y = smp.position.y;
+    let chunk_deck_top = rail_y + cr.clearance_m + ROAD_DECK_SLAB_M;
+    let chunk_under = chunk_deck_top - ROAD_DECK_SLAB_M;
+    let chunk_par_top = chunk_deck_top + ROAD_PARAPET_HEIGHT_M;
+    let pts = concrete_positions(&chunk);
+    let mut top_pos = false;
+    let mut top_neg = false;
+    let mut deck_over_zone = 0usize;
+    let mut through_track = 0usize;
+    let mut par_pos = 0usize;
+    let mut par_neg = 0usize;
+    let mut low_over_zone = f32::INFINITY;
+    let mut max_par = f32::NEG_INFINITY;
+    for p in &pts {
+        let rel = Vec3::new(p.x, 0.0, p.z) - Vec3::new(center.x, 0.0, center.y);
+        let along = rel.x * dir.x + rel.z * dir.y;
+        let lat = rel.x * nrm.x + rel.z * nrm.y;
+        let local = Vec2::new(p.x - shift.x, p.z - shift.y);
+        let track_lat = clearance::lateral_distance(&alignment, local);
+        if along.abs() <= cr.half_span_m + 0.1 && (p.y - chunk_deck_top).abs() < 0.05 {
+            if lat > deck_hw - 0.06 {
+                top_pos = true;
+            }
+            if lat < -deck_hw + 0.06 {
+                top_neg = true;
+            }
+        }
+        if (p.y - chunk_par_top).abs() < 0.06 {
+            if lat > hw + 0.05 {
+                par_pos += 1;
+            }
+            if lat < -hw - 0.05 {
+                par_neg += 1;
+            }
+            max_par = max_par.max(p.y);
+        }
+        if along.abs() <= clearance_half_width() && lat.abs() <= deck_hw + 0.2 {
+            deck_over_zone += 1;
+            low_over_zone = low_over_zone.min(p.y);
+        }
+        if lat.abs() <= deck_hw + 1.0
+            && track_lat < clearance_half_width() - 0.5
+            && p.y < rail_y - 0.05
+        {
+            through_track += 1;
+        }
+    }
+    assert!(
+        top_pos && top_neg,
+        "one deck spans the road width {:.2} m each side",
+        deck_hw
+    );
+    assert!(
+        deck_over_zone > 20 && low_over_zone >= chunk_under - 0.06,
+        "deck underside above track: low {low_over_zone} vs {chunk_under}"
+    );
+    assert!(
+        low_over_zone >= rail_y + ROAD_BRIDGE_MIN_CLEARANCE_M - 0.05,
+        "deck height above rail head: {low_over_zone} vs {rail_y}"
+    );
+    assert!(
+        par_pos > 0 && par_neg > 0 && max_par <= chunk_par_top + 0.05,
+        "parapets on both edges: +{par_pos}, -{par_neg}"
+    );
+    assert_eq!(through_track, 0, "no bridge concrete through the track");
+
+    // Abutments at both span ends: top meets the deck underside, block
+    // reaches the ground and stands outside the track zone.
+    for sign in [-1.0f32, 1.0] {
+        let along_end = sign * cr.half_span_m;
+        let ap = center + dir * along_end;
+        let g = terrain_height(&alignment, &mut dem, cr.pos + dir * along_end);
+        let mut top = f32::NEG_INFINITY;
+        let mut low = f32::INFINITY;
+        let mut outside = true;
+        for p in &pts {
+            let rel = Vec2::new(p.x - center.x, p.z - center.y);
+            let along = rel.dot(dir);
+            let lat = rel.dot(nrm);
+            if (along - along_end).abs() <= 0.65 && lat.abs() <= deck_hw + 0.2 {
+                top = top.max(p.y);
+                low = low.min(p.y);
+                let local = Vec2::new(p.x - shift.x, p.z - shift.y);
+                if clearance::lateral_distance(&alignment, local) < clearance_half_width() - 0.05 {
+                    outside = false;
+                }
+            }
+        }
+        assert!(
+            top >= chunk_under - 0.06,
+            "abutment {sign} meets deck: top {top}"
+        );
+        assert!(
+            low <= g + 0.05 && low < chunk_under - 0.3,
+            "abutment {sign} reaches ground {g}: low {low}"
+        );
+        assert!(
+            outside,
+            "abutment {sign} stays outside the track zone at {ap:?}"
+        );
+    }
+}
+
+/// Skew road over rail: the same clean deck, parapets, abutments, clearance
+/// and zero-step ramps hold at an angle to the track.
+#[test]
+fn road_over_rail_at_an_angle_keeps_clean_geometry_and_ramps() {
+    use super::builder::{build_photo_chunk, road_profile_y};
+    use super::clearance::*;
+    use super::dem::DemCache;
+    use super::world::project_features;
+    use crate::settings::Quality;
+    use bevy::math::Vec2;
+
+    let angled = [(56.002, -3.004), (56.008, -2.996)];
+    let (alignment, track, corridor) =
+        crossing_alignment_custom(&angled, r#","bridge":"yes","layer":"1""#, &[], |_| Ok(0.0));
+    let cr = alignment
+        .road_crossings
+        .iter()
+        .find(|c| c.kind == super::route_build::RoadCrossingKind::Over)
+        .expect("angled road over crossing");
+    let smp = track.sample(cr.s);
+    let tangent = Vec2::new(smp.heading.sin(), smp.heading.cos());
+    let skew = cr.dir.dot(tangent).abs();
+    assert!(skew < 0.85, "fixture is a real skew crossing: {skew}");
+    assert!(
+        cr.half_span_m > clearance_half_width() / cr.dir.perp_dot(tangent).abs().max(0.1),
+        "skew span covers the track zone: {}",
+        cr.half_span_m
+    );
+    let mut dem = DemCache::with_root(std::path::PathBuf::from("/tmp/j8_absent_dem"));
+    let features = project_features(&alignment, &corridor, &mut dem);
+    let road = features
+        .roads
+        .iter()
+        .find(|r| r.crossing.is_some())
+        .expect("angled crossing road");
+    let shift = super::mesh::frame_shift(&alignment, &track, cr.s);
+    let center = cr.pos + shift;
+    let dir = cr.dir;
+    let nrm = Vec2::new(-dir.y, dir.x);
+    let deck_hw = cr.road_half_width + ROAD_PARAPET_THICK_M + 0.12;
+    let deck_top = cr.rail_y + cr.clearance_m + ROAD_DECK_SLAB_M;
+    let under = deck_top - ROAD_DECK_SLAB_M;
+    let par_top = deck_top + ROAD_PARAPET_HEIGHT_M;
+    let mut road_y = |along: f32| {
+        let p = cr.pos + dir * along + shift;
+        road_profile_y(&alignment, &mut dem, &[], &[], road, shift, p)
+    };
+    assert!((road_y(0.0) - (deck_top + 0.02)).abs() < 0.05);
+    for sign in [-1.0f32, 1.0] {
+        let edge = sign * cr.half_span_m;
+        assert!((road_y(edge - sign * 0.01) - road_y(edge + sign * 0.01)).abs() < 0.01);
+        let foot = road_y(sign * (cr.half_span_m + 360.0));
+        let beyond = road_y(sign * (cr.half_span_m + 380.0));
+        assert!(
+            (foot - beyond).abs() < 0.01,
+            "angled ramp joins ground at {sign}"
+        );
+    }
+    let mut prev = road_y(-(cr.half_span_m + 380.0));
+    let mut along = -(cr.half_span_m + 379.5);
+    while along <= cr.half_span_m + 380.0 {
+        let y = road_y(along);
+        assert!(
+            (y - prev).abs() <= ROAD_RAMP_GRADE * 0.5 + 0.04,
+            "angled ramp step at {along}"
+        );
+        prev = y;
+        along += 0.5;
+    }
+    let chunk = build_photo_chunk(
+        &alignment,
+        &features,
+        &mut dem,
+        &track,
+        cr.s - 90.0,
+        cr.s + 90.0,
+        Quality::Medium,
+    );
+    let rail_y = smp.position.y;
+    let chunk_top = rail_y + cr.clearance_m + ROAD_DECK_SLAB_M;
+    let chunk_under = chunk_top - ROAD_DECK_SLAB_M;
+    let chunk_par = chunk_top + ROAD_PARAPET_HEIGHT_M;
+    let pts = concrete_positions(&chunk);
+    let mut deck_pos = false;
+    let mut deck_neg = false;
+    let mut par_pos = 0usize;
+    let mut par_neg = 0usize;
+    let mut low_over_zone = f32::INFINITY;
+    let mut through_track = 0usize;
+    for p in &pts {
+        let rel = Vec2::new(p.x - center.x, p.z - center.y);
+        let along = rel.dot(dir);
+        let lat = rel.dot(nrm);
+        let local = Vec2::new(p.x - shift.x, p.z - shift.y);
+        if along.abs() <= cr.half_span_m + 0.1 && (p.y - chunk_top).abs() < 0.05 {
+            if lat > deck_hw - 0.08 {
+                deck_pos = true;
+            }
+            if lat < -deck_hw + 0.08 {
+                deck_neg = true;
+            }
+        }
+        if (p.y - chunk_par).abs() < 0.06 {
+            if lat > cr.road_half_width + 0.05 {
+                par_pos += 1;
+            }
+            if lat < -cr.road_half_width - 0.05 {
+                par_neg += 1;
+            }
+        }
+        if along.abs() <= clearance_half_width() && lat.abs() <= deck_hw + 0.2 {
+            low_over_zone = low_over_zone.min(p.y);
+        }
+        if lat.abs() <= deck_hw + 1.0
+            && clearance::lateral_distance(&alignment, local) < clearance_half_width() - 0.5
+            && p.y < rail_y - 0.05
+        {
+            through_track += 1;
+        }
+    }
+    assert!(deck_pos && deck_neg, "angled deck spans its road width");
+    assert!(low_over_zone >= chunk_under - 0.06);
+    assert!(low_over_zone >= rail_y + ROAD_BRIDGE_MIN_CLEARANCE_M - 0.05);
+    assert!(par_pos > 0 && par_neg > 0, "angled parapets on both edges");
+    assert_eq!(through_track, 0, "nothing through the track on a skew");
+    for sign in [-1.0f32, 1.0] {
+        let along_end = sign * cr.half_span_m;
+        let mut top = f32::NEG_INFINITY;
+        let mut low = f32::INFINITY;
+        for p in &pts {
+            let rel = Vec2::new(p.x - center.x, p.z - center.y);
+            let along = rel.dot(dir);
+            let lat = rel.dot(nrm);
+            if (along - along_end).abs() <= 0.65 && lat.abs() <= deck_hw + 0.2 {
+                top = top.max(p.y);
+                low = low.min(p.y);
+            }
+        }
+        assert!(
+            top >= chunk_under - 0.06,
+            "angled abutment {sign} meets deck"
+        );
+        assert!(low < chunk_under - 0.3, "angled abutment {sign} goes down");
+    }
+}
+
+/// Road over rail on a slope: the deck stays level at road height, both
+/// ramps follow the sloping ground with no step, and both abutments reach
+/// their own side's ground.
+#[test]
+fn road_over_rail_on_a_slope_has_smooth_ramps_and_grounded_abutments() {
+    use super::builder::{build_photo_chunk, road_profile_y};
+    use super::clearance::*;
+    use super::dem::DemCache;
+    use super::mesh::terrain_height;
+    use super::world::project_features;
+    use crate::settings::Quality;
+    use bevy::math::Vec2;
+
+    // The builder ground comes from the DEM. Run the slope case in a child
+    // test process with a proof-only height grid, so this test is the same
+    // whether or not real DEM tiles are cached on the machine.
+    let test_name =
+        "openworld::tests::road_over_rail_on_a_slope_has_smooth_ramps_and_grounded_abutments";
+    if std::env::var_os("J8_SLOPE_CHILD").is_none() {
+        let path = std::env::temp_dir().join(format!("j8_slope_grid_{}.json", std::process::id()));
+        let (south, north, west, east) = (55.995f64, 56.015f64, -3.012f64, -2.988f64);
+        let (rows, cols) = (41usize, 41usize);
+        let mut heights = Vec::with_capacity(rows * cols);
+        for r in 0..rows {
+            for c in 0..cols {
+                let lo = west + (east - west) * c as f64 / (cols - 1) as f64;
+                heights.push(100.0 + (lo + 3.0) * 1240.0);
+            }
+        }
+        let grid = format!(
+            r#"{{"south":{south},"north":{north},"west":{west},"east":{east},"rows":{rows},"cols":{cols},"heights":[{}]}}"#,
+            heights
+                .iter()
+                .map(|h| format!("{h}"))
+                .collect::<Vec<_>>()
+                .join(",")
+        );
+        std::fs::write(&path, grid).expect("write slope grid");
+        let exe = std::env::current_exe().expect("test exe");
+        let out = std::process::Command::new(exe)
+            .args(["--exact", test_name, "--nocapture"])
+            .env("OW_PROOF_GROUND_GRID", &path)
+            .env("J8_SLOPE_CHILD", "1")
+            .output()
+            .expect("run slope child test");
+        let _ = std::fs::remove_file(&path);
+        assert!(
+            out.status.success(),
+            "slope child test failed:\n{}\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        return;
+    }
+
+    // Ground rises to the east at 2%, constant along the rail line.
+    let slope = |p: LatLon| Ok(100.0 + (p.lon + 3.0) as f32 * 1240.0);
+    let (alignment, track, corridor) =
+        crossing_alignment_with(r#","bridge":"yes","layer":"1""#, slope);
+    let cr = alignment
+        .road_crossings
+        .iter()
+        .find(|c| c.kind == super::route_build::RoadCrossingKind::Over)
+        .expect("slope road over crossing");
+    let mut dem = DemCache::with_root(std::path::PathBuf::from("/tmp/j8_absent_dem"));
+    let features = project_features(&alignment, &corridor, &mut dem);
+    let road = features
+        .roads
+        .iter()
+        .find(|r| r.crossing.is_some())
+        .expect("slope crossing road");
+    let shift = super::mesh::frame_shift(&alignment, &track, cr.s);
+    let center = cr.pos + shift;
+    let dir = cr.dir;
+    let nrm = Vec2::new(-dir.y, dir.x);
+    let deck_top = cr.rail_y + cr.clearance_m + ROAD_DECK_SLAB_M;
+    let under = deck_top - ROAD_DECK_SLAB_M;
+    let deck_hw = cr.road_half_width + ROAD_PARAPET_THICK_M + 0.12;
+    let mut road_y = |along: f32| {
+        let p = cr.pos + dir * along + shift;
+        road_profile_y(&alignment, &mut dem, &[], &[], road, shift, p)
+    };
+    assert!((road_y(0.0) - (deck_top + 0.02)).abs() < 0.05);
+    assert!(
+        (road_y(-cr.half_span_m + 0.2) - road_y(cr.half_span_m - 0.2)).abs() < 0.02,
+        "deck is level on a slope"
+    );
+    for sign in [-1.0f32, 1.0] {
+        let edge = sign * cr.half_span_m;
+        assert!(
+            (road_y(edge - sign * 0.01) - road_y(edge + sign * 0.01)).abs() < 0.01,
+            "slope ramp step at span end {sign}"
+        );
+        // Ramp foot: road follows the ground at the same level on each side,
+        // then the outer ramp is flat again.
+        let foot = road_y(sign * (cr.half_span_m + 360.0));
+        let beyond = road_y(sign * (cr.half_span_m + 375.0));
+        assert!(
+            (foot - beyond).abs() < 0.45 && (foot - beyond).abs() > 0.1,
+            "slope ramp joins the sloping ground at {sign}: {foot} vs {beyond}"
+        );
+    }
+    assert!(
+        (road_y(-(cr.half_span_m + 360.0)) - road_y(cr.half_span_m + 360.0)).abs() > 1.0,
+        "ramps land at different heights on the slope"
+    );
+    let mut prev = road_y(-(cr.half_span_m + 375.0));
+    let mut along = -(cr.half_span_m + 374.5);
+    while along <= cr.half_span_m + 375.0 {
+        let y = road_y(along);
+        assert!(
+            (y - prev).abs() <= ROAD_RAMP_GRADE * 0.5 + 0.05,
+            "slope ramp step at {along}: {}",
+            (y - prev).abs()
+        );
+        prev = y;
+        along += 0.5;
+    }
+    let chunk = build_photo_chunk(
+        &alignment,
+        &features,
+        &mut dem,
+        &track,
+        cr.s - 90.0,
+        cr.s + 90.0,
+        Quality::Medium,
+    );
+    let smp = track.sample(cr.s);
+    let rail_y = smp.position.y;
+    let chunk_under = rail_y + cr.clearance_m;
+    let points = concrete_positions(&chunk);
+    let mut low_over = f32::INFINITY;
+    let mut through_track = 0usize;
+    for p in &points {
+        let rel = Vec2::new(p.x - center.x, p.z - center.y);
+        let along = rel.dot(dir);
+        let lat = rel.dot(nrm);
+        let local = Vec2::new(p.x - shift.x, p.z - shift.y);
+        if along.abs() <= clearance_half_width() && lat.abs() <= deck_hw + 0.2 {
+            low_over = low_over.min(p.y);
+        }
+        if lat.abs() <= deck_hw + 1.0
+            && clearance::lateral_distance(&alignment, local) < clearance_half_width() - 0.5
+            && p.y < rail_y - 0.05
+        {
+            through_track += 1;
+        }
+    }
+    assert!(low_over >= chunk_under - 0.06);
+    assert_eq!(through_track, 0, "nothing through the track on a slope");
+    for sign in [-1.0f32, 1.0] {
+        let along_end = sign * cr.half_span_m;
+        let g = terrain_height(&alignment, &mut dem, cr.pos + dir * along_end);
+        let mut top = f32::NEG_INFINITY;
+        let mut low = f32::INFINITY;
+        for p in &points {
+            let rel = Vec2::new(p.x - center.x, p.z - center.y);
+            let along = rel.dot(dir);
+            let lat = rel.dot(nrm);
+            if (along - along_end).abs() <= 0.65 && lat.abs() <= deck_hw + 0.2 {
+                top = top.max(p.y);
+                low = low.min(p.y);
+            }
+        }
+        assert!(
+            top >= chunk_under - 0.06,
+            "slope abutment {sign} meets deck"
+        );
+        assert!(
+            low <= g + 0.05 && low < chunk_under - 0.3,
+            "slope abutment {sign} reaches ground {g}: low {low}"
+        );
+    }
+}
+
+/// Double track: the span and deck widen to clear the second track and its
+/// zone as well as the driven line.
+#[test]
+fn road_over_double_track_covers_both_tracks_with_one_clean_deck() {
+    use super::builder::build_photo_chunk;
+    use super::clearance::*;
+    use super::dem::DemCache;
+    use super::materials::Surface;
+    use super::world::project_features;
+    use crate::settings::Quality;
+    use bevy::math::Vec2;
+
+    let road = [(56.005, -3.004), (56.005, -2.996)];
+    let second = [(56.0, -3.00006), (56.01, -3.00006)];
+    let (single, _, _) = crossing_alignment(r#","bridge":"yes","layer":"1""#, 100.0);
+    let single_span = single.road_crossings[0].half_span_m;
+    let (alignment, track, corridor) =
+        crossing_alignment_custom(&road, r#","bridge":"yes","layer":"1""#, &[&second], |_| {
+            Ok(0.0)
+        });
+    let cr = alignment
+        .road_crossings
+        .iter()
+        .find(|c| c.kind == super::route_build::RoadCrossingKind::Over)
+        .expect("double track road over crossing");
+    let second_off = haversine_m(LatLon::new(56.005, -3.0), LatLon::new(56.005, -3.00006)) as f32;
+    assert!(
+        second_off > 3.0 && second_off < 4.5,
+        "second track offset {second_off}"
+    );
+    assert!(
+        cr.half_span_m >= second_off + clearance_half_width() + 0.5,
+        "span clears the second track: {} vs {}",
+        cr.half_span_m,
+        second_off + clearance_half_width()
+    );
+    assert!(
+        cr.half_span_m > single_span + 0.1,
+        "double span wider than single"
+    );
+    let mut dem = DemCache::with_root(std::path::PathBuf::from("/tmp/j8_absent_dem"));
+    let features = project_features(&alignment, &corridor, &mut dem);
+    let shift = super::mesh::frame_shift(&alignment, &track, cr.s);
+    let center = cr.pos + shift;
+    let dir = cr.dir;
+    let nrm = Vec2::new(-dir.y, dir.x);
+    let chunk = build_photo_chunk(
+        &alignment,
+        &features,
+        &mut dem,
+        &track,
+        cr.s - 80.0,
+        cr.s + 80.0,
+        Quality::Medium,
+    );
+    let smp = track.sample(cr.s);
+    let rail_y = smp.position.y;
+    let chunk_under = rail_y + cr.clearance_m;
+    let deck_hw = cr.road_half_width + ROAD_PARAPET_THICK_M + 0.12;
+    let pts = concrete_positions(&chunk);
+    let mut low_over = f32::INFINITY;
+    let mut through_track = 0usize;
+    for p in &pts {
+        let rel = Vec2::new(p.x - center.x, p.z - center.y);
+        let along = rel.dot(dir);
+        let lat = rel.dot(nrm);
+        let local = Vec2::new(p.x - shift.x, p.z - shift.y);
+        if along.abs() <= second_off + clearance_half_width() && lat.abs() <= deck_hw + 0.2 {
+            low_over = low_over.min(p.y);
+        }
+        if p.y < rail_y - 0.05 && lat.abs() <= deck_hw + 1.0 {
+            let d = clearance::lateral_distance(&alignment, local);
+            if d < clearance_half_width() - 0.5
+                || (d - second_off).abs() < clearance_half_width() - 0.5
+            {
+                through_track += 1;
+            }
+        }
+    }
+    assert!(
+        low_over >= chunk_under - 0.06,
+        "double-track deck clears below: {low_over} vs {chunk_under}"
+    );
+    assert_eq!(through_track, 0, "no structure through either track");
+    // Both track centrelines carry rails under the deck, in this chunk.
+    let mut track_lanes = [0usize; 2];
+    for (surf, mesh) in &chunk.solid {
+        if !matches!(
+            surf,
+            Surface::RailSteel | Surface::Sleeper | Surface::Ballast
+        ) {
+            continue;
+        }
+        for p in &mesh.positions {
+            let rel = Vec2::new(p[0] - center.x, p[2] - center.y);
+            let lat = rel.dot(dir);
+            if lat.abs() < 1.2 {
+                track_lanes[0] += 1;
+            } else if (lat - second_off).abs() < 1.2 || (lat + second_off).abs() < 1.2 {
+                track_lanes[1] += 1;
+            }
+        }
+    }
+    assert!(track_lanes[0] > 10, "driven track under the deck");
+    assert!(
+        track_lanes[1] > 10,
+        "second track under the deck: {track_lanes:?}"
+    );
+}
+
+/// Road under rail: continuous tunnel roof and walls, the track sits on its
+/// own deck across the opening, the road runs low through it and the ground
+/// stays under and around the underpass.
+#[test]
+fn road_under_rail_has_a_track_deck_and_clean_underpass() {
+    use super::builder::build_photo_chunk;
+    use super::clearance::*;
+    use super::dem::DemCache;
+    use super::materials::Surface;
+    use super::mesh::terrain_height;
+    use super::world::project_features;
+    use crate::settings::Quality;
+    use bevy::math::Vec2;
+
+    let (alignment, track, corridor) = crossing_alignment(r#","tunnel":"yes","layer":"-1""#, 100.0);
+    let cr = alignment
+        .road_crossings
+        .iter()
+        .find(|c| c.kind == super::route_build::RoadCrossingKind::Under)
+        .expect("road under rail crossing");
+    let mut dem = DemCache::new();
+    let features = project_features(&alignment, &corridor, &mut dem);
+    let shift = super::mesh::frame_shift(&alignment, &track, cr.s);
+    let center = cr.pos + shift;
+    let dir = cr.dir;
+    let nrm = Vec2::new(-dir.y, dir.x);
+    let chunk = build_photo_chunk(
+        &alignment,
+        &features,
+        &mut dem,
+        &track,
+        cr.s - 80.0,
+        cr.s + 80.0,
+        Quality::Medium,
+    );
+    let smp = track.sample(cr.s);
+    let rail_y = smp.position.y;
+    let outer_hw = cr.road_half_width + UNDERPASS_WALL_M + 0.3;
+    let pts = concrete_positions(&chunk);
+    let mut roof_top = f32::NEG_INFINITY;
+    let mut road_low = 0usize;
+    let mut track_deck = 0usize;
+    let mut wall_pos = false;
+    let mut wall_neg = false;
+    let ceiling = cr.floor_y + UNDERPASS_HEADROOM_M;
+    for p in &pts {
+        let rel = Vec2::new(p.x - center.x, p.z - center.y);
+        let along = rel.dot(dir);
+        let lat = rel.dot(nrm);
+        if along.abs() <= cr.half_span_m && lat.abs() <= outer_hw {
+            roof_top = roof_top.max(p.y);
+        }
+        if along.abs() <= cr.half_span_m - 0.1
+            && lat.abs() <= outer_hw + 0.05
+            && p.y <= ceiling + 0.05
+        {
+            if lat > cr.road_half_width + 0.05 {
+                wall_pos = true;
+            }
+            if lat < -cr.road_half_width - 0.05 {
+                wall_neg = true;
+            }
+        }
+        // Under the railway: a concrete deck slab reaches below the roof near
+        // the track centre, across the road opening.
+        if along.abs() <= 3.0 && p.y < rail_y - 1.6 {
+            track_deck += 1;
+        }
+    }
+    assert!(
+        roof_top > ceiling + 0.2,
+        "underpass roof is continuous above headroom"
+    );
+    assert!(
+        roof_top > rail_y - 3.0,
+        "underpass roof/deck reaches up under the rail: {roof_top} vs {rail_y}"
+    );
+    assert!(wall_pos && wall_neg, "underpass walls on both sides");
+    assert!(
+        track_deck > 8,
+        "track sits on its own deck: {track_deck} vertices"
+    );
+    for (surf, mesh) in &chunk.solid {
+        if *surf != Surface::Asphalt {
+            continue;
+        }
+        for p in &mesh.positions {
+            let local = Vec2::new(p[0] - shift.x, p[2] - shift.y);
+            if clearance::lateral_distance(&alignment, local) < 4.0 && p[1] < rail_y - 4.5 {
+                road_low += 1;
+            }
+        }
+    }
+    assert!(
+        road_low >= 8,
+        "road passes low through the underpass: {road_low}"
+    );
+    let ground = terrain_height(&alignment, &mut dem, cr.pos);
+    assert!(
+        ground > rail_y - TRACK_BED_DEPTH_M - 0.05,
+        "ground stays under the track at the underpass: {ground} vs {rail_y}"
     );
 }
 
