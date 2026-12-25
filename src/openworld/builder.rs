@@ -1088,6 +1088,7 @@ fn build_terrain(
     }
     build_rail_ground_ribbons(
         chunk, alignment, features, dem, track, s0, s1, pads, waters, &cols_s, &row_off, &weights,
+        &grid,
     );
 }
 
@@ -1129,6 +1130,91 @@ fn sample_terrain_weights(
     out
 }
 
+/// Height of the coarse terrain mesh at route coordinates (s, lateral),
+/// interpolated on the exact triangles the mesh emits. The refined strip
+/// uses this to stay on or above the coarse surface and to meet it at its
+/// outer edge, so the two surfaces never cross or z-fight.
+fn sample_coarse_ground(
+    cols_s: &[f32],
+    row_off: &[f32],
+    rows: usize,
+    grid: &[Vec3],
+    s: f32,
+    lat: f32,
+    p: Vec2,
+) -> f32 {
+    if cols_s.len() < 2 || rows < 2 || grid.len() < cols_s.len() * rows {
+        return 0.0;
+    }
+    let ci = cols_s
+        .windows(2)
+        .position(|w| s <= w[1])
+        .unwrap_or(cols_s.len() - 2);
+    let ri = row_off
+        .windows(2)
+        .position(|w| lat <= w[1])
+        .unwrap_or(rows - 2);
+    let tx = ((s - cols_s[ci]) / (cols_s[ci + 1] - cols_s[ci]).max(1e-6)).clamp(0.0, 1.0);
+    let ty = ((lat - row_off[ri]) / (row_off[ri + 1] - row_off[ri]).max(1e-6)).clamp(0.0, 1.0);
+    // The grid follows the bent route in world XZ, so route coordinates are
+    // only an estimate of the containing cell. Test the nearby triangles on
+    // their real world positions (exactly the mesh triangles) and return the
+    // height on the plane of the one that contains the point.
+    let tri_y = |p0: Vec3, p1: Vec3, p2: Vec3, q: Vec2| -> Option<f32> {
+        let a = Vec2::new(p0.x, p0.z);
+        let b = Vec2::new(p1.x, p1.z);
+        let c = Vec2::new(p2.x, p2.z);
+        let den = (b.x - a.x) * (c.y - a.y) - (c.x - a.x) * (b.y - a.y);
+        if den.abs() < 1e-8 {
+            return None;
+        }
+        let u = ((q.x - a.x) * (c.y - a.y) - (c.x - a.x) * (q.y - a.y)) / den;
+        let v = ((b.x - a.x) * (q.y - a.y) - (q.x - a.x) * (b.y - a.y)) / den;
+        let w = 1.0 - u - v;
+        if u >= -1e-4 && v >= -1e-4 && w >= -1e-4 {
+            Some(p0.y * w + p1.y * u + p2.y * v)
+        } else {
+            None
+        }
+    };
+    let c0 = ci.saturating_sub(3);
+    let c1 = (ci + 3).min(cols_s.len() - 2);
+    let r0 = ri.saturating_sub(2);
+    let r1 = (ri + 2).min(rows - 2);
+    for cc in c0..=c1 {
+        for rr in r0..=r1 {
+            let a = grid[cc * rows + rr];
+            let b = grid[cc * rows + rr + 1];
+            let d = grid[(cc + 1) * rows + rr];
+            let e = grid[(cc + 1) * rows + rr + 1];
+            if let Some(y) = tri_y(a, b, d, p).or_else(|| tri_y(b, e, d, p)) {
+                return y;
+            }
+        }
+    }
+    let a = grid[ci * rows + ri].y;
+    let b = grid[ci * rows + ri + 1].y;
+    let d = grid[(ci + 1) * rows + ri].y;
+    let e = grid[(ci + 1) * rows + ri + 1].y;
+    if tx + ty <= 1.0 {
+        a + (d - a) * tx + (b - a) * ty
+    } else {
+        e + (b - e) * (1.0 - tx) + (d - e) * (1.0 - ty)
+    }
+}
+
+/// Height of a refined strip vertex: interior vertices stay just above the
+/// coarse terrain (so the coarse triangles cannot poke through the strip),
+/// and the outer edge matches the coarse surface so the strip joins it with
+/// no lip and no gap.
+fn ribbon_vertex_y(desired: f32, coarse: f32, edge: bool) -> f32 {
+    if edge {
+        coarse + 0.02
+    } else {
+        desired.max(coarse + 0.04)
+    }
+}
+
 /// Refined ground strip along every non-route track: extra vertices at the
 /// ballast bed edges and at points across the cutting or embankment blend,
 /// so the terrain follows a narrow siding on steep ground between the coarse
@@ -1148,6 +1234,7 @@ fn build_rail_ground_ribbons(
     cols_s: &[f32],
     row_off: &[f32],
     weights: &[[f32; 4]],
+    grid: &[Vec3],
 ) {
     if proof_hidden("ground") || proof_hidden("ground_strip") {
         return;
@@ -1164,10 +1251,24 @@ fn build_rail_ground_ribbons(
             continue;
         }
         // Keep samples inside this chunk with a margin for the ribbon width.
+        // The coarse terrain already fits the route bench and every nearby
+        // track's bench close to the route. A strip there would overlap the
+        // same ground with a different height and triangle layout, so strips
+        // are only built for rail beyond that near-route zone, split into
+        // contiguous runs.
+        let mut runs: Vec<Vec<(Vec2, Vec2, f32, Vec2, Vec2, f32)>> = Vec::new();
         let mut samples: Vec<(Vec2, Vec2, f32, Vec2, Vec2, f32)> = Vec::new();
         for (p, right, arc) in &raw {
             let (cs, _) = nearest_sd(alignment, *p);
             if cs < s0 - 10.0 || cs > s1 + 10.0 {
+                continue;
+            }
+            if route_profile_at(alignment, *p).1 <= NEAR_ROUTE_M {
+                if samples.len() >= 2 {
+                    runs.push(std::mem::take(&mut samples));
+                } else {
+                    samples.clear();
+                }
                 continue;
             }
             let natural = terrain_height(alignment, dem, *p);
@@ -1178,119 +1279,148 @@ fn build_rail_ground_ribbons(
             let outer = 3.6 + blend + 1.0;
             samples.push((*p, *right, *arc, Vec2::ZERO, Vec2::ZERO, outer));
         }
-        if samples.len() < 2 {
-            continue;
+        if samples.len() >= 2 {
+            runs.push(samples);
         }
-        // Lateral rows across the bed: outer skirt edge, blend, shoulders,
-        // centre and mirrored on the other side.
-        let row_fracs = [
-            -1.0f32,
-            -0.72,
-            -0.5,
-            -0.22,
-            -3.1 / 4.5,
-            0.0,
-            3.1 / 4.5,
-            0.22,
-            0.5,
-            0.72,
-            1.0,
-        ];
-        let nr = row_fracs.len();
-        let nc = samples.len();
-        let mut pos: Vec<Vec3> = Vec::with_capacity(nc * nr);
-        let mut wts: Vec<[f32; 4]> = Vec::with_capacity(nc * nr);
-        let mut shifts: Vec<Vec2> = Vec::with_capacity(nc);
-        for (p, right, _arc, _a, _b, outer) in &samples {
-            let (cs, _) = nearest_sd(alignment, *p);
-            let shift = frame_shift(alignment, track, cs.clamp(0.0, len));
-            shifts.push(shift);
-            let q = *p + shift;
-            let rg = Vec2::new(right.x, right.y);
-            for f in row_fracs {
-                let lateral = f * outer;
-                let qp = q + rg * lateral;
-                let y = ground_surface(alignment, dem, &features.rails, pads, waters, qp, shift);
-                pos.push(Vec3::new(qp.x, y, qp.y));
-                // Use the same coarse terrain weights as the ground around the
-                // strip, interpolated at this point's route coordinates. This
-                // keeps the surface blend identical, so no separate green or
-                // differently coloured band can appear beside the track.
-                let (cs_r, lat_r, _) = clearance::nearest_lateral(alignment, qp - shift);
-                let w = sample_terrain_weights(cols_s, row_off, rows, weights, cs_r, lat_r);
-                wts.push(w);
+        for samples in runs {
+            if samples.len() < 2 {
+                continue;
             }
-        }
-        // Proper slope normals from the strip grid, so the refined ground
-        // shades like the ground around it and leaves no bright or dark band.
-        let mut normals: Vec<Vec3> = vec![Vec3::Y; pos.len()];
-        for c in 0..nc {
-            for rr in 0..nr {
-                let c0 = c.saturating_sub(1);
-                let c1 = (c + 1).min(nc - 1);
-                let r0 = rr.saturating_sub(1);
-                let r1 = (rr + 1).min(nr - 1);
-                let along = pos[c1 * nr + rr] - pos[c0 * nr + rr];
-                let across = pos[c * nr + r1] - pos[c * nr + r0];
-                let mut n = along.cross(across).normalize_or_zero();
-                if n.y < 0.0 {
-                    n = -n;
+            // Lateral rows across the bed: outer skirt edge, blend, shoulders,
+            // centre and mirrored on the other side.
+            let row_fracs = [
+                -1.0f32,
+                -0.72,
+                -0.5,
+                -0.22,
+                -3.1 / 4.5,
+                0.0,
+                3.1 / 4.5,
+                0.22,
+                0.5,
+                0.72,
+                1.0,
+            ];
+            let nr = row_fracs.len();
+            let nc = samples.len();
+            let mut pos: Vec<Vec3> = Vec::with_capacity(nc * nr);
+            let mut wts: Vec<[f32; 4]> = Vec::with_capacity(nc * nr);
+            let mut shifts: Vec<Vec2> = Vec::with_capacity(nc);
+            for (p, right, _arc, _a, _b, outer) in &samples {
+                let (cs, _) = nearest_sd(alignment, *p);
+                let shift = frame_shift(alignment, track, cs.clamp(0.0, len));
+                shifts.push(shift);
+                let q = *p + shift;
+                let rg = Vec2::new(right.x, right.y);
+                for f in row_fracs {
+                    let lateral = f * outer;
+                    let qp = q + rg * lateral;
+                    // Same final height function as the coarse grid: ground
+                    // surface (other-track bench blend), then the driven route
+                    // bench or tunnel cover. Then clamp to the coarse triangle
+                    // surface so the refined strip and coarse ground agree.
+                    let (cs_r, lat_r, _) = clearance::nearest_lateral(alignment, qp - shift);
+                    let cs_c = cs_r.clamp(0.0, len);
+                    let smp = track.sample(cs_c);
+                    let bed = smp.position.y - RAIL_TOP_ABOVE_BED_M;
+                    let tunnel_cover = alignment
+                        .structures
+                        .iter()
+                        .filter(|st| {
+                            st.kind == AlignStructureKind::Tunnel && cs_c >= st.s0 && cs_c <= st.s1
+                        })
+                        .map(|_| smp.position.y + BORE_ARCH_C + BORE_ARCH_R + 1.2)
+                        .fold(f32::NEG_INFINITY, f32::max);
+                    let mut y =
+                        ground_surface(alignment, dem, &features.rails, pads, waters, qp, shift);
+                    if tunnel_cover.is_finite() {
+                        y = y.max(tunnel_cover);
+                    } else {
+                        y = rail_bench_fit(y, bed, lat_r.abs());
+                    }
+                    let coarse = sample_coarse_ground(cols_s, row_off, rows, grid, cs_r, lat_r, qp);
+                    let edge = f.abs() >= 0.999;
+                    let y = ribbon_vertex_y(y, coarse, edge);
+                    pos.push(Vec3::new(qp.x, y, qp.y));
+                    // Use the same coarse terrain weights as the ground around the
+                    // strip, interpolated at this point's route coordinates. This
+                    // keeps the surface blend identical, so no separate green or
+                    // differently coloured band can appear beside the track.
+                    let w = sample_terrain_weights(cols_s, row_off, rows, weights, cs_r, lat_r);
+                    wts.push(w);
                 }
-                if n == Vec3::ZERO {
-                    n = Vec3::Y;
-                }
-                normals[c * nr + rr] = n;
             }
-        }
-        let base_idx = chunk.ground.positions.len() as u32;
-        for c in 0..nc {
-            for rr in 0..nr {
-                let idx = c * nr + rr;
-                let p = pos[idx];
-                chunk
-                    .ground
-                    .vertex(p, normals[idx], Vec2::new(p.x, p.z), wts[idx]);
-            }
-        }
-        for c in 0..nc - 1 {
-            for rr in 0..nr - 1 {
-                let a = base_idx + (c * nr + rr) as u32;
-                let b = a + 1;
-                let d = base_idx + ((c + 1) * nr + rr) as u32;
-                let e = d + 1;
-                // Winding matching the main terrain grid.
-                chunk.ground.indices.extend_from_slice(&[a, b, d, b, e, d]);
-            }
-        }
-        // Small vertical skirt at both outer edges hides any hairline gap
-        // between this refined strip and the coarser ground triangles.
-        for (edge_r, sgn) in [(0usize, -1.0f32), (nr - 1, 1.0)] {
-            let skirt_base = chunk.ground.positions.len() as u32;
+            // Proper slope normals from the strip grid, so the refined ground
+            // shades like the ground around it and leaves no bright or dark band.
+            let mut normals: Vec<Vec3> = vec![Vec3::Y; pos.len()];
             for c in 0..nc {
-                let idx = c * nr + edge_r;
-                let p = pos[idx];
-                chunk.ground.vertex(
-                    p - Vec3::Y * 0.6,
-                    normals[idx],
-                    Vec2::new(p.x, p.z),
-                    wts[idx],
-                );
+                for rr in 0..nr {
+                    let c0 = c.saturating_sub(1);
+                    let c1 = (c + 1).min(nc - 1);
+                    let r0 = rr.saturating_sub(1);
+                    let r1 = (rr + 1).min(nr - 1);
+                    let along = pos[c1 * nr + rr] - pos[c0 * nr + rr];
+                    let across = pos[c * nr + r1] - pos[c * nr + r0];
+                    let mut n = along.cross(across).normalize_or_zero();
+                    if n.y < 0.0 {
+                        n = -n;
+                    }
+                    if n == Vec3::ZERO {
+                        n = Vec3::Y;
+                    }
+                    normals[c * nr + rr] = n;
+                }
+            }
+            let base_idx = chunk.ground.positions.len() as u32;
+            for c in 0..nc {
+                for rr in 0..nr {
+                    let idx = c * nr + rr;
+                    let p = pos[idx];
+                    chunk
+                        .ground
+                        .vertex(p, normals[idx], Vec2::new(p.x, p.z), wts[idx]);
+                }
             }
             for c in 0..nc - 1 {
-                let top_a = base_idx + (c * nr + edge_r) as u32;
-                let top_b = base_idx + ((c + 1) * nr + edge_r) as u32;
-                let bot_a = skirt_base + c as u32;
-                let bot_b = skirt_base + c as u32 + 1;
-                if sgn < 0.0 {
-                    chunk
-                        .ground
-                        .indices
-                        .extend_from_slice(&[top_a, top_b, bot_b, top_b, bot_a, bot_a]);
-                } else {
-                    chunk
-                        .ground
-                        .indices
-                        .extend_from_slice(&[top_a, bot_b, top_b, top_a, bot_a, bot_b]);
+                for rr in 0..nr - 1 {
+                    let a = base_idx + (c * nr + rr) as u32;
+                    let b = a + 1;
+                    let d = base_idx + ((c + 1) * nr + rr) as u32;
+                    let e = d + 1;
+                    // Winding matching the main terrain grid.
+                    chunk.ground.indices.extend_from_slice(&[a, b, d, b, e, d]);
+                }
+            }
+            // Small vertical skirt at both outer edges hides any hairline gap
+            // between this refined strip and the coarser ground triangles.
+            for (edge_r, sgn) in [(0usize, -1.0f32), (nr - 1, 1.0)] {
+                let skirt_base = chunk.ground.positions.len() as u32;
+                for c in 0..nc {
+                    let idx = c * nr + edge_r;
+                    let p = pos[idx];
+                    chunk.ground.vertex(
+                        p - Vec3::Y * 0.6,
+                        normals[idx],
+                        Vec2::new(p.x, p.z),
+                        wts[idx],
+                    );
+                }
+                for c in 0..nc - 1 {
+                    let top_a = base_idx + (c * nr + edge_r) as u32;
+                    let top_b = base_idx + ((c + 1) * nr + edge_r) as u32;
+                    let bot_a = skirt_base + c as u32;
+                    let bot_b = skirt_base + c as u32 + 1;
+                    if sgn < 0.0 {
+                        chunk
+                            .ground
+                            .indices
+                            .extend_from_slice(&[top_a, top_b, bot_b, top_a, bot_b, bot_a]);
+                    } else {
+                        chunk
+                            .ground
+                            .indices
+                            .extend_from_slice(&[top_a, bot_b, top_b, top_a, bot_a, bot_b]);
+                    }
                 }
             }
         }
@@ -7905,6 +8035,42 @@ mod tests {
                 "flat slab above the ground between links: {cur} vs {n}"
             );
             prev = cur;
+        }
+    }
+
+    #[test]
+    fn refined_strip_never_sinks_below_coarse_ground_and_meets_its_edge() {
+        let cols = [0.0f32, 6.25, 12.5];
+        let rows_off = [-6.25f32, 0.0, 6.25];
+        let mut grid = Vec::new();
+        for c in 0..cols.len() {
+            for r in 0..rows_off.len() {
+                let x = cols[c];
+                let y = rows_off[r];
+                grid.push(Vec3::new(x, 10.0 + 0.2 * x + 0.1 * y, y));
+            }
+        }
+        for (s, lat) in [(1.0f32, -2.0f32), (3.0, 5.0), (9.0, -1.0), (11.0, 4.0)] {
+            let coarse = sample_coarse_ground(
+                &cols,
+                &rows_off,
+                rows_off.len(),
+                &grid,
+                s,
+                lat,
+                Vec2::new(s, lat),
+            );
+            // A linear height field must interpolate exactly on the mesh.
+            assert!((coarse - (10.0 + 0.2 * s + 0.1 * lat)).abs() < 1e-4);
+            let sunk = ribbon_vertex_y(coarse - 0.5, coarse, false);
+            assert!(sunk >= coarse + 0.039, "strip sinks below coarse ground");
+            let raised = ribbon_vertex_y(coarse + 0.5, coarse, false);
+            assert!((raised - (coarse + 0.5)).abs() < 1e-5);
+            let edge = ribbon_vertex_y(coarse - 0.5, coarse, true);
+            assert!(
+                edge > coarse && edge < coarse + 0.03,
+                "edge meets coarse ground"
+            );
         }
     }
 
