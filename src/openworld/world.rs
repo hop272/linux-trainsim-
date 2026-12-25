@@ -1512,19 +1512,21 @@ impl ProjectionContext {
         with_crossings: bool,
     ) -> (OwFeatures, Vec<RoadCrossing>) {
         let mut dem = DemCache::with_root(self.dem_root.clone());
-        let features =
-            project_features_indexed(&self.alignment, corridor, &mut dem, &self.route_index);
+        let mut align = (*self.alignment).clone();
         let mut crossings = Vec::new();
         if with_crossings {
-            let mut align = (*self.alignment).clone();
             route_build::extend_road_crossings(&mut align, corridor, &mut dem);
             let ids: HashSet<i64> = corridor.roads.iter().map(|r| r.id).collect();
             crossings = align
                 .road_crossings
-                .into_iter()
+                .iter()
                 .filter(|c| ids.contains(&c.road_id))
+                .cloned()
                 .collect();
         }
+        // Project the roads with the crossings already resolved, so every
+        // OwRoad carries its crossing and the bridge builder draws its deck.
+        let features = project_features_indexed(&align, corridor, &mut dem, &self.route_index);
         (features, crossings)
     }
 }
