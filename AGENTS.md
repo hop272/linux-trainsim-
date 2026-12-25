@@ -26,6 +26,13 @@ true scenery, true consists, true sound and a clear menu.
 - Delete proof screenshots and temporary route content after use. Keep them out of the repository.
 - Stop and report at the end of the stage.
 
+## Track and signal drawing rules
+
+- Every rail pair has one owner. Draw one pair of rails per track at 1435 mm gauge. Never draw a ghost copy or a strip beside a rail.
+- Keep real branches, parallel tracks, sidings and crossings. Never invent rails, companion tracks or junction curves where the data has no mapped switch.
+- A switch keeps its real turnout assembly and is drawn once.
+- Signals stand beside the line they control, outside the loading gauge of every running line.
+
 ## OpenRails source
 
 Read the real OpenRails source at `github.com/openrails/openrails` for each
