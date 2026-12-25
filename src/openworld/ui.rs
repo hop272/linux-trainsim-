@@ -1111,6 +1111,25 @@ pub fn map_frame(
     };
 
     if on_map {
+        // Fitted NWR map rail ways arrive from a background reader.
+        if let Some(rx) = ui.nwr_ways_rx.as_ref() {
+            let received = rx
+                .lock()
+                .map(|rx| rx.try_recv())
+                .unwrap_or(Err(std::sync::mpsc::TryRecvError::Disconnected));
+            match received {
+                Ok((key, ways)) => {
+                    ui.nwr_ways = std::sync::Arc::new(ways);
+                    ui.nwr_ways_key = Some(key);
+                    ui.nwr_ways_rx = None;
+                    ui.image_dirty = true;
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    ui.nwr_ways_rx = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
+        }
         // Mouse wheel zoom around the cursor.
         for ev in wheel.read() {
             if let (Some(c), Some(r), Some(wh)) = (cursor, rect, rect_wh) {
@@ -1380,6 +1399,28 @@ pub fn map_frame(
         return;
     }
 
+    // NWR map rail overlay: the fitted Track Model links near the same view
+    // tile. Read on a background thread so opening or panning the map stays
+    // responsive; the map repaints when they arrive.
+    if ui.view.zoom >= 8.5 && now - ui.last_view_change > 0.2 && ui.nwr_ways_rx.is_none() {
+        let c = ui.view.lonlat_at_norm(0.5, 0.5);
+        let tile = Bbox::tile_at(c.lat, c.lon, TILE_DEG);
+        let key = tile.key();
+        if ui.nwr_ways_key != Some(key) {
+            let (tx, rx) = std::sync::mpsc::channel();
+            ui.nwr_ways_rx = Some(std::sync::Mutex::new(rx));
+            let spawned = std::thread::Builder::new()
+                .name("ow-map-nwr".into())
+                .spawn(move || {
+                    let ways = super::nwr::map_ways_near(tile);
+                    let _ = tx.send((key, ways));
+                });
+            if spawned.is_err() {
+                ui.nwr_ways_rx = None;
+            }
+        }
+    }
+
     // Visible rail overlay: one small tile around the centre of the view
     // (0.25 degree, about 28 x 17 km), fetched after a short pause. One
     // tile is a fast Overpass reply, it is kept in the disk cache, and it is
@@ -1476,6 +1517,7 @@ pub fn map_frame(
             view: ui.view,
             base: base.0.clone(),
             rail,
+            nwr_ways: ui.nwr_ways.clone(),
             preview,
             start: ui.start.as_ref().map(|s| s.snapped),
             end: ui.end.as_ref().map(|s| s.snapped),

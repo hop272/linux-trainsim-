@@ -246,6 +246,20 @@ impl RailData {
     /// replaced, stations and places are deduplicated by name and position.
     /// Uses hash maps so a merge is linear, not quadratic, as tiles pile up.
     pub fn merge(&mut self, other: RailData) {
+        // A new reply for a box replaces that box. Any way that used to lie
+        // in it and is not in the fresh reply is gone from the source and
+        // must not stay on the map as a leftover line. Ways from other boxes
+        // stay until their own box is replaced.
+        if !other.boxes.is_empty() {
+            let fresh: HashSet<i64> = other.ways.iter().map(|w| w.tags.way_id).collect();
+            self.ways.retain(|w| {
+                fresh.contains(&w.tags.way_id)
+                    || !w
+                        .points
+                        .iter()
+                        .any(|p| other.boxes.iter().any(|b| b.contains(*p)))
+            });
+        }
         let mut way_at: HashMap<i64, usize> = self
             .ways
             .iter()
@@ -1097,6 +1111,45 @@ mod tests {
         assert_eq!(rail.ways[0].tags.name, "A changed");
         assert_eq!(rail.stations.len(), 2);
         assert_eq!(rail.boxes.len(), 1);
+    }
+
+    #[test]
+    fn merge_drops_ways_missing_from_a_refreshed_box() {
+        let box_a = Bbox::new(56.0, -4.0, 56.25, -3.75);
+        let box_b = Bbox::new(56.25, -4.0, 56.5, -3.75);
+        let mut rail = RailData::default();
+        rail.ways.push(test_way(
+            1,
+            "A live",
+            vec![LatLon::new(56.05, -3.9), LatLon::new(56.08, -3.9)],
+        ));
+        rail.ways.push(test_way(
+            2,
+            "A dead leftover",
+            vec![LatLon::new(56.10, -3.9), LatLon::new(56.12, -3.9)],
+        ));
+        rail.ways.push(test_way(
+            3,
+            "B live",
+            vec![LatLon::new(56.30, -3.9), LatLon::new(56.32, -3.9)],
+        ));
+        rail.boxes = vec![box_a, box_b];
+        let mut fresh = RailData::default();
+        fresh.ways.push(test_way(
+            1,
+            "A live",
+            vec![LatLon::new(56.05, -3.9), LatLon::new(56.08, -3.9)],
+        ));
+        fresh.ways.push(test_way(
+            4,
+            "A new",
+            vec![LatLon::new(56.15, -3.9), LatLon::new(56.17, -3.9)],
+        ));
+        fresh.boxes = vec![box_a];
+        rail.merge(fresh);
+        let ids: Vec<i64> = rail.ways.iter().map(|w| w.tags.way_id).collect();
+        assert_eq!(ids, vec![1, 3, 4]);
+        assert!(rail.boxes.contains(&box_a) && rail.boxes.contains(&box_b));
     }
 
     #[test]

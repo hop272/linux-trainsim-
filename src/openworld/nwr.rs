@@ -543,6 +543,80 @@ impl PolylineSpatialIndex {
     }
 }
 
+/// Fit a planned route in pieces split at switch and diamond nodes. Plain
+/// link joins are fitted together so their tangents and curvature join;
+/// switch links are fitted separately with their turnout tangents locked.
+/// Shared by the local NWR model and the indexed NWR planner, so the map
+/// route preview uses the same fitted alignment as the built world.
+pub(crate) fn fit_plan_points_with_switches(
+    points: &[LatLon],
+    switch_nodes: &[LatLon],
+) -> Vec<LatLon> {
+    if points.len() < 2 {
+        return points.to_vec();
+    }
+    // Index switch and diamond nodes by a small grid so a long route
+    // does not scan every node for every point.
+    let mut switch_cells: HashSet<(i32, i32)> = HashSet::new();
+    for p in switch_nodes {
+        switch_cells.insert(((p.lat * 100_000.0) as i32, (p.lon * 100_000.0) as i32));
+    }
+    let is_switch_node = |p: LatLon| {
+        let cy = (p.lat * 100_000.0).floor() as i32;
+        let cx = (p.lon * 100_000.0).floor() as i32;
+        (-1..=1).any(|dy| (-1..=1).any(|dx| switch_cells.contains(&(cy + dy, cx + dx))))
+    };
+    let mut cuts = vec![0usize];
+    for i in 1..points.len() - 1 {
+        if is_switch_node(points[i]) {
+            cuts.push(i);
+        }
+    }
+    cuts.push(points.len() - 1);
+    cuts.sort_unstable();
+    cuts.dedup();
+    let mut out: Vec<LatLon> = Vec::new();
+    for pair in cuts.windows(2) {
+        let (a, b) = (pair[0], pair[1]);
+        let slice = &points[a..=b];
+        if slice.len() < 2 {
+            continue;
+        }
+        let lock = is_switch_node(slice[0]) || is_switch_node(slice[slice.len() - 1]);
+        let fit = fit_track_line(slice, lock);
+        if !fit.issues.is_empty() {
+            for issue in &fit.issues {
+                log_fit_issue(0, "route", issue);
+            }
+        }
+        let mut pts = if fit.points.len() >= 2
+            && fit.max_error_m <= 0.5
+            && !fit.issues.iter().any(|i| {
+                matches!(
+                    i.kind,
+                    super::track_align::FitIssueKind::OffTolerance
+                        | super::track_align::FitIssueKind::TooSharp
+                )
+            })
+            && haversine_m(fit.points[0], slice[0]) <= 0.5
+            && haversine_m(*fit.points.last().unwrap(), *slice.last().unwrap()) <= 0.5
+        {
+            fit.points
+        } else {
+            slice.to_vec()
+        };
+        pts[0] = slice[0];
+        let plast = pts.len() - 1;
+        pts[plast] = slice[slice.len() - 1];
+        if out.is_empty() {
+            out = pts;
+        } else {
+            out.extend_from_slice(&pts[1..]);
+        }
+    }
+    out
+}
+
 impl NwrTrackModel {
     pub fn is_empty(&self) -> bool {
         self.links.is_empty()
@@ -1042,74 +1116,13 @@ impl NwrTrackModel {
     /// link joins are fitted together so their tangents and curvature join;
     /// switch links are fitted separately with their turnout tangents locked.
     fn fit_plan_points(&self, points: &[LatLon]) -> Vec<LatLon> {
-        if points.len() < 2 {
-            return points.to_vec();
-        }
-        // Index switch and diamond nodes by a small grid so a long route
-        // does not scan every node for every point.
-        let mut switch_cells: HashSet<(i32, i32)> = HashSet::new();
-        for n in &self.nodes {
-            if matches!(n.kind, NwrNodeKind::Switch | NwrNodeKind::Diamond) {
-                switch_cells.insert((
-                    (n.pos.lat * 100_000.0) as i32,
-                    (n.pos.lon * 100_000.0) as i32,
-                ));
-            }
-        }
-        let is_switch_node = |p: LatLon| {
-            let cy = (p.lat * 100_000.0).floor() as i32;
-            let cx = (p.lon * 100_000.0).floor() as i32;
-            (-1..=1).any(|dy| (-1..=1).any(|dx| switch_cells.contains(&(cy + dy, cx + dx))))
-        };
-        let mut cuts = vec![0usize];
-        for i in 1..points.len() - 1 {
-            if is_switch_node(points[i]) {
-                cuts.push(i);
-            }
-        }
-        cuts.push(points.len() - 1);
-        cuts.sort_unstable();
-        cuts.dedup();
-        let mut out: Vec<LatLon> = Vec::new();
-        for pair in cuts.windows(2) {
-            let (a, b) = (pair[0], pair[1]);
-            let slice = &points[a..=b];
-            if slice.len() < 2 {
-                continue;
-            }
-            let lock = is_switch_node(slice[0]) || is_switch_node(slice[slice.len() - 1]);
-            let fit = fit_track_line(slice, lock);
-            if !fit.issues.is_empty() {
-                for issue in &fit.issues {
-                    log_fit_issue(0, "route", issue);
-                }
-            }
-            let mut pts = if fit.points.len() >= 2
-                && fit.max_error_m <= 0.5
-                && !fit.issues.iter().any(|i| {
-                    matches!(
-                        i.kind,
-                        super::track_align::FitIssueKind::OffTolerance
-                            | super::track_align::FitIssueKind::TooSharp
-                    )
-                })
-                && haversine_m(fit.points[0], slice[0]) <= 0.5
-                && haversine_m(*fit.points.last().unwrap(), *slice.last().unwrap()) <= 0.5
-            {
-                fit.points
-            } else {
-                slice.to_vec()
-            };
-            pts[0] = slice[0];
-            let plast = pts.len() - 1;
-            pts[plast] = slice[slice.len() - 1];
-            if out.is_empty() {
-                out = pts;
-            } else {
-                out.extend_from_slice(&pts[1..]);
-            }
-        }
-        out
+        let switches: Vec<LatLon> = self
+            .nodes
+            .iter()
+            .filter(|n| matches!(n.kind, NwrNodeKind::Switch | NwrNodeKind::Diamond))
+            .map(|n| n.pos)
+            .collect();
+        fit_plan_points_with_switches(points, &switches)
     }
 
     /// Apply NWR links only when a link lies near the route; otherwise keep
@@ -2664,11 +2677,16 @@ pub fn read_zip_near(path: &Path, bbox: Bbox) -> Result<NwrTrackModel, String> {
     read_zip_near_with_progress(path, bbox, |_, _| {})
 }
 
+static NWR_READ_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 pub fn read_zip_near_with_progress(
     path: &Path,
     bbox: Bbox,
     mut progress: impl FnMut(usize, Option<usize>),
 ) -> Result<NwrTrackModel, String> {
+    // One reader builds the shared index while another caller (map preview,
+    // map rail overlay or the world) waits and then reuses it.
+    let _read_guard = NWR_READ_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let built = if !nwr_index_ready(path) {
         let model = read_zip_with_progress(path, None, |done, total| progress(done, total))?;
         write_nwr_index(path, &model)?;
@@ -2748,6 +2766,7 @@ struct LazyGraph<'a> {
     index: &'a NwrIndex,
     links: HashMap<usize, IndexedLink>,
     nodes: HashMap<usize, LatLon>,
+    switch_nodes: Vec<LatLon>,
 }
 
 impl<'a> LazyGraph<'a> {
@@ -2756,7 +2775,12 @@ impl<'a> LazyGraph<'a> {
             index,
             links: HashMap::new(),
             nodes: HashMap::new(),
+            switch_nodes: Vec::new(),
         }
+    }
+
+    fn switch_positions(&self) -> Vec<LatLon> {
+        self.switch_nodes.clone()
     }
 
     fn link(&mut self, i: usize) -> Result<&IndexedLink, String> {
@@ -2773,6 +2797,12 @@ impl<'a> LazyGraph<'a> {
         }
         let node = self.index.node_at(i)?;
         self.nodes.insert(i, node.pos);
+        if matches!(
+            NwrNodeKind::of_degree(node.degree as usize),
+            NwrNodeKind::Switch | NwrNodeKind::Diamond
+        ) {
+            self.switch_nodes.push(node.pos);
+        }
         Ok(node.pos)
     }
 
@@ -3155,6 +3185,14 @@ pub fn plan_route_indexed(
             *last = end_snap.point;
         }
     }
+    // The source NWR link points are a coarse polyline. Fit the planned
+    // points with the same alignment fit the local NWR model and the built
+    // world use, so the map route and the world route are the same curve.
+    let switches = graph.switch_positions();
+    let fitted = fit_plan_points_with_switches(&points, &switches);
+    if fitted.len() >= 2 {
+        points = fitted;
+    }
     let total_length_m = path_length(&points);
     if total_length_m < 1.0 {
         return Err("route is too short".to_string());
@@ -3253,6 +3291,74 @@ pub fn plan_route_stretch_indexed(
         Vec::new(),
         Some(max_len_m),
     )
+}
+
+/// Fitted NWR rail ways for the map overlay near a view box. These are the
+/// same fitted alignments the world builds, sampled at the alignment step.
+pub fn map_ways_near(bbox: Bbox) -> Vec<RailWay> {
+    let Some(path) = find_nwr_zip() else {
+        return Vec::new();
+    };
+    let margin_lat = 0.006;
+    let margin_lon = 0.006 / bbox.south.abs().to_radians().cos().abs().max(0.05);
+    let area = Bbox::new(
+        bbox.south - margin_lat,
+        bbox.west - margin_lon,
+        bbox.north + margin_lat,
+        bbox.east + margin_lon,
+    );
+    let Ok(model) = read_zip_near(&path, area) else {
+        return Vec::new();
+    };
+    model.rail_ways()
+}
+
+/// The map rail overlay uses the same source rule as the world: NWR links
+/// are drawn, and an OSM way that runs beside an NWR link (a duplicate or
+/// ghost with no track of its own when NWR is in use) is dropped. Far OSM
+/// lines stay, because they really exist in the source data.
+pub fn overlay_rail_data(osm: &RailData, nwr: &[RailWay]) -> RailData {
+    let mut out = osm.clone();
+    if nwr.is_empty() {
+        return out;
+    }
+    let link_index =
+        PolylineSpatialIndex::from_lines(nwr.iter().map(|w| w.points.as_slice()), NWR_SIDE_CLEAR_M);
+    out.ways.retain(|way| {
+        way.tags.way_id <= -2_000_000
+            || !link_index
+                .as_ref()
+                .is_some_and(|index| way_runs_near_links(&way.points, index))
+    });
+    out.ways.extend(nwr.iter().cloned());
+    out
+}
+
+/// Plan a menu route preview from the same solved geometry the world uses:
+/// the fitted NWR route when the Track Model covers the endpoints, else the
+/// OSM graph.
+pub fn plan_preview_route(
+    from: LatLon,
+    to: LatLon,
+    start_name: &str,
+    end_name: &str,
+    fallback: &RailData,
+) -> Result<RoutePlan, String> {
+    if let Some(path) = find_nwr_zip() {
+        if let Ok(indexed) = plan_route_indexed(
+            &path,
+            from,
+            to,
+            start_name,
+            end_name,
+            fallback.stations.clone(),
+            None,
+        ) {
+            return Ok(indexed.plan);
+        }
+    }
+    super::graph::plan_route(fallback, from, to, start_name, end_name)
+        .map_err(|error| error.message(start_name, end_name))
 }
 
 /// Open the installed Track Model zip near a corridor box. Returns Ok(None)
