@@ -23,6 +23,8 @@ const SNAP_CANDIDATES: usize = 8;
 /// Path length is only a tie-break between snap points: one kilometre of
 /// extra track counts the same as one metre of extra snap distance.
 const PATH_TIE_BREAK: f64 = 0.001;
+/// Largest gap between two facing link ends that is still joined (metres).
+pub(crate) const LINK_JOIN_GAP_M: f64 = 5.0;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct RoutePlan {
@@ -73,6 +75,7 @@ pub enum RouteError {
     },
     NoPath {
         components: usize,
+        nearest_connected: Option<String>,
     },
     /// The click is farther from any standard gauge track than the drive
     /// limit. `nearest_m` is the true distance from the click to the track.
@@ -110,9 +113,18 @@ impl RouteError {
                 "No railway near {end_name}. The nearest drivable rail is {:.0} m away.",
                 nearest_m
             ),
-            RouteError::NoPath { components } => format!(
-                "No continuous standard gauge rail path between {start_name} and {end_name}. The railway graph has {components} separate parts here."
-            ),
+            RouteError::NoPath {
+                components,
+                nearest_connected,
+            } => {
+                let _ = components;
+                match nearest_connected {
+                    Some(station) => format!(
+                        "{start_name} and {end_name} are not connected by rail. The nearest station connected to {start_name} is {station}."
+                    ),
+                    None => format!("{start_name} and {end_name} are not connected by rail."),
+                }
+            }
             RouteError::TooFarFromRail {
                 start,
                 nearest_m,
@@ -132,6 +144,127 @@ struct VertexKey(i64, i64);
 
 fn vertex_key(p: LatLon) -> VertexKey {
     VertexKey((p.lat * 1e7).round() as i64, (p.lon * 1e7).round() as i64)
+}
+
+fn unit_tangent(a: LatLon, b: LatLon) -> (f64, f64) {
+    let dy = (b.lat - a.lat) * 111_195.0;
+    let dx = (b.lon - a.lon) * 111_320.0 * a.lat.to_radians().cos().abs().max(0.01);
+    let len = (dx * dx + dy * dy).sqrt();
+    if len < 1e-9 {
+        (0.0, 0.0)
+    } else {
+        (dx / len, dy / len)
+    }
+}
+
+/// Join way endpoints that face each other across a small gap. Endpoints of
+/// parallel tracks do not face each other, so close parallel lines stay apart.
+fn join_endpoint_keys(ways: &[&RailWay]) -> HashMap<VertexKey, VertexKey> {
+    struct End {
+        key: VertexKey,
+        pos: LatLon,
+        out: (f64, f64),
+    }
+    let mut ends: Vec<End> = Vec::new();
+    for way in ways {
+        let pts = &way.points;
+        if pts.len() < 2 {
+            continue;
+        }
+        let a = pts[0];
+        let b = pts[1];
+        let mut out = unit_tangent(b, a);
+        if out != (0.0, 0.0) {
+            ends.push(End {
+                key: vertex_key(a),
+                pos: a,
+                out,
+            });
+        }
+        let a = pts[pts.len() - 2];
+        let b = pts[pts.len() - 1];
+        out = unit_tangent(a, b);
+        if out != (0.0, 0.0) {
+            ends.push(End {
+                key: vertex_key(b),
+                pos: b,
+                out,
+            });
+        }
+    }
+    let mut parent: HashMap<VertexKey, VertexKey> = HashMap::new();
+    for e in &ends {
+        parent.entry(e.key).or_insert(e.key);
+    }
+    fn find(parent: &mut HashMap<VertexKey, VertexKey>, k: VertexKey) -> VertexKey {
+        let p = *parent.get(&k).unwrap_or(&k);
+        if p == k {
+            return k;
+        }
+        let root = find(parent, p);
+        parent.insert(k, root);
+        root
+    }
+    let cell = 0.0002f64;
+    let mut grid: HashMap<(i32, i32), Vec<usize>> = HashMap::new();
+    for (i, e) in ends.iter().enumerate() {
+        let cx = (e.pos.lat / cell).floor() as i32;
+        let cy = (e.pos.lon / cell).floor() as i32;
+        grid.entry((cx, cy)).or_default().push(i);
+    }
+    for (i, a) in ends.iter().enumerate() {
+        let cx = (a.pos.lat / cell).floor() as i32;
+        let cy = (a.pos.lon / cell).floor() as i32;
+        for dx in -1..=1 {
+            for dy in -1..=1 {
+                let Some(list) = grid.get(&(cx + dx, cy + dy)) else {
+                    continue;
+                };
+                for &j in list {
+                    if j <= i {
+                        continue;
+                    }
+                    let b = &ends[j];
+                    if a.key == b.key {
+                        continue;
+                    }
+                    let gap = haversine_m(a.pos, b.pos);
+                    if gap > LINK_JOIN_GAP_M || gap < 1e-6 {
+                        continue;
+                    }
+                    let g = unit_tangent(a.pos, b.pos);
+                    let facing = a.out.0 * b.out.0 + a.out.1 * b.out.1 < 0.5;
+                    let ahead_a = g.0 * a.out.0 + g.1 * a.out.1;
+                    let ahead_b = (-g.0) * b.out.0 + (-g.1) * b.out.1;
+                    if facing && ahead_a > 0.2 && ahead_b > 0.2 {
+                        let ra = find(&mut parent, a.key);
+                        let rb = find(&mut parent, b.key);
+                        if ra != rb {
+                            if std::env::var("OW_PROOF_ROUTE")
+                                .map(|v| !v.trim().is_empty() && v.trim() != "0")
+                                .unwrap_or(false)
+                            {
+                                eprintln!(
+                                    "OW_PROOF_ROUTE join ends: {:.6},{:.6} to {:.6},{:.6} gap {:.2} m",
+                                    a.pos.lat, a.pos.lon, b.pos.lat, b.pos.lon, gap
+                                );
+                            }
+                            parent.insert(rb, ra);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let keys: Vec<VertexKey> = parent.keys().copied().collect();
+    let mut map = HashMap::new();
+    for k in keys {
+        let root = find(&mut parent, k);
+        if root != k {
+            map.insert(k, root);
+        }
+    }
+    map
 }
 
 struct Edge {
@@ -166,6 +299,8 @@ struct Graph {
     /// way index per distinct tag set
     ways: Vec<RailWay>,
     adjacency: HashMap<VertexKey, Vec<usize>>,
+    /// Near link ends that were joined share one graph vertex key.
+    canonical: HashMap<VertexKey, VertexKey>,
 }
 
 impl Graph {
@@ -174,27 +309,29 @@ impl Graph {
             .iter()
             .filter(|w| w.tags.is_drivable() && w.points.len() >= 2)
             .collect();
+        let canonical = join_endpoint_keys(&drivable);
+        let ckey = |key: VertexKey| canonical.get(&key).copied().unwrap_or(key);
         let mut count: HashMap<VertexKey, u32> = HashMap::new();
         for way in &drivable {
             for p in &way.points {
-                *count.entry(vertex_key(*p)).or_insert(0) += 1;
+                *count.entry(ckey(vertex_key(*p))).or_insert(0) += 1;
             }
         }
-        let mut junctions: HashSet<VertexKey> = extra_junctions.iter().copied().collect();
+        let mut junctions: HashSet<VertexKey> = extra_junctions.iter().map(|k| ckey(*k)).collect();
         for (key, n) in &count {
             if *n > 1 {
                 junctions.insert(*key);
             }
         }
         for way in &drivable {
-            junctions.insert(vertex_key(way.points[0]));
-            junctions.insert(vertex_key(*way.points.last().unwrap()));
+            junctions.insert(ckey(vertex_key(way.points[0])));
+            junctions.insert(ckey(vertex_key(*way.points.last().unwrap())));
         }
         let mut edges = Vec::new();
         for (wi, way) in drivable.iter().enumerate() {
             let mut start = 0usize;
             for i in 1..way.points.len() {
-                let key = vertex_key(way.points[i]);
+                let key = ckey(vertex_key(way.points[i]));
                 let is_end = i == way.points.len() - 1;
                 if is_end || junctions.contains(&key) {
                     let pts: Vec<LatLon> = way.points[start..=i].to_vec();
@@ -203,7 +340,7 @@ impl Graph {
                         len += haversine_m(pair[0], pair[1]);
                     }
                     edges.push(Edge {
-                        a: vertex_key(pts[0]),
+                        a: ckey(vertex_key(pts[0])),
                         b: key,
                         points: pts,
                         first: start,
@@ -226,7 +363,12 @@ impl Graph {
             edges,
             ways: drivable_owned,
             adjacency,
+            canonical,
         }
+    }
+
+    fn canon(&self, key: VertexKey) -> VertexKey {
+        self.canonical.get(&key).copied().unwrap_or(key)
     }
 
     fn edge_penalty(&self, ei: usize) -> f64 {
@@ -258,11 +400,11 @@ impl Graph {
             }
             let at_vertex = t <= 1e-6 || t >= 1.0 - 1e-6;
             let key = if at_vertex {
-                vertex_key(if t <= 0.5 {
+                self.canon(vertex_key(if t <= 0.5 {
                     e.points[seg]
                 } else {
                     e.points[seg + 1]
-                })
+                }))
             } else {
                 vertex_key(point)
             };
@@ -358,30 +500,86 @@ impl Graph {
         Some(path)
     }
 
-    fn components(&self) -> usize {
-        let mut seen: HashMap<VertexKey, bool> = HashMap::new();
-        let mut count = 0;
-        for key in self.adjacency.keys() {
-            if seen.contains_key(key) {
+    fn component_map(&self) -> (HashMap<VertexKey, usize>, Vec<usize>) {
+        let mut ids: HashMap<VertexKey, usize> = HashMap::new();
+        let mut sizes: Vec<usize> = Vec::new();
+        for key in self.edges.iter().map(|e| e.a) {
+            if ids.contains_key(&key) {
                 continue;
             }
-            count += 1;
-            let mut stack = vec![*key];
-            seen.insert(*key, true);
+            let id = sizes.len();
+            let mut size = 0usize;
+            let mut stack = vec![key];
+            ids.insert(key, id);
             while let Some(n) = stack.pop() {
+                size += 1;
                 if let Some(list) = self.adjacency.get(&n) {
                     for &ei in list {
                         let e = &self.edges[ei];
                         let next = if e.a == n { e.b } else { e.a };
-                        if !seen.contains_key(&next) {
-                            seen.insert(next, true);
+                        if !ids.contains_key(&next) {
+                            ids.insert(next, id);
                             stack.push(next);
                         }
                     }
                 }
             }
+            sizes.push(size);
         }
-        count
+        (ids, sizes)
+    }
+
+    fn components(&self) -> usize {
+        self.component_map().1.len()
+    }
+
+    /// Closest named station (other than the start) that sits on track in one
+    /// of the start components.
+    fn nearest_connected_station(
+        &self,
+        data: &RailData,
+        start: LatLon,
+        start_name: &str,
+        start_keys: &[VertexKey],
+        ids: &HashMap<VertexKey, usize>,
+        limit_m: f64,
+    ) -> Option<String> {
+        let comps: HashSet<usize> = start_keys
+            .iter()
+            .filter_map(|k| ids.get(k).copied())
+            .collect();
+        if comps.is_empty() {
+            return None;
+        }
+        let mut best: Option<(f64, String)> = None;
+        for s in &data.stations {
+            if s.kind == "platform" || s.name.trim().is_empty() {
+                continue;
+            }
+            if s.name.trim().eq_ignore_ascii_case(start_name.trim()) {
+                continue;
+            }
+            let mut attached = false;
+            for e in &self.edges {
+                let cid = ids.get(&e.a).copied();
+                if !cid.is_some_and(|c| comps.contains(&c)) {
+                    continue;
+                }
+                let (_, d, _, _) = nearest_point_on_polyline_m(s.pos, &e.points);
+                if d <= limit_m {
+                    attached = true;
+                    break;
+                }
+            }
+            if !attached {
+                continue;
+            }
+            let d = haversine_m(start, s.pos);
+            if best.as_ref().map(|(bd, _)| d < *bd).unwrap_or(true) {
+                best = Some((d, s.name.clone()));
+            }
+        }
+        best.map(|(_, name)| name)
     }
 }
 
@@ -405,6 +603,101 @@ fn nearest_nonstandard_distance(ways: &[RailWay], p: LatLon) -> f64 {
     best
 }
 
+/// True when route proof output is requested (OW_PROOF_ROUTE=1).
+pub(crate) fn proof_route_enabled() -> bool {
+    std::env::var("OW_PROOF_ROUTE")
+        .map(|v| !v.trim().is_empty() && v.trim() != "0")
+        .unwrap_or(false)
+}
+
+fn print_station_report(
+    graph: &Graph,
+    point: LatLon,
+    label: &str,
+    ids: &HashMap<VertexKey, usize>,
+    sizes: &[usize],
+) {
+    let mut best: Option<(f64, usize, usize)> = None;
+    for (ei, e) in graph.edges.iter().enumerate() {
+        let (_, d, seg, _) = nearest_point_on_polyline_m(point, &e.points);
+        if best.as_ref().map(|b| d < b.0).unwrap_or(true) {
+            best = Some((d, ei, seg));
+        }
+    }
+    let Some((dist, ei, seg)) = best else {
+        eprintln!(
+            "  [{label}] {:.6},{:.6}: no mapped rail line",
+            point.lat, point.lon
+        );
+        return;
+    };
+    let e = &graph.edges[ei];
+    let link_id = graph
+        .ways
+        .get(e.way_index)
+        .map(|w| w.tags.way_id)
+        .unwrap_or(0);
+    let cid = ids.get(&e.a).copied();
+    let comp_size = cid.and_then(|c| sizes.get(c)).copied().unwrap_or(0);
+    eprintln!(
+        "  [{label}] {:.6},{:.6}: nearest link way {} edge {} seg {}, distance {:.2} m, attached {}, component {:?} (size {}); graph links {}, components {}",
+        point.lat,
+        point.lon,
+        link_id,
+        ei,
+        seg,
+        dist,
+        dist <= DRIVE_SNAP_STATION_M,
+        cid,
+        comp_size,
+        graph.edges.len(),
+        sizes.len()
+    );
+}
+
+/// Print, for the chosen pair and every station within a few km, the nearest
+/// mapped line and link id, the distance to it, station attachment, component
+/// id and component sizes.
+fn proof_graph_report(
+    label: &str,
+    graph: &Graph,
+    data: &RailData,
+    start: LatLon,
+    end: LatLon,
+    start_name: &str,
+    end_name: &str,
+) {
+    if !proof_route_enabled() {
+        return;
+    }
+    let (ids, sizes) = graph.component_map();
+    eprintln!(
+        "OW_PROOF_ROUTE {label}: {} edges, {} components, sizes {:?}",
+        graph.edges.len(),
+        sizes.len(),
+        sizes
+    );
+    let mut seen: Vec<String> = Vec::new();
+    eprintln!("  -- chosen pair --");
+    print_station_report(graph, start, &format!("start {start_name}"), &ids, &sizes);
+    seen.push(start_name.trim().to_ascii_lowercase());
+    print_station_report(graph, end, &format!("end {end_name}"), &ids, &sizes);
+    seen.push(end_name.trim().to_ascii_lowercase());
+    eprintln!("  -- stations within 5 km --");
+    for s in &data.stations {
+        if s.kind == "platform" {
+            continue;
+        }
+        let near = haversine_m(s.pos, start) <= 5000.0 || haversine_m(s.pos, end) <= 5000.0;
+        let key = s.name.trim().to_ascii_lowercase();
+        if !near || seen.contains(&key) {
+            continue;
+        }
+        seen.push(key);
+        print_station_report(graph, s.pos, &s.name, &ids, &sizes);
+    }
+}
+
 /// Plan a driving route between two points from rail data.
 ///
 /// Each end snaps to the nearest station within 1 km when there is one,
@@ -424,6 +717,15 @@ pub fn plan_route(
         .cloned()
         .collect();
     let dry = Graph::build(&drivable, &[]);
+    proof_graph_report(
+        "OSM rail graph",
+        &dry,
+        data,
+        start,
+        end,
+        start_name,
+        end_name,
+    );
     if dry.edges.is_empty() {
         let ns_start = nearest_nonstandard_distance(&data.ways, start);
         let ns_end = nearest_nonstandard_distance(&data.ways, end);
@@ -499,6 +801,15 @@ pub fn plan_route(
         way.points = points;
     }
     let graph = Graph::build(&ways, &extra);
+    proof_graph_report(
+        "OSM rail graph after snap insert",
+        &graph,
+        data,
+        start,
+        end,
+        start_name,
+        end_name,
+    );
     // Choose the pair of snap points with the smallest snap distance. Path
     // cost only breaks ties (one kilometre of track counts as one metre of
     // snap distance), so a far vertex never wins because its path is
@@ -546,8 +857,19 @@ pub fn plan_route(
         if same_point {
             return Err(RouteError::TooClose);
         }
+        let (ids, sizes) = graph.component_map();
+        let start_keys: Vec<VertexKey> = start_candidates.iter().map(|c| c.key).collect();
+        let nearest_connected = graph.nearest_connected_station(
+            data,
+            start,
+            start_name,
+            &start_keys,
+            &ids,
+            DRIVE_SNAP_STATION_M,
+        );
         return Err(RouteError::NoPath {
-            components: graph.components(),
+            components: sizes.len(),
+            nearest_connected,
         });
     };
     let dist_a = haversine_m(start, snap_a);
@@ -647,6 +969,16 @@ pub fn plan_route(
                 "No station is tagged in OpenStreetMap within 250 m of this route.".to_string(),
             );
         }
+    }
+    if proof_route_enabled() {
+        eprintln!(
+            "OW_PROOF_ROUTE route found: {:.1} m along {} links/edges, snap {:.2} m / {:.2} m, ways {:?}",
+            length_m,
+            path.len(),
+            dist_a,
+            dist_b,
+            used_ways
+        );
     }
     Ok(RoutePlan {
         start: snap_a,
@@ -760,12 +1092,219 @@ mod tests {
         )
         .unwrap_err();
         assert!(
-            matches!(err, RouteError::NoPath { components: 2 }),
+            matches!(err, RouteError::NoPath { components: 2, .. }),
             "{err:?}"
         );
         assert!(
             err.message("A", "B")
-                .contains("No continuous standard gauge rail path")
+                .contains("A and B are not connected by rail")
+        );
+    }
+
+    #[test]
+    fn two_stations_on_the_same_straight_line_find_a_route() {
+        let mut t = tags("rail", Some(1435.0));
+        t.way_id = 1;
+        let data = RailData {
+            ways: vec![way(1, &[(56.0, -3.0), (56.0, -2.95)], t)],
+            stations: vec![
+                Station {
+                    name: "West".into(),
+                    pos: LatLon::new(56.0, -3.0),
+                    kind: "station".into(),
+                },
+                Station {
+                    name: "East".into(),
+                    pos: LatLon::new(56.0, -2.95),
+                    kind: "station".into(),
+                },
+            ],
+            boxes: vec![],
+            places: Vec::new(),
+        };
+        let plan = plan_route(
+            &data,
+            LatLon::new(56.0, -3.0),
+            LatLon::new(56.0, -2.95),
+            "West",
+            "East",
+        )
+        .expect("route on one straight line");
+        assert!(plan.length_m > 3000.0);
+        assert_eq!(plan.stations.first().map(String::as_str), Some("West"));
+    }
+
+    #[test]
+    fn links_meeting_end_to_end_with_a_small_gap_find_a_route() {
+        let mut a = tags("rail", Some(1435.0));
+        a.way_id = 1;
+        let mut b = tags("rail", Some(1435.0));
+        b.way_id = 2;
+        let lon_gap = 4.0 / (111_320.0 * 56.0f64.to_radians().cos());
+        let data = RailData {
+            ways: vec![
+                way(1, &[(56.0, -3.0), (56.0, -2.9)], a),
+                way(2, &[(56.0, -2.9 + lon_gap), (56.0, -2.85)], b),
+            ],
+            stations: vec![],
+            boxes: vec![],
+            places: Vec::new(),
+        };
+        let plan = plan_route(
+            &data,
+            LatLon::new(56.0, -2.999),
+            LatLon::new(56.0, -2.851),
+            "A",
+            "B",
+        )
+        .expect("route over a small end-to-end gap");
+        assert!(plan.length_m > 5000.0);
+        assert!(plan.way_count >= 2);
+    }
+
+    #[test]
+    fn route_across_a_junction_uses_the_junction() {
+        let mut a = tags("rail", Some(1435.0));
+        a.way_id = 1;
+        let mut b = tags("rail", Some(1435.0));
+        b.way_id = 2;
+        let j = (56.0, -2.95);
+        let data = RailData {
+            ways: vec![
+                way(1, &[(56.0, -3.0), j], a),
+                way(2, &[j, (56.02, -2.95)], b),
+            ],
+            stations: vec![],
+            boxes: vec![],
+            places: Vec::new(),
+        };
+        let plan = plan_route(
+            &data,
+            LatLon::new(56.0, -2.999),
+            LatLon::new(56.019, -2.95),
+            "A",
+            "B",
+        )
+        .expect("route across junction");
+        let junction = LatLon::new(j.0, j.1);
+        let nearest = plan
+            .points
+            .iter()
+            .map(|p| haversine_m(*p, junction))
+            .fold(f64::INFINITY, f64::min);
+        assert!(nearest < 15.0, "route missed junction by {nearest} m");
+    }
+
+    #[test]
+    fn unconnected_lines_give_a_plain_message_and_nearest_connected_station() {
+        let mut a = tags("rail", Some(1435.0));
+        a.way_id = 1;
+        let mut b = tags("rail", Some(1435.0));
+        b.way_id = 2;
+        let data = RailData {
+            ways: vec![
+                way(1, &[(56.0, -3.0), (56.05, -3.0)], a),
+                way(2, &[(56.0, -2.8), (56.05, -2.8)], b),
+            ],
+            stations: vec![
+                Station {
+                    name: "Start Station".into(),
+                    pos: LatLon::new(56.0, -3.0),
+                    kind: "station".into(),
+                },
+                Station {
+                    name: "End Station".into(),
+                    pos: LatLon::new(56.0, -2.8),
+                    kind: "station".into(),
+                },
+                Station {
+                    name: "Nearby Station".into(),
+                    pos: LatLon::new(56.01, -3.0),
+                    kind: "station".into(),
+                },
+            ],
+            boxes: vec![],
+            places: Vec::new(),
+        };
+        let err = plan_route(
+            &data,
+            LatLon::new(56.0, -3.0),
+            LatLon::new(56.0, -2.8),
+            "Start Station",
+            "End Station",
+        )
+        .unwrap_err();
+        let text = err.message("Start Station", "End Station");
+        assert!(
+            text.contains("not connected by rail"),
+            "message was: {text}"
+        );
+        assert!(text.contains("Nearby Station"), "message was: {text}");
+    }
+
+    #[test]
+    fn a_station_a_few_metres_off_the_line_still_attaches() {
+        let mut t = tags("rail", Some(1435.0));
+        t.way_id = 1;
+        let data = RailData {
+            ways: vec![way(1, &[(56.0, -3.0), (56.0, -2.9)], t)],
+            stations: vec![],
+            boxes: vec![],
+            places: Vec::new(),
+        };
+        let off_lat = 12.0 / 111_195.0;
+        let plan = plan_route(
+            &data,
+            LatLon::new(56.0 + off_lat, -2.99),
+            LatLon::new(56.0 - off_lat, -2.91),
+            "A",
+            "B",
+        )
+        .expect("stations a few metres off the line attach");
+        assert!((plan.start_snap_m - 12.0).abs() < 2.0);
+        assert!((plan.end_snap_m - 12.0).abs() < 2.0);
+    }
+
+    #[test]
+    fn parallel_lines_close_together_attach_each_station_to_the_nearer_line() {
+        let mut a = tags("rail", Some(1435.0));
+        a.way_id = 1;
+        let mut b = tags("rail", Some(1435.0));
+        b.way_id = 2;
+        let mut c = tags("rail", Some(1435.0));
+        c.way_id = 3;
+        let sep = 6.0 / 111_195.0;
+        let lat_a = 56.0;
+        let lat_b = 56.0 + sep;
+        let east = -2.9;
+        let data = RailData {
+            ways: vec![
+                way(1, &[(lat_a, -3.0), (lat_a, east)], a),
+                way(2, &[(lat_b, -3.0), (lat_b, east)], b),
+                way(3, &[(lat_a, east), (lat_b, east)], c),
+            ],
+            stations: vec![],
+            boxes: vec![],
+            places: Vec::new(),
+        };
+        let near_a = 1.0 / 111_195.0;
+        let plan = plan_route(
+            &data,
+            LatLon::new(lat_a + near_a, -2.99),
+            LatLon::new(lat_b + near_a, -2.99),
+            "A",
+            "B",
+        )
+        .expect("route between parallel lines via their junction");
+        assert!(plan.start_snap_m < 2.0, "start snap {}", plan.start_snap_m);
+        assert!(plan.end_snap_m < 2.0, "end snap {}", plan.end_snap_m);
+        assert!(
+            (plan.start.lat - lat_a).abs() < sep * 0.3,
+            "start snapped to the wrong parallel line"
+        );
+        assert!(
+            (plan.end.lat - lat_b).abs() < sep * 0.3,
+            "end snapped to the wrong parallel line"
         );
     }
 
