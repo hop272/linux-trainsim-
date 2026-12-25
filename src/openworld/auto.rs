@@ -137,6 +137,8 @@ pub struct AutoShots {
     perf_prev: Option<std::time::Instant>,
     perf_times: Vec<f64>,
     perf_speed: f32,
+    /// `OW_PERF_CAMERA=chase`: pose the moving train in chase view, else cab.
+    perf_chase: bool,
     /// Optional proof screenshots during a drive-perf run (seconds, folder).
     perf_shot_at: Vec<f32>,
     perf_shot_dir: String,
@@ -336,6 +338,9 @@ impl AutoShots {
             perf_seconds,
             perf_kmh,
             perf_start_s,
+            perf_chase: std::env::var("OW_PERF_CAMERA")
+                .map(|v| v.trim().eq_ignore_ascii_case("chase"))
+                .unwrap_or(false),
             perf_shot_at,
             perf_shot_dir,
             ..default()
@@ -1172,10 +1177,17 @@ pub fn auto_shoot(
             state.s_front = auto
                 .perf_start_s
                 .clamp(1.0, (alignment.length_m - 5.0).max(1.0));
-            let smp = track.sample(state.s_front);
-            let look = track.sample((state.s_front + 140.0).clamp(0.0, alignment.length_m));
-            let eye = smp.position + Vec3::new(0.0, 3.0, 0.0) - smp.right() * 0.62;
-            aim_free(&mut rig, eye, look.position + Vec3::new(0.0, 2.6, 0.0));
+            if auto.perf_chase {
+                rig.mode = CameraMode::Chase;
+                rig.chase_yaw = 0.35;
+                rig.chase_pitch = 0.12;
+                rig.chase_distance = 22.0;
+            } else {
+                let smp = track.sample(state.s_front);
+                let look = track.sample((state.s_front + 140.0).clamp(0.0, alignment.length_m));
+                let eye = smp.position + Vec3::new(0.0, 3.0, 0.0) - smp.right() * 0.62;
+                aim_free(&mut rig, eye, look.position + Vec3::new(0.0, 2.6, 0.0));
+            }
             auto.playing_frames += 1;
             if auto.playing_frames >= 20 {
                 auto.perf_started = true;
@@ -1210,10 +1222,12 @@ pub fn auto_shoot(
                 n, ms, state.s_front, data.stream_ms, data.stream_pieces
             );
             let s = state.s_front.clamp(1.0, (len - 5.0).max(1.0));
-            let smp = track.sample(s);
-            let look = track.sample((s + 140.0).clamp(0.0, len));
-            let eye = smp.position + Vec3::new(0.0, 3.0, 0.0) - smp.right() * 0.62;
-            aim_free(&mut rig, eye, look.position + Vec3::new(0.0, 2.6, 0.0));
+            if !auto.perf_chase {
+                let smp = track.sample(s);
+                let look = track.sample((s + 140.0).clamp(0.0, len));
+                let eye = smp.position + Vec3::new(0.0, 3.0, 0.0) - smp.right() * 0.62;
+                aim_free(&mut rig, eye, look.position + Vec3::new(0.0, 2.6, 0.0));
+            }
             while auto.perf_shot_next < auto.perf_shot_at.len()
                 && auto.perf_elapsed >= auto.perf_shot_at[auto.perf_shot_next]
             {
