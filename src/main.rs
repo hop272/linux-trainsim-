@@ -1093,37 +1093,65 @@ fn update_loading_label(
 
 /// Keep the loading screen up while the first tiles load. Enter the driving
 /// session only when those tiles are spawned and the first frame is ready.
+#[allow(clippy::too_many_arguments)]
 fn finish_preparing(
     stream: Res<world::WorldStream>,
     kind: Res<openworld::SessionKind>,
     task: Res<LoadingTask>,
-    ow_data: Res<openworld::world::OwData>,
+    mut ow_data: ResMut<openworld::world::OwData>,
     cab_missing: Res<CabMissing>,
     mut message_line: ResMut<hud::MessageLine>,
     mut labels: Query<&mut Text, With<LoadingText>>,
     mut fills: Query<&mut Node, With<LoadingFill>>,
+    mut ui: ResMut<openworld::map::OpenWorldUi>,
+    mut screen: ResMut<menu::MenuScreen>,
+    mut dirty: ResMut<menu::MenuDirty>,
     mut next: ResMut<NextState<AppState>>,
 ) {
     if *kind == openworld::SessionKind::OpenWorld {
-        if let Some(err) = ow_data.chunk_error.as_ref() {
-            let message = format!("Chunk worker error: {err}");
-            if let Ok(mut p) = task.progress.lock() {
-                *p = LoadingProgress::stage(message.clone());
-            }
-            set_loading_ui(
-                &LoadingProgress::stage(message.clone()),
-                &mut labels,
-                &mut fills,
-            );
-            if ow_data.initial_indices.is_empty() {
-                message_line.show(
-                    "A world chunk failed. The rest of the route is ready; see the log for the chunk error.",
-                    9.0,
-                );
-            }
-        }
         let total = ow_data.initial_total;
         let left = ow_data.initial_indices.len();
+        let problem = if let Some(err) = ow_data.chunk_error.clone() {
+            Some(format!(
+                "Could not load the world: a map chunk failed to build ({err}). Check the log for details."
+            ))
+        } else if total == 0 {
+            Some(
+                "Could not load the world: no map chunks were ready for the start of this route. Check your internet connection and try again."
+                    .to_string(),
+            )
+        } else if left > 0 {
+            let started = *ow_data
+                .loading_wait_started
+                .get_or_insert_with(std::time::Instant::now);
+            if started.elapsed() >= std::time::Duration::from_secs(90) {
+                Some(
+                    "Could not load the world: the first map chunks did not finish in time. Check your internet connection and try again."
+                        .to_string(),
+                )
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if let Some(problem) = problem {
+            error!("Open World loading stopped: {problem}");
+            openworld::proof_load(
+                "load.stopped",
+                &ow_data.route_name,
+                &ow_data.route_name,
+                std::time::Instant::now(),
+                Err(problem.clone()),
+            );
+            ow_data.chunk_error = None;
+            ow_data.initial_indices.clear();
+            ui.fail_start(problem);
+            *screen = menu::MenuScreen::OpenWorldMap;
+            dirty.0 = true;
+            next.set(AppState::Menu);
+            return;
+        }
         if total > 0 && left > 0 {
             let done = total.saturating_sub(left).min(total);
             let progress = LoadingProgress::measured("Loading world chunks", done, total);
@@ -1163,6 +1191,18 @@ fn finish_preparing(
     }
     openworld::timing("Route ready: first frame built, entering driving session");
     info!("Route ready: first frame built, entering driving session");
+    if *kind == openworld::SessionKind::OpenWorld {
+        openworld::proof_load(
+            "load.ready",
+            &ow_data.route_name,
+            &ow_data.route_name,
+            std::time::Instant::now(),
+            Ok(format!(
+                "initial_chunks={} route={}",
+                ow_data.initial_total, ow_data.route_name
+            )),
+        );
+    }
     next.set(AppState::Playing);
 }
 

@@ -55,6 +55,23 @@ impl FromWorld for PreviewPlanner {
                         &job.end_name,
                         &job.rail,
                     );
+                    crate::openworld::proof_load(
+                        "route.plan",
+                        &format!(
+                            "{}, {:.5},{:.5}",
+                            job.start_name, job.from.lat, job.from.lon
+                        ),
+                        &format!("{}, {:.5},{:.5}", job.end_name, job.to.lat, job.to.lon),
+                        started,
+                        match &result {
+                            Ok(plan) => Ok(format!(
+                                "source=NWR-or-OSM length_km={:.2} ways_in_tiles={}",
+                                plan.length_m / 1000.0,
+                                ways
+                            )),
+                            Err(error) => Err(format!("source=NWR-or-OSM error={error}")),
+                        },
+                    );
                     let out = PreviewResult {
                         key: job.key,
                         result,

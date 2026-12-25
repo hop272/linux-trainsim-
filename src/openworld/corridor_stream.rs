@@ -330,6 +330,9 @@ pub fn fetch_corridor_reply(bbox: Bbox, progress: DownloadProgress<'_>) -> Resul
             let mut text = String::new();
             std::io::Read::read_to_string(reader, &mut text)
                 .map_err(|e| format!("read error: {e}"))?;
+            // A mirror that answers with no map objects is not usable: try
+            // the next mirror instead of accepting an empty reply.
+            fetch::validate_overpass_reply(&text)?;
             Ok(text)
         },
     )

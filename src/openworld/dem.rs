@@ -286,6 +286,14 @@ pub fn decode_tile(
     Ok(out)
 }
 
+/// Plain player-facing message for a failed ground height fetch. It names
+/// the ground height source and the exact URL that failed.
+pub fn dem_source_error(error: &str) -> String {
+    format!(
+        "Could not load ground heights from Copernicus DEM ({DEM_BUCKET}): {error}. Check your internet connection and try again."
+    )
+}
+
 fn http_range(url: &str, start: u64, end: u64) -> Result<Vec<u8>, String> {
     let agent = ureq::AgentBuilder::new()
         .timeout_connect(Duration::from_secs(3))
@@ -297,16 +305,16 @@ fn http_range(url: &str, start: u64, end: u64) -> Result<Vec<u8>, String> {
         .get(url)
         .set("Range", &range)
         .call()
-        .map_err(|e| format!("DEM download failed: {e}"))?;
+        .map_err(|e| format!("Copernicus DEM download failed for {url}: {e}"))?;
     let mut bytes = Vec::new();
     reply
         .into_reader()
         .take(64 * 1024 * 1024)
         .read_to_end(&mut bytes)
-        .map_err(|e| format!("DEM download read failed: {e}"))?;
+        .map_err(|e| format!("Copernicus DEM download read failed for {url}: {e}"))?;
     if bytes.len() as u64 != end - start + 1 {
         return Err(format!(
-            "DEM server sent {} bytes for range {start}-{end}",
+            "Copernicus DEM server sent {} bytes for range {start}-{end} from {url}",
             bytes.len()
         ));
     }
@@ -344,7 +352,8 @@ impl DemTile {
             let _ = fs::write(&head_path, &bytes);
             bytes
         };
-        let header = parse_header(&head)?;
+        let header = parse_header(&head)
+            .map_err(|e| format!("Copernicus DEM tile {url} is not usable: {e}"))?;
         let subtiles = header.tile_count();
         Ok(DemTile {
             north,
@@ -379,9 +388,10 @@ impl DemTile {
                         .subtile_range(index)
                         .ok_or("DEM sub-tile index out of range")?;
                     if self.failed.get(index).copied().unwrap_or(false) {
-                        return Err(
-                            "DEM sub-tile is not cached and the last download failed".into()
-                        );
+                        return Err(format!(
+                            "Copernicus DEM sub-tile {index} is not cached and the last download failed for {}",
+                            self.url
+                        ));
                     }
                     match http_range(&self.url, a, b) {
                         Ok(bytes) => {
@@ -607,6 +617,16 @@ impl DemCache {
                 Err(error)
             }
         }
+    }
+
+    /// Last error recorded for the DEM tile at a latitude and longitude.
+    pub fn last_error(&self, lat: f64, lon: f64) -> Option<String> {
+        let key = Self::tile_key(lat, lon);
+        self.failed_tiles.get(&key).cloned().or_else(|| {
+            self.tiles
+                .get(&key)
+                .map(|tile| format!("Copernicus DEM tile {} has no height here", tile.url))
+        })
     }
 
     /// Bilinear ground height in metres at a latitude and longitude.
