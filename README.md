@@ -17,6 +17,10 @@ yet. Expect bugs and changes.
 - **Built-in routes and trains.** Built-in routes and British trains work
   with no extra files.
 
+**Project status:** this is early work. Today you can drive Open World
+from Network Rail and OpenStreetMap data around the train, with stations,
+terrain and loading of other areas. More work is in progress.
+
 There is no timetable, no account and no server.
 
 ## Requirements
@@ -137,6 +141,10 @@ tools/proof_display.sh cargo build --release --offline
 
 `tools/proof_display.sh` uses a private temp folder and software Vulkan, so
 it also works without a display.
+
+## Get in touch
+
+Use the GitHub issues for bugs and ideas.
 
 ## Licence
 
