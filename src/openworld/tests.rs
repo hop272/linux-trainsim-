@@ -3691,10 +3691,10 @@ fn no_route_pair_gives_a_plain_message_and_returns() {
         "route attempt must not hang"
     );
     assert!(
-        message.contains("No continuous standard gauge rail path"),
+        message.contains("West End and East End are not connected by rail"),
         "{message}"
     );
-    assert!(message.contains("separate parts"), "{message}");
+    assert!(message.contains("not connected by rail"), "{message}");
     assert!(!message.contains("panicked"), "{message}");
 }
 
