@@ -925,8 +925,13 @@ fn resolve_road_crossings(
                 RoadCrossingKind::AtGrade
             };
             let side_speed = dir.dot(right).abs().max(0.1);
-            let mut half_span_m =
-                ((clearance::clearance_half_width() + 2.0) / side_speed).clamp(4.0, 80.0);
+            // On a skew the deck and its abutments are wider than the road
+            // centre line, so the span must reach past the clearance zone by
+            // the projected deck half-width as well as the road margin.
+            let skew_extra = (hw + clearance::ROAD_PARAPET_THICK_M + 0.4) * dir.dot(tangent).abs();
+            let mut half_span_m = ((clearance::clearance_half_width() + 2.0 + skew_extra)
+                / side_speed)
+                .clamp(4.0, 80.0);
             // The span must clear every live track centre line beside the
             // driven line too: parallel tracks, loops and sidings at the
             // crossing keep their ballast and their clearance under it. A

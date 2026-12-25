@@ -500,7 +500,7 @@ pub(crate) fn terrain_height(alignment: &Alignment, dem: &mut DemCache, p: Vec2)
         }
         let rel = p - cr.pos;
         let along = rel.dot(cr.dir).abs();
-        if along <= cr.half_span_m || along > cr.half_span_m + 180.0 {
+        if along <= cr.half_span_m {
             continue;
         }
         let across = (rel - cr.dir * rel.dot(cr.dir)).length();
@@ -527,7 +527,7 @@ pub(crate) fn terrain_height(alignment: &Alignment, dem: &mut DemCache, p: Vec2)
         }
         let rel = p - cr.pos;
         let along = rel.dot(cr.dir).abs();
-        if along <= cr.half_span_m || along > cr.half_span_m + 220.0 {
+        if along <= cr.half_span_m {
             continue;
         }
         let across = (rel - cr.dir * rel.dot(cr.dir)).length();

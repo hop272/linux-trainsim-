@@ -4214,8 +4214,23 @@ fn build_roads(
             _ => 1.6,
         };
         let pts: Vec<Vec2> = road.points.iter().map(|p| *p + shift).collect();
+        // Mitered edge lines and one height per road station, so curved and
+        // ramp roads stay a single closed surface with no edge wedges or
+        // vertical steps between neighbouring segments.
+        let left = strip_offsets(&pts, hw);
+        let right = strip_offsets(&pts, -hw);
+        let ys: Vec<f32> = pts
+            .iter()
+            .map(|p| {
+                if crossing_y {
+                    road_profile_y(alignment, dem, pads, waters, road, shift, *p)
+                } else {
+                    ground_surface(alignment, dem, &features.rails, pads, waters, *p, shift) + lift
+                }
+            })
+            .collect();
         let mut run = 0.0f32;
-        for pair in pts.windows(2) {
+        for (idx, pair) in pts.windows(2).enumerate() {
             let (a, c) = (pair[0], pair[1]);
             let seg = c - a;
             let len = seg.length();
@@ -4224,21 +4239,11 @@ fn build_roads(
             }
             let dir = seg / len;
             let nrm = Vec2::new(-dir.y, dir.x);
-            let a0 = a + nrm * hw;
-            let a1 = a - nrm * hw;
-            let c0 = c + nrm * hw;
-            let c1 = c - nrm * hw;
-            let (ya, yc) = if crossing_y {
-                (
-                    road_profile_y(alignment, dem, pads, waters, road, shift, a),
-                    road_profile_y(alignment, dem, pads, waters, road, shift, c),
-                )
-            } else {
-                (
-                    ground_surface(alignment, dem, &features.rails, pads, waters, a, shift) + lift,
-                    ground_surface(alignment, dem, &features.rails, pads, waters, c, shift) + lift,
-                )
-            };
+            let a0 = left[idx];
+            let a1 = right[idx];
+            let c0 = left[idx + 1];
+            let c1 = right[idx + 1];
+            let (ya, yc) = (ys[idx], ys[idx + 1]);
             let v0 = run / tile;
             let v1 = (run + len) / tile;
             let u0 = 0.0;
@@ -4449,15 +4454,11 @@ fn build_roads(
     }
 }
 
-/// Clip a road polyline to the part inside the crossing span and call `f`
-/// with each piece: start, end, unit direction and the crossing centre.
-fn for_crossing_span(
-    pts: &[Vec2],
-    centre: Vec2,
-    dir: Vec2,
-    half_span: f32,
-    mut f: impl FnMut(Vec2, Vec2, Vec2, Vec2),
-) {
+/// Centre line of the road polyline clipped to the crossing span, ordered
+/// from one span end to the other. Each segment is clipped once, then the
+/// shared boundary points are merged so the strip is continuous.
+fn crossing_chain(pts: &[Vec2], centre: Vec2, dir: Vec2, half_span: f32) -> Vec<Vec2> {
+    let mut pieces: Vec<(f32, Vec2, Vec2)> = Vec::new();
     for w in pts.windows(2) {
         let (a, b) = (w[0], w[1]);
         let seg = b - a;
@@ -4465,23 +4466,74 @@ fn for_crossing_span(
         if len < 1e-3 {
             continue;
         }
-        let u = seg / len;
         let da = (a - centre).dot(dir);
         let db = (b - centre).dot(dir);
-        let (lo, hi) = (da.min(db), da.max(db));
-        let s0 = lo.max(-half_span);
-        let s1 = hi.min(half_span);
-        if s1 - s0 < 0.05 {
+        if (da - db).abs() < 1e-6 {
             continue;
         }
-        let qa = a + u * (s0 - da);
-        let qb = a + u * (s1 - da);
-        f(qa, qb, u, centre);
+        let t0 = ((-half_span - da) / (db - da)).clamp(0.0, 1.0);
+        let t1 = ((half_span - da) / (db - da)).clamp(0.0, 1.0);
+        let (lo, hi) = (t0.min(t1), t0.max(t1));
+        if (hi - lo) * len < 0.05 {
+            continue;
+        }
+        let q0 = a + seg * lo;
+        let q1 = a + seg * hi;
+        let p0 = (q0 - centre).dot(dir);
+        let p1 = (q1 - centre).dot(dir);
+        if p0 <= p1 {
+            pieces.push((p0, q0, q1));
+        } else {
+            pieces.push((p1, q1, q0));
+        }
     }
+    pieces.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let mut out: Vec<Vec2> = Vec::new();
+    let mut push = |p: Vec2| {
+        if out.last().map_or(true, |q| q.distance(p) > 1e-3) {
+            out.push(p);
+        }
+    };
+    for (_, q0, q1) in pieces {
+        push(q0);
+        push(q1);
+    }
+    out
 }
 
-/// Road bridge over the railway: concrete deck slab, parapets on both sides
-/// and abutments at the span ends outside the track clearance zone.
+/// Offset each centre-line point by a mitered normal, so a curved road or
+/// bridge edge stays closed with no wedge gaps between segments.
+fn strip_offsets(line: &[Vec2], offset: f32) -> Vec<Vec2> {
+    let n = line.len();
+    let mut out = Vec::with_capacity(n);
+    for i in 0..n {
+        let prev = if i > 0 {
+            (line[i] - line[i - 1]).normalize_or_zero()
+        } else {
+            (line[1.min(n - 1)] - line[0]).normalize_or_zero()
+        };
+        let next = if i + 1 < n {
+            (line[i + 1] - line[i]).normalize_or_zero()
+        } else {
+            (line[n - 1] - line[n.saturating_sub(2)]).normalize_or_zero()
+        };
+        let n_prev = Vec2::new(-prev.y, prev.x);
+        let n_next = Vec2::new(-next.y, next.x);
+        let bis = (n_prev + n_next).normalize_or_zero();
+        let normal = if bis == Vec2::ZERO {
+            n_prev
+        } else {
+            bis * (1.0 / bis.dot(n_prev).clamp(0.3, 1.0))
+        };
+        out.push(line[i] + normal * offset);
+    }
+    out
+}
+
+/// Road bridge over the railway as one continuous deck: a deck slab level
+/// with the road, continuous parapets on both edges, and one abutment at each
+/// span end outside the track clearance zone. Nothing is built below the
+/// deck over the track.
 #[allow(clippy::too_many_arguments)]
 fn build_road_bridge(
     chunk: &mut PhotoChunk,
@@ -4503,35 +4555,132 @@ fn build_road_bridge(
     let par_h = clearance::ROAD_PARAPET_HEIGHT_M;
     let par_t = clearance::ROAD_PARAPET_THICK_M;
     let deck_hw = hw + par_t + 0.12;
+    let par_inner = hw + 0.04;
+    let par_outer = par_inner + par_t;
     let deck_col = [0.93, 0.91, 0.87, 1.0];
     let par_col = [0.99, 0.97, 0.93, 1.0];
-    for_crossing_span(pts, center, dir, cr.half_span_m, |qa, qb, u, _| {
-        let len = qa.distance(qb);
-        let mid = (qa + qb) * 0.5;
-        let nrm = Vec2::new(-u.y, u.x);
-        let yaw = u.x.atan2(u.y);
+    let under = deck_top - slab;
+    let par_top = deck_top + par_h;
+    let line = crossing_chain(pts, center, dir, cr.half_span_m);
+    if line.len() >= 2 {
+        let deck_l = strip_offsets(&line, deck_hw);
+        let deck_r = strip_offsets(&line, -deck_hw);
+        let par_il = strip_offsets(&line, par_inner);
+        let par_ir = strip_offsets(&line, -par_inner);
+        let par_ol = strip_offsets(&line, par_outer);
+        let par_or = strip_offsets(&line, -par_outer);
+        let mut lo = Vec3::splat(f32::INFINITY);
+        let mut hi = Vec3::splat(f32::NEG_INFINITY);
         let mesh = chunk.solid(Surface::Concrete);
-        mesh.box_yaw(
-            Vec3::new(mid.x, deck_top - slab * 0.5, mid.y),
-            Vec3::new(deck_hw, slab * 0.5, len * 0.5 + 0.02),
-            yaw,
-            1.6,
-            deck_col,
-        );
-        for side in [-1.0f32, 1.0] {
-            let pc = mid + nrm * (side * (hw + par_t * 0.5 + 0.04));
-            chunk.solid(Surface::Concrete).box_yaw(
-                Vec3::new(pc.x, deck_top + par_h * 0.5, pc.y),
-                Vec3::new(par_t * 0.5, par_h * 0.5, len * 0.5),
-                yaw,
+        for i in 0..line.len() - 1 {
+            let j = i + 1;
+            // One deck slab along this pair of stations: top, underside and
+            // both fascia edges. The quads share station vertices.
+            let v = |p: Vec2, y: f32| Vec3::new(p.x, y, p.y);
+            q2(
+                mesh,
+                [
+                    v(deck_l[i], deck_top),
+                    v(deck_r[i], deck_top),
+                    v(deck_r[j], deck_top),
+                    v(deck_l[j], deck_top),
+                ],
                 1.6,
-                par_col,
+                deck_col,
             );
+            q2(
+                mesh,
+                [
+                    v(deck_l[i], under),
+                    v(deck_r[i], under),
+                    v(deck_r[j], under),
+                    v(deck_l[j], under),
+                ],
+                1.6,
+                deck_col,
+            );
+            for (edge, a, b) in [(true, deck_l[i], deck_l[j]), (false, deck_r[i], deck_r[j])] {
+                let (p0, p1) = if edge {
+                    (under, deck_top)
+                } else {
+                    (deck_top, under)
+                };
+                q2(
+                    mesh,
+                    [v(a, p0), v(a, p1), v(b, p1), v(b, p0)],
+                    1.6,
+                    deck_col,
+                );
+            }
+            for (inner, outer) in [(&par_il, &par_ol), (&par_ir, &par_or)] {
+                // Parapet inner face, outer face and coping top.
+                q2(
+                    mesh,
+                    [
+                        v(inner[i], deck_top),
+                        v(inner[i], par_top),
+                        v(inner[j], par_top),
+                        v(inner[j], deck_top),
+                    ],
+                    1.6,
+                    par_col,
+                );
+                q2(
+                    mesh,
+                    [
+                        v(outer[i], deck_top),
+                        v(outer[i], par_top),
+                        v(outer[j], par_top),
+                        v(outer[j], deck_top),
+                    ],
+                    1.6,
+                    par_col,
+                );
+                q2(
+                    mesh,
+                    [
+                        v(inner[i], par_top),
+                        v(outer[i], par_top),
+                        v(outer[j], par_top),
+                        v(inner[j], par_top),
+                    ],
+                    1.6,
+                    par_col,
+                );
+            }
+            let pts_xy = [
+                deck_l[i], deck_r[i], deck_l[j], deck_r[j], par_ol[i], par_or[i], par_ol[j],
+                par_or[j],
+            ];
+            for p in pts_xy {
+                lo = lo.min(Vec3::new(p.x, under, p.y));
+                hi = hi.max(Vec3::new(p.x, par_top, p.y));
+            }
         }
-    });
-    // Abutments at both ends of the span, outside the track zone. The top
-    // meets the deck underside, and the block always reaches into the ground
-    // (or below the deck end where the ground is higher), so no end hangs.
+        // Close the parapet ends with a small end cap at each span end.
+        for i in [0, line.len() - 1] {
+            let v = |p: Vec2, y: f32| Vec3::new(p.x, y, p.y);
+            for (inner, outer) in [(&par_il, &par_ol), (&par_ir, &par_or)] {
+                q2(
+                    mesh,
+                    [
+                        v(inner[i], deck_top),
+                        v(outer[i], deck_top),
+                        v(outer[i], par_top),
+                        v(inner[i], par_top),
+                    ],
+                    1.6,
+                    par_col,
+                );
+            }
+        }
+        // One world-axis blocker box for the camera, not one per road segment.
+        if lo.x.is_finite() && hi.x.is_finite() {
+            mesh.boxes.push((lo, hi));
+        }
+    }
+    // Abutments at both span ends, outside the track zone. The top meets the
+    // deck underside and the block reaches into the ground, so no end hangs.
     let yaw = dir.x.atan2(dir.y);
     for sign in [-1.0f32, 1.0] {
         let ap = center + dir * (sign * cr.half_span_m);
@@ -4555,7 +4704,7 @@ fn build_road_underpass(
     chunk: &mut PhotoChunk,
     alignment: &Alignment,
     dem: &mut DemCache,
-    _track: &TrackPath,
+    track: &TrackPath,
     road: &OwRoad,
     cr: &RoadCrossing,
     pts: &[Vec2],
@@ -4571,32 +4720,101 @@ fn build_road_underpass(
     let ceiling = floor + clearance::UNDERPASS_HEADROOM_M;
     let roof_top = (cr.rail_y - clearance::TRACK_BED_DEPTH_M).max(ceiling + 0.3);
     let outer_hw = hw + wall + 0.3;
+    let wall_in = hw + 0.04;
+    let wall_out = wall_in + wall;
     let wall_col = [0.72, 0.71, 0.68, 1.0];
-    for_crossing_span(pts, center, dir, cr.half_span_m, |qa, qb, u, _| {
-        let len = qa.distance(qb);
-        let mid = (qa + qb) * 0.5;
-        let nrm = Vec2::new(-u.y, u.x);
-        let yaw = u.x.atan2(u.y);
-        // Roof slab under the track bed.
-        chunk.solid(Surface::Concrete).box_yaw(
-            Vec3::new(mid.x, (ceiling + roof_top) * 0.5, mid.y),
-            Vec3::new(outer_hw, (roof_top - ceiling) * 0.5, len * 0.5 + 0.02),
-            yaw,
-            1.6,
-            [0.86, 0.85, 0.82, 1.0],
-        );
-        // Side walls of the underpass.
-        for side in [-1.0f32, 1.0] {
-            let wc = mid + nrm * (side * (hw + wall * 0.5 + 0.04));
-            chunk.solid(Surface::Concrete).box_yaw(
-                Vec3::new(wc.x, (floor + ceiling) * 0.5, wc.y),
-                Vec3::new(wall * 0.5, (ceiling - floor) * 0.5, len * 0.5),
-                yaw,
+    let roof_col = [0.86, 0.85, 0.82, 1.0];
+    let line = crossing_chain(pts, center, dir, cr.half_span_m);
+    if line.len() >= 2 {
+        let roof_l = strip_offsets(&line, outer_hw);
+        let roof_r = strip_offsets(&line, -outer_hw);
+        let wil = strip_offsets(&line, wall_in);
+        let wir = strip_offsets(&line, -wall_in);
+        let wol = strip_offsets(&line, wall_out);
+        let wor = strip_offsets(&line, -wall_out);
+        let mesh = chunk.solid(Surface::Concrete);
+        let v = |p: Vec2, y: f32| Vec3::new(p.x, y, p.y);
+        for i in 0..line.len() - 1 {
+            let j = i + 1;
+            // Continuous roof slab under the track bed: top, underside and
+            // both outer edges, with no slab gaps along the road.
+            q2(
+                mesh,
+                [
+                    v(roof_l[i], roof_top),
+                    v(roof_r[i], roof_top),
+                    v(roof_r[j], roof_top),
+                    v(roof_l[j], roof_top),
+                ],
                 1.6,
-                wall_col,
+                roof_col,
             );
+            q2(
+                mesh,
+                [
+                    v(roof_l[i], ceiling),
+                    v(roof_r[i], ceiling),
+                    v(roof_r[j], ceiling),
+                    v(roof_l[j], ceiling),
+                ],
+                1.6,
+                roof_col,
+            );
+            for (a, b) in [(roof_l[i], roof_l[j]), (roof_r[i], roof_r[j])] {
+                q2(
+                    mesh,
+                    [v(a, ceiling), v(a, roof_top), v(b, roof_top), v(b, ceiling)],
+                    1.6,
+                    roof_col,
+                );
+            }
+            // Continuous side walls: one strip each side of the road.
+            for (inner, outer) in [(&wil, &wol), (&wir, &wor)] {
+                q2(
+                    mesh,
+                    [
+                        v(inner[i], floor),
+                        v(inner[i], ceiling),
+                        v(inner[j], ceiling),
+                        v(inner[j], floor),
+                    ],
+                    1.6,
+                    wall_col,
+                );
+                q2(
+                    mesh,
+                    [
+                        v(outer[i], floor),
+                        v(outer[i], ceiling),
+                        v(outer[j], ceiling),
+                        v(outer[j], floor),
+                    ],
+                    1.6,
+                    wall_col,
+                );
+            }
         }
-    });
+    }
+    // Track on its own deck over the underpass: the deck slab and parapets
+    // follow the rail, so the road runs through underneath with ground below.
+    let already_bridged = alignment
+        .structure_at(cr.s)
+        .is_some_and(|st| st.kind == AlignStructureKind::Bridge);
+    if !already_bridged {
+        let smp = track.sample(cr.s.clamp(0.0, alignment.length_m));
+        let tangent = Vec2::new(smp.heading.sin(), smp.heading.cos());
+        let across = Vec2::new(-dir.y, dir.x);
+        let along_dot = dir.dot(tangent).abs().max(0.15);
+        let across_dot = across.dot(tangent).abs().max(0.15);
+        let half_track = (cr.half_span_m / along_dot)
+            .max(outer_hw / across_dot)
+            .clamp(2.5, 60.0);
+        let u0 = (cr.s - half_track).max(0.0);
+        let u1 = (cr.s + half_track).min(alignment.length_m);
+        if u1 - u0 > 0.1 {
+            build_bridge_deck(chunk, track, u0, u1);
+        }
+    }
     // Portal headwalls on both sides of the embankment.
     let yaw = dir.x.atan2(dir.y);
     for sign in [-1.0f32, 1.0] {
