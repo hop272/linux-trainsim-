@@ -52,6 +52,22 @@ pub fn clearance_half_width() -> f32 {
     BALLAST_HALF_W + CLEARANCE_MARGIN_M
 }
 
+/// Small extra gap so a curved platform edge does not touch the rail on a
+/// chord between two platform rings, metres.
+pub const PLATFORM_CURVE_MARGIN_M: f32 = 0.05;
+
+/// Minimum lateral distance from the track centre line to a platform edge:
+/// the loading gauge half width plus the full rail head width, metres.
+pub fn platform_edge_clearance() -> f32 {
+    clearance_half_width() + 2.0 * super::track_look::RAIL_HALF_W_M
+}
+
+/// Platform edge geometry offset: the required clearance plus a small curve
+/// margin, metres.
+pub fn platform_edge_min_lateral() -> f32 {
+    platform_edge_clearance() + PLATFORM_CURVE_MARGIN_M
+}
+
 /// Distance along the route, signed lateral distance (positive to the right
 /// of travel) and rail top height relative to the route base of the closest
 /// point on the track to `p` (alignment local frame).

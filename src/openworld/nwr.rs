@@ -26,7 +26,7 @@ use super::map_data::{
     nearest_point_on_polyline_m,
 };
 use super::os::{osgb36_to_wgs84, repo_root_from};
-use super::track_align::{fit_track_line, log_fit_issue};
+use super::track_align::{fit_summary_line, fit_track_line, log_fit_summary};
 use super::{LatLon, data_dir};
 use bevy::math::Vec2;
 
@@ -584,30 +584,21 @@ pub(crate) fn fit_plan_points_with_switches(
         }
         let lock = is_switch_node(slice[0]) || is_switch_node(slice[slice.len() - 1]);
         let fit = fit_track_line(slice, lock);
-        if !fit.issues.is_empty() {
-            for issue in &fit.issues {
-                log_fit_issue(0, "route", issue);
-            }
-        }
-        let mut pts = if fit.points.len() >= 2
-            && fit.max_error_m <= 0.5
-            && !fit.issues.iter().any(|i| {
-                matches!(
-                    i.kind,
-                    super::track_align::FitIssueKind::OffTolerance
-                        | super::track_align::FitIssueKind::TooSharp
-                )
-            })
-            && haversine_m(fit.points[0], slice[0]) <= 0.5
-            && haversine_m(*fit.points.last().unwrap(), *slice.last().unwrap()) <= 0.5
-        {
-            fit.points
+        log_fit_summary("NWR route", 0, "route", &fit);
+        let mut pts = if fit.points.len() >= 2 {
+            fit.points.clone()
         } else {
             slice.to_vec()
         };
-        pts[0] = slice[0];
-        let plast = pts.len() - 1;
-        pts[plast] = slice[slice.len() - 1];
+        if fit.points.len() >= 2 {
+            if fit.source_start_kept {
+                pts[0] = slice[0];
+            }
+            if fit.source_end_kept {
+                let plast = pts.len() - 1;
+                pts[plast] = slice[slice.len() - 1];
+            }
+        }
         if out.is_empty() {
             out = pts;
         } else {
@@ -822,20 +813,6 @@ impl NwrTrackModel {
         let mut points_by_link: Vec<Option<Vec<LatLon>>> = vec![None; n_links];
         let mut flagged_links = 0usize;
         let mut raw_fallback = 0usize;
-        let usable = |fit: &super::track_align::FittedTrack, src: &[LatLon]| -> bool {
-            fit.points.len() >= 2
-                && fit.max_error_m <= 0.5
-                && !fit.issues.iter().any(|i| {
-                    matches!(
-                        i.kind,
-                        super::track_align::FitIssueKind::OffTolerance
-                            | super::track_align::FitIssueKind::TooSharp
-                    )
-                })
-                && haversine_m(fit.points[0], src[0]) <= 0.5
-                && haversine_m(*fit.points.last().unwrap(), *src.last().unwrap()) <= 0.5
-        };
-
         let mergeable_node = |node: Option<usize>, li: usize| -> Option<usize> {
             let ni = node?;
             let n = self.nodes.get(ni)?;
@@ -927,23 +904,28 @@ impl NwrTrackModel {
 
             if chain.len() == 1 {
                 let li = chain[0].0;
+                let src = &self.links[li].points;
                 let lock = lock_node(self.links[li].from_node) || lock_node(self.links[li].to_node);
-                let fit = fit_track_line(&self.links[li].points, lock);
-                if !fit.issues.is_empty() {
+                let fit = fit_track_line(src, lock);
+                if fit_summary_line("NWR link", self.links[li].id, &self.links[li].name, &fit)
+                    .is_some()
+                {
                     flagged_links += 1;
-                    for issue in &fit.issues {
-                        log_fit_issue(self.links[li].id, &self.links[li].name, issue);
-                    }
                 }
-                if usable(&fit, &self.links[li].points) {
-                    let mut pts = fit.points;
-                    pts[0] = self.links[li].points[0];
-                    let last = pts.len() - 1;
-                    pts[last] = *self.links[li].points.last().unwrap();
+                log_fit_summary("NWR link", self.links[li].id, &self.links[li].name, &fit);
+                if fit.points.len() >= 2 {
+                    let mut pts = fit.points.clone();
+                    if fit.source_start_kept {
+                        pts[0] = src[0];
+                    }
+                    if fit.source_end_kept {
+                        let last = pts.len() - 1;
+                        pts[last] = *src.last().unwrap();
+                    }
                     points_by_link[li] = Some(pts);
                 } else {
                     raw_fallback += 1;
-                    points_by_link[li] = Some(self.links[li].points.clone());
+                    points_by_link[li] = Some(src.clone());
                 }
                 continue;
             }
@@ -1001,14 +983,24 @@ impl NwrTrackModel {
                 .flatten();
             let lock = lock_node(first_node) || lock_node(last_node);
             let fit = fit_track_line(&chain_pts, lock);
-            if !fit.issues.is_empty() {
+            let first_li = chain[0].0;
+            if fit_summary_line(
+                "NWR link",
+                self.links[first_li].id,
+                &self.links[first_li].name,
+                &fit,
+            )
+            .is_some()
+            {
                 flagged_links += 1;
-                let first_li = chain[0].0;
-                for issue in &fit.issues {
-                    log_fit_issue(self.links[first_li].id, &self.links[first_li].name, issue);
-                }
             }
-            if !usable(&fit, &chain_pts) {
+            log_fit_summary(
+                "NWR link",
+                self.links[first_li].id,
+                &self.links[first_li].name,
+                &fit,
+            );
+            if fit.points.len() < 2 {
                 raw_fallback += 1;
                 for &(li, reversed) in &chain {
                     let mut pts = self.links[li].points.clone();
@@ -1019,16 +1011,22 @@ impl NwrTrackModel {
                 }
                 continue;
             }
-            let mut fit_pts = fit.points;
-            fit_pts[0] = chain_pts[0];
-            let flast = fit_pts.len() - 1;
-            fit_pts[flast] = *chain_pts.last().unwrap();
-            let total = cumulative.max(1e-6);
+            let mut fit_pts = fit.points.clone();
+            if fit.source_start_kept {
+                fit_pts[0] = chain_pts[0];
+            }
+            if fit.source_end_kept {
+                let flast = fit_pts.len() - 1;
+                fit_pts[flast] = *chain_pts.last().unwrap();
+            }
+            let raw_total = cumulative.max(1e-6);
+            let fit_total = f64::from(fit.source_length_m).max(1e-3);
+            let bound_scale = fit_total / raw_total;
             let m = fit_pts.len().saturating_sub(1).max(1);
-            let step = total / m as f64;
+            let step = fit_total / m as f64;
             let mut prev_idx = 0usize;
             for (ci, &(li, _)) in chain.iter().enumerate() {
-                let mut idx = (bounds[ci] / step).round() as usize;
+                let mut idx = (bounds[ci] * bound_scale / step).round() as usize;
                 idx = idx.clamp(prev_idx, m);
                 if idx == prev_idx && prev_idx < m {
                     idx = prev_idx + 1;
@@ -3999,6 +3997,66 @@ mod tests {
     }
 
     #[test]
+    fn merged_nwr_chain_with_bad_end_points_reaches_the_end() {
+        let mut a_pts = Vec::new();
+        for i in 0..=100 {
+            a_pts.push(ll(i as f64, 0.0));
+        }
+        let mut b_pts = Vec::new();
+        for i in 100..=194 {
+            b_pts.push(ll(i as f64, 0.0));
+        }
+        b_pts.push(ll(195.0, 40.0));
+        b_pts.push(ll(196.0, -35.0));
+        for i in 197..=200 {
+            b_pts.push(ll(i as f64, 0.0));
+        }
+        let model = NwrTrackModel {
+            links: vec![
+                NwrLink {
+                    id: 1,
+                    points: a_pts,
+                    name: "END".to_string(),
+                    from_node: None,
+                    to_node: Some(0),
+                },
+                NwrLink {
+                    id: 2,
+                    points: b_pts,
+                    name: "END".to_string(),
+                    from_node: Some(0),
+                    to_node: None,
+                },
+            ],
+            nodes: vec![NwrNode {
+                id: 0,
+                pos: ll(100.0, 0.0),
+                links: vec![0, 1],
+                kind: NwrNodeKind::Plain,
+            }],
+            ..Default::default()
+        };
+        let ways = model.rail_ways();
+        assert_eq!(ways.len(), 2, "both links of the merged chain stay");
+        let first = *ways[0].points.first().unwrap();
+        let last = *ways[1].points.last().unwrap();
+        assert!(
+            haversine_m(first, ll(0.0, 0.0)) < 0.5,
+            "chain start missing"
+        );
+        assert!(
+            haversine_m(last, ll(200.0, 0.0)) < 0.5,
+            "bad end points stopped the chain before the end: {last:?}"
+        );
+        let max_x = ways
+            .iter()
+            .flat_map(|w| w.points.iter())
+            .map(|p| (p.lon - base().lon) * 111_320.0 * base().lat.to_radians().cos())
+            .fold(f64::NEG_INFINITY, f64::max);
+        assert!(max_x > 199.5, "chain did not reach the far end: {max_x} m");
+    }
+
+    #[test]
     fn made_up_switch_keeps_turnout_angle() {
         let angle = 10.0f64.to_radians();
         let model = NwrTrackModel {
@@ -4700,9 +4758,9 @@ mod tests {
         );
         let nwr_ways = corridor.rail.ways.len();
         assert!(nwr_ways > 0 && nwr_ways <= model.links.len());
-        assert!(
-            corridor.nwr_raw_fallback > 0,
-            "long NWR links keep raw source points"
+        assert_eq!(
+            corridor.nwr_raw_fallback, 0,
+            "no NWR link falls back to raw source geometry"
         );
 
         let alignment =

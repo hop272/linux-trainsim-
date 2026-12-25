@@ -3006,10 +3006,294 @@ fn platform_y(alignment: &Alignment, track: &TrackPath, p: Vec2) -> f32 {
     track.sample(s).position.y
 }
 
+const PLATFORM_DEFAULT_WIDTH_M: f32 = 3.4;
+const PLATFORM_MIN_WIDTH_M: f32 = 0.9;
+const PLATFORM_MAX_WIDTH_M: f32 = 6.0;
+const PLATFORM_MIN_LEN_M: f32 = 4.0;
+const PLATFORM_SAMPLE_STEP_M: f32 = 0.5;
+
+fn align_right_at(alignment: &Alignment, s: f32) -> Vec2 {
+    let n = alignment.samples.len();
+    if n == 0 {
+        return Vec2::X;
+    }
+    let s = s.clamp(0.0, alignment.length_m);
+    let mut lo = 0usize;
+    let mut hi = n - 1;
+    while lo + 1 < hi {
+        let mid = (lo + hi) / 2;
+        if alignment.samples[mid].s_m <= s {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    let i = if (alignment.samples[lo].s_m - s).abs() <= (alignment.samples[hi].s_m - s).abs() {
+        lo
+    } else {
+        hi
+    };
+    let h = alignment.samples[i].heading;
+    Vec2::new(-h.cos(), h.sin())
+}
+
+/// Signed lateral distance relative to the track's right side, in metres.
+fn platform_sd(alignment: &Alignment, p: Vec2) -> (f32, f32) {
+    let (s, _d) = nearest_sd(alignment, p);
+    let s = s.clamp(0.0, alignment.length_m);
+    let (local, _) = alignment.local_at(s);
+    (s, (p - local).dot(align_right_at(alignment, s)))
+}
+
+/// Route s ranges occupied by real turnout zones. A platform must not be
+/// built across a switch or its turnout assembly.
+fn turnout_zone_s_intervals(alignment: &Alignment, features: &OwFeatures) -> Vec<(f32, f32)> {
+    let mut out: Vec<(f32, f32)> = Vec::new();
+    let mut add_line = |pts: &[Vec2], arc0: f32, arc1: f32, out: &mut Vec<(f32, f32)>| {
+        if pts.len() < 2 || arc1 < arc0 {
+            return;
+        }
+        let mut acc = 0.0f32;
+        let mut range: Option<(f32, f32)> = None;
+        for w in pts.windows(2) {
+            let seg = w[0].distance(w[1]);
+            if seg < 1e-6 {
+                continue;
+            }
+            let a = acc.max(arc0);
+            let b = (acc + seg).min(arc1);
+            if b >= a - 1e-4 {
+                let t0 = ((a - acc) / seg).clamp(0.0, 1.0);
+                let t1 = ((b - acc) / seg).clamp(0.0, 1.0);
+                for p in [w[0].lerp(w[1], t0), w[0].lerp(w[1], t1)] {
+                    let s = nearest_s_continuous(alignment, p);
+                    match range.as_mut() {
+                        Some(r) => {
+                            r.0 = r.0.min(s);
+                            r.1 = r.1.max(s);
+                        }
+                        None => range = Some((s, s)),
+                    }
+                }
+            }
+            if acc >= arc1 {
+                break;
+            }
+            acc += seg;
+        }
+        if let Some(r) = range {
+            out.push(r);
+        }
+    };
+    for turnout in &features.turnouts {
+        let Some(layout) = turnout_layout(turnout) else {
+            continue;
+        };
+        add_line(
+            &turnout.through,
+            layout.back_s,
+            layout.end_through,
+            &mut out,
+        );
+        add_line(&turnout.diverging, 0.0, layout.end_div, &mut out);
+        for (li, link) in turnout.links.iter().enumerate() {
+            let zone = layout.link_zones.get(li).copied().unwrap_or(0.0);
+            add_line(link, 0.0, zone, &mut out);
+        }
+    }
+    out.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let mut merged: Vec<(f32, f32)> = Vec::new();
+    for (a, b) in out {
+        if let Some(last) = merged.last_mut() {
+            if a <= last.1 + 0.5 {
+                last.1 = last.1.max(b);
+                continue;
+            }
+        }
+        merged.push((a, b));
+    }
+    merged
+}
+
+fn s_in_intervals(s: f32, intervals: &[(f32, f32)], margin: f32) -> bool {
+    intervals
+        .iter()
+        .any(|&(a, b)| s >= a - margin && s <= b + margin)
+}
+
+/// Outer platform offset at route coordinate `s`, clamped clear of every
+/// other running line on the platform side. Returns None when the strip is
+/// too narrow to fit. All checks are made on the curve at the point nearest
+/// the platform edge, not on a straight chord approximation.
+fn platform_outer_at(
+    alignment: &Alignment,
+    features: &OwFeatures,
+    track: &TrackPath,
+    s: f32,
+    side: f32,
+    inner: f32,
+    outer_pref: f32,
+) -> Option<f32> {
+    let len = alignment.length_m;
+    let s = s.clamp(0.0, len);
+    let smp = track.sample(s);
+    let right = Vec2::new(smp.right().x, smp.right().z) * side;
+    let centre = Vec2::new(smp.position.x, smp.position.z);
+    let shift = frame_shift(alignment, track, s);
+    let req = clearance::platform_edge_clearance();
+    let inner_p = centre + right * inner - shift;
+    if clearance::lateral_distance(alignment, inner_p) + 1e-3 < req {
+        return None;
+    }
+    if clearance::other_track_distance(&features.rails, inner_p) + 1e-3 < req {
+        return None;
+    }
+    let mut outer = outer_pref;
+    for rail in &features.rails {
+        if rail.points.len() < 2 {
+            continue;
+        }
+        for p in &rail.points {
+            let (rs, lat) = platform_sd(alignment, *p);
+            if (rs - s).abs() > 4.0 || lat * side <= 0.0 {
+                continue;
+            }
+            let lat_abs = lat.abs();
+            if lat_abs <= inner + 0.15 {
+                return None;
+            }
+            outer = outer.min(lat_abs - req);
+        }
+    }
+    for _ in 0..4 {
+        if outer < inner + PLATFORM_MIN_WIDTH_M {
+            return None;
+        }
+        let outer_p = centre + right * outer - shift;
+        let d = clearance::other_track_distance(&features.rails, outer_p);
+        if d + 1e-3 >= req {
+            break;
+        }
+        outer -= req - d + 0.02;
+    }
+    if outer < inner + PLATFORM_MIN_WIDTH_M {
+        return None;
+    }
+    let outer_p = centre + right * outer - shift;
+    if clearance::other_track_distance(&features.rails, outer_p) + 1e-3 < req {
+        return None;
+    }
+    Some(outer)
+}
+
+fn platform_safe_spans(
+    alignment: &Alignment,
+    features: &OwFeatures,
+    track: &TrackPath,
+    s0: f32,
+    s1: f32,
+    side: f32,
+    inner: f32,
+    outer: f32,
+) -> Vec<(f32, f32)> {
+    let len = alignment.length_m;
+    let s0 = s0.clamp(0.0, len);
+    let s1 = s1.clamp(0.0, len);
+    if s1 - s0 < PLATFORM_MIN_LEN_M {
+        return Vec::new();
+    }
+    let forbidden = turnout_zone_s_intervals(alignment, features);
+    let n = (((s1 - s0) / PLATFORM_SAMPLE_STEP_M).ceil() as usize).max(1);
+    let mut spans = Vec::new();
+    let mut start: Option<f32> = None;
+    let mut prev_s = s0;
+    for k in 0..=n {
+        let s = s0 + (s1 - s0) * k as f32 / n as f32;
+        let valid = !s_in_intervals(s, &forbidden, 1.0)
+            && platform_outer_at(alignment, features, track, s, side, inner, outer).is_some();
+        if valid {
+            if start.is_none() {
+                start = Some(s);
+            }
+        } else if let Some(a) = start.take() {
+            if prev_s - a >= PLATFORM_MIN_LEN_M {
+                spans.push((a, prev_s));
+            }
+        }
+        prev_s = s;
+    }
+    if let Some(a) = start {
+        if s1 - a >= PLATFORM_MIN_LEN_M {
+            spans.push((a, s1));
+        }
+    }
+    spans
+}
+
+/// Derive a safe platform strip on the correct side of its serving track from
+/// a mapped OSM/OS outline: side, inner offset, outer offset and route span.
+fn mapped_platform_strip(
+    alignment: &Alignment,
+    pf: &super::world::OwPlatform,
+) -> Option<(f32, f32, f32, f32, f32)> {
+    if pf.outline.len() < 2 {
+        return None;
+    }
+    let sd: Vec<(f32, f32)> = pf
+        .outline
+        .iter()
+        .map(|p| platform_sd(alignment, *p))
+        .collect();
+    let s_min = sd.iter().map(|x| x.0).fold(f32::INFINITY, f32::min);
+    let s_max = sd.iter().map(|x| x.0).fold(f32::NEG_INFINITY, f32::max);
+    let avg_lat = sd.iter().map(|x| x.1).sum::<f32>() / sd.len() as f32;
+    let max_pos = sd
+        .iter()
+        .map(|x| x.1)
+        .filter(|l| *l > 0.0)
+        .fold(0.0f32, f32::max);
+    let min_neg = sd
+        .iter()
+        .map(|x| x.1)
+        .filter(|l| *l < 0.0)
+        .fold(0.0f32, f32::min);
+    let side = if avg_lat.abs() > 0.75 {
+        avg_lat.signum()
+    } else if min_neg.abs() > max_pos {
+        -1.0
+    } else {
+        1.0
+    };
+    let on_side: Vec<f32> = sd
+        .iter()
+        .map(|x| x.1)
+        .filter(|l| *l * side > 0.05)
+        .map(|l| l.abs())
+        .collect();
+    if on_side.is_empty() {
+        return None;
+    }
+    let inner_source = on_side.iter().cloned().fold(f32::INFINITY, f32::min);
+    let outer_source = on_side.iter().cloned().fold(0.0f32, f32::max);
+    let inner = clearance::platform_edge_min_lateral().max(inner_source);
+    let outer = if pf.area {
+        outer_source
+            .max(inner + PLATFORM_MIN_WIDTH_M)
+            .min(inner + PLATFORM_MAX_WIDTH_M)
+    } else {
+        (inner + PLATFORM_DEFAULT_WIDTH_M).min(inner + PLATFORM_MAX_WIDTH_M)
+    };
+    if s_max - s_min < PLATFORM_MIN_LEN_M || outer < inner + PLATFORM_MIN_WIDTH_M {
+        return None;
+    }
+    Some((side, inner, outer, s_min, s_max))
+}
+
 fn build_platforms(
     chunk: &mut PhotoChunk,
     alignment: &Alignment,
     features: &OwFeatures,
+    dem: &mut DemCache,
     track: &TrackPath,
     s0: f32,
     s1: f32,
@@ -3019,147 +3303,15 @@ fn build_platforms(
         if !in_chunk(pf.s, pf.radius + 10.0) {
             continue;
         }
-        let s_ref = pf.s.clamp(0.0, alignment.length_m);
-        let shift = frame_shift(alignment, track, s_ref);
-        // Platform top follows the rail height under each vertex, so the
-        // platform meets the rail at the same height along the whole length.
-        if pf.area && pf.outline.len() >= 3 {
-            let pts: Vec<Vec2> = pf.outline.iter().map(|p| *p + shift).collect();
-            let ys: Vec<f32> = pf
-                .outline
-                .iter()
-                .map(|p| platform_y(alignment, track, *p))
-                .collect();
-            let tris = triangulate(&pf.outline);
-            for tri in tris {
-                let (ia, ib, ic) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
-                let (a, b, c) = (pts[ia], pts[ib], pts[ic]);
-                let (va, vb, vc) = (
-                    Vec3::new(a.x, ys[ia], a.y),
-                    Vec3::new(b.x, ys[ib], b.y),
-                    Vec3::new(c.x, ys[ic], c.y),
-                );
-                let mut n = (vb - va).cross(vc - va);
-                if n.y < 0.0 {
-                    chunk.solid(Surface::PlatformTop).tri_n(
-                        va,
-                        vc,
-                        vb,
-                        [
-                            Vec2::new(a.x, a.y) / 2.0,
-                            Vec2::new(c.x, c.y) / 2.0,
-                            Vec2::new(b.x, b.y) / 2.0,
-                        ],
-                        Vec3::Y,
-                        WHITE,
-                    );
-                    n = Vec3::Y;
-                } else {
-                    chunk.solid(Surface::PlatformTop).tri_n(
-                        va,
-                        vb,
-                        vc,
-                        [
-                            Vec2::new(a.x, a.y) / 2.0,
-                            Vec2::new(b.x, b.y) / 2.0,
-                            Vec2::new(c.x, c.y) / 2.0,
-                        ],
-                        n,
-                        WHITE,
-                    );
-                }
-                let _ = n;
-            }
-            let n = pts.len();
-            for i in 0..n {
-                let j = (i + 1) % n;
-                let (a, b) = (pts[i], pts[j]);
-                let (ya, yb) = (ys[i], ys[j]);
-                let len = a.distance(b);
-                chunk.solid(Surface::PlatformTop).quad(
-                    [
-                        Vec3::new(a.x, ya - 0.9, a.y),
-                        Vec3::new(a.x, ya, a.y),
-                        Vec3::new(b.x, yb, b.y),
-                        Vec3::new(b.x, yb - 0.9, b.y),
-                    ],
-                    [
-                        Vec2::new(0.0, 0.0),
-                        Vec2::new(0.0, 0.45),
-                        Vec2::new(len / 2.0, 0.45),
-                        Vec2::new(len / 2.0, 0.0),
-                    ],
-                    WHITE,
-                );
-            }
-        } else if pf.outline.len() >= 2 {
-            for pair in pf.outline.windows(2) {
-                let (a_plain, b_plain) = (pair[0], pair[1]);
-                let a = a_plain + shift;
-                let b = b_plain + shift;
-                let dir = (b - a).normalize_or_zero();
-                if dir == Vec2::ZERO {
-                    continue;
-                }
-                let nrm = Vec2::new(-dir.y, dir.x);
-                let hw = 1.6;
-                let ya = platform_y(alignment, track, a_plain);
-                let yb = platform_y(alignment, track, b_plain);
-                let a0 = a + nrm * hw;
-                let a1 = a - nrm * hw;
-                let b0 = b + nrm * hw;
-                let b1 = b - nrm * hw;
-                let len = a.distance(b);
-                let y_surf_a = ya + 0.08;
-                let y_surf_b = yb + 0.08;
-                let uv = |p: Vec2| Vec2::new(p.x, p.y) / 2.0;
-                chunk.solid(Surface::PlatformEdge).quad(
-                    [
-                        Vec3::new(a0.x, y_surf_a, a0.y),
-                        Vec3::new(a1.x, y_surf_a, a1.y),
-                        Vec3::new(b1.x, y_surf_b, b1.y),
-                        Vec3::new(b0.x, y_surf_b, b0.y),
-                    ],
-                    [uv(a0), uv(a1), uv(b1), uv(b0)],
-                    WHITE,
-                );
-                for (p, q, yp, yq) in [(a0, b0, ya, yb), (a1, b1, ya, yb)] {
-                    chunk.solid(Surface::PlatformTop).quad(
-                        [
-                            Vec3::new(p.x, yp - 0.9, p.y),
-                            Vec3::new(p.x, yp + 0.08, p.y),
-                            Vec3::new(q.x, yq + 0.08, q.y),
-                            Vec3::new(q.x, yq - 0.9, q.y),
-                        ],
-                        [
-                            Vec2::new(0.0, 0.0),
-                            Vec2::new(0.0, 0.5),
-                            Vec2::new(len / 2.0, 0.5),
-                            Vec2::new(len / 2.0, 0.0),
-                        ],
-                        WHITE,
-                    );
-                }
-                // White safety line 0.45 m in from the platform edge.
-                let (e0, e1, ye0, ye1) = if side_of_track(alignment, track, a_plain) > 0.0 {
-                    (a0, b0, ya, yb)
-                } else {
-                    (a1, b1, ya, yb)
-                };
-                let to_mid = ((a + b) * 0.5 - e0).normalize_or_zero() * 0.45;
-                let l0 = e0 + to_mid;
-                let l1 = e1 + to_mid;
-                chunk.solid(Surface::PlatformLine).quad(
-                    [
-                        Vec3::new(l0.x, ye0 + 0.086, l0.y),
-                        Vec3::new(l1.x, ye1 + 0.086, l1.y),
-                        Vec3::new(l1.x, ye1 + 0.086, l1.y),
-                        Vec3::new(l0.x, ye0 + 0.086, l0.y),
-                    ],
-                    [Vec2::ZERO; 4],
-                    WHITE,
-                );
-            }
+        let Some((side, inner, outer, pf_s0, pf_s1)) = mapped_platform_strip(alignment, pf) else {
+            continue;
+        };
+        let spans =
+            platform_safe_spans(alignment, features, track, pf_s0, pf_s1, side, inner, outer);
+        for (a, b) in spans {
+            emit_generated_platform(
+                chunk, alignment, dem, features, track, a, b, side, inner, outer,
+            );
         }
     }
 }
@@ -3172,26 +3324,30 @@ fn emit_generated_platform(
     chunk: &mut PhotoChunk,
     alignment: &Alignment,
     dem: &mut DemCache,
+    features: &OwFeatures,
     track: &TrackPath,
     s_lo: f32,
     s_hi: f32,
     side: f32,
-    shift: Vec2,
+    inner: f32,
+    outer: f32,
 ) {
-    let inner = 2.45f32;
-    let outer = 5.85f32;
-    let step = 4.0f32;
+    let step = 2.0f32;
     let n = (((s_hi - s_lo) / step).ceil() as usize).max(1);
     let mut rings: Vec<(Vec2, Vec2, f32, f32, f32)> = Vec::with_capacity(n + 1);
     // (inner point, outer point, rail y, outer wall foot y, s)
     for k in 0..=n {
         let s = s_lo + (s_hi - s_lo) * k as f32 / n as f32;
-        let smp = track.sample(s.clamp(0.0, alignment.length_m));
+        let sf = s.clamp(0.0, alignment.length_m);
+        let smp = track.sample(sf);
         let r = Vec2::new(smp.right().x, smp.right().z) * side;
         let c = Vec2::new(smp.position.x, smp.position.z);
         let pi = c + r * inner;
-        let po = c + r * outer;
+        let outer_here =
+            platform_outer_at(alignment, features, track, sf, side, inner, outer).unwrap_or(outer);
+        let po = c + r * outer_here;
         let y = smp.position.y;
+        let shift = frame_shift(alignment, track, sf);
         let foot = terrain_height(alignment, dem, po - shift).min(y - 0.25);
         rings.push((pi, po, y, foot, s));
     }
@@ -3374,13 +3530,62 @@ fn build_stations(
         }
         // A station with no mapped platforms gets a platform on its side,
         // and a second one when another track runs along the far side.
+        let strip_inner = clearance::platform_edge_min_lateral();
+        let strip_outer = strip_inner + PLATFORM_DEFAULT_WIDTH_M;
         if !st.has_platform && s_hi > s_lo + 4.0 {
-            emit_generated_platform(chunk, alignment, dem, track, s_lo, s_hi, side, shift);
+            let spans = platform_safe_spans(
+                alignment,
+                features,
+                track,
+                s_lo,
+                s_hi,
+                side,
+                strip_inner,
+                strip_outer,
+            );
+            for (a, b) in spans {
+                emit_generated_platform(
+                    chunk,
+                    alignment,
+                    dem,
+                    features,
+                    track,
+                    a,
+                    b,
+                    side,
+                    strip_inner,
+                    strip_outer,
+                );
+            }
             if other_track_on_side(alignment, features, track, s_center, -side) {
-                emit_generated_platform(chunk, alignment, dem, track, s_lo, s_hi, -side, shift);
+                let spans = platform_safe_spans(
+                    alignment,
+                    features,
+                    track,
+                    s_lo,
+                    s_hi,
+                    -side,
+                    strip_inner,
+                    strip_outer,
+                );
+                for (a, b) in spans {
+                    emit_generated_platform(
+                        chunk,
+                        alignment,
+                        dem,
+                        features,
+                        track,
+                        a,
+                        b,
+                        -side,
+                        strip_inner,
+                        strip_outer,
+                    );
+                }
             }
         }
-        let platform_offset = if st.has_platform { 4.4 } else { 4.0 };
+        let platform_offset: f32 = if st.has_platform { 4.4 } else { 4.0 };
+        let platform_offset = platform_offset.max(strip_inner + 1.55);
         let platform_pos = center + right * side * platform_offset;
         // Canopy over the middle of the platform.
         let cab_lo = (s_center - 14.0).max(0.0);
@@ -7617,7 +7822,7 @@ pub fn build_photo_chunk(
             }
         );
     }
-    build_platforms(&mut chunk, alignment, features, track, s0, s1);
+    build_platforms(&mut chunk, alignment, features, dem, track, s0, s1);
     build_stations(&mut chunk, alignment, features, dem, track, s0, s1);
     if !proof_hidden("buildings") {
         for (b, pad) in chunk_buildings.iter().zip(pads.iter()) {
@@ -8990,6 +9195,209 @@ mod tests {
         assert!(
             (top - rail_top).abs() < 0.01,
             "platform top {top} vs rail top {rail_top}"
+        );
+    }
+
+    fn curved_alignment(radius: f32, length: f32) -> (Alignment, TrackPath) {
+        let origin = LatLon::new(56.12, -3.94);
+        let step = 0.5f32;
+        let n = (length / step).round() as usize;
+        let mut samples = Vec::with_capacity(n + 1);
+        let (mut x, mut z) = (0.0f32, 0.0f32);
+        for i in 0..=n {
+            let s = i as f32 * step;
+            let heading = s / radius;
+            let local = Vec2::new(x, z);
+            samples.push(super::super::route_build::AlignSample {
+                s_m: s,
+                pos: super::super::route_build::from_local(origin, local),
+                local,
+                elev_m: 0.0,
+                heading,
+                curvature: 1.0 / radius,
+                grade_percent: 0.0,
+            });
+            let h_mid = (s + step * 0.5) / radius;
+            x += h_mid.sin() * step;
+            z += h_mid.cos() * step;
+        }
+        let alignment = Alignment {
+            origin,
+            base_elev_m: 0.0,
+            ground_profile_m: vec![0.0; samples.len()],
+            samples,
+            length_m: length,
+            stations: vec![],
+            electrified: true,
+            maxspeed_kmh: None,
+            structures: vec![],
+            road_crossings: vec![],
+            profile_warnings: vec![],
+        };
+        let track = track_from_alignment(&alignment, "test", "test").expect("track");
+        (alignment, track)
+    }
+
+    fn platform_mesh_points(chunk: &PhotoChunk) -> Vec<Vec2> {
+        let mut out = Vec::new();
+        for (surface, mesh) in &chunk.solid {
+            if matches!(surface, Surface::PlatformTop | Surface::PlatformEdge) {
+                for p in &mesh.positions {
+                    out.push(Vec2::new(p[0], p[2]));
+                }
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn platform_edge_is_clear_of_every_running_rail_straight_and_curve() {
+        let req = clearance::platform_edge_clearance();
+        // Straight route: mapped outline starts inside the loading gauge and
+        // must be pushed out clear of the rail.
+        let (alignment, track, mut dem, mut features) = sample_alignment();
+        features.platforms.push(super::super::world::OwPlatform {
+            outline: vec![
+                Vec2::new(-6.0, 40.0),
+                Vec2::new(-1.0, 40.0),
+                Vec2::new(-1.0, 140.0),
+                Vec2::new(-6.0, 140.0),
+            ],
+            area: true,
+            s: 90.0,
+            radius: 55.0,
+        });
+        let chunk = build_photo_chunk(
+            &alignment,
+            &features,
+            &mut dem,
+            &track,
+            20.0,
+            160.0,
+            Quality::Low,
+        );
+        let pts = platform_mesh_points(&chunk);
+        assert!(!pts.is_empty(), "straight platform must be built");
+        let shift = frame_shift(&alignment, &track, 90.0);
+        let min_lat = pts
+            .iter()
+            .map(|p| clearance::lateral_distance(&alignment, *p - shift))
+            .fold(f32::INFINITY, f32::min);
+        assert!(
+            min_lat + 1e-3 >= req,
+            "straight platform edge {min_lat} m inside required {req} m"
+        );
+
+        // Curve: generated platform must follow the curve and stay clear at
+        // the nearest point on the curve.
+        let (alignment, track) = curved_alignment(110.0, 220.0);
+        let mut dem = DemCache::new();
+        let mut features = OwFeatures::default();
+        let s_center = 110.0;
+        let smp = track.sample(s_center);
+        let right = Vec2::new(smp.right().x, smp.right().z);
+        let centre = Vec2::new(smp.position.x, smp.position.z);
+        features.stations.push(super::super::world::OwStation {
+            name: "Curve".to_string(),
+            pos: centre + right * 4.0,
+            kind: "station".to_string(),
+            s: s_center,
+            radius: 35.0,
+            has_platform: false,
+            platform_half_len: 22.0,
+        });
+        let chunk = build_photo_chunk(
+            &alignment,
+            &features,
+            &mut dem,
+            &track,
+            80.0,
+            140.0,
+            Quality::Low,
+        );
+        let pts = platform_mesh_points(&chunk);
+        assert!(!pts.is_empty(), "curved platform must be built");
+        let shift = frame_shift(&alignment, &track, s_center);
+        let min_lat = pts
+            .iter()
+            .map(|p| clearance::lateral_distance(&alignment, *p - shift))
+            .fold(f32::INFINITY, f32::min);
+        assert!(
+            min_lat + 1e-3 >= req,
+            "curved platform edge {min_lat} m inside required {req} m"
+        );
+    }
+
+    #[test]
+    fn platform_that_cannot_fit_is_shortened_or_dropped_never_overlaps() {
+        let req = clearance::platform_edge_clearance();
+        let place = |rail_z0: f32, rail_z1: f32| -> PhotoChunk {
+            let (alignment, track, mut dem, mut features) = sample_alignment();
+            features.platforms.push(super::super::world::OwPlatform {
+                outline: vec![
+                    Vec2::new(-6.0, 40.0),
+                    Vec2::new(-1.0, 40.0),
+                    Vec2::new(-1.0, 140.0),
+                    Vec2::new(-6.0, 140.0),
+                ],
+                area: true,
+                s: 90.0,
+                radius: 55.0,
+            });
+            let mut rail = Vec::new();
+            let mut z = rail_z0;
+            while z <= rail_z1 + 1e-3 {
+                rail.push(Vec2::new(-5.0, z));
+                z += 1.0;
+            }
+            features.rails.push(super::super::world::OwRail {
+                source: "OSM",
+                points: rail,
+                s: 90.0,
+                radius: 60.0,
+                connector: false,
+                look: 0,
+            });
+            build_photo_chunk(
+                &alignment,
+                &features,
+                &mut dem,
+                &track,
+                20.0,
+                160.0,
+                Quality::Low,
+            )
+        };
+
+        // A second track across the middle of the platform span leaves two
+        // shorter clear pieces and never overlaps the second track.
+        let partial = place(90.0, 100.0);
+        let pts = platform_mesh_points(&partial);
+        assert!(!pts.is_empty(), "clear ends of the platform stay");
+        let z_min = pts.iter().map(|p| p.y).fold(f32::INFINITY, f32::min);
+        let z_max = pts.iter().map(|p| p.y).fold(f32::NEG_INFINITY, f32::max);
+        assert!(z_min < 45.0 && z_max > 135.0, "clear platform ends stay");
+        assert!(
+            !pts.iter().any(|p| p.y > 92.0 && p.y < 98.0),
+            "platform must be shortened around the second track"
+        );
+        let min_other = pts
+            .iter()
+            .map(|p| {
+                let z = p.y.clamp(90.0, 100.0);
+                (p - Vec2::new(-5.0, z)).length()
+            })
+            .fold(f32::INFINITY, f32::min);
+        assert!(
+            min_other + 1e-3 >= req,
+            "shortened platform still overlaps the second track: {min_other} m"
+        );
+
+        // A second track along the whole platform span drops the platform.
+        let whole = place(20.0, 180.0);
+        assert!(
+            platform_mesh_points(&whole).is_empty(),
+            "platform with no clear width must be dropped"
         );
     }
 
