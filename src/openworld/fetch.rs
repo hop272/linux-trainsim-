@@ -183,13 +183,14 @@ impl NetClient {
                             }
                         }
                     }
-                    // OS railway_stations is another station source. Add it
-                    // when the player has installed the OS data.
-                    if let Some(Ok(store)) = crate::openworld::os::OsStore::open_if_present() {
-                        if let Ok(stations) =
-                            store.stations_in(Bbox::new(-90.0, -180.0, 90.0, 180.0))
-                        {
-                            loaded.insert_stations(&stations);
+                    // OS Open Zoomstack is off for Open World: never read its station layer.
+                    if crate::openworld::world::OPENWORLD_USE_OS {
+                        if let Some(Ok(store)) = crate::openworld::os::OsStore::open_if_present() {
+                            if let Ok(stations) =
+                                store.stations_in(Bbox::new(-90.0, -180.0, 90.0, 180.0))
+                            {
+                                loaded.insert_stations(&stations);
+                            }
                         }
                     }
                     if let Ok(mut idx) = index.lock() {
@@ -1015,6 +1016,9 @@ fn stations_cache_key(bbox: Bbox) -> String {
 }
 
 fn append_os_stations(data: &mut RailData, bbox: Bbox) {
+    if !crate::openworld::world::OPENWORLD_USE_OS {
+        return;
+    }
     if let Some(Ok(store)) = crate::openworld::os::OsStore::open_if_present() {
         if let Ok(stations) = store.stations_in(bbox) {
             data.stations.extend(stations);

@@ -251,6 +251,10 @@ impl PhotoMesh {
 #[derive(Default)]
 pub struct PhotoChunk {
     pub ground: PhotoMesh,
+    /// Closed walls on the two chunk ends. They are separate so the world can
+    /// hide an end wall while a neighbouring chunk covers that edge.
+    pub ground_edge_start: PhotoMesh,
+    pub ground_edge_end: PhotoMesh,
     pub solid: Vec<(Surface, PhotoMesh)>,
     pub broad: PhotoMesh,
     pub conifer: PhotoMesh,
@@ -1580,13 +1584,15 @@ fn close_terrain_ground(chunk: &mut PhotoChunk, cols: usize, rows: usize) {
         );
         bottom.push(idx);
     }
+    let mut edge_start = PhotoMesh::default();
+    let mut edge_end = PhotoMesh::default();
     for k in 0..count {
         let ka = ring[k];
         let kb = ring[(k + 1) % count];
         let pa = Vec3::from(chunk.ground.positions[ka]);
         let pb = Vec3::from(chunk.ground.positions[kb]);
-        let pba = Vec3::from(chunk.ground.positions[bottom[k] as usize]);
-        let pbb = Vec3::from(chunk.ground.positions[bottom[(k + 1) % count] as usize]);
+        let pba = Vec3::new(pa.x, pa.y - SKIRT_DEPTH, pa.z);
+        let pbb = Vec3::new(pb.x, pb.y - SKIRT_DEPTH, pb.z);
         let mid = (pa + pb) * 0.5;
         let outward = Vec3::new(mid.x - centre.x, 0.0, mid.z - centre.z).normalize_or_zero();
         let colour = chunk.ground.colors[ka];
@@ -1602,8 +1608,20 @@ fn close_terrain_ground(chunk: &mut PhotoChunk, cols: usize, rows: usize) {
             pts.reverse();
             uvs.reverse();
         }
-        chunk.ground.quad(pts, uvs, colour);
+        // Both ring points on column 0 form the start edge; both on the last
+        // column form the end edge. The two lateral sides stay with the ground.
+        let ca = ka / rows;
+        let cb = kb / rows;
+        if ca == 0 && cb == 0 {
+            edge_start.quad(pts, uvs, colour);
+        } else if ca == cols - 1 && cb == cols - 1 {
+            edge_end.quad(pts, uvs, colour);
+        } else {
+            chunk.ground.quad(pts, uvs, colour);
+        }
     }
+    chunk.ground_edge_start = edge_start;
+    chunk.ground_edge_end = edge_end;
     // Underside cap: a fan below the skirt that closes the bottom of the sheet.
     let under_y = min_bottom - SKIRT_DEPTH;
     let under = chunk.ground.vertex(
@@ -5424,6 +5442,9 @@ fn build_roads(
 ) {
     let in_chunk = |s: f32, radius: f32| s + radius >= s0 - 1.0 && s - radius <= s1 + 1.0;
     for road in &features.roads {
+        if !super::world::os_source_allowed(road.source) {
+            continue;
+        }
         if road.crossing.is_some() && proof_hidden("ramp") {
             continue;
         }
@@ -6557,6 +6578,9 @@ fn build_street_furniture(
     // Level crossings: where a road passes from one side of the line to the
     // other, lay a deck across the rails flush with the rail heads.
     for r in &features.roads {
+        if !super::world::os_source_allowed(r.source) {
+            continue;
+        }
         if r.bridge || r.s + r.radius + 4.0 < s0 || r.s - r.radius - 4.0 > s1 {
             continue;
         }
@@ -6623,6 +6647,9 @@ fn build_water(
             .map(|h| h - alignment.base_elev_m)
     };
     for w in &features.water_areas {
+        if !super::world::os_source_allowed(w.source) {
+            continue;
+        }
         if !in_chunk(w.s, w.radius + 2.0) || w.outline.len() < 3 {
             continue;
         }
@@ -6765,6 +6792,9 @@ fn build_water(
         }
     }
     for w in &features.water_lines {
+        if !super::world::os_source_allowed(w.source) {
+            continue;
+        }
         if !in_chunk(w.s, w.radius + 2.0) {
             continue;
         }
@@ -7342,6 +7372,9 @@ fn build_vegetation(
     let mut cand_bushes: Vec<(Vec3, f32, i32)> = Vec::new();
     let mut cand_grass: Vec<(Vec3, f32, i32)> = Vec::new();
     for area in &features.areas {
+        if !super::world::os_source_allowed(area.source) {
+            continue;
+        }
         if !(area.s + area.radius >= s0 - 1.0 && area.s - area.radius <= s1 + 1.0) {
             continue;
         }
@@ -8305,27 +8338,27 @@ pub fn build_photo_chunk(
     chunk.note_layer("ground", "Open World", "rail bed + rail ground ribbons");
     let overlaps = |s: f32, radius: f32| s + radius + 2.0 >= s0 && s - radius - 2.0 <= s1;
     for b in &features.buildings {
-        if overlaps(b.s, b.radius) {
+        if overlaps(b.s, b.radius) && super::world::os_source_allowed(b.source) {
             chunk.note_layer("building", b.source, b.layer);
         }
     }
     for r in &features.roads {
-        if overlaps(r.s, r.radius) {
+        if overlaps(r.s, r.radius) && super::world::os_source_allowed(r.source) {
             chunk.note_layer("road", r.source, r.layer);
         }
     }
     for w in &features.water_areas {
-        if overlaps(w.s, w.radius) {
+        if overlaps(w.s, w.radius) && super::world::os_source_allowed(w.source) {
             chunk.note_layer("water", w.source, w.layer);
         }
     }
     for w in &features.water_lines {
-        if overlaps(w.s, w.radius) {
+        if overlaps(w.s, w.radius) && super::world::os_source_allowed(w.source) {
             chunk.note_layer("water", w.source, w.layer);
         }
     }
     for a in &features.areas {
-        if overlaps(a.s, a.radius) {
+        if overlaps(a.s, a.radius) && super::world::os_source_allowed(a.source) {
             chunk.note_layer("area", a.source, a.layer);
         }
     }
@@ -8367,6 +8400,9 @@ pub fn build_photo_chunk(
     let mut pads: Vec<BuildingPad> = Vec::new();
     let mut chunk_buildings: Vec<&super::world::OwBuilding> = Vec::new();
     for b in &features.buildings {
+        if !super::world::os_source_allowed(b.source) {
+            continue;
+        }
         if b.s + b.radius + 2.0 < s0 || b.s - b.radius - 2.0 > s1 {
             continue;
         }
@@ -11772,35 +11808,46 @@ mod tests {
         let ymin = ys.clone().fold(f32::INFINITY, f32::min);
         let ymax = ys.fold(f32::NEG_INFINITY, f32::max);
         assert!(ymax - ymin > 10.0, "the test chunk has a real cutting face");
+        assert!(
+            !chunk.ground_edge_start.indices.is_empty()
+                && !chunk.ground_edge_end.indices.is_empty(),
+            "both chunk end walls are split into their own meshes"
+        );
         // Weld vertices by position; a closed ground mesh has every edge in
         // exactly two triangles, so no cut side or underside is left open.
         let mut weld: std::collections::HashMap<(i64, i64, i64), u32> =
             std::collections::HashMap::new();
-        let mut remap = Vec::with_capacity(chunk.ground.positions.len());
-        for p in &chunk.ground.positions {
-            let key = (
-                (p[0] * 1000.0).round() as i64,
-                (p[1] * 1000.0).round() as i64,
-                (p[2] * 1000.0).round() as i64,
-            );
-            let next = weld.len() as u32;
-            remap.push(*weld.entry(key).or_insert(next));
-        }
         let mut edges: std::collections::HashMap<(u32, u32), u32> =
             std::collections::HashMap::new();
-        for tri in chunk.ground.indices.chunks(3) {
-            if tri.len() < 3 {
-                continue;
+        for mesh in [
+            &chunk.ground,
+            &chunk.ground_edge_start,
+            &chunk.ground_edge_end,
+        ] {
+            let mut remap = Vec::with_capacity(mesh.positions.len());
+            for p in &mesh.positions {
+                let key = (
+                    (p[0] * 1000.0).round() as i64,
+                    (p[1] * 1000.0).round() as i64,
+                    (p[2] * 1000.0).round() as i64,
+                );
+                let next = weld.len() as u32;
+                remap.push(*weld.entry(key).or_insert(next));
             }
-            let a = remap[tri[0] as usize];
-            let b = remap[tri[1] as usize];
-            let c = remap[tri[2] as usize];
-            if a == b || b == c || a == c {
-                continue;
-            }
-            for (u, v) in [(a, b), (b, c), (c, a)] {
-                let key = if u < v { (u, v) } else { (v, u) };
-                *edges.entry(key).or_insert(0) += 1;
+            for tri in mesh.indices.chunks(3) {
+                if tri.len() < 3 {
+                    continue;
+                }
+                let a = remap[tri[0] as usize];
+                let b = remap[tri[1] as usize];
+                let c = remap[tri[2] as usize];
+                if a == b || b == c || a == c {
+                    continue;
+                }
+                for (u, v) in [(a, b), (b, c), (c, a)] {
+                    let key = if u < v { (u, v) } else { (v, u) };
+                    *edges.entry(key).or_insert(0) += 1;
+                }
             }
         }
         assert!(edges.len() > 1000, "cut mesh has triangles");
@@ -11817,8 +11864,8 @@ mod tests {
         let mut dem = DemCache::with_root(root.clone());
         let mut features = OwFeatures::default();
         features.water_areas.push(super::super::world::OwWaterArea {
-            source: "OS Open Zoomstack",
-            layer: "Surface Water",
+            source: "OpenStreetMap Overpass",
+            layer: "water area",
             outline: ribbon_outline(),
             kind: WaterKind::River,
             level: 1000.0,
@@ -11931,8 +11978,8 @@ mod tests {
         let mut dem = DemCache::with_root(blocking.clone());
         let mut features = OwFeatures::default();
         features.water_areas.push(super::super::world::OwWaterArea {
-            source: "OS Open Zoomstack",
-            layer: "Surface Water",
+            source: "OpenStreetMap Overpass",
+            layer: "water area",
             outline: ribbon_outline(),
             kind: WaterKind::River,
             level: -12.0,
@@ -11965,8 +12012,8 @@ mod tests {
         let mut features = OwFeatures::default();
         // Water area polygon on the slope.
         features.water_areas.push(super::super::world::OwWaterArea {
-            source: "OS Open Zoomstack",
-            layer: "Surface Water",
+            source: "OpenStreetMap Overpass",
+            layer: "water area",
             outline: ribbon_outline(),
             kind: WaterKind::River,
             level: 1000.0,
@@ -11975,8 +12022,8 @@ mod tests {
         });
         // Water line ribbon on the slope.
         features.water_lines.push(super::super::world::OwWaterLine {
-            source: "OS Open Zoomstack",
-            layer: "Surface Water",
+            source: "OpenStreetMap Overpass",
+            layer: "waterway",
             points: vec![Vec2::new(18.0, 30.0), Vec2::new(18.0, 160.0)],
             kind: WaterKind::River,
             s: 100.0,
@@ -11995,8 +12042,8 @@ mod tests {
             maxspeed_kmh: None,
             sidewalk: super::super::corridor::Sidewalk::Both,
             surface: String::new(),
-            source: "OS Open Zoomstack",
-            layer: "Roads",
+            source: "OpenStreetMap Overpass",
+            layer: "highway",
             s: 100.0,
             radius: 120.0,
         });
@@ -12012,8 +12059,8 @@ mod tests {
             kind: super::super::corridor::AreaKind::Wood,
             bbox: (50.0, 30.0, 80.0, 170.0),
             leaf_type: "broadleaved".to_string(),
-            source: "OS Open Zoomstack",
-            layer: "Woodland",
+            source: "OpenStreetMap Overpass",
+            layer: "landuse",
             s: 100.0,
             radius: 120.0,
         });
@@ -12122,8 +12169,8 @@ mod tests {
         let mut dem = DemCache::with_root(root.clone());
         let mut features = OwFeatures::default();
         features.water_areas.push(super::super::world::OwWaterArea {
-            source: "OS Open Zoomstack",
-            layer: "Surface Water",
+            source: "OpenStreetMap Overpass",
+            layer: "water area",
             outline: ribbon_outline(),
             kind: WaterKind::River,
             level: -12.0,
@@ -12191,7 +12238,7 @@ mod tests {
     }
 
     #[test]
-    fn made_up_os_surface_water_polygon_uses_shared_dem_heights() {
+    fn os_surface_water_polygon_is_not_used_or_drawn() {
         use super::super::os::{OsCorridor, OsLine, apply_os_to_corridor};
         let (alignment, track, _dem, _features) = sample_alignment();
         let root = test_dem_root("os-polygon");
@@ -12208,16 +12255,12 @@ mod tests {
             ..Default::default()
         };
         let _ = apply_os_to_corridor(&mut corridor, &os);
-        assert_eq!(corridor.water.len(), 1, "OS surface water polygon added");
-        assert_eq!(
-            corridor.water[0].kind,
-            WaterKind::River,
-            "unnamed OS surface water must follow the valley, not be a flat lake"
-        );
+        assert_eq!(corridor.water.len(), 1, "raw OS input is present");
         let features = super::super::world::project_features(&alignment, &corridor, &mut dem);
-        assert_eq!(features.water_areas.len(), 1, "projected OS water area");
-        assert_eq!(features.water_areas[0].source, "OS Open Zoomstack");
-        assert_eq!(features.water_areas[0].layer, "Surface Water");
+        assert!(
+            features.water_areas.is_empty(),
+            "OS Open Zoomstack water must not project with OS off"
+        );
         let chunk = build_photo_chunk(
             &alignment,
             &features,
@@ -12227,19 +12270,9 @@ mod tests {
             200.0,
             Quality::Low,
         );
-        assert!(!chunk.water.positions.is_empty(), "OS water polygon drawn");
-        let shift = frame_shift(&alignment, &track, 100.0);
-        let (mut y0, mut y1) = (f32::INFINITY, f32::NEG_INFINITY);
-        for p in &chunk.water.positions {
-            let pa = Vec2::new(p[0], p[2]) - shift;
-            let bank = super::super::mesh::real_ground(&alignment, &mut dem, pa).expect("bank DEM");
-            assert!(p[1] <= bank - 0.02, "OS water hangs above the bank");
-            y0 = y0.min(p[1]);
-            y1 = y1.max(p[1]);
-        }
         assert!(
-            y1 - y0 > 0.5,
-            "OS water polygon must take per-vertex DEM heights: {y0}..{y1}"
+            chunk.water.positions.is_empty(),
+            "OS Open Zoomstack water must not draw with OS off"
         );
         let _ = std::fs::remove_dir_all(&root);
     }

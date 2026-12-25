@@ -39,6 +39,15 @@ use crate::settings::{Quality, SessionEntity, Settings};
 
 /// Length of one streamed chunk in metres along the track.
 pub const CHUNK_LEN_M: f32 = CORRIDOR_CHUNK_LEN_M;
+
+/// OS Open Zoomstack is off for Open World. Britain is built from the
+/// Network Rail Track Model plus OpenStreetMap, the same as everywhere else.
+pub(crate) const OPENWORLD_USE_OS: bool = false;
+
+/// True when a map feature with this source may be drawn in Open World.
+pub(crate) fn os_source_allowed(source: &str) -> bool {
+    OPENWORLD_USE_OS || (!source.contains("OS Open") && source != "OS")
+}
 /// Length of the route alignment built before driving starts, metres.
 /// Later stretches are built in the background as the train moves.
 const START_ALIGN_M: f32 = 4500.0;
@@ -2109,6 +2118,8 @@ struct ChunkJob {
 
 enum PieceKind {
     Ground,
+    GroundEdgeStart,
+    GroundEdgeEnd,
     Glass,
     Surface(Surface),
     Broad,
@@ -2116,6 +2127,20 @@ enum PieceKind {
     Bush,
     Grass,
     Water,
+}
+
+#[derive(Component, Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ChunkEdgeSide {
+    Start,
+    End,
+}
+
+/// Closed wall on a chunk end. It hides while the neighbouring chunk covers
+/// that edge, and shows again when no neighbour covers it.
+#[derive(Component)]
+pub(crate) struct OwChunkEdge {
+    idx: i32,
+    side: ChunkEdgeSide,
 }
 
 struct InstallPiece {
@@ -2461,6 +2486,19 @@ fn build_chunk_off_thread(inputs: &ChunkInputs, dem: &mut DemCache, job: &ChunkJ
             probe: ground_probe,
         });
     }
+    for (buf, kind) in [
+        (chunk.ground_edge_start, PieceKind::GroundEdgeStart),
+        (chunk.ground_edge_end, PieceKind::GroundEdgeEnd),
+    ] {
+        if let Some(mesh) = buf.into_mesh(false) {
+            pieces.push(InstallPiece {
+                kind,
+                mesh,
+                shadow: false,
+                probe: None,
+            });
+        }
+    }
     // Solid surfaces: one buffer per material, as in the synchronous builder.
     for (surface, buf) in chunk.solid {
         let probe = if super::builder::proof_sheets() && !buf.is_empty() {
@@ -2606,6 +2644,27 @@ fn build_chunk_off_thread(inputs: &ChunkInputs, dem: &mut DemCache, job: &ChunkJ
     }
 }
 
+fn spawn_chunk_edge(
+    commands: &mut Commands,
+    mats: &OwMaterials,
+    idx: i32,
+    side: ChunkEdgeSide,
+    mesh: Handle<Mesh>,
+) -> Entity {
+    commands
+        .spawn((
+            Mesh3d(mesh),
+            MeshMaterial3d(mats.ground.clone()),
+            Transform::IDENTITY,
+            NotShadowCaster,
+            Visibility::Visible,
+            OwChunk(idx),
+            OwChunkEdge { idx, side },
+            SessionEntity,
+        ))
+        .id()
+}
+
 fn spawn_chunk_piece(
     commands: &mut Commands,
     meshes: &mut Assets<Mesh>,
@@ -2628,6 +2687,10 @@ fn spawn_chunk_piece(
                 SessionEntity,
             ))
             .id(),
+        PieceKind::GroundEdgeStart => {
+            spawn_chunk_edge(commands, mats, idx, ChunkEdgeSide::Start, mesh)
+        }
+        PieceKind::GroundEdgeEnd => spawn_chunk_edge(commands, mats, idx, ChunkEdgeSide::End, mesh),
         PieceKind::Glass => commands
             .spawn((
                 Mesh3d(mesh),
@@ -2859,6 +2922,25 @@ fn in_keep(idx: i32, lo: i32, hi: i32) -> bool {
     idx >= lo && idx <= hi
 }
 
+/// A chunk end wall is visible only when no neighbouring chunk covers it.
+fn chunk_edge_visible(chunks: &HashSet<i32>, idx: i32, side: ChunkEdgeSide) -> bool {
+    let neighbour = match side {
+        ChunkEdgeSide::Start => idx - 1,
+        ChunkEdgeSide::End => idx + 1,
+    };
+    !chunks.contains(&neighbour)
+}
+
+fn update_chunk_edge_visibility(data: &OwData, edges: &mut Query<(&OwChunkEdge, &mut Visibility)>) {
+    for (edge, mut visibility) in edges.iter_mut() {
+        *visibility = if chunk_edge_visible(&data.chunks, edge.idx, edge.side) {
+            Visibility::Visible
+        } else {
+            Visibility::Hidden
+        };
+    }
+}
+
 fn prune_chunks(
     commands: &mut Commands,
     data: &mut OwData,
@@ -2978,7 +3060,7 @@ fn append_alignment_specs(data: &mut OwData) {
         if data.has_nwr {
             data.nwr_specs.push(spec.clone());
         }
-        if data.has_os {
+        if OPENWORLD_USE_OS && data.has_os {
             data.os_specs.push(spec);
         }
     }
@@ -3757,40 +3839,48 @@ fn prepare_openworld(
                 super::nwr::read_zip_near(&path, os_startup_bbox).map(Some)
             },
         );
-    let os_thread = std::thread::Builder::new()
-        .name("ow-os-start".to_string())
-        .spawn(move || -> Option<(super::os::OsCorridor, bool, String)> {
-            let store = match super::os::OsStore::open_if_present() {
-                None => {
-                    info!(
-                        "OS maps data: no OS GeoPackage was found in {}",
-                        super::os::os_data_dir().display()
-                    );
-                    return None;
+    let os_thread: std::io::Result<
+        Option<std::thread::JoinHandle<Option<(super::os::OsCorridor, bool, String)>>>,
+    > = if OPENWORLD_USE_OS {
+        std::thread::Builder::new()
+            .name("ow-os-start".to_string())
+            .spawn(move || -> Option<(super::os::OsCorridor, bool, String)> {
+                let store = match super::os::OsStore::open_if_present() {
+                    None => {
+                        info!(
+                            "OS maps data: no OS GeoPackage was found in {}",
+                            super::os::os_data_dir().display()
+                        );
+                        return None;
+                    }
+                    Some(Err(error)) => {
+                        crate::content::problem("OS maps", format!("{error}"));
+                        return None;
+                    }
+                    Some(Ok(store)) => store,
+                };
+                let started = std::time::Instant::now();
+                match store.read_corridor_cached(os_startup_bbox, |_d, _t, _l| {}) {
+                    Ok((os, cached)) => {
+                        info!(
+                            "Open World OS maps: {} in {:.2} s: {}",
+                            if cached { "cache hit" } else { "spatial read" },
+                            started.elapsed().as_secs_f32(),
+                            os.summary()
+                        );
+                        Some((os, cached, String::new()))
+                    }
+                    Err(error) => {
+                        crate::content::problem("OS maps", format!("{error}"));
+                        None
+                    }
                 }
-                Some(Err(error)) => {
-                    crate::content::problem("OS maps", format!("{error}"));
-                    return None;
-                }
-                Some(Ok(store)) => store,
-            };
-            let started = std::time::Instant::now();
-            match store.read_corridor_cached(os_startup_bbox, |_d, _t, _l| {}) {
-                Ok((os, cached)) => {
-                    info!(
-                        "Open World OS maps: {} in {:.2} s: {}",
-                        if cached { "cache hit" } else { "spatial read" },
-                        started.elapsed().as_secs_f32(),
-                        os.summary()
-                    );
-                    Some((os, cached, String::new()))
-                }
-                Err(error) => {
-                    crate::content::problem("OS maps", format!("{error}"));
-                    None
-                }
-            }
-        });
+            })
+            .map(Some)
+    } else {
+        info!("Open World mode: OS Open Zoomstack is off; NWR and OpenStreetMap only");
+        Ok(None)
+    };
     let osm_startup_started = std::time::Instant::now();
     let startup_osm_for_thread = startup_osm_specs.clone();
     let osm_thread = if startup_osm_for_thread.is_empty() {
@@ -3814,13 +3904,14 @@ fn prepare_openworld(
     );
     super::timing("startup: NWR read done");
     let os_corridor: Option<super::os::OsCorridor> = match os_thread {
-        Ok(handle) => match handle.join() {
+        Ok(Some(handle)) => match handle.join() {
             Ok(result) => result.map(|(os, _cached, _)| os),
             Err(_) => {
                 crate::content::problem("OS maps", "OS startup read thread panicked");
                 None
             }
         },
+        Ok(None) => None,
         Err(e) => {
             crate::content::problem(
                 "OS maps",
@@ -3891,9 +3982,10 @@ fn prepare_openworld(
         &load_proof_to,
         os_startup_started,
         Ok(format!(
-            "os_data_dir={} present={}",
+            "os_data_dir={} present={} enabled={}",
             super::os::os_data_dir().display(),
-            os_corridor.is_some()
+            os_corridor.is_some(),
+            OPENWORLD_USE_OS
         )),
     );
     super::timing("startup: OS read done");
@@ -3950,7 +4042,7 @@ fn prepare_openworld(
     };
     let corridor_cached = if !use_osm {
         info!(
-            "Open World mode: Use OSM in Open World = Off; using NWR, OS Open Zoomstack and DEM only, with zero OpenStreetMap features"
+            "Open World mode: Use OSM in Open World = Off; using NWR and DEM only, with zero OpenStreetMap features and OS off"
         );
         true
     } else {
@@ -4192,10 +4284,9 @@ fn prepare_openworld(
         bbox.north,
         bbox.east
     );
-    let startup_os_applied = os_corridor.is_some();
-    // A broken or slow startup OS read must not switch OS data off for the
-    // rest of the session: per-chunk OS reads can still fill the corridor.
-    let has_os = startup_os_applied || super::os::os_data_present();
+    let startup_os_applied = OPENWORLD_USE_OS && os_corridor.is_some();
+    // OS Open Zoomstack is off for Open World, so no OS layer is fetched or drawn.
+    let has_os = OPENWORLD_USE_OS && (startup_os_applied || super::os::os_data_present());
     super::proof_load(
         "load.prepared",
         &load_proof_from,
@@ -4358,24 +4449,31 @@ fn report_openworld_sources(
             "NWR: 0 link records used (no Track Model zip was read)",
         ),
     }
-    match os {
-        Some(os) => crate::content::info(
+    if !OPENWORLD_USE_OS {
+        crate::content::info(
             "Open World sources",
-            format!(
-                "OS Open Zoomstack: {} rail line(s) read, {} drawn; {} road(s) read, {} drawn; {} building(s) read, {} added to corridor; {} station(s)",
-                os.rail.len(),
-                os_drawn,
-                os.roads.len(),
-                os_roads_drawn,
-                os.buildings.len(),
-                os.buildings.iter().filter(|b| b.points.len() >= 3).count(),
-                os.stations.len()
+            "OS Open Zoomstack: off for Open World; 0 rail lines, 0 roads, 0 buildings",
+        );
+    } else {
+        match os {
+            Some(os) => crate::content::info(
+                "Open World sources",
+                format!(
+                    "OS Open Zoomstack: {} rail line(s) read, {} drawn; {} road(s) read, {} drawn; {} building(s) read, {} added to corridor; {} station(s)",
+                    os.rail.len(),
+                    os_drawn,
+                    os.roads.len(),
+                    os_roads_drawn,
+                    os.buildings.len(),
+                    os.buildings.iter().filter(|b| b.points.len() >= 3).count(),
+                    os.stations.len()
+                ),
             ),
-        ),
-        None => crate::content::info(
-            "Open World sources",
-            "OS Open Zoomstack: not installed; 0 rail lines, 0 roads, 0 buildings",
-        ),
+            None => crate::content::info(
+                "Open World sources",
+                "OS Open Zoomstack: not installed; 0 rail lines, 0 roads, 0 buildings",
+            ),
+        }
     }
     if use_osm {
         crate::content::info(
@@ -6285,6 +6383,14 @@ fn project_features_indexed(
             });
         }
     }
+    if !OPENWORLD_USE_OS {
+        out.buildings.retain(|x| os_source_allowed(x.source));
+        out.roads.retain(|x| os_source_allowed(x.source));
+        out.water_areas.retain(|x| os_source_allowed(x.source));
+        out.water_lines.retain(|x| os_source_allowed(x.source));
+        out.areas.retain(|x| os_source_allowed(x.source));
+        out.rails.retain(|x| os_source_allowed(x.source));
+    }
     info!(
         "Open World projection: completed in {:.2} s",
         projection_started.elapsed().as_secs_f32()
@@ -6422,6 +6528,50 @@ pub fn setup_openworld(
         osm_timestamp
     );
     let features = project_features_indexed(&alignment, &corridor, &mut dem, route_index.as_ref());
+    if super::builder::proof_sheets() {
+        use std::collections::{BTreeMap, BTreeSet};
+        let mut layers: BTreeMap<&str, BTreeSet<String>> = BTreeMap::new();
+        let mut add = |layer: &'static str, source: &str| {
+            if os_source_allowed(source) {
+                layers.entry(layer).or_default().insert(source.to_string());
+            }
+        };
+        for b in &features.buildings {
+            add("building", b.source);
+        }
+        for r in &features.roads {
+            add("road", r.source);
+        }
+        for w in &features.water_areas {
+            add("water_area", w.source);
+        }
+        for w in &features.water_lines {
+            add("water_line", w.source);
+        }
+        for a in &features.areas {
+            add("land", a.source);
+        }
+        for r in &features.rails {
+            add("rail", r.source);
+        }
+        let show = |layer: &str| {
+            layers
+                .get(layer)
+                .map(|s| s.iter().cloned().collect::<Vec<_>>().join(" + "))
+                .unwrap_or_else(|| "none".to_string())
+        };
+        info!(
+            "OW_PROOF_SHEETS sources route=\"{}\" os=\"{}\" ground=\"Copernicus DEM + Open World\" rail=\"{}\" building=\"{}\" road=\"{}\" water_area=\"{}\" water_line=\"{}\" land=\"{}\"",
+            route_name,
+            if OPENWORLD_USE_OS { "on" } else { "off" },
+            show("rail"),
+            show("building"),
+            show("road"),
+            show("water_area"),
+            show("water_line"),
+            show("land")
+        );
+    }
     info!(
         "Open World local features: {} building(s), {} road(s), {} tree(s), {} platform(s), {} area(s), {} mast(s)",
         features.buildings.len(),
@@ -6433,6 +6583,7 @@ pub fn setup_openworld(
     );
     data.stream = None;
     data.corridor_specs.clear();
+    data.os_specs.clear();
     data.corridor_fetched.clear();
     data.corridor_fetch = None;
     data.corridor_spec_next_idx = 0;
@@ -6445,7 +6596,7 @@ pub fn setup_openworld(
     data.nwr_routed_way_ids = nwr_routed_way_ids;
     data.nwr_fetcher = None;
     data.has_nwr = has_nwr;
-    data.has_os = has_os;
+    data.has_os = OPENWORLD_USE_OS && has_os;
     data.use_osm = settings.use_osm_openworld;
     data.route_complete = continuation.complete;
     data.route_continuation = Some(continuation);
@@ -6791,6 +6942,15 @@ fn spawn_chunk(
             OwChunk(idx),
             SessionEntity,
         ));
+    }
+    for (buf, side) in [
+        (chunk.ground_edge_start, ChunkEdgeSide::Start),
+        (chunk.ground_edge_end, ChunkEdgeSide::End),
+    ] {
+        if let Some(mesh) = buf.into_mesh(false) {
+            let handle = meshes.add(mesh);
+            spawn_chunk_edge(commands, mats, idx, side, handle);
+        }
     }
     // Solid surfaces: one draw per material.
     for (surface, buf) in chunk.solid {
@@ -8015,6 +8175,7 @@ pub fn stream_openworld(
     mut state: ResMut<crate::train::TrainState>,
     settings: Res<Settings>,
     chunks: Query<(Entity, &OwChunk)>,
+    mut edges: Query<(&OwChunkEdge, &mut Visibility)>,
 ) {
     if *kind != SessionKind::OpenWorld || data.alignment.is_none() {
         return;
@@ -8382,7 +8543,7 @@ pub fn stream_openworld(
         }
     }
 
-    if data.os_fetcher.is_none() && !data.os_specs.is_empty() {
+    if OPENWORLD_USE_OS && data.os_fetcher.is_none() && !data.os_specs.is_empty() {
         let mut requested: Vec<CorridorChunkSpec> = data
             .os_specs
             .iter()
@@ -8617,11 +8778,13 @@ pub fn stream_openworld(
     if stream.workers.is_empty() || stream.queue.as_ref().is_none_or(|q| q.is_closed()) {
         // Worker pool is gone: keep drawing what is already built rather
         // than freezing the render thread with synchronous chunk builds.
+        update_chunk_edge_visibility(&data, &mut edges);
         data.stream = Some(stream);
         data.stream_ms = stream_started.elapsed().as_secs_f32() * 1000.0;
         data.stream_pieces = pieces_added as u32;
         return;
     }
+    update_chunk_edge_visibility(&data, &mut edges);
     data.stream = Some(stream);
     data.stream_ms = stream_started.elapsed().as_secs_f32() * 1000.0;
     data.stream_pieces = pieces_added as u32;
@@ -8961,7 +9124,7 @@ mod stream_tests {
     }
 
     #[test]
-    fn first_window_waits_for_os_before_any_chunk_can_build() {
+    fn first_window_does_not_draw_os_buildings_when_os_layer_is_off() {
         use super::super::corridor::CorridorData;
         use super::super::graph::RoutePlan;
         use super::super::os::{OsCorridor, OsLine};
@@ -9042,9 +9205,9 @@ mod stream_tests {
             "OS applied makes the first-window chunk ready"
         );
         let (buildings, _, _, _) = scenery_counts_for_chunk(&data.features, 0.0, 500.0);
-        assert!(
-            buildings >= 1,
-            "the OS building is in the first-window features before any chunk is built"
+        assert_eq!(
+            buildings, 0,
+            "the OS building must not draw when the OS layer is off"
         );
     }
 
@@ -9534,7 +9697,7 @@ mod stream_tests {
     }
 
     #[test]
-    fn os_features_land_in_extension_chunk_and_keep_scenery() {
+    fn os_features_do_not_land_in_extension_chunk_and_keep_scenery() {
         use super::super::corridor::{CorridorData, Platform};
         use super::super::graph::RoutePlan;
         use super::super::map_data::haversine_m;
@@ -9788,9 +9951,13 @@ mod stream_tests {
         assert_eq!(before.1, 0, "no OS road before the outcome");
         assert_eq!(before.2, 0, "no tree before the outcome");
         assert!(before.3 >= 1, "platform scenery exists before the outcome");
-        assert!(after.0 >= 1, "OS building lands in the extension chunk");
-        assert!(after.1 >= 1, "OS road lands in the extension chunk");
-        assert!(after.3 >= 1, "platform scenery is kept after OS arrives");
+        assert_eq!(after.0, 0, "OS building must not enter the extension chunk");
+        assert_eq!(after.1, 0, "OS road must not enter the extension chunk");
+        assert_eq!(after.2, 0, "OS woodland must not enter the extension chunk");
+        assert!(
+            after.3 >= 1,
+            "platform scenery is kept after the OS outcome"
+        );
 
         let job = ChunkJob {
             idx: 4,
@@ -9804,22 +9971,22 @@ mod stream_tests {
                 .iter()
                 .any(|p| matches!(p.kind, PK::Surface(s) if s == surface))
         };
-        assert!(has(SF::Asphalt), "OS road mesh is in the rebuilt chunk");
         assert!(
-            has(SF::TileRoof) || has(SF::SlateRoof),
-            "OS building roof mesh is in the rebuilt chunk"
+            !has(SF::Asphalt),
+            "OS road mesh must not be in the rebuilt chunk"
         );
         assert!(
-            rebuilt
+            !has(SF::TileRoof) && !has(SF::SlateRoof),
+            "OS building roof mesh must not be in the rebuilt chunk"
+        );
+        assert!(
+            !rebuilt
                 .pieces
                 .iter()
                 .any(|p| matches!(p.kind, PK::Broad | PK::Conifer)),
-            "OS woodland trees are in the rebuilt chunk"
+            "OS woodland trees must not be in the rebuilt chunk"
         );
-        assert!(
-            rebuilt.tree_count > 0,
-            "woodland scatter places trees in the rebuilt chunk"
-        );
+        assert_eq!(rebuilt.tree_count, 0, "OS woodland must not scatter trees");
         let pre_tree_count = before_chunk
             .pieces
             .iter()
@@ -11047,6 +11214,39 @@ mod stream_tests {
         let (_applied, finished) = poll_os_fetcher(&mut data);
         assert!(finished, "a stopped OS worker finishes its fetch");
         assert!(data.os_fetched.contains(&7));
+    }
+
+    #[test]
+    fn chunk_end_wall_hides_under_a_neighbour_and_shows_at_an_open_edge() {
+        let mut chunks = HashSet::new();
+        chunks.insert(4);
+        assert!(
+            chunk_edge_visible(&chunks, 4, ChunkEdgeSide::Start),
+            "no chunk covers the start edge, so its wall shows"
+        );
+        assert!(
+            chunk_edge_visible(&chunks, 4, ChunkEdgeSide::End),
+            "no chunk covers the end edge, so its wall shows"
+        );
+        chunks.insert(5);
+        assert!(
+            !chunk_edge_visible(&chunks, 4, ChunkEdgeSide::End),
+            "chunk 5 covers the end edge, so the wall hides"
+        );
+        assert!(
+            chunk_edge_visible(&chunks, 4, ChunkEdgeSide::Start),
+            "the other end stays open"
+        );
+        chunks.insert(3);
+        assert!(
+            !chunk_edge_visible(&chunks, 4, ChunkEdgeSide::Start),
+            "chunk 3 covers the start edge, so the wall hides"
+        );
+        chunks.remove(&5);
+        assert!(
+            chunk_edge_visible(&chunks, 4, ChunkEdgeSide::End),
+            "with no neighbour on the end edge, the wall shows again"
+        );
     }
 }
 
