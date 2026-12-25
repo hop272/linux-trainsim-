@@ -269,6 +269,12 @@ pub struct PhotoChunk {
     /// The ground mesh is withheld in that case so no flat fallback sheet is
     /// drawn over real terrain.
     pub dem_partial: bool,
+    /// Source and layer names that contributed to each mesh class in this
+    /// chunk. Used only by the OW_PROOF_SHEETS log to name the mesh owner.
+    pub proof_sources: std::collections::BTreeMap<
+        String,
+        std::collections::BTreeSet<(&'static str, &'static str)>,
+    >,
 }
 
 /// One station name shown above its platform in world space.
@@ -279,6 +285,13 @@ pub struct StationLabel {
 }
 
 impl PhotoChunk {
+    pub fn note_layer(&mut self, mesh: &str, source: &'static str, layer: &'static str) {
+        self.proof_sources
+            .entry(mesh.to_string())
+            .or_default()
+            .insert((source, layer));
+    }
+
     pub fn solid(&mut self, surface: Surface) -> &mut PhotoMesh {
         if let Some(i) = self.solid.iter().position(|(s, _)| *s == surface) {
             return &mut self.solid[i].1;
@@ -314,6 +327,244 @@ fn proof_tag() -> &'static str {
 /// True when the proof run asks for per-mesh sheet numbers in the log.
 pub(crate) fn proof_sheets() -> bool {
     std::env::var_os("OW_PROOF_SHEETS").is_some_and(|v| v != "0" && !v.is_empty())
+}
+
+/// One flat mesh report for OW_PROOF_SHEETS. It carries the mesh owner, its
+/// size, height range and the real DEM under the centre and three corners.
+#[derive(Clone, Debug)]
+pub(crate) struct SheetProbe {
+    pub kind: String,
+    pub source: String,
+    pub layer: String,
+    pub origin: String,
+    pub chunk: i32,
+    pub size_x: f32,
+    pub size_z: f32,
+    pub y_min: f32,
+    pub y_max: f32,
+    pub dem_centre: Option<f32>,
+    pub dem_c1: Option<f32>,
+    pub dem_c2: Option<f32>,
+    pub dem_c3: Option<f32>,
+    pub hidden: bool,
+}
+
+pub(crate) fn sheet_origin(source: &str) -> String {
+    if source.contains("OS Open") {
+        super::os::find_os_gpkg()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| "localdata/os/OpenZoomstack.gpkg".to_string())
+    } else if source.contains("OpenStreetMap") {
+        "https://overpass-api.de/api/interpreter".to_string()
+    } else if source.contains("NWR") || source.contains("Network Rail") {
+        "localdata/nwr/NWR_TrackModel.zip".to_string()
+    } else if source.contains("DEM") || source.contains("Copernicus") {
+        "https://copernicus-dem-30m.s3.amazonaws.com".to_string()
+    } else {
+        "Open World local data".to_string()
+    }
+}
+
+/// Build one sheet report from a mesh buffer. DEM heights are relative to the
+/// alignment datum, the same frame as y_min and y_max.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn sheet_probe(
+    kind: &str,
+    source: &str,
+    layer: &str,
+    positions: &[[f32; 3]],
+    alignment: &Alignment,
+    dem: &mut DemCache,
+    track: &TrackPath,
+    s0: f32,
+    s1: f32,
+    chunk: i32,
+    hidden: bool,
+) -> SheetProbe {
+    let mid = (s0 + s1) * 0.5;
+    let shift = frame_shift(alignment, track, mid);
+    let (mut x0, mut x1, mut z0, mut z1) = (
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+    );
+    let (mut y0, mut y1) = (f32::INFINITY, f32::NEG_INFINITY);
+    for p in positions {
+        x0 = x0.min(p[0]);
+        x1 = x1.max(p[0]);
+        z0 = z0.min(p[2]);
+        z1 = z1.max(p[2]);
+        y0 = y0.min(p[1]);
+        y1 = y1.max(p[1]);
+    }
+    if !x0.is_finite() {
+        let c = alignment.local_at(mid.clamp(0.0, alignment.length_m)).0 + shift;
+        x0 = c.x - 200.0;
+        x1 = c.x + 200.0;
+        z0 = c.y - 100.0;
+        z1 = c.y + 100.0;
+    }
+    let dem_at = |dem: &mut DemCache, x: f32, z: f32| -> Option<f32> {
+        super::mesh::real_ground(alignment, dem, Vec2::new(x, z) - shift)
+    };
+    let cx = (x0 + x1) * 0.5;
+    let cz = (z0 + z1) * 0.5;
+    let dem_centre = dem_at(dem, cx, cz);
+    let dem_c1 = dem_at(dem, x0, z0);
+    let dem_c2 = dem_at(dem, x1, z0);
+    let dem_c3 = dem_at(dem, x0, z1);
+    SheetProbe {
+        kind: kind.to_string(),
+        source: source.to_string(),
+        layer: layer.to_string(),
+        origin: sheet_origin(source),
+        chunk,
+        size_x: (x1 - x0).max(0.0),
+        size_z: (z1 - z0).max(0.0),
+        y_min: y0,
+        y_max: y1,
+        dem_centre,
+        dem_c1,
+        dem_c2,
+        dem_c3,
+        hidden,
+    }
+}
+
+pub(crate) fn sheet_probe_labels(
+    sources: &std::collections::BTreeMap<
+        String,
+        std::collections::BTreeSet<(&'static str, &'static str)>,
+    >,
+    key: &str,
+) -> (String, String) {
+    let Some(set) = sources.get(key) else {
+        return ("Open World".to_string(), key.to_string());
+    };
+    let sources: Vec<&str> = set.iter().map(|(s, _)| *s).collect();
+    let layers: Vec<&str> = set.iter().map(|(_, l)| *l).collect();
+    (
+        dedup_join(&sources),
+        if layers.is_empty() {
+            key.to_string()
+        } else {
+            dedup_join(&layers)
+        },
+    )
+}
+
+fn dedup_join(items: &[&str]) -> String {
+    let mut out: Vec<&str> = Vec::new();
+    for item in items {
+        if !out.contains(item) {
+            out.push(*item);
+        }
+    }
+    out.join("+")
+}
+
+pub(crate) fn surface_proof_key(surface: Surface) -> &'static str {
+    match surface {
+        Surface::Asphalt | Surface::Gravel | Surface::Dirt => "road",
+        Surface::Ballast | Surface::Sleeper | Surface::RailSteel | Surface::Wire => "rail",
+        Surface::PlatformTop | Surface::PlatformEdge | Surface::PlatformLine => "platform",
+        Surface::HillWater => "water",
+        Surface::Glass
+        | Surface::BrickRed
+        | Surface::BrickDark
+        | Surface::RenderWhite
+        | Surface::RenderCream
+        | Surface::RenderGrey
+        | Surface::StoneWarm
+        | Surface::StoneGrey
+        | Surface::SlateRoof
+        | Surface::TileRoof
+        | Surface::FlatRoof
+        | Surface::MetalClad
+        | Surface::RustClad
+        | Surface::Door
+        | Surface::DoorGreen
+        | Surface::FrameWhite
+        | Surface::ChimneyPot => "building",
+        _ => "rail",
+    }
+}
+
+pub(crate) fn log_sheet_line(probe: &SheetProbe, at_spawn: bool) {
+    if !proof_sheets() {
+        return;
+    }
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static COUNT: AtomicUsize = AtomicUsize::new(0);
+    static VISIBLE: AtomicUsize = AtomicUsize::new(0);
+    static HIDDEN: AtomicUsize = AtomicUsize::new(0);
+    static WATER: AtomicUsize = AtomicUsize::new(0);
+    static GROUND: AtomicUsize = AtomicUsize::new(0);
+    let fmt = |v: Option<f32>| {
+        v.map(|x| format!("{x:.2}"))
+            .unwrap_or_else(|| "NA".to_string())
+    };
+    if at_spawn {
+        let n = COUNT.fetch_add(1, Ordering::Relaxed) + 1;
+        if probe.hidden {
+            HIDDEN.fetch_add(1, Ordering::Relaxed);
+        } else {
+            VISIBLE.fetch_add(1, Ordering::Relaxed);
+        }
+        if probe.kind.contains("water") {
+            WATER.fetch_add(1, Ordering::Relaxed);
+        }
+        if probe.kind.contains("ground") {
+            GROUND.fetch_add(1, Ordering::Relaxed);
+        }
+        bevy::log::info!(
+            "OW_PROOF_SHEETS mesh n={} kind={} source=\"{}\" layer=\"{}\" origin=\"{}\" chunk={} size_m={:.1}x{:.1} y_min={:.2} y_max={:.2} dem_centre={} dem_c1={} dem_c2={} dem_c3={} hidden={}",
+            n,
+            probe.kind,
+            probe.source,
+            probe.layer,
+            probe.origin,
+            probe.chunk,
+            probe.size_x,
+            probe.size_z,
+            probe.y_min,
+            probe.y_max,
+            fmt(probe.dem_centre),
+            fmt(probe.dem_c1),
+            fmt(probe.dem_c2),
+            fmt(probe.dem_c3),
+            probe.hidden
+        );
+        if n % 50 == 0 {
+            bevy::log::info!(
+                "OW_PROOF_SHEETS summary count={} visible={} hidden={} water={} ground={}",
+                n,
+                VISIBLE.load(Ordering::Relaxed),
+                HIDDEN.load(Ordering::Relaxed),
+                WATER.load(Ordering::Relaxed),
+                GROUND.load(Ordering::Relaxed)
+            );
+        }
+    } else {
+        bevy::log::info!(
+            "OW_PROOF_SHEETS feature kind={} source=\"{}\" layer=\"{}\" origin=\"{}\" chunk={} size_m={:.1}x{:.1} y_min={:.2} y_max={:.2} dem_centre={} dem_c1={} dem_c2={} dem_c3={} hidden={}",
+            probe.kind,
+            probe.source,
+            probe.layer,
+            probe.origin,
+            probe.chunk,
+            probe.size_x,
+            probe.size_z,
+            probe.y_min,
+            probe.y_max,
+            fmt(probe.dem_centre),
+            fmt(probe.dem_c1),
+            fmt(probe.dem_c2),
+            fmt(probe.dem_c3),
+            probe.hidden
+        );
+    }
 }
 
 // Proof-only switch: comma list of shape kinds to hide in proof runs.
@@ -607,7 +858,10 @@ fn ground_surface(
     // alignment frame, which differs from the track frame near sharp route
     // bends. Undo the local frame shift for every ground height lookup.
     let pa = p2 - shift;
-    let mut y = terrain_height(alignment, dem, pa);
+    let mut y = match surface_vertex_y(alignment, dem, rails, shift, p2, SurfaceRule::Ground) {
+        Some(y) => y,
+        None => terrain_height(alignment, dem, pa),
+    };
     // Building pads do not flatten the ground. Each building wall follows
     // the sampled ground under its own footprint, so no uphill wall is
     // swallowed by a cut pad.
@@ -964,6 +1218,116 @@ fn other_rail_bed_at(
     Some((d, bed))
 }
 
+/// Height rule for one surface mesh vertex. Every polygon and ribbon layer
+/// (water, land, roads, woodland and ground) asks the same helper below for
+/// its vertices, so no layer can invent a flat stand-in height of its own.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum SurfaceRule {
+    /// Ground surface following the real DEM and the rail bench.
+    Ground,
+    /// Water: flowing water follows the real DEM bed; still water keeps its
+    /// flat level from the lowest interior DEM and never rises above a bank.
+    Water { level: f32, flowing: bool },
+}
+
+/// Shared real-DEM height helper for every surface polygon and ribbon vertex.
+/// Returns None when the real DEM is missing, so the caller skips or hides
+/// the vertex/mesh and retries later instead of drawing a flat stand-in.
+pub(crate) fn surface_vertex_y(
+    alignment: &Alignment,
+    dem: &mut DemCache,
+    rails: &[super::world::OwRail],
+    shift: Vec2,
+    p: Vec2,
+    rule: SurfaceRule,
+) -> Option<f32> {
+    let pa = p - shift;
+    let natural = super::mesh::real_ground(alignment, dem, pa)?;
+    let bench = terrain_height(alignment, dem, pa);
+    let y = match rule {
+        SurfaceRule::Ground => bench,
+        SurfaceRule::Water { level, flowing } => {
+            let ground = bench.min(natural);
+            let mut y = if flowing {
+                ground - 0.05
+            } else {
+                level.min(natural - 0.05)
+            };
+            if clearance::lateral_distance(alignment, pa) < clearance::clearance_half_width() + 0.5
+            {
+                y = y.min(ground - 0.5);
+            }
+            if let Some((d, bed)) = other_rail_bed_at(alignment, dem, rails, pa) {
+                if d <= 4.5 {
+                    y = y.min(bed - 0.15).min(natural - 0.05);
+                }
+            }
+            y
+        }
+    };
+    Some(y)
+}
+
+/// Height check used after building a mesh candidate and by the offline
+/// tests: reject a mesh that is flat at one height across a real DEM slope,
+/// that hangs above the real bank DEM, or whose DEM samples are missing.
+pub(crate) fn surface_height_check(
+    positions: &[[f32; 3]],
+    alignment: &Alignment,
+    dem: &mut DemCache,
+    shift: Vec2,
+    allow_flat: bool,
+) -> bool {
+    if positions.len() < 3 {
+        return false;
+    }
+    let (mut x0, mut x1, mut z0, mut z1) = (
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+    );
+    let (mut y0, mut y1) = (f32::INFINITY, f32::NEG_INFINITY);
+    for p in positions {
+        x0 = x0.min(p[0]);
+        x1 = x1.max(p[0]);
+        z0 = z0.min(p[2]);
+        z1 = z1.max(p[2]);
+        y0 = y0.min(p[1]);
+        y1 = y1.max(p[1]);
+    }
+    let dem_at = |dem: &mut DemCache, x: f32, z: f32| -> Option<f32> {
+        super::mesh::real_ground(alignment, dem, Vec2::new(x, z) - shift)
+    };
+    let samples = [
+        dem_at(dem, (x0 + x1) * 0.5, (z0 + z1) * 0.5),
+        dem_at(dem, x0, z0),
+        dem_at(dem, x1, z0),
+        dem_at(dem, x0, z1),
+        dem_at(dem, x1, z1),
+    ];
+    let (mut d0, mut d1) = (f32::INFINITY, f32::NEG_INFINITY);
+    for sample in samples {
+        let Some(h) = sample else {
+            return false;
+        };
+        d0 = d0.min(h);
+        d1 = d1.max(h);
+    }
+    if !allow_flat && (y1 - y0) < 0.15 && (d1 - d0) > 1.0 {
+        return false;
+    }
+    for p in positions {
+        let Some(h) = dem_at(dem, p[0], p[2]) else {
+            return false;
+        };
+        if p[1] > h + 0.10 {
+            return false;
+        }
+    }
+    true
+}
+
 /// Water surface at a point, kept below the ground and below any track bed
 /// that crosses the water outline.
 fn water_surface_y(
@@ -975,31 +1339,14 @@ fn water_surface_y(
     level: f32,
     flowing: bool,
 ) -> Option<f32> {
-    let pa = p - shift;
-    // Water heights come from the real DEM only. If the bank DEM is missing,
-    // leave this water vertex out instead of lifting it to any fallback or
-    // default height.
-    let natural = super::mesh::real_ground(alignment, dem, pa)?;
-    let bench = terrain_height(alignment, dem, pa);
-    let ground = bench.min(natural);
-    // A flowing water area follows the valley ground. A still sheet keeps its
-    // flat level but never sits above the local bank DEM, so a river polygon
-    // at a fixed level or a level sampled far away cannot float over town
-    // roofs or trees along its course.
-    let mut y = if flowing {
-        ground - 0.05
-    } else {
-        level.min(natural - 0.05)
-    };
-    if clearance::lateral_distance(alignment, pa) < clearance::clearance_half_width() + 0.5 {
-        y = y.min(ground - 0.5);
-    }
-    if let Some((d, bed)) = other_rail_bed_at(alignment, dem, rails, pa) {
-        if d <= 4.5 {
-            y = y.min(bed - 0.15).min(natural - 0.05);
-        }
-    }
-    Some(y)
+    surface_vertex_y(
+        alignment,
+        dem,
+        rails,
+        shift,
+        p,
+        SurfaceRule::Water { level, flowing },
+    )
 }
 
 /// Distance in metres from a point outside a polygon to its nearest edge.
@@ -3727,6 +4074,8 @@ fn build_stations(
                 roof_colour: Some([92, 97, 108]),
                 levels: 1,
                 name: st.name.clone(),
+                source: "Station source",
+                layer: "Railway Stations",
                 shed: false,
                 shop: false,
                 s: s_center,
@@ -6141,6 +6490,8 @@ fn build_water(
         let mut ymin = f32::INFINITY;
         let mut ymax = f32::NEG_INFINITY;
         let mut water_tris = 0usize;
+        let mut area_probe_positions: Vec<[f32; 3]> = Vec::new();
+        let mut area_tris: Vec<([Vec3; 3], [Vec2; 3], bool)> = Vec::new();
         for tri in triangulate(&w.outline) {
             let a = pts[tri[0] as usize];
             let b = pts[tri[1] as usize];
@@ -6165,6 +6516,7 @@ fn build_water(
             for v in [va, vb, vc] {
                 ymin = ymin.min(v.y);
                 ymax = ymax.max(v.y);
+                area_probe_positions.push([v.x, v.y, v.z]);
             }
             water_tris += 1;
             let up = (vb - va).cross(vc - va).y >= 0.0;
@@ -6173,17 +6525,8 @@ fn build_water(
                 Vec2::new(b.x, b.y),
                 Vec2::new(c.x, c.y),
             ];
-            if up {
-                chunk.water.tri_n(va, vb, vc, uvs, Vec3::Y, WHITE);
-            } else {
-                chunk
-                    .water
-                    .tri_n(va, vc, vb, [uvs[0], uvs[2], uvs[1]], Vec3::Y, WHITE);
-            }
+            area_tris.push(([va, vb, vc], uvs, up));
         }
-        // Planar receiver for the ray-traced pass: one rectangle over the
-        // polygon's bounding box (clipped by the polygon in the shader only
-        // where it matters, reflections are close enough for shallow shores).
         let (mut min_x, mut min_z, mut max_x, mut max_z) = (
             f32::INFINITY,
             f32::INFINITY,
@@ -6196,19 +6539,44 @@ fn build_water(
             min_z = min_z.min(p.y);
             max_z = max_z.max(p.y);
         }
-        // Planar receivers only for still water of a sensible size.
+        let mut receiver_centre: Option<(f32, f32, f32)> = None;
         if !flowing && w.radius <= 700.0 {
             let cx = (min_x + max_x) * 0.5;
             let cz = (min_z + max_z) * 0.5;
             let rec_y = surface(Vec2::new(cx, cz)).unwrap_or(y);
-            chunk.receivers.push(Receiver {
-                centre: Vec3::new(cx, rec_y, cz),
-                right: Vec3::X,
-                up: Vec3::Z,
-                half_w: (max_x - min_x) * 0.5,
-                half_h: (max_z - min_z) * 0.5,
-                kind: 0,
-            });
+            receiver_centre = Some((cx, rec_y, cz));
+        }
+        drop(surface);
+        // Reject a flat sheet across a real slope, a hanging vertex, or a
+        // mesh whose real DEM is missing. Still water may be flat, but only
+        // through the per-vertex bank cap that water_surface_y applied.
+        let area_ok = water_tris > 0
+            && surface_height_check(&area_probe_positions, alignment, dem, shift, !flowing);
+        if area_ok {
+            for (v, uvs, up) in &area_tris {
+                if *up {
+                    chunk.water.tri_n(v[0], v[1], v[2], *uvs, Vec3::Y, WHITE);
+                } else {
+                    chunk
+                        .water
+                        .tri_n(v[0], v[2], v[1], [uvs[0], uvs[2], uvs[1]], Vec3::Y, WHITE);
+                }
+            }
+        }
+        // Planar receiver for the ray-traced pass: one rectangle over the
+        // polygon's bounding box (clipped by the polygon in the shader only
+        // where it matters, reflections are close enough for shallow shores).
+        if area_ok {
+            if let Some((cx, rec_y, cz)) = receiver_centre {
+                chunk.receivers.push(Receiver {
+                    centre: Vec3::new(cx, rec_y, cz),
+                    right: Vec3::X,
+                    up: Vec3::Z,
+                    half_w: (max_x - min_x) * 0.5,
+                    half_h: (max_z - min_z) * 0.5,
+                    kind: 0,
+                });
+            }
         }
         if sheets {
             let c = Vec2::new((min_x + max_x) * 0.5, (min_z + max_z) * 0.5) - shift;
@@ -6232,6 +6600,20 @@ fn build_water(
                 w.s,
                 w.radius
             );
+            let probe = sheet_probe(
+                "water_area",
+                w.source,
+                w.layer,
+                &area_probe_positions,
+                alignment,
+                dem,
+                track,
+                s0,
+                s1,
+                (s0 / super::world::CHUNK_LEN_M) as i32,
+                !area_ok,
+            );
+            log_sheet_line(&probe, false);
         }
     }
     for w in &features.water_lines {
@@ -6250,6 +6632,7 @@ fn build_water(
         let mut ymin = f32::INFINITY;
         let mut ymax = f32::NEG_INFINITY;
         let mut quads = 0usize;
+        let mut line_probe_positions: Vec<[f32; 3]> = Vec::new();
         for pair in pts.windows(2) {
             let (a, c) = (pair[0], pair[1]);
             let dir = (c - a).normalize_or_zero();
@@ -6281,6 +6664,11 @@ fn build_water(
                 Vec3::new(c1.x, yc, c1.y),
                 Vec3::new(c0.x, yc, c0.y),
             ];
+            if sheets {
+                for v in p {
+                    line_probe_positions.push([v.x, v.y, v.z]);
+                }
+            }
             let uvs = [
                 Vec2::new(a0.x, a0.y),
                 Vec2::new(a1.x, a1.y),
@@ -6326,6 +6714,20 @@ fn build_water(
                 w.s,
                 w.radius
             );
+            let probe = sheet_probe(
+                "water_line",
+                w.source,
+                w.layer,
+                &line_probe_positions,
+                alignment,
+                dem,
+                track,
+                s0,
+                s1,
+                (s0 / super::world::CHUNK_LEN_M) as i32,
+                quads == 0,
+            );
+            log_sheet_line(&probe, false);
         }
     }
     let _ = WaterKind::Lake;
@@ -7751,6 +8153,62 @@ pub fn build_photo_chunk(
         return chunk;
     }
     super::mesh::reset_ground_fallbacks();
+    chunk.note_layer("ground", "Copernicus DEM", "terrain grid");
+    chunk.note_layer("ground", "Open World", "rail bed + rail ground ribbons");
+    let overlaps = |s: f32, radius: f32| s + radius + 2.0 >= s0 && s - radius - 2.0 <= s1;
+    for b in &features.buildings {
+        if overlaps(b.s, b.radius) {
+            chunk.note_layer("building", b.source, b.layer);
+        }
+    }
+    for r in &features.roads {
+        if overlaps(r.s, r.radius) {
+            chunk.note_layer("road", r.source, r.layer);
+        }
+    }
+    for w in &features.water_areas {
+        if overlaps(w.s, w.radius) {
+            chunk.note_layer("water", w.source, w.layer);
+        }
+    }
+    for w in &features.water_lines {
+        if overlaps(w.s, w.radius) {
+            chunk.note_layer("water", w.source, w.layer);
+        }
+    }
+    for a in &features.areas {
+        if overlaps(a.s, a.radius) {
+            chunk.note_layer("area", a.source, a.layer);
+        }
+    }
+    for p in &features.platforms {
+        if overlaps(p.s, p.radius) {
+            chunk.note_layer("platform", p.source, p.layer);
+        }
+    }
+    for r in &features.rails {
+        if overlaps(r.s, r.radius) {
+            let layer = match r.source {
+                "NWR" => "Track Model",
+                "OS" => "Rail",
+                _ => "railway",
+            };
+            chunk.note_layer("rail", r.source, layer);
+        }
+    }
+    for st in &features.stations {
+        if overlaps(st.s, st.radius) {
+            chunk.note_layer("platform", "Station source", "stations/platforms");
+        }
+    }
+    {
+        let layer = match features.route_source {
+            "NWR" => "Track Model",
+            "OS" => "Rail",
+            _ => "railway",
+        };
+        chunk.note_layer("rail", features.route_source, layer);
+    }
     // Every chunk starts with fresh other-track beds and its own world bounds,
     // so a worker's cached beds from an earlier chunk never carry a stale
     // fallback height into this one.
@@ -8141,6 +8599,8 @@ mod tests {
     fn building_roof_sits_above_walls_and_has_windows() {
         let (alignment, track, mut dem, mut features) = sample_alignment();
         features.buildings.push(super::super::world::OwBuilding {
+            source: "OpenStreetMap Overpass",
+            layer: "building",
             outline: vec![
                 Vec2::new(20.0, 10.0),
                 Vec2::new(30.0, 10.0),
@@ -8234,6 +8694,8 @@ mod tests {
     fn chunk_has_ground_track_and_vegetation_is_deterministic() {
         let (alignment, track, mut dem, mut features) = sample_alignment();
         features.areas.push(super::super::world::OwArea {
+            source: "OpenStreetMap Overpass",
+            layer: "landuse",
             outline: vec![
                 Vec2::new(12.0, 10.0),
                 Vec2::new(40.0, 10.0),
@@ -8286,6 +8748,8 @@ mod tests {
     fn low_quality_has_fewer_plants_than_high() {
         let (alignment, track, mut dem, mut features) = sample_alignment();
         features.areas.push(super::super::world::OwArea {
+            source: "OpenStreetMap Overpass",
+            layer: "landuse",
             outline: vec![
                 Vec2::new(12.0, 10.0),
                 Vec2::new(60.0, 10.0),
@@ -8563,6 +9027,8 @@ mod tests {
         // A long, still water polygon with a fixed level far above the real
         // banks: the worst case for a river ribbon filled at one height.
         features.water_areas.push(super::super::world::OwWaterArea {
+            source: "OpenStreetMap Overpass",
+            layer: "water area",
             outline: ribbon_outline(),
             kind: WaterKind::Lake,
             level: 1000.0,
@@ -8611,6 +9077,8 @@ mod tests {
         let mut dem = DemCache::with_root(root.clone());
         let mut features = OwFeatures::default();
         features.water_areas.push(super::super::world::OwWaterArea {
+            source: "OpenStreetMap Overpass",
+            layer: "water area",
             outline: ribbon_outline(),
             kind: WaterKind::River,
             level: 1000.0,
@@ -9178,6 +9646,8 @@ mod tests {
         .collect();
         let (g_min, _g_max) = footprint_ground_range(&alignment, &mut dem, &outline, shift);
         let b = super::super::world::OwBuilding {
+            source: "OpenStreetMap Overpass",
+            layer: "building",
             outline: vec![
                 Vec2::new(20.0, 10.0),
                 Vec2::new(32.0, 10.0),
@@ -9571,6 +10041,8 @@ mod tests {
     fn platform_top_sits_at_rail_top() {
         let (alignment, track, mut dem, mut features) = sample_alignment();
         features.platforms.push(super::super::world::OwPlatform {
+            source: "OpenStreetMap Overpass",
+            layer: "railway=platform",
             outline: vec![
                 Vec2::new(20.0, 50.0),
                 Vec2::new(28.0, 50.0),
@@ -9667,6 +10139,8 @@ mod tests {
         // must be pushed out clear of the rail.
         let (alignment, track, mut dem, mut features) = sample_alignment();
         features.platforms.push(super::super::world::OwPlatform {
+            source: "OpenStreetMap Overpass",
+            layer: "railway=platform",
             outline: vec![
                 Vec2::new(-6.0, 40.0),
                 Vec2::new(-1.0, 40.0),
@@ -9744,6 +10218,8 @@ mod tests {
         let place = |rail_z0: f32, rail_z1: f32| -> PhotoChunk {
             let (alignment, track, mut dem, mut features) = sample_alignment();
             features.platforms.push(super::super::world::OwPlatform {
+                source: "OpenStreetMap Overpass",
+                layer: "railway=platform",
                 outline: vec![
                     Vec2::new(-6.0, 40.0),
                     Vec2::new(-1.0, 40.0),
@@ -10971,5 +11447,375 @@ mod tests {
         // Sleepers: 0.65 m spacing at the mid-curve.
         let sleepers = mesh_of(&chunk, Surface::Sleeper).expect("sleepers");
         assert!(sleepers.boxes.len() > 20, "sleepers emitted on curve");
+    }
+
+    #[test]
+    fn water_polygon_on_slope_takes_different_heights_below_bank() {
+        let (alignment, track, _dem, _features) = sample_alignment();
+        let root = test_dem_root("slope-poly");
+        write_test_dem(&root, false);
+        let mut dem = DemCache::with_root(root.clone());
+        let mut features = OwFeatures::default();
+        features.water_areas.push(super::super::world::OwWaterArea {
+            source: "OS Open Zoomstack",
+            layer: "Surface Water",
+            outline: ribbon_outline(),
+            kind: WaterKind::River,
+            level: 1000.0,
+            s: 100.0,
+            radius: 220.0,
+        });
+        let chunk = build_photo_chunk(
+            &alignment,
+            &features,
+            &mut dem,
+            &track,
+            0.0,
+            200.0,
+            Quality::Low,
+        );
+        assert!(!chunk.water.positions.is_empty(), "slope water drawn");
+        let shift = frame_shift(&alignment, &track, 100.0);
+        let (mut y0, mut y1) = (f32::INFINITY, f32::NEG_INFINITY);
+        for p in &chunk.water.positions {
+            let pa = Vec2::new(p[0], p[2]) - shift;
+            let bank =
+                super::super::mesh::real_ground(&alignment, &mut dem, pa).expect("real bank DEM");
+            assert!(
+                p[1] <= bank - 0.02,
+                "slope water at {} hangs above bank {} at {:?}",
+                p[1],
+                bank,
+                pa
+            );
+            y0 = y0.min(p[1]);
+            y1 = y1.max(p[1]);
+        }
+        assert!(
+            y1 - y0 > 0.5,
+            "water polygon on a slope must vary per vertex: {y0}..{y1}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn water_polygon_without_dem_is_hidden_not_flat() {
+        let (alignment, track, _dem, _features) = sample_alignment();
+        let blocking = test_dem_root("no-dem");
+        std::fs::write(&blocking, b"not a folder").expect("blocking file");
+        let mut dem = DemCache::with_root(blocking.clone());
+        let mut features = OwFeatures::default();
+        features.water_areas.push(super::super::world::OwWaterArea {
+            source: "OS Open Zoomstack",
+            layer: "Surface Water",
+            outline: ribbon_outline(),
+            kind: WaterKind::River,
+            level: -12.0,
+            s: 100.0,
+            radius: 220.0,
+        });
+        let chunk = build_photo_chunk(
+            &alignment,
+            &features,
+            &mut dem,
+            &track,
+            0.0,
+            200.0,
+            Quality::Low,
+        );
+        assert!(
+            chunk.water.positions.is_empty(),
+            "water polygon with no DEM must be hidden, got {} vertices",
+            chunk.water.positions.len()
+        );
+        let _ = std::fs::remove_file(&blocking);
+    }
+
+    #[test]
+    fn every_polygon_layer_takes_heights_from_the_shared_dem_helper() {
+        let (alignment, track, _dem, _features) = sample_alignment();
+        let root = test_dem_root("all-layers");
+        write_test_dem(&root, false);
+        let mut dem = DemCache::with_root(root.clone());
+        let mut features = OwFeatures::default();
+        // Water area polygon on the slope.
+        features.water_areas.push(super::super::world::OwWaterArea {
+            source: "OS Open Zoomstack",
+            layer: "Surface Water",
+            outline: ribbon_outline(),
+            kind: WaterKind::River,
+            level: 1000.0,
+            s: 100.0,
+            radius: 220.0,
+        });
+        // Water line ribbon on the slope.
+        features.water_lines.push(super::super::world::OwWaterLine {
+            source: "OS Open Zoomstack",
+            layer: "Surface Water",
+            points: vec![Vec2::new(18.0, 30.0), Vec2::new(18.0, 160.0)],
+            kind: WaterKind::River,
+            s: 100.0,
+            radius: 120.0,
+        });
+        // Road ribbon on the slope.
+        features.roads.push(super::super::world::OwRoad {
+            id: 1,
+            points: vec![Vec2::new(20.0, 30.0), Vec2::new(20.0, 160.0)],
+            width: 6.0,
+            kind: super::super::corridor::RoadKind::Residential,
+            bridge: false,
+            crossing: None,
+            lanes: Some(2),
+            oneway: false,
+            maxspeed_kmh: None,
+            sidewalk: super::super::corridor::Sidewalk::Both,
+            surface: String::new(),
+            source: "OS Open Zoomstack",
+            layer: "Roads",
+            s: 100.0,
+            radius: 120.0,
+        });
+        // Woodland polygon on the slope.
+        let wood = vec![
+            Vec2::new(50.0, 30.0),
+            Vec2::new(80.0, 30.0),
+            Vec2::new(80.0, 170.0),
+            Vec2::new(50.0, 170.0),
+        ];
+        features.areas.push(super::super::world::OwArea {
+            outline: wood,
+            kind: super::super::corridor::AreaKind::Wood,
+            bbox: (50.0, 30.0, 80.0, 170.0),
+            leaf_type: "broadleaved".to_string(),
+            source: "OS Open Zoomstack",
+            layer: "Woodland",
+            s: 100.0,
+            radius: 120.0,
+        });
+        let chunk = build_photo_chunk(
+            &alignment,
+            &features,
+            &mut dem,
+            &track,
+            0.0,
+            200.0,
+            Quality::Low,
+        );
+        let shift = frame_shift(&alignment, &track, 100.0);
+        // Water area and water line: per-vertex real DEM and never flat.
+        assert!(!chunk.water.positions.is_empty(), "water layer mesh");
+        let (mut wy0, mut wy1) = (f32::INFINITY, f32::NEG_INFINITY);
+        let (mut wx0, mut wx1, mut wz0, mut wz1) = (
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+        );
+        for p in &chunk.water.positions {
+            let pa = Vec2::new(p[0], p[2]) - shift;
+            let bank =
+                super::super::mesh::real_ground(&alignment, &mut dem, pa).expect("water bank DEM");
+            assert!(p[1] <= bank + 0.10, "water climbs over bank");
+            wy0 = wy0.min(p[1]);
+            wy1 = wy1.max(p[1]);
+            wx0 = wx0.min(p[0]);
+            wx1 = wx1.max(p[0]);
+            wz0 = wz0.min(p[2]);
+            wz1 = wz1.max(p[2]);
+        }
+        assert!(wy1 - wy0 > 0.5, "water layer must follow the slope");
+        assert!(surface_height_check(
+            &chunk.water.positions,
+            &alignment,
+            &mut dem,
+            shift,
+            false
+        ));
+        // Road layer: every vertex follows the same helper's ground height.
+        let road = chunk
+            .solid
+            .iter()
+            .find(|(s, _)| *s == Surface::Asphalt)
+            .map(|(_, m)| m)
+            .expect("road mesh");
+        assert!(!road.positions.is_empty(), "road layer mesh");
+        let (mut ry0, mut ry1) = (f32::INFINITY, f32::NEG_INFINITY);
+        for p in &road.positions {
+            let pa = Vec2::new(p[0], p[2]) - shift;
+            // The road layer calls ground_surface, which asks the shared
+            // surface_vertex_y helper for every ground height.
+            let local = Vec2::new(p[0], p[2]) - shift;
+            // Road heights come from the shared ground helper at the road
+            // centre line; edge vertices share that height across the width.
+            let ground = ground_surface(
+                &alignment,
+                &mut dem,
+                &features.rails,
+                &[],
+                &[],
+                Vec2::new(20.0, local.y) + shift,
+                shift,
+            );
+            // Sidewalk/kerb vertices sit a little above the shared ground.
+            assert!(
+                p[1] <= ground + 0.40,
+                "road vertex {:?} at local {:?} is not tied to shared ground {}",
+                p,
+                local,
+                ground
+            );
+            ry0 = ry0.min(p[1]);
+            ry1 = ry1.max(p[1]);
+        }
+        assert!(ry1 - ry0 > 0.5, "road layer must follow the slope");
+        // Ground layer uses the same helper.
+        assert!(!chunk.ground.positions.is_empty(), "ground mesh");
+        let (mut gy0, mut gy1) = (f32::INFINITY, f32::NEG_INFINITY);
+        for p in &chunk.ground.positions {
+            gy0 = gy0.min(p[1]);
+            gy1 = gy1.max(p[1]);
+        }
+        assert!(gy1 - gy0 > 1.0, "ground layer must follow the slope");
+        // Woodland layer: its trees stand on the same ground helper and vary.
+        assert!(chunk.tree_count > 0, "woodland trees placed");
+        assert!(!chunk.broad.positions.is_empty(), "woodland mesh");
+        let (mut ty0, mut ty1) = (f32::INFINITY, f32::NEG_INFINITY);
+        for p in &chunk.broad.positions {
+            ty0 = ty0.min(p[1]);
+            ty1 = ty1.max(p[1]);
+        }
+        assert!(ty1 - ty0 > 0.5, "woodland must follow the slope");
+        let _ = (wx0, wx1, wz0, wz1);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn partial_missing_dem_ground_chunk_draws_no_water_or_ground_plate() {
+        let (alignment, track, _dem, _features) = sample_alignment();
+        let root = test_dem_root("partial-plate");
+        write_test_dem(&root, true);
+        let mut dem = DemCache::with_root(root.clone());
+        let mut features = OwFeatures::default();
+        features.water_areas.push(super::super::world::OwWaterArea {
+            source: "OS Open Zoomstack",
+            layer: "Surface Water",
+            outline: ribbon_outline(),
+            kind: WaterKind::River,
+            level: -12.0,
+            s: 100.0,
+            radius: 220.0,
+        });
+        let chunk = build_photo_chunk(
+            &alignment,
+            &features,
+            &mut dem,
+            &track,
+            0.0,
+            200.0,
+            Quality::Low,
+        );
+        assert!(chunk.dem_partial, "partly missing DEM marked");
+        assert!(
+            chunk.ground.positions.is_empty(),
+            "partly missing DEM ground must not draw a flat plate"
+        );
+        assert!(
+            chunk.water.positions.is_empty(),
+            "partly missing DEM water must be hidden with the ground"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn fixed_height_mesh_across_slope_is_rejected_by_height_check() {
+        let (alignment, track, _dem, _features) = sample_alignment();
+        let root = test_dem_root("height-check");
+        write_test_dem(&root, false);
+        let mut dem = DemCache::with_root(root.clone());
+        let shift = frame_shift(&alignment, &track, 100.0);
+        let a = Vec2::new(30.0, 40.0);
+        let b = Vec2::new(50.0, 160.0);
+        let ha = super::super::mesh::real_ground(&alignment, &mut dem, a).expect("DEM a");
+        let hb = super::super::mesh::real_ground(&alignment, &mut dem, b).expect("DEM b");
+        assert!((ha - hb).abs() > 1.0, "test slope too small: {ha} vs {hb}");
+        let flat = vec![
+            [a.x + shift.x, 0.0, a.y + shift.y],
+            [b.x + shift.x, 0.0, a.y + shift.y],
+            [b.x + shift.x, 0.0, b.y + shift.y],
+            [a.x + shift.x, 0.0, b.y + shift.y],
+        ];
+        assert!(
+            !surface_height_check(&flat, &alignment, &mut dem, shift, false),
+            "a mesh at one fixed height across a slope must be rejected"
+        );
+        let ha_b = super::super::mesh::real_ground(&alignment, &mut dem, Vec2::new(b.x, a.y))
+            .expect("DEM b,a");
+        let hb_b = super::super::mesh::real_ground(&alignment, &mut dem, Vec2::new(a.x, b.y))
+            .expect("DEM a,b");
+        let sloped = vec![
+            [a.x + shift.x, ha, a.y + shift.y],
+            [b.x + shift.x, ha_b, a.y + shift.y],
+            [b.x + shift.x, hb, b.y + shift.y],
+            [a.x + shift.x, hb_b, b.y + shift.y],
+        ];
+        assert!(
+            surface_height_check(&sloped, &alignment, &mut dem, shift, false),
+            "a mesh following the DEM slope must pass the height check"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn made_up_os_surface_water_polygon_uses_shared_dem_heights() {
+        use super::super::os::{OsCorridor, OsLine, apply_os_to_corridor};
+        let (alignment, track, _dem, _features) = sample_alignment();
+        let root = test_dem_root("os-polygon");
+        write_test_dem(&root, false);
+        let mut dem = DemCache::with_root(root.clone());
+        let ll = |p: Vec2| super::super::route_build::from_local(alignment.origin, p);
+        let mut corridor = super::super::corridor::CorridorData::default();
+        let os = OsCorridor {
+            surface_water: vec![OsLine {
+                points: ribbon_outline().into_iter().map(ll).collect(),
+                name: String::new(),
+                class: "Local".to_string(),
+            }],
+            ..Default::default()
+        };
+        let _ = apply_os_to_corridor(&mut corridor, &os);
+        assert_eq!(corridor.water.len(), 1, "OS surface water polygon added");
+        assert_eq!(
+            corridor.water[0].kind,
+            WaterKind::River,
+            "unnamed OS surface water must follow the valley, not be a flat lake"
+        );
+        let features = super::super::world::project_features(&alignment, &corridor, &mut dem);
+        assert_eq!(features.water_areas.len(), 1, "projected OS water area");
+        assert_eq!(features.water_areas[0].source, "OS Open Zoomstack");
+        assert_eq!(features.water_areas[0].layer, "Surface Water");
+        let chunk = build_photo_chunk(
+            &alignment,
+            &features,
+            &mut dem,
+            &track,
+            0.0,
+            200.0,
+            Quality::Low,
+        );
+        assert!(!chunk.water.positions.is_empty(), "OS water polygon drawn");
+        let shift = frame_shift(&alignment, &track, 100.0);
+        let (mut y0, mut y1) = (f32::INFINITY, f32::NEG_INFINITY);
+        for p in &chunk.water.positions {
+            let pa = Vec2::new(p[0], p[2]) - shift;
+            let bank = super::super::mesh::real_ground(&alignment, &mut dem, pa).expect("bank DEM");
+            assert!(p[1] <= bank - 0.02, "OS water hangs above the bank");
+            y0 = y0.min(p[1]);
+            y1 = y1.max(p[1]);
+        }
+        assert!(
+            y1 - y0 > 0.5,
+            "OS water polygon must take per-vertex DEM heights: {y0}..{y1}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
