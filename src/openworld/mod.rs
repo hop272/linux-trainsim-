@@ -88,6 +88,61 @@ pub fn timing(msg: &str) {
     bevy::log::info!("OW timing: {t:6.2} s  {msg}");
 }
 
+/// True when the load proof switch is on (`OW_PROOF_LOAD=1`). Each load
+/// stage then prints one line with its name, start, end, time and outcome.
+pub fn proof_load_enabled() -> bool {
+    std::env::var("OW_PROOF_LOAD")
+        .map(|v| !v.trim().is_empty() && v.trim() != "0")
+        .unwrap_or(false)
+}
+
+/// Print one load-stage line. `start` and `end` say where the load is,
+/// `outcome` is Ok(detail) or Err(exact error text with URL or file).
+pub fn proof_load_line(
+    stage: &str,
+    start: &str,
+    end: &str,
+    ms: f64,
+    outcome: Result<String, String>,
+) -> String {
+    let clean = |text: &str| text.replace(['\n', '\r'], " ");
+    let (ok, detail) = match outcome {
+        Ok(detail) => (true, detail),
+        Err(error) => (false, error),
+    };
+    format!(
+        "OW_PROOF_LOAD stage={} start=\"{}\" end=\"{}\" ms={:.1} ok={} detail=\"{}\"",
+        stage,
+        clean(start),
+        clean(end),
+        ms,
+        ok,
+        clean(&detail)
+    )
+}
+
+pub fn proof_load(
+    stage: &str,
+    start: &str,
+    end: &str,
+    started: std::time::Instant,
+    outcome: Result<String, String>,
+) {
+    if !proof_load_enabled() {
+        return;
+    }
+    eprintln!(
+        "{}",
+        proof_load_line(
+            stage,
+            start,
+            end,
+            started.elapsed().as_secs_f64() * 1000.0,
+            outcome
+        )
+    );
+}
+
 pub fn data_dir() -> PathBuf {
     if let Ok(dir) = std::env::var("LINUX_TRAINSIM_OPENWORLD_DIR") {
         if !dir.trim().is_empty() {

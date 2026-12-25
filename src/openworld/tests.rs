@@ -3624,3 +3624,137 @@ fn parallel_track_shares_the_clearance_zone() {
         );
     }
 }
+
+// --- General load-anywhere tests: no network, no NWR, no OS data ---------
+
+fn french_osm_line() -> RailData {
+    let mut data = RailData::default();
+    data.ways.push(way(
+        9001,
+        &[
+            (48.8804, 2.3549),
+            (48.8900, 2.3620),
+            (48.9000, 2.3700),
+            (48.9100, 2.3780),
+        ],
+        "contact_line",
+    ));
+    data.stations.push(Station {
+        name: "Paris Test".to_string(),
+        pos: LatLon::new(48.8804, 2.3549),
+        kind: "station".to_string(),
+    });
+    data.stations.push(Station {
+        name: "Creil Test".to_string(),
+        pos: LatLon::new(48.9100, 2.3780),
+        kind: "station".to_string(),
+    });
+    data
+}
+
+#[test]
+fn osm_alone_plans_a_route_without_nwr() {
+    // A pair well outside Britain: no NWR link can cover it, so the plan
+    // must come from OpenStreetMap rails alone.
+    let data = french_osm_line();
+    let plan = super::nwr::plan_route_from_osm(
+        &data,
+        LatLon::new(48.8804, 2.3549),
+        LatLon::new(48.9100, 2.3780),
+        "Paris Test",
+        "Creil Test",
+    )
+    .expect("OSM-only route plan");
+    assert!(plan.length_m > 2000.0, "{} m", plan.length_m);
+    assert_eq!(plan.way_count, 1);
+}
+
+#[test]
+fn no_route_pair_gives_a_plain_message_and_returns() {
+    // Two separate railway lines: there is no continuous path between them.
+    let mut data = RailData::default();
+    data.ways
+        .push(way(9101, &[(48.8804, 2.3549), (48.8850, 2.3600)], "no"));
+    data.ways
+        .push(way(9102, &[(48.9000, 2.3700), (48.9050, 2.3750)], "no"));
+    let started = std::time::Instant::now();
+    let message = super::nwr::plan_route_from_osm(
+        &data,
+        LatLon::new(48.8804, 2.3549),
+        LatLon::new(48.9050, 2.3750),
+        "West End",
+        "East End",
+    )
+    .expect_err("disconnected lines must not give a route");
+    assert!(
+        started.elapsed().as_secs() < 2,
+        "route attempt must not hang"
+    );
+    assert!(
+        message.contains("No continuous standard gauge rail path"),
+        "{message}"
+    );
+    assert!(message.contains("separate parts"), "{message}");
+    assert!(!message.contains("panicked"), "{message}");
+}
+
+#[test]
+fn failed_map_and_dem_fetches_name_their_source_in_plain_words() {
+    let map_error = super::fetch::map_source_error(
+        "https://overpass-api.de/api/interpreter: connection refused",
+    );
+    assert!(map_error.contains("Could not load map data"), "{map_error}");
+    assert!(map_error.contains("OpenStreetMap"), "{map_error}");
+    assert!(
+        map_error.contains("https://overpass-api.de/api/interpreter"),
+        "{map_error}"
+    );
+    assert!(map_error.contains("internet connection"), "{map_error}");
+
+    let dem_error = super::dem::dem_source_error(
+        "Copernicus DEM download failed for https://copernicus-dem-30m.s3.amazonaws.com/test.tif: timeout",
+    );
+    assert!(
+        dem_error.contains("Could not load ground heights"),
+        "{dem_error}"
+    );
+    assert!(dem_error.contains("Copernicus DEM"), "{dem_error}");
+    assert!(
+        dem_error.contains("https://copernicus-dem-30m.s3.amazonaws.com"),
+        "{dem_error}"
+    );
+    assert!(dem_error.contains("internet connection"), "{dem_error}");
+}
+
+#[test]
+fn proof_switch_lines_report_each_stage_ok_or_exact_error() {
+    let ok_line = proof_load_line(
+        "load.route_plan",
+        "Paris Test",
+        "Creil Test",
+        42.5,
+        Ok("length_km=4.20 source=OpenStreetMap".to_string()),
+    );
+    assert!(ok_line.starts_with("OW_PROOF_LOAD "));
+    assert!(ok_line.contains("stage=load.route_plan"));
+    assert!(ok_line.contains("start=\"Paris Test\""));
+    assert!(ok_line.contains("end=\"Creil Test\""));
+    assert!(ok_line.contains("ms=42.5"));
+    assert!(ok_line.contains("ok=true"));
+    assert!(ok_line.contains("detail=\"length_km=4.20 source=OpenStreetMap\""));
+
+    let err_line = proof_load_line(
+        "load.osm_corridor_chunk",
+        "48.88040,2.35490,48.88540,2.35990",
+        "",
+        120.0,
+        Err(
+            "source=OpenStreetMap Overpass error=timeout https://overpass-api.de/api/interpreter"
+                .to_string(),
+        ),
+    );
+    assert!(err_line.contains("stage=load.osm_corridor_chunk"));
+    assert!(err_line.contains("ok=false"));
+    assert!(err_line.contains("source=OpenStreetMap Overpass"));
+    assert!(err_line.contains("https://overpass-api.de/api/interpreter"));
+}

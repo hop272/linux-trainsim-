@@ -3355,7 +3355,20 @@ pub fn plan_preview_route(
             return Ok(indexed.plan);
         }
     }
-    super::graph::plan_route(fallback, from, to, start_name, end_name)
+    plan_route_from_osm(fallback, from, to, start_name, end_name)
+}
+
+/// Plan a route from the OpenStreetMap rail graph alone. This is the path
+/// used outside Network Rail Track Model coverage and when an NWR plan is
+/// not available, so any mapped standard gauge line can be driven.
+pub fn plan_route_from_osm(
+    rail: &RailData,
+    from: LatLon,
+    to: LatLon,
+    start_name: &str,
+    end_name: &str,
+) -> Result<RoutePlan, String> {
+    super::graph::plan_route(rail, from, to, start_name, end_name)
         .map_err(|error| error.message(start_name, end_name))
 }
 
