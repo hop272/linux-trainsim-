@@ -358,6 +358,7 @@ pub(crate) fn dem_ground(dem: &mut DemCache, lat: f64, lon: f64) -> Option<f32> 
     };
     if let Some(h) = ground {
         dem.remember_ground(lat, lon, h);
+        DEM_HITS.with(|c| c.set(c.get() + 1));
     }
     ground
 }
@@ -367,6 +368,35 @@ pub(crate) fn dem_ground(dem: &mut DemCache, lat: f64, lon: f64) -> Option<f32> 
 /// along the route, blended toward nearby known real ground at the edge of
 /// the data. Never use the rail height: fallback ground then becomes a flat
 /// sheet in the air above the town.
+thread_local! {
+    static GROUND_FALLBACKS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static DEM_HITS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Reset the count of ground lookups that had to use fallback heights.
+pub(crate) fn reset_ground_fallbacks() {
+    GROUND_FALLBACKS.with(|c| c.set(0));
+    DEM_HITS.with(|c| c.set(0));
+}
+
+/// Number of ground lookups in the current build that used a fallback height
+/// because the real DEM height was not available.
+pub(crate) fn ground_fallbacks() -> u64 {
+    GROUND_FALLBACKS.with(|c| c.get())
+}
+
+/// Number of ground lookups in the current build that got a real DEM height.
+pub(crate) fn dem_hits() -> u64 {
+    DEM_HITS.with(|c| c.get())
+}
+
+/// Real DEM ground height relative to the alignment datum, with no fallback.
+/// Returns `None` when the DEM height at this point is not available.
+pub(crate) fn real_ground(alignment: &Alignment, dem: &mut DemCache, p: Vec2) -> Option<f32> {
+    let ll = from_local(alignment.origin, p);
+    dem_ground(dem, ll.lat, ll.lon).map(|h| h - alignment.base_elev_m)
+}
+
 fn raw_ground_at(
     alignment: &Alignment,
     dem: &mut DemCache,
@@ -377,6 +407,7 @@ fn raw_ground_at(
     if let Some(h) = dem_ground(dem, ll.lat, ll.lon) {
         return h - alignment.base_elev_m;
     }
+    GROUND_FALLBACKS.with(|c| c.set(c.get() + 1));
     let fb = if alignment.ground_profile_m.is_empty() {
         0.0
     } else {

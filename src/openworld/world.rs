@@ -1542,6 +1542,11 @@ pub struct OwData {
     /// Pieces of a cancelled partial install, despawned at once so they can
     /// never sit beside the rebuilt chunk as a second ground surface.
     orphan_despawns: Vec<Entity>,
+    /// Chunks whose ground was withheld because only some DEM heights were
+    /// real; they are rebuilt when the DEM data is complete.
+    dem_partial_chunks: HashSet<i32>,
+    /// Next time to rebuild the withheld chunks.
+    dem_retry_at: Option<Instant>,
     /// Render-thread chunk streaming cost of the last frame (for timing logs).
     pub stream_ms: f32,
     /// Mesh buffers added to the scene in the last frame.
@@ -1596,6 +1601,8 @@ impl Default for OwData {
             stale_chunks: std::collections::HashMap::new(),
             pending_despawns: Vec::new(),
             orphan_despawns: Vec::new(),
+            dem_partial_chunks: HashSet::new(),
+            dem_retry_at: None,
             stream: None,
             initial_indices: HashSet::new(),
             initial_total: 0,
@@ -2078,6 +2085,7 @@ struct BuiltChunk {
     obstacles: Vec<(Vec3, Vec3)>,
     rt_tris: Vec<super::rt::RtTri>,
     tree_count: usize,
+    dem_partial: bool,
 }
 
 impl BuiltChunk {
@@ -2090,6 +2098,7 @@ impl BuiltChunk {
             obstacles: self.obstacles,
             rt_tris: self.rt_tris,
             tree_count: self.tree_count,
+            dem_partial: self.dem_partial,
         }
     }
 }
@@ -2104,6 +2113,7 @@ struct ChunkInstall {
     obstacles: Vec<(Vec3, Vec3)>,
     rt_tris: Vec<super::rt::RtTri>,
     tree_count: usize,
+    dem_partial: bool,
 }
 
 pub struct ChunkStreamer {
@@ -2291,6 +2301,7 @@ fn build_chunk_off_thread(inputs: &ChunkInputs, dem: &mut DemCache, job: &ChunkJ
             obstacles: Vec::new(),
             rt_tris: Vec::new(),
             tree_count: 0,
+            dem_partial: false,
         };
     }
     let started = std::time::Instant::now();
@@ -2310,6 +2321,7 @@ fn build_chunk_off_thread(inputs: &ChunkInputs, dem: &mut DemCache, job: &ChunkJ
         inputs.quality,
     );
     let tree_count = chunk.tree_count;
+    let dem_partial = chunk.dem_partial;
     let mut rt_tris = Vec::new();
     super::rt::collect_chunk_tris(&chunk, &mut rt_tris);
     // A worker only needs the ground around the chunk it is building; release
@@ -2399,6 +2411,7 @@ fn build_chunk_off_thread(inputs: &ChunkInputs, dem: &mut DemCache, job: &ChunkJ
         obstacles,
         rt_tris,
         tree_count,
+        dem_partial,
     }
 }
 
@@ -2409,6 +2422,33 @@ fn spawn_chunk_piece(
     idx: i32,
     piece: InstallPiece,
 ) -> Entity {
+    if super::builder::proof_sheets() {
+        let kind = match &piece.kind {
+            PieceKind::Ground => "ground".to_string(),
+            PieceKind::Glass => "glass".to_string(),
+            PieceKind::Surface(s) => format!("surface:{s:?}"),
+            PieceKind::Broad => "broad".to_string(),
+            PieceKind::Conifer => "conifer".to_string(),
+            PieceKind::Bush => "bush".to_string(),
+            PieceKind::Grass => "grass".to_string(),
+            PieceKind::Water => "water".to_string(),
+        };
+        let (mut y0, mut y1) = (f32::INFINITY, f32::NEG_INFINITY);
+        if let Some(bevy::mesh::VertexAttributeValues::Float32x3(ps)) =
+            piece.mesh.attribute(Mesh::ATTRIBUTE_POSITION)
+        {
+            for p in ps {
+                y0 = y0.min(p[1]);
+                y1 = y1.max(p[1]);
+            }
+        }
+        info!(
+            "OW_SHEET spawn chunk={idx} kind={kind} verts={} y_min={:.2} y_max={:.2}",
+            piece.mesh.count_vertices(),
+            if y0.is_finite() { y0 } else { f32::NAN },
+            if y1.is_finite() { y1 } else { f32::NAN }
+        );
+    }
     let mesh = meshes.add(piece.mesh);
     match piece.kind {
         PieceKind::Ground => commands
@@ -2505,9 +2545,21 @@ fn spawn_chunk_piece(
 }
 
 fn commit_install(data: &mut OwData, install: ChunkInstall) {
+    if install.dem_partial {
+        data.dem_partial_chunks.insert(install.idx);
+    } else {
+        data.dem_partial_chunks.remove(&install.idx);
+    }
     // The replacement is fully spawned in this same command buffer, so the
     // old chunk entities can go without ever leaving a blank frame.
     if let Some(old) = data.stale_chunks.remove(&install.idx) {
+        if super::builder::proof_sheets() {
+            info!(
+                "OW_SHEET commit chunk={} replaces {} old entity(ies)",
+                install.idx,
+                old.len()
+            );
+        }
         data.pending_despawns.extend(old);
     }
     if !install.rt_tris.is_empty() {
@@ -2639,6 +2691,12 @@ fn prune_chunks(
 ) {
     for (entity, chunk) in chunks {
         if !in_keep(chunk.0, lo, hi) {
+            if super::builder::proof_sheets() {
+                info!(
+                    "OW_SHEET despawn chunk={} entity={entity:?} (left range)",
+                    chunk.0
+                );
+            }
             commands.entity(entity).try_despawn();
             // Forget the freed chunk as well, so the streamer builds it
             // again when the train comes back to it.
@@ -5408,25 +5466,27 @@ fn project_features_indexed(
     for w in &corridor.water {
         let pts: Vec<Vec2> = w.points.iter().map(|p| local(*p)).collect();
         let c = centroid(&pts);
-        if !route_index.is_near(c, FEATURE_RANGE_M + 15.0) {
+        // Keep a water feature when any part of it is near the route. A long
+        // river or lake can pass the line while its centroid is far away.
+        if !pts
+            .iter()
+            .any(|p| route_index.is_near(*p, FEATURE_RANGE_M + 15.0))
+        {
             continue;
         }
         let radius = pts.iter().map(|p| p.distance(c)).fold(0.0f32, f32::max);
-        let s = nearest_s_index(&route_index, c);
+        let (mut s_lo, mut s_hi) = (f32::INFINITY, f32::NEG_INFINITY);
+        for p in &pts {
+            let ps = nearest_s_index(&route_index, *p);
+            s_lo = s_lo.min(ps);
+            s_hi = s_hi.max(ps);
+        }
+        let s = (s_lo + s_hi) * 0.5;
+        let radius = radius.max((s_hi - s_lo) * 0.5);
         let under_rail_bridge = alignment
             .structure_at(s)
             .is_some_and(|st| st.kind == AlignStructureKind::Bridge);
         if w.area && pts.len() >= 3 {
-            if !under_rail_bridge
-                && pts_near_clearance(
-                    alignment,
-                    &rails,
-                    &pts,
-                    clearance::clearance_half_width() + 1.0,
-                )
-            {
-                continue;
-            }
             // Standing water lies at the water surface in the DEM. The DEM
             // pixels over a lake or pond are flat at the water level, while
             // the filtered ground around them can stand several metres
@@ -5435,7 +5495,9 @@ fn project_features_indexed(
             // not its bounding circle: a curved river strip has its centroid
             // and circle points on roofs or banks, which used to put the
             // water sheet at roof height over the town. Use the lowest tenth
-            // of interior samples as the flat water surface.
+            // of interior samples as the flat water surface. Water triangles
+            // close to a track are left out in build_water, and each water
+            // vertex is capped by the local bank DEM there.
             let (mut x0, mut z0, mut x1, mut z1) = (
                 f32::INFINITY,
                 f32::INFINITY,
@@ -5449,7 +5511,7 @@ fn project_features_indexed(
                 z1 = z1.max(p.y);
             }
             let mut heights: Vec<f32> = Vec::new();
-            const N: usize = 8;
+            const N: usize = 16;
             for iy in 0..=N {
                 for ix in 0..=N {
                     let q = Vec2::new(
@@ -5460,6 +5522,19 @@ fn project_features_indexed(
                         continue;
                     }
                     let ll = from_local(alignment.origin, q);
+                    if let Ok(h) = dem.height(ll.lat, ll.lon) {
+                        let rel = h - alignment.base_elev_m;
+                        if rel.is_finite() {
+                            heights.push(rel);
+                        }
+                    }
+                }
+            }
+            if heights.len() < 3 {
+                // A thin curved river strip can slip between grid samples.
+                // Use its own outline DEM samples as a fallback.
+                for p in &pts {
+                    let ll = from_local(alignment.origin, *p);
                     if let Ok(h) = dem.height(ll.lat, ll.lon) {
                         let rel = h - alignment.base_elev_m;
                         if rel.is_finite() {
@@ -5926,6 +6001,8 @@ pub fn setup_openworld(
     data.stale_chunks.clear();
     data.pending_despawns.clear();
     data.orphan_despawns.clear();
+    data.dem_partial_chunks.clear();
+    data.dem_retry_at = None;
     data.chunk_wait.clear();
     data.startup_os_started = None;
     data.extension_failures = 0;
@@ -7726,6 +7803,31 @@ pub fn stream_openworld(
         )),
     );
 
+    // A chunk whose ground had missing DEM heights was installed with its
+    // ground hidden. Try it again after a short pause so the real heights
+    // install when the DEM source is reachable again.
+    if !data.dem_partial_chunks.is_empty() {
+        let due = data.dem_retry_at.is_none_or(|t| Instant::now() >= t);
+        if due {
+            data.dem_retry_at = Some(Instant::now() + std::time::Duration::from_secs(4));
+            let retry: Vec<i32> = data
+                .dem_partial_chunks
+                .iter()
+                .copied()
+                .filter(|idx| in_keep(*idx, lo, hi) && data.chunks.contains(idx))
+                .collect();
+            for idx in retry {
+                data.dem_partial_chunks.remove(&idx);
+                for (entity, chunk) in &chunks {
+                    if chunk.0 == idx {
+                        data.stale_chunks.entry(idx).or_default().push(entity);
+                    }
+                }
+                invalidate_chunk(&mut data, idx);
+            }
+        }
+    }
+
     // Safety fallback: a chunk already at the train must not be missing for
     // the frame. Normal play prefetches long before this can trigger.
     let urgent_lo = ((centre - URGENT_BEHIND_M).max(0.0) / CHUNK_LEN_M).floor() as i32;
@@ -8395,6 +8497,118 @@ mod stream_tests {
             "old ground is despawned once when the rebuilt chunk commits"
         );
         drop(data);
+        let _ = std::fs::remove_dir_all(&dem_root);
+    }
+
+    #[test]
+    fn chunk_rebuild_despawns_every_old_piece_and_keeps_one_ground() {
+        use super::super::corridor::CorridorData;
+        use super::super::graph::RoutePlan;
+        use super::super::route_build::{build_alignment_with_os, track_from_alignment};
+        let start = LatLon::new(56.0, -4.0);
+        let end = LatLon::new(56.01, -4.0);
+        let plan = RoutePlan {
+            start,
+            end,
+            points: vec![start, end],
+            length_m: haversine_m(start, end),
+            stations: Vec::new(),
+            start_snap_m: 0.0,
+            end_snap_m: 0.0,
+            electrified: false,
+            electrified_fraction: 0.0,
+            gauge_assumed: false,
+            maxspeed_kmh: None,
+            tracks_max: 1,
+            warnings: Vec::new(),
+            way_count: 0,
+        };
+        let alignment =
+            build_alignment_with_os(&plan, &CorridorData::default(), None, |_| Ok(30.0))
+                .expect("alignment");
+        let track = track_from_alignment(&alignment, "test", "test").expect("track");
+        let dem_root = std::env::temp_dir().join(format!(
+            "lts-rebuild-pieces-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        write_fake_dem_cache(&dem_root);
+        let inputs = ChunkInputs {
+            track: Arc::new(std::sync::RwLock::new(track.clone())),
+            quality: Quality::Low,
+            dem_root: dem_root.clone(),
+        };
+        let alignment = Arc::new(alignment);
+        let features = Arc::new(OwFeatures::default());
+        let job = ChunkJob {
+            idx: 0,
+            alignment: alignment.clone(),
+            features: features.clone(),
+        };
+        let mut worker_dem = DemCache::with_root(dem_root.clone());
+        let old = build_chunk_off_thread(&inputs, &mut worker_dem, &job);
+        let old_pieces = old.pieces.len();
+        assert!(old_pieces >= 2, "old chunk has ground and track pieces");
+        let ground_pieces = |built: &BuiltChunk| {
+            built
+                .pieces
+                .iter()
+                .filter(|p| matches!(p.kind, PieceKind::Ground))
+                .count()
+        };
+        assert_eq!(ground_pieces(&old), 1);
+        let mut data = OwData::default();
+        data.chunks.insert(0);
+        // Every old piece (ground, track, surfaces) is on screen and listed.
+        for _ in 0..old_pieces {
+            data.stale_chunks
+                .entry(0)
+                .or_default()
+                .push(Entity::PLACEHOLDER);
+        }
+        let mut partial = build_chunk_off_thread(&inputs, &mut worker_dem, &job).into_install();
+        for _ in 0..2 {
+            partial.spawned.push(Entity::PLACEHOLDER);
+        }
+        let (_tx, rx) = mpsc::channel();
+        data.stream = Some(ChunkStreamer {
+            queue: None,
+            shared_track: Arc::new(std::sync::RwLock::new(track)),
+            rx: Mutex::new(rx),
+            workers: Vec::new(),
+            pending: HashSet::new(),
+            ready: BTreeMap::new(),
+            installing: Some(partial),
+            stale: HashSet::new(),
+            last_dir: 1.0,
+            snapshot: None,
+        });
+        invalidate_chunk(&mut data, 0);
+        assert_eq!(
+            data.orphan_despawns.len(),
+            2,
+            "every spawned piece of the cancelled install is despawned"
+        );
+        let rebuilt = build_chunk_off_thread(&inputs, &mut worker_dem, &job);
+        assert_eq!(
+            ground_pieces(&rebuilt),
+            1,
+            "one ground surface after rebuild"
+        );
+        commit_install(&mut data, rebuilt.into_install());
+        assert!(data.chunks.contains(&0));
+        assert!(
+            data.stale_chunks.get(&0).is_none_or(Vec::is_empty),
+            "no old chunk piece stays listed after the rebuild"
+        );
+        assert_eq!(
+            data.pending_despawns.len(),
+            old_pieces,
+            "every old piece, not only the first ground, is despawned"
+        );
         let _ = std::fs::remove_dir_all(&dem_root);
     }
 
