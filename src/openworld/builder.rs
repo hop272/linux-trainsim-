@@ -33,9 +33,11 @@ use super::route_build::{
     AlignStructure, AlignStructureKind, Alignment, RoadCrossing, RoadCrossingKind, TUNNEL_ARCH_C,
     TUNNEL_ARCH_R, TUNNEL_BORE_FLOOR_DROP, TUNNEL_BORE_HALF_W,
 };
+#[allow(unused_imports)]
 use super::track_look::{
-    BED_JOIN_MAX_M, MIN_TRACK_SPACING_M, RAIL_TOP_ABOVE_BED_M, TrackBedSample, emit_track_bed,
-    emit_track_bed_ends, emit_track_bed_no_sleepers, emit_track_end_cap,
+    BED_GAP_DEPTH_M, BED_GAP_HALF_M, BED_JOIN_MAX_M, MIN_TRACK_SPACING_M, RAIL_TOP_ABOVE_BED_M,
+    TrackBedSample, bed_from_rail_top, emit_track_bed, emit_track_bed_ends,
+    emit_track_bed_no_sleepers, emit_track_end_cap, rail_top_from_bed,
 };
 use super::world::OwRoad;
 use super::world::{
