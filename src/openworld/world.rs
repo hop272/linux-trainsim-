@@ -5482,6 +5482,152 @@ fn add_rail_feature(
     true
 }
 
+/// Canonicalise shared OSM way ends and merge two-way continuation chains
+/// into one mesh polyline. A node with three or more arms is a real junction
+/// and is left as separate ways, all ending at the same exact point.
+pub(crate) fn join_osm_rail_ends(
+    raw_rails: Vec<(i64, Vec<Vec2>, bool, bool)>,
+    trims: &[super::turnout_world::WorldTrim],
+) -> Vec<(i64, Vec<Vec2>, bool, bool)> {
+    type EndKey = (u32, u32);
+    let end_key = |p: Vec2| -> EndKey { (p.x.to_bits(), p.y.to_bits()) };
+    // A shared node can be an interior vertex of one way and an end of
+    // another (for example a branch leaving a through way). Split ways at
+    // every such node first, so every branch reaches the exact node and the
+    // builder resamples each piece with the node pinned.
+    let mut node_rails: HashMap<EndKey, usize> = HashMap::new();
+    for (_, pts, _, _) in &raw_rails {
+        let mut seen: HashSet<EndKey> = HashSet::new();
+        for p in pts {
+            let key = end_key(*p);
+            if seen.insert(key) {
+                *node_rails.entry(key).or_insert(0) += 1;
+            }
+        }
+    }
+    let mut split_rails: Vec<(i64, Vec<Vec2>, bool, bool)> = Vec::with_capacity(raw_rails.len());
+    for (id, pts, is_route, connector) in raw_rails {
+        if pts.len() < 2 {
+            continue;
+        }
+        let mut start = 0usize;
+        for i in 1..pts.len().saturating_sub(1) {
+            let key = end_key(pts[i]);
+            if node_rails.get(&key).copied().unwrap_or(0) >= 2 {
+                split_rails.push((id, pts[start..=i].to_vec(), is_route, connector));
+                start = i;
+            }
+        }
+        split_rails.push((id, pts[start..].to_vec(), is_route, connector));
+    }
+    let mut canonical: HashMap<EndKey, Vec2> = HashMap::new();
+    for (_, pts, _, _) in &split_rails {
+        if pts.len() < 2 {
+            continue;
+        }
+        canonical.entry(end_key(pts[0])).or_insert(pts[0]);
+        canonical
+            .entry(end_key(*pts.last().unwrap()))
+            .or_insert(*pts.last().unwrap());
+    }
+    let mut rails: Vec<(i64, Vec<Vec2>, bool, bool)> = split_rails
+        .into_iter()
+        .map(|(id, mut pts, is_route, connector)| {
+            if pts.len() >= 2 {
+                let first = end_key(pts[0]);
+                let last = end_key(*pts.last().unwrap());
+                pts[0] = canonical[&first];
+                let n = pts.len() - 1;
+                pts[n] = canonical[&last];
+            }
+            (id, pts, is_route, connector)
+        })
+        .collect();
+    let mut degree: HashMap<EndKey, usize> = HashMap::new();
+    for (_, pts, _, _) in &rails {
+        if pts.len() < 2 {
+            continue;
+        }
+        *degree.entry(end_key(pts[0])).or_insert(0) += 1;
+        *degree.entry(end_key(*pts.last().unwrap())).or_insert(0) += 1;
+    }
+    let trimmed: HashSet<i64> = trims.iter().map(|t| t.way_id).collect();
+    let mergeable: Vec<bool> = rails
+        .iter()
+        .map(|(id, pts, is_route, connector)| {
+            pts.len() >= 2 && !is_route && !connector && !trimmed.contains(id)
+        })
+        .collect();
+    let mut used = vec![false; rails.len()];
+    let mut out = Vec::with_capacity(rails.len());
+    for i in 0..rails.len() {
+        if used[i] || !mergeable[i] {
+            continue;
+        }
+        used[i] = true;
+        let first_id = rails[i].0;
+        let mut chain = rails[i].1.clone();
+        // Attach continuation ways at the back of the chain while the node
+        // has exactly two arms (one on each side). Never merge a junction.
+        loop {
+            let key = end_key(*chain.last().unwrap());
+            if degree.get(&key).copied().unwrap_or(0) != 2 {
+                break;
+            }
+            let next = (0..rails.len()).find(|&j| {
+                if used[j] || !mergeable[j] || rails[j].1.len() < 2 {
+                    return false;
+                }
+                let a = end_key(rails[j].1[0]);
+                let b = end_key(*rails[j].1.last().unwrap());
+                a == key || b == key
+            });
+            let Some(j) = next else { break };
+            used[j] = true;
+            let pts = &rails[j].1;
+            if end_key(pts[0]) == key {
+                chain.extend_from_slice(&pts[1..]);
+            } else {
+                chain.extend(pts[..pts.len() - 1].iter().rev().copied());
+            }
+        }
+        // Also attach at the front so a chain is not split by scan order.
+        loop {
+            let key = end_key(chain[0]);
+            if degree.get(&key).copied().unwrap_or(0) != 2 {
+                break;
+            }
+            let next = (0..rails.len()).find(|&j| {
+                if used[j] || !mergeable[j] || rails[j].1.len() < 2 {
+                    return false;
+                }
+                let a = end_key(rails[j].1[0]);
+                let b = end_key(*rails[j].1.last().unwrap());
+                a == key || b == key
+            });
+            let Some(j) = next else { break };
+            used[j] = true;
+            let pts = &rails[j].1;
+            let mut front = Vec::with_capacity(pts.len() + chain.len());
+            if end_key(*pts.last().unwrap()) == key {
+                front.extend_from_slice(pts);
+            } else {
+                front.extend(pts.iter().rev().copied());
+            }
+            front.pop();
+            front.extend_from_slice(&chain);
+            chain = front;
+        }
+        out.push((first_id, chain, false, false));
+    }
+    for (i, rail) in rails.into_iter().enumerate() {
+        if !used[i] {
+            out.push(rail);
+        }
+    }
+    out
+}
+
 /// Project every corridor feature into local metres, keeping only what lies
 /// within `FEATURE_RANGE_M` of the railway.
 pub fn project_features(
@@ -5779,7 +5925,10 @@ fn project_features_indexed(
     let raw_rails = if nwr_present {
         merge_nwr_chains(corridor, raw_rails, &replaced_nwr, origin)
     } else {
-        raw_rails
+        // Join two-way OSM continuations at their shared node before the
+        // builder resamples each line, so ballast, sleepers and rails use
+        // one joined polyline with no duplicate seam or gap.
+        join_osm_rail_ends(raw_rails, &plan.trims)
     };
     if nwr_present {
         info!(

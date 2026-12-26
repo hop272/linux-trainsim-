@@ -11169,6 +11169,100 @@ mod tests {
     }
 
     #[test]
+    fn joined_split_rail_mesh_has_a_sleeper_at_the_shared_node_not_a_gap() {
+        let (alignment, track, mut dem, _) = sample_alignment();
+        let base = alignment.local_at(300.0).0;
+        let ahead = alignment.local_at(350.0).0;
+        let dir = (ahead - base).normalize_or_zero();
+        let right = Vec2::new(-dir.y, dir.x);
+        // Put the split line beside the driven route so the route sleepers
+        // do not hide the junction seam we are checking.
+        let node = base + right * 15.0;
+        let node_s = nearest_s_continuous(&alignment, node);
+        let shift = frame_shift(&alignment, &track, node_s);
+        let node_w = node + shift;
+        let make = |rails: Vec<Vec<Vec2>>| {
+            let mut features = OwFeatures::default();
+            for pts in rails {
+                features.rails.push(super::super::world::OwRail {
+                    source: "OSM",
+                    points: pts,
+                    s: 300.0,
+                    radius: 100.0,
+                    connector: false,
+                    look: 0,
+                });
+            }
+            features
+        };
+        let nearest_sleeper = |chunk: &PhotoChunk| -> f32 {
+            mesh_of(chunk, Surface::Sleeper)
+                .map(|m| {
+                    m.boxes
+                        .iter()
+                        .map(|(lo, hi)| {
+                            let c = (*lo + *hi) * 0.5;
+                            Vec2::new(c.x, c.z).distance(node_w)
+                        })
+                        .fold(f32::INFINITY, f32::min)
+                })
+                .unwrap_or(f32::INFINITY)
+        };
+        let split = make(vec![
+            vec![node - dir * 80.0, node],
+            vec![node, node + dir * 80.0],
+        ]);
+        let chunk_split = build_photo_chunk(
+            &alignment,
+            &split,
+            &mut dem,
+            &track,
+            0.0,
+            600.0,
+            Quality::Low,
+        );
+        let split_near = nearest_sleeper(&chunk_split);
+        assert!(
+            split_near > 0.4,
+            "separate ways clip the sleeper at the split node: {split_near}"
+        );
+        let joined = make(vec![vec![node - dir * 80.0, node, node + dir * 80.0]]);
+        let chunk_joined = build_photo_chunk(
+            &alignment,
+            &joined,
+            &mut dem,
+            &track,
+            0.0,
+            600.0,
+            Quality::Low,
+        );
+        let joined_near = nearest_sleeper(&chunk_joined);
+        assert!(
+            joined_near < 0.35,
+            "joined ways keep the sleeper grid across the shared node: {joined_near} (node_w {node_w:?}, node {node:?})"
+        );
+        // No sleeper is drawn twice at the shared node.
+        let sleepers = mesh_of(&chunk_joined, Surface::Sleeper).expect("sleepers");
+        let near: Vec<((Vec3, Vec3), Vec3)> = sleepers
+            .boxes
+            .iter()
+            .map(|b| (*b, (b.0 + b.1) * 0.5))
+            .filter(|(_, c)| Vec2::new(c.x, c.z).distance(node_w) < 1.0)
+            .collect();
+        for i in 0..near.len() {
+            for j in i + 1..near.len() {
+                let same_center = (near[i].1 - near[j].1).length() < 0.05;
+                let same_box = (near[i].0.0 - near[j].0.0).length() < 0.01
+                    && (near[i].0.1 - near[j].0.1).length() < 0.01;
+                assert!(
+                    !(same_center && same_box),
+                    "duplicate sleeper at the shared node"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn switch_at_chunk_boundary_builds_once_only() {
         let (alignment, track, mut dem, features, turnout) = turnout_fixture(8.0);
         let node = turnout.node;

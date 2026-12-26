@@ -804,7 +804,7 @@ struct RawElement {
     #[serde(default)]
     tags: Option<serde_json::Map<String, serde_json::Value>>,
     #[serde(default)]
-    geometry: Option<Vec<GeoPoint>>,
+    geometry: Option<Vec<Option<GeoPoint>>>,
 }
 
 impl RawElement {
@@ -812,12 +812,30 @@ impl RawElement {
         let mut points = Vec::new();
         if let Some(geometry) = &self.geometry {
             for p in geometry {
-                if let (Some(lat), Some(lon)) = (p.lat, p.lon) {
-                    points.push(LatLon::new(lat, lon));
+                if let Some(GeoPoint {
+                    lat: Some(lat),
+                    lon: Some(lon),
+                }) = p
+                {
+                    points.push(LatLon::new(*lat, *lon));
                 }
             }
         }
         points
+    }
+
+    /// True when the geometry is absent or contains a missing node. Such a
+    /// way cannot be joined at its shared nodes, so it is skipped as broken
+    /// data instead of leaving an end in space.
+    fn broken_geometry(&self) -> bool {
+        let Some(geometry) = &self.geometry else {
+            return true;
+        };
+        geometry.iter().any(|p| {
+            p.as_ref()
+                .and_then(|p| p.lat.zip(p.lon))
+                .map_or(true, |(lat, lon)| !lat.is_finite() || !lon.is_finite())
+        })
     }
 }
 
@@ -1234,8 +1252,21 @@ impl CorridorParser {
         if kind != "way" {
             return;
         }
+        if tag(tags, "railway").is_some() && el.broken_geometry() {
+            if tag(tags, "railway").is_some_and(|r| RAIL_KINDS.split('|').any(|k| k == r)) {
+                bevy::log::warn!(
+                    "Open World OSM rail way {id}: missing node or broken geometry; way skipped"
+                );
+            }
+            return;
+        }
         let points = el.points();
         if points.len() < 2 {
+            if tag(tags, "railway").is_some_and(|r| RAIL_KINDS.split('|').any(|k| k == r)) {
+                bevy::log::warn!(
+                    "Open World OSM rail way {id}: fewer than two points; way skipped"
+                );
+            }
             return;
         }
 
