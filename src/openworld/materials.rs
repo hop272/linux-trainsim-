@@ -132,6 +132,12 @@ pub const WIND_BROADLEAF: Vec4 = Vec4::new(0.75, 0.22, 0.035, 0.62);
 pub const WIND_CONIFER: Vec4 = Vec4::new(0.60, 0.16, 0.025, 0.62);
 pub const WIND_BUSH: Vec4 = Vec4::new(1.25, 0.09, 0.02, 0.62);
 pub const WIND_GRASS: Vec4 = Vec4::new(2.30, 0.11, 0.03, 0.62);
+/// Muted natural greens for the leaf cards. The old tints plus the doubled
+/// leaf term in the shader clipped sunlit grass and conifer tips to white.
+pub const FOLIAGE_BROADLEAF_TINT: [f32; 3] = [0.46, 0.62, 0.32];
+pub const FOLIAGE_CONIFER_TINT: [f32; 3] = [0.34, 0.50, 0.32];
+pub const FOLIAGE_BUSH_TINT: [f32; 3] = [0.38, 0.53, 0.27];
+pub const FOLIAGE_GRASS_TINT: [f32; 3] = [0.32, 0.44, 0.22];
 
 fn foliage_material(
     card: Handle<Image>,
@@ -451,8 +457,10 @@ pub fn create_materials(
             ..default()
         },
         extension: OwGroundExt {
-            // 4.6 m photo tile, normal strength, macro variation, roughness scale.
-            params: Vec4::new(5.5, 0.8, 1.0, 1.0),
+            // 5.5 m photo tile, gentle normal strength so grazing slopes do
+            // not turn the photo normal map into long lit streaks, macro
+            // variation, roughness scale.
+            params: Vec4::new(5.5, 0.15, 1.0, 1.0),
             grass_a,
             grass_n,
             meadow_a,
@@ -471,7 +479,7 @@ pub fn create_materials(
     out.foliage_broad = foliage_mats.add(foliage_material(
         textures.foliage_broad.clone(),
         WIND_BROADLEAF,
-        [0.62, 0.78, 0.44],
+        FOLIAGE_BROADLEAF_TINT,
         0.82,
     ));
     // The conifer sprays use the broadleaf leaf card. Under the foliage
@@ -480,13 +488,13 @@ pub fn create_materials(
     out.foliage_conifer = foliage_mats.add(foliage_material(
         textures.foliage_broad.clone(),
         WIND_CONIFER,
-        [0.46, 0.64, 0.44],
+        FOLIAGE_CONIFER_TINT,
         0.84,
     ));
     out.bush = foliage_mats.add(foliage_material(
         textures.foliage_broad.clone(),
         WIND_BUSH,
-        [0.58, 0.74, 0.42],
+        FOLIAGE_BUSH_TINT,
         0.84,
     ));
     out.grass = foliage_mats.add(foliage_material(
@@ -494,7 +502,7 @@ pub fn create_materials(
         WIND_GRASS,
         // The grass photo is pale and dry: a deeper green tint reads as
         // lineside grass instead of pale specks on the ground.
-        [0.62, 0.74, 0.44],
+        FOLIAGE_GRASS_TINT,
         0.86,
     ));
 
