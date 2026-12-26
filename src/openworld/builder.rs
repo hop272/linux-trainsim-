@@ -34,9 +34,8 @@ use super::route_build::{
     TUNNEL_ARCH_R, TUNNEL_BORE_FLOOR_DROP, TUNNEL_BORE_HALF_W,
 };
 use super::track_look::{
-    BED_GAP_DEPTH_M, BED_GAP_HALF_M, BED_JOIN_MAX_M, MIN_TRACK_SPACING_M, RAIL_TOP_ABOVE_BED_M,
-    TrackBedSample, emit_track_bed, emit_track_bed_ends, emit_track_bed_no_sleepers,
-    emit_track_end_cap,
+    BED_JOIN_MAX_M, MIN_TRACK_SPACING_M, RAIL_TOP_ABOVE_BED_M, TrackBedSample, emit_track_bed,
+    emit_track_bed_ends, emit_track_bed_no_sleepers, emit_track_end_cap,
 };
 use super::world::OwRoad;
 use super::world::{
@@ -2121,11 +2120,12 @@ fn bed_neighbor_dists(
 }
 
 /// Ballast top edge and whether this side is joined to a neighbour. When the
-/// beds would overlap, each bed stops short of the midpoint by half the gap,
-/// so the two beds meet as one formation with a small central trough.
+/// beds would overlap, each bed stops exactly at the midpoint between the two
+/// tracks, so the two tops meet edge to edge as one formation with no gap and
+/// no overlap. The outer shoulders are then built only on the free sides.
 fn bed_edge(neighbor_d: f32) -> (f32, bool) {
     if neighbor_d.is_finite() && neighbor_d <= BED_JOIN_MAX_M {
-        ((neighbor_d * 0.5 - BED_GAP_HALF_M).max(1.0), true)
+        (neighbor_d * 0.5, true)
     } else {
         (BALLAST_HALF_W, false)
     }
@@ -2330,10 +2330,9 @@ fn build_track(
         emit_track_bed_ends(chunk, &[sa, sb], a <= 1e-3, b >= len - 1e-3);
     }
 
-    // Signals: a post with a small head beside the line it controls. The
-    // mapped point may sit on the centre line, so place the post outside the
-    // loading gauge of every running line, on the mapped side when that side
-    // is clear.
+    // Signals: a dark post with a small black head beside the line it
+    // controls. A light pole reads as a stray light-blue line over the
+    // ground, so the post and head use dark steel.
     for sig in &features.signals {
         let Some((s, local_p)) = signal_beside_track(alignment, features, *sig) else {
             continue;
@@ -2345,19 +2344,19 @@ fn build_track(
         let p = local_p + shift;
         let g = terrain_height(alignment, dem, local_p);
         let yaw = track.sample(s.clamp(0.0, alignment.length_m)).heading;
-        chunk.solid(Surface::MastSteel).box_yaw(
+        chunk.solid(Surface::Concrete).box_yaw(
             Vec3::new(p.x, g + 2.2, p.y),
-            Vec3::new(0.07, 2.2, 0.07),
+            Vec3::new(0.075, 2.2, 0.075),
             yaw,
             1.0,
-            [0.8, 0.82, 0.85, 1.0],
+            [0.20, 0.22, 0.24, 1.0],
         );
-        chunk.solid(Surface::Wire).box_yaw(
+        chunk.solid(Surface::MetalClad).box_yaw(
             Vec3::new(p.x, g + 4.2, p.y),
             Vec3::new(0.22, 0.42, 0.14),
             yaw,
             1.0,
-            WHITE,
+            [0.10, 0.11, 0.12, 1.0],
         );
     }
 
@@ -6132,7 +6131,10 @@ fn build_street_furniture(
     waters: &[WaterBed],
 ) {
     let in_chunk = |s: f32| s >= s0 - 1.0 && s <= s1 + 1.0;
-    let steel = [0.52, 0.56, 0.60, 1.0];
+    // Street furniture steel is dark galvanised grey, not light blue, so a
+    // thin rail, post or pole never reads as a stray light-blue guide line.
+    let steel = [0.34, 0.36, 0.38, 1.0];
+    let lamp_steel = [0.20, 0.22, 0.24, 1.0];
 
     // Street lamps: pole, arm and a pale warm lamp head.
     for l in &features.lamps {
@@ -6147,19 +6149,19 @@ fn build_street_furniture(
         let shift = frame_shift(alignment, track, l.s);
         let p = l.pos + shift;
         let g = ground_surface(alignment, dem, &features.rails, pads, waters, p, shift);
-        chunk.solid(Surface::MastSteel).box_yaw(
+        chunk.solid(Surface::Concrete).box_yaw(
             Vec3::new(p.x, g + 3.6, p.y),
-            Vec3::new(0.07, 3.6, 0.07),
+            Vec3::new(0.09, 3.6, 0.09),
             0.0,
             1.0,
-            steel,
+            lamp_steel,
         );
-        chunk.solid(Surface::MastSteel).box_yaw(
+        chunk.solid(Surface::Concrete).box_yaw(
             Vec3::new(p.x, g + 7.22, p.y),
             Vec3::new(0.45, 0.05, 0.05),
             0.0,
             0.5,
-            steel,
+            lamp_steel,
         );
         chunk.solid(Surface::FrameWhite).box_yaw(
             Vec3::new(p.x + 0.38, g + 7.14, p.y),
@@ -6171,6 +6173,8 @@ fn build_street_furniture(
     }
 
     // Road traffic signal poles: a dark pole and head with three lenses.
+    // The pole is dark so it reads as a signal post, not a thin light-blue
+    // line lying over the ground beside the line.
     for t in &features.traffic_signals {
         if !in_chunk(t.s) {
             continue;
@@ -6183,12 +6187,12 @@ fn build_street_furniture(
         let shift = frame_shift(alignment, track, t.s);
         let p = t.pos + shift;
         let g = ground_surface(alignment, dem, &features.rails, pads, waters, p, shift);
-        chunk.solid(Surface::MastSteel).box_yaw(
+        chunk.solid(Surface::Concrete).box_yaw(
             Vec3::new(p.x, g + 1.9, p.y),
-            Vec3::new(0.055, 1.9, 0.055),
+            Vec3::new(0.065, 1.9, 0.065),
             0.0,
             1.0,
-            steel,
+            lamp_steel,
         );
         chunk.solid(Surface::MetalClad).box_yaw(
             Vec3::new(p.x, g + 3.35, p.y),
@@ -6427,12 +6431,12 @@ fn build_street_furniture(
                             prev = None;
                             continue;
                         }
-                        chunk.solid(Surface::MetalClad).box_yaw(
+                        chunk.solid(Surface::Concrete).box_yaw(
                             Vec3::new(q.x, g + 0.35, q.y),
                             Vec3::new(0.05, 0.35, 0.05),
                             yaw,
                             1.0,
-                            steel,
+                            lamp_steel,
                         );
                         if let Some((pq, pg)) = prev {
                             let d = q - pq;
@@ -6440,12 +6444,12 @@ fn build_street_furniture(
                             if l > 0.05 {
                                 let m = (pq + q) * 0.5;
                                 let mg = (pg + g) * 0.5;
-                                chunk.solid(Surface::MetalClad).box_yaw(
+                                chunk.solid(Surface::Concrete).box_yaw(
                                     Vec3::new(m.x, mg + 0.62, m.y),
                                     Vec3::new(0.04, 0.14, l * 0.5),
                                     d.x.atan2(d.y),
                                     1.0,
-                                    [0.66, 0.70, 0.74, 1.0],
+                                    [0.26, 0.28, 0.30, 1.0],
                                 );
                             }
                         }
@@ -8969,7 +8973,7 @@ mod tests {
     }
 
     #[test]
-    fn parallel_track_beds_join_at_real_spacing_with_a_small_gap() {
+    fn parallel_track_beds_join_at_real_spacing_with_no_gap() {
         let (alignment, track, mut dem, mut features) = sample_alignment();
         // Straight north alignment: right of the route is -x. Put the second
         // line at the UK double-track spacing of 3.4 m.
@@ -8999,10 +9003,9 @@ mod tests {
         let gap = 3.4 - edge_r - edge_r;
         assert!(join_r);
         assert!(
-            (gap - 2.0 * BED_GAP_HALF_M).abs() < 1e-3,
-            "small gap: {gap}"
+            gap.abs() < 1e-3,
+            "shared bed meets at the midpoint with no gap: {gap}"
         );
-        assert!(gap > 0.2 && gap < 0.5, "the beds do not overlap: {gap}");
         assert!(
             edge_r < BALLAST_HALF_W,
             "inner edge stops short of neighbour"
@@ -10761,6 +10764,67 @@ mod tests {
         }
         features.turnouts.push(turnout.clone());
         (alignment, track, dem, features, turnout)
+    }
+
+    #[test]
+    fn tracks_through_a_switch_share_one_ballast_bed() {
+        let (alignment, track, mut dem, features, turnout) = turnout_fixture(8.0);
+        let layout = turnout_layout(&turnout).expect("layout");
+        let chunk = build_photo_chunk(
+            &alignment,
+            &features,
+            &mut dem,
+            &track,
+            0.0,
+            600.0,
+            Quality::Low,
+        );
+        let ballast = mesh_of(&chunk, Surface::Ballast).expect("ballast");
+        let node_s = nearest_s_continuous(&alignment, layout.node);
+        let shift = frame_shift(&alignment, &track, node_s);
+        let mut covered = |p: Vec2| -> bool {
+            let world = p + shift;
+            let cs = nearest_s_continuous(&alignment, p).clamp(0.0, alignment.length_m);
+            let top = track.sample(cs).position.y - BALLAST_DEPTH_M;
+            for tri in ballast.indices.chunks(3) {
+                let ps: Vec<Vec3> = tri
+                    .iter()
+                    .map(|&i| Vec3::from_array(ballast.positions[i as usize]))
+                    .collect();
+                let (a, b, c) = (ps[0], ps[1], ps[2]);
+                let d = (b.x - a.x) * (c.z - a.z) - (c.x - a.x) * (b.z - a.z);
+                if d.abs() < 1e-9 {
+                    continue;
+                }
+                let u = ((b.x - world.x) * (c.z - world.y) - (c.x - world.x) * (b.z - world.y)) / d;
+                let v = ((c.x - world.x) * (a.z - world.y) - (a.x - world.x) * (c.z - world.y)) / d;
+                let w = 1.0 - u - v;
+                if u < -1e-4 || v < -1e-4 || w < -1e-4 {
+                    continue;
+                }
+                let y = a.y * u + b.y * v + c.y * w;
+                if (y - top).abs() < 0.2 {
+                    return true;
+                }
+            }
+            false
+        };
+        let raw_th = resample_rail_line(&turnout.through, 2.0);
+        let raw_dv = resample_rail_line(&turnout.diverging, 2.0);
+        for s in [
+            layout.frog_through,
+            (layout.heel_through + layout.check_end_through) * 0.5,
+        ] {
+            let (p, _, _) = turnout_frame_at(&raw_th, s);
+            assert!(covered(p), "through road ballast missing at arc {s}");
+        }
+        for s in [
+            layout.frog_div,
+            (layout.frog_div + layout.check_end_div) * 0.5,
+        ] {
+            let (p, _, _) = turnout_frame_at(&raw_dv, s);
+            assert!(covered(p), "diverging road ballast missing at arc {s}");
+        }
     }
 
     fn mesh_of<'a>(chunk: &'a PhotoChunk, surface: Surface) -> Option<&'a PhotoMesh> {
