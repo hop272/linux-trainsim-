@@ -782,6 +782,56 @@ fn flat_plan() -> super::graph::RoutePlan {
     }
 }
 
+/// Offline: a cross slope in the ground never tilts the train. The body
+/// follows only the rail cant, and its root stays on the rail top centre.
+#[test]
+fn spawn_tilt_follows_the_rail_cant_and_not_the_ground_slope() {
+    use super::corridor::CorridorData;
+    use super::route_build::{build_alignment, track_from_alignment};
+    let plan = flat_plan();
+    let corridor = CorridorData::default();
+    // A steep side slope across the line (ground rises to the north).
+    let alignment = build_alignment(&plan, &corridor, |p| {
+        Ok((100.0 + (p.lat - 56.0) * 2000.0) as f32)
+    })
+    .expect("alignment");
+    let mut track = track_from_alignment(&alignment, "slope", "test").expect("track");
+    let spec = crate::trains::TrainCatalog::builtin().trains[0]
+        .spec
+        .clone();
+    let physics = spec.vehicle_physics(0);
+    let s = track.length * 0.5;
+    let level = crate::physics::spawn_frame(&physics, &track, s);
+    assert!(
+        level.roll_rad.abs() < 1e-5,
+        "ground cross slope must not roll the train: {}",
+        level.roll_rad
+    );
+    track.set_constant_cant(0.05);
+    let canted = crate::physics::spawn_frame(&physics, &track, s);
+    let expected = crate::physics::placement::cant_roll_rad(0.05);
+    assert!(
+        (canted.roll_rad - expected).abs() < 1e-5,
+        "roll {} vs rail cant {}",
+        canted.roll_rad,
+        expected
+    );
+    let rail_top = track.rail_top(s);
+    let root = canted.root_origin();
+    assert!(
+        (root.y - rail_top.y).abs() < 1e-3,
+        "root y {} vs rail top {}",
+        root.y,
+        rail_top.y
+    );
+    assert!(
+        (root.x - rail_top.x).abs() < 1e-3,
+        "root x {} vs rail top {}",
+        root.x,
+        rail_top.x
+    );
+}
+
 /// Offline: the rail profile follows the ground on a flat line, keeps the
 /// requested limit and electrification, and gives a usable game track.
 #[test]
@@ -1444,6 +1494,151 @@ fn world_features_have_no_rail_from_a_dead_line() {
     assert_eq!(bad.rails.len(), live.rails.len(), "dead line adds no rail");
     let sum_s = |f: &super::world::OwFeatures| f.rails.iter().map(|r| r.s).sum::<f32>();
     assert!((sum_s(&bad) - sum_s(&live)).abs() < 0.01);
+}
+
+/// Broken OSM geometry (a missing node in a way) is skipped and logged, so
+/// the branch is never left as a separate end in space.
+#[test]
+fn broken_osm_way_with_missing_node_is_skipped() {
+    use super::corridor::parse_overpass_corridor;
+    use super::fetch::parse_overpass_rail;
+    let bbox = Bbox::new(56.0, -3.01, 56.03, -2.98);
+    let json = r#"{"elements":[
+        {"type":"way","id":1,"tags":{"railway":"rail"},"geometry":[
+            {"lat":56.0,"lon":-3.0},{"lat":56.01,"lon":-3.0}]},
+        {"type":"way","id":2,"tags":{"railway":"rail"},"geometry":[
+            {"lat":56.01,"lon":-3.0},{"lat":null,"lon":-3.0},{"lat":56.02,"lon":-3.0}]}
+    ]}"#;
+    let rail = parse_overpass_rail(json, bbox).expect("parse rail");
+    let ids: Vec<i64> = rail.ways.iter().map(|w| w.tags.way_id).collect();
+    assert_eq!(ids, vec![1], "broken way must be skipped by the map reader");
+    let corridor = parse_overpass_corridor(json, bbox).expect("parse corridor");
+    let ids: Vec<i64> = corridor.rail.ways.iter().map(|w| w.tags.way_id).collect();
+    assert_eq!(
+        ids,
+        vec![1],
+        "broken way must be skipped by the world reader"
+    );
+}
+
+/// Two ways that share a node join into one mesh polyline with no seam. A
+/// node with three arms stays a junction, and all arms keep the exact point.
+#[test]
+fn shared_node_ways_join_to_one_polyline_or_one_shared_junction_point() {
+    use super::turnout_world::WorldTrim;
+    use super::world::join_osm_rail_ends;
+    let node = Vec2::new(0.0, 0.0);
+    let split = vec![
+        (1, vec![Vec2::new(-100.0, 0.0), node], false, false),
+        (2, vec![node, Vec2::new(100.0, 0.0)], false, false),
+    ];
+    let joined = join_osm_rail_ends(split, &[] as &[WorldTrim]);
+    assert_eq!(joined.len(), 1, "split continuation must merge back");
+    assert_eq!(joined[0].1.len(), 3, "shared node kept once");
+    assert_eq!(joined[0].1[1], node);
+    let length: f32 = joined[0].1.windows(2).map(|w| w[0].distance(w[1])).sum();
+    assert!((length - 200.0).abs() < 0.01, "no gap or double length");
+
+    // Three ways meeting at one node: never merged into one way, and all
+    // branches end at the exact same shared point.
+    let junction = vec![
+        (1, vec![Vec2::new(-80.0, 0.0), node], false, false),
+        (2, vec![Vec2::new(80.0, 0.0), node], false, false),
+        (3, vec![Vec2::new(0.0, 80.0), node], false, false),
+    ];
+    let kept = join_osm_rail_ends(junction, &[] as &[WorldTrim]);
+    assert_eq!(kept.len(), 3, "a three-way junction must not merge ways");
+    for (_, pts, _, _) in &kept {
+        assert!(
+            pts.iter().any(|p| *p == node),
+            "every branch must reach the shared node"
+        );
+    }
+
+    // Two ends that do not share a node are never guessed together.
+    let apart = vec![
+        (
+            1,
+            vec![Vec2::new(-100.0, 0.0), Vec2::new(0.0, 0.0)],
+            false,
+            false,
+        ),
+        (
+            2,
+            vec![Vec2::new(0.5, 0.0), Vec2::new(100.0, 0.0)],
+            false,
+            false,
+        ),
+    ];
+    let kept = join_osm_rail_ends(apart, &[] as &[WorldTrim]);
+    assert_eq!(kept.len(), 2, "no guessed join without a shared node");
+}
+
+/// Fitting a through way must keep a shared node that lies in its middle.
+/// The mesh join then splits the through way at that node into three arms,
+/// all meeting at the exact same point.
+#[test]
+fn fitted_osm_shared_node_stays_and_splits_into_three_connected_arms() {
+    use super::junction::detect;
+    use super::route_build::to_local;
+    use super::track_align::fit_corridor_osm_rail;
+    use super::turnout_world::WorldTrim;
+    use super::world::join_osm_rail_ends;
+    let node = LatLon::new(56.0, -2.95);
+    let mut corridor = super::corridor::CorridorData::default();
+    corridor.rail.ways.push(RailWay {
+        tags: tags(1, "contact_line"),
+        points: vec![
+            LatLon::new(56.0, -3.0),
+            LatLon::new(56.0, -2.975),
+            node,
+            LatLon::new(56.0, -2.925),
+            LatLon::new(56.0, -2.90),
+        ],
+    });
+    corridor.rail.ways.push(RailWay {
+        tags: tags(2, "contact_line"),
+        points: vec![node, LatLon::new(56.01, -2.95), LatLon::new(56.02, -2.95)],
+    });
+    fit_corridor_osm_rail(&mut corridor);
+    let main = &corridor.rail.ways[0];
+    let branch = &corridor.rail.ways[1];
+    assert!(
+        main.points.iter().any(|p| haversine_m(*p, node) < 1e-6),
+        "fitting dropped the interior shared node"
+    );
+    assert!(
+        haversine_m(branch.points[0], node) < 1e-6,
+        "branch no longer starts at the shared node"
+    );
+    let det = detect(&corridor.rail.ways);
+    assert!(
+        det.junctions
+            .iter()
+            .any(|j| haversine_m(j.node, node) < 1e-6),
+        "junction detection lost the shared node"
+    );
+    let origin = LatLon::new(56.0, -3.0);
+    let local_node = to_local(origin, node);
+    let raw: Vec<(i64, Vec<Vec2>, bool, bool)> = corridor
+        .rail
+        .ways
+        .iter()
+        .map(|w| {
+            (
+                w.tags.way_id,
+                w.points.iter().map(|p| to_local(origin, *p)).collect(),
+                false,
+                false,
+            )
+        })
+        .collect();
+    let joined = join_osm_rail_ends(raw, &[] as &[WorldTrim]);
+    assert_eq!(joined.len(), 3, "through way must split at the shared node");
+    for (_, pts, _, _) in &joined {
+        let reaches_node = pts.iter().any(|p| p.distance(local_node) < 1e-3);
+        assert!(reaches_node, "branch stops short of the shared node");
+    }
 }
 
 // --- Bridges, tunnels, cuttings and embankments from OSM tags -----------------

@@ -135,6 +135,7 @@ fn camera_eye_does_not_jump_at_a_tdb_heading_step() {
             start_y: 0.0,
             start_z: 0.0,
             heading: 0.0,
+            cant_m: 0.0,
         },
         ExactPiece {
             name: "b".to_string(),
@@ -145,6 +146,7 @@ fn camera_eye_does_not_jump_at_a_tdb_heading_step() {
             start_y: 0.0,
             start_z: 1000.0,
             heading: 0.02,
+            cant_m: 0.0,
         },
     ];
     let ron = "(name: \"x\", description: \"\", speed_limit_kmh: 100.0, segments: [\

@@ -24,7 +24,7 @@ pub use forces::{
     curve_resistance_n, davis_a_value, davis_b_value, gravity_force_n, openrails_legacy_friction,
     resistance_n,
 };
-pub use placement::{CarFrame, PlacementRequest, place_car};
+pub use placement::{CarFrame, PlacementRequest, place_car, spawn_frame};
 pub use sim::{CarRuntime, TrainRuntime};
 pub use traction::{
     Weather, adhesion_coefficient, adhesion_force_n, available_traction_force_n,

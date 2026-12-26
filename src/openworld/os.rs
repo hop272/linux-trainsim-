@@ -1177,6 +1177,8 @@ impl OsCorridor {
                 name: line.name.clone(),
                 bridge: false,
                 tunnel: false,
+                cutting: false,
+                embankment: false,
                 layer: 0,
                 height_m: None,
                 width_m: None,
