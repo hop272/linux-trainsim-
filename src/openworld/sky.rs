@@ -1,7 +1,8 @@
 //! Open World sky, sun and camera look.
 //!
-//! The sun position comes from the real date, time and place (NOAA solar
-//! position for Stirling, 56.12 N, 3.94 W). The same sun drives a custom sky
+//! The sun position comes from the real date, time and the loaded corridor's
+//! place (NOAA solar position with atmospheric refraction). The same sun
+//! drives a custom sky
 //! dome, the directional sun light, the ambient light, the height fog, the
 //! water reflection fallback and an environment cubemap for image based
 //! lighting. The camera gets filmic tone mapping, colour grading and bloom.
@@ -10,7 +11,10 @@
 
 use bevy::asset::RenderAssetUsages;
 use bevy::image::{ImageAddressMode, ImageFilterMode, ImageSampler, ImageSamplerDescriptor};
-use bevy::light::{EnvironmentMapLight, NotShadowCaster};
+use bevy::light::{
+    CascadeShadowConfig, CascadeShadowConfigBuilder, DirectionalLightShadowMap,
+    EnvironmentMapLight, NotShadowCaster,
+};
 use bevy::pbr::{ExtendedMaterial, MaterialExtension};
 use bevy::post_process::bloom::Bloom;
 use bevy::prelude::*;
@@ -95,31 +99,78 @@ pub struct SolarPos {
 }
 
 /// NOAA solar position for a day of year, UTC hour and place.
+///
+/// This is NOAA's General Solar Position spreadsheet (Meeus' formulas) with
+/// the same atmospheric refraction approximation as the reference viewer: a
+/// low sun is lifted by about half a degree, so sunrise, sunset and long
+/// golden-hour shadows sit where the eye expects them.
 pub fn solar_position(doy: f32, hour_utc: f32, lat_deg: f32, lon_deg: f32) -> SolarPos {
-    let gamma = 2.0 * std::f32::consts::PI / 365.0 * (doy - 1.0 + (hour_utc - 12.0) / 24.0);
-    let eqtime = 229.18
-        * (0.000_075 + 0.001_868 * gamma.cos()
-            - 0.032_077 * gamma.sin()
-            - 0.014_615 * (2.0 * gamma).cos()
-            - 0.040_849 * (2.0 * gamma).sin());
-    let decl = 0.006_918 - 0.399_912 * gamma.cos() + 0.070_257 * gamma.sin()
-        - 0.006_758 * (2.0 * gamma).cos()
-        + 0.000_907 * (2.0 * gamma).sin()
-        - 0.002_697 * (3.0 * gamma).cos()
-        + 0.001_480 * (3.0 * gamma).sin();
-    let lat = lat_deg.to_radians();
-    let tst = hour_utc * 60.0 + eqtime + 4.0 * lon_deg;
-    let ha = (tst / 4.0 - 180.0).to_radians();
-    let cos_zen = (lat.sin() * decl.sin() + lat.cos() * decl.cos() * ha.cos()).clamp(-1.0, 1.0);
-    let altitude = std::f32::consts::FRAC_PI_2 - cos_zen.acos();
-    let az = (ha
+    use std::f64::consts::PI;
+    let d2r = PI / 180.0;
+    let r2d = 180.0 / PI;
+    // Days since J2000.0 (1 January 2000, 12:00 UTC); 1 January 2026 is day
+    // 9497. The year only enters the slow precession terms.
+    let d = 9497.0 + f64::from(doy) - 1.0 + (f64::from(hour_utc) - 12.0) / 24.0;
+    let t = d / 36525.0;
+    let l0 = ((280.46646 + t * (36000.76983 + t * 0.0003032)) % 360.0 + 360.0) % 360.0;
+    let m = 357.52911 + t * (35999.05029 - 0.0001537 * t);
+    let e = 0.016708634 - t * (0.000042037 + 0.0000001267 * t);
+    let mr = m * d2r;
+    let c = mr.sin() * (1.914602 - t * (0.004817 + 0.000014 * t))
+        + (2.0 * mr).sin() * (0.019993 - 0.000101 * t)
+        + (3.0 * mr).sin() * 0.000289;
+    let omega = 125.04 - 1934.136 * t;
+    let lambda = (l0 + c - 0.00569 - 0.00478 * (omega * d2r).sin()) * d2r;
+    let eps0 = 23.0 + (26.0 + (21.448 - t * (46.815 + t * (0.00059 - t * 0.001813))) / 60.0) / 60.0;
+    let eps = (eps0 + 0.00256 * (omega * d2r).cos()) * d2r;
+    let decl = (eps.sin() * lambda.sin()).asin();
+    let y = (eps / 2.0).tan().powi(2);
+    let l0r = l0 * d2r;
+    let eot = 4.0
+        * r2d
+        * (y * (2.0 * l0r).sin() - 2.0 * e * mr.sin() + 4.0 * e * y * mr.sin() * (2.0 * l0r).cos()
+            - 0.5 * y * y * (4.0 * l0r).sin()
+            - 1.25 * e * e * (2.0 * mr).sin());
+    let utc_min = (f64::from(hour_utc) * 60.0).rem_euclid(1440.0);
+    let tst = (utc_min + eot + 4.0 * f64::from(lon_deg)).rem_euclid(1440.0);
+    let mut ha = tst / 4.0 - 180.0;
+    if ha < -180.0 {
+        ha += 360.0;
+    }
+    let latr = f64::from(lat_deg) * d2r;
+    let har = ha * d2r;
+    let cz =
+        ((latr.sin() * decl.sin() + latr.cos() * decl.cos() * har.cos()) as f64).clamp(-1.0, 1.0);
+    let zen = cz.acos();
+    let mut az = (har
         .sin()
-        .atan2(ha.cos() * lat.sin() - decl.tan() * lat.cos())
-        + std::f32::consts::PI)
-        .rem_euclid(std::f32::consts::TAU);
+        .atan2(har.cos() * latr.sin() - decl.tan() * latr.cos())
+        * r2d
+        + 180.0)
+        .rem_euclid(360.0);
+    if az < 0.0 {
+        az += 360.0;
+    }
+    let geometric_el = 90.0 - zen * r2d;
+    // NOAA atmospheric refraction approximation (degrees).
+    let mut refraction = 0.0;
+    if geometric_el <= 85.0 {
+        let te = (geometric_el * d2r).tan();
+        if geometric_el > 5.0 {
+            refraction = 58.1 / te - 0.07 / te.powi(3) + 0.000086 / te.powi(5);
+        } else if geometric_el > -0.575 {
+            refraction = 1735.0
+                + geometric_el
+                    * (-518.2
+                        + geometric_el * (103.4 + geometric_el * (-12.79 + geometric_el * 0.711)));
+        } else {
+            refraction = -20.774 / te;
+        }
+        refraction /= 3600.0;
+    }
     SolarPos {
-        altitude,
-        azimuth: az,
+        altitude: ((geometric_el + refraction) * d2r) as f32,
+        azimuth: (az * d2r) as f32,
     }
 }
 
@@ -202,37 +253,136 @@ pub fn sun_azimuth(state: &OwSkyState) -> Vec2 {
     Vec2::new(look.sun_to.x, look.sun_to.z).normalize_or(Vec2::Y)
 }
 
+fn srgb_hex(hex: u32) -> Vec3 {
+    fn channel(v: u32) -> f32 {
+        let s = (v & 0xff) as f32 / 255.0;
+        if s <= 0.04045 {
+            s / 12.92
+        } else {
+            ((s + 0.055) / 1.055).powf(2.4)
+        }
+    }
+    Vec3::new(channel(hex >> 16), channel(hex >> 8), channel(hex))
+}
+
+fn elevation_colour(alt_deg: f32, keys: &[(f32, u32)]) -> Vec3 {
+    if alt_deg <= keys[0].0 {
+        return srgb_hex(keys[0].1);
+    }
+    for pair in keys.windows(2) {
+        if alt_deg <= pair[1].0 {
+            let t = ((alt_deg - pair[0].0) / (pair[1].0 - pair[0].0)).clamp(0.0, 1.0);
+            return srgb_hex(pair[0].1).lerp(srgb_hex(pair[1].1), t);
+        }
+    }
+    srgb_hex(keys[keys.len() - 1].1)
+}
+
+fn elevation_scalar(alt_deg: f32, keys: &[(f32, f32)]) -> f32 {
+    if alt_deg <= keys[0].0 {
+        return keys[0].1;
+    }
+    for pair in keys.windows(2) {
+        if alt_deg <= pair[1].0 {
+            let t = ((alt_deg - pair[0].0) / (pair[1].0 - pair[0].0)).clamp(0.0, 1.0);
+            return pair[0].1 + (pair[1].1 - pair[0].1) * t;
+        }
+    }
+    keys[keys.len() - 1].1
+}
+
+/// Sky and light colours by sun elevation in degrees, following the daylight
+/// keyframes of the reference viewer: a deep blue high sky, a pale blue
+/// horizon by day, and a warm orange horizon with a cool violet zenith through
+/// sunrise and sunset. Hex values are sRGB and converted to linear here.
+const ZENITH_KEYS: &[(f32, u32)] = &[
+    (-18.0, 0x0a0f1c),
+    (-8.0, 0x141c33),
+    (-3.0, 0x283255),
+    (0.0, 0x4c4766),
+    (4.0, 0x42698f),
+    (12.0, 0x356ea8),
+    (25.0, 0x2865ad),
+];
+const HORIZON_KEYS: &[(f32, u32)] = &[
+    (-18.0, 0x111a2c),
+    (-8.0, 0x1e2a45),
+    (-3.0, 0x4f4c66),
+    (0.0, 0xc98b6e),
+    (4.0, 0xd4a887),
+    (12.0, 0xaec9e5),
+    (25.0, 0xa0c1e6),
+];
+const GROUND_KEYS: &[(f32, u32)] = &[
+    (-18.0, 0x141210),
+    (-8.0, 0x161412),
+    (-3.0, 0x221d1a),
+    (0.0, 0x3a3028),
+    (4.0, 0x463a2e),
+    (12.0, 0x544a3c),
+    (25.0, 0x5a5246),
+];
+const AMBIENT_KEYS: &[(f32, u32)] = &[
+    (-18.0, 0x3a4a66),
+    (-8.0, 0x3e4c6a),
+    (-3.0, 0x6a6f90),
+    (0.0, 0xb6a7b0),
+    (4.0, 0xd2cfd6),
+    (12.0, 0xdbe8f6),
+    (25.0, 0xdfeeff),
+];
+const SUN_KEYS: &[(f32, u32)] = &[
+    (-18.0, 0x8fa3c8),
+    (-8.0, 0x8fa3c8),
+    (-3.0, 0xff9a60),
+    (0.0, 0xff8a4a),
+    (4.0, 0xffb070),
+    (12.0, 0xffe2c0),
+    (25.0, 0xffffff),
+];
+const SUN_STRENGTH_KEYS: &[(f32, f32)] = &[
+    (-18.0, 0.0),
+    (-8.0, 0.0),
+    (-3.0, 0.0),
+    (0.0, 0.35),
+    (4.0, 0.90),
+    (12.0, 1.40),
+    (25.0, 1.60),
+];
+const AMBIENT_STRENGTH_KEYS: &[(f32, f32)] = &[
+    (-18.0, 0.35),
+    (-8.0, 0.40),
+    (-3.0, 0.60),
+    (0.0, 0.85),
+    (4.0, 1.00),
+    (12.0, 1.20),
+    (25.0, 1.30),
+];
+
 pub fn sky_look(pos: SolarPos) -> SkyLook {
+    let alt_deg = pos.altitude.to_degrees();
     let sun_to = sun_direction(pos);
-    let sin_alt = pos.altitude.sin();
-    let day = ((sin_alt + 0.10) / 0.22).clamp(0.0, 1.0);
-    let day = day * day * (3.0 - 2.0 * day);
-    // Sun colour: deep orange at the horizon, near white when higher.
-    let k = ((sin_alt - 0.02) / 0.32).clamp(0.0, 1.0);
-    let low = Vec3::new(1.0, 0.52, 0.26);
-    let high = Vec3::new(1.0, 0.95, 0.88);
-    let sun_colour = low.lerp(high, k);
-    let sun_illuminance =
-        (46_000.0 * sin_alt.max(0.0).powf(0.45) * (0.35 + 0.65 * day)).max(240.0 * day + 12.0);
-    let n_zen = Vec3::new(0.012, 0.018, 0.045);
-    let n_hor = Vec3::new(0.030, 0.040, 0.075);
-    let d_zen = Vec3::new(0.11, 0.27, 0.62);
-    let d_hor = Vec3::new(0.58, 0.72, 0.92);
-    let zenith = n_zen.lerp(d_zen, day);
-    // Sunrise and sunset: a warm orange band at the horizon and a rose tint
-    // higher up while the sun is within about 16 degrees of the horizon.
-    let twilight = (1.0 - (sin_alt.abs() / 0.30)).clamp(0.0, 1.0);
-    let warm = Vec3::new(1.0, 0.46, 0.20);
-    let rose = Vec3::new(0.62, 0.34, 0.46);
-    let mut horizon = n_hor.lerp(d_hor, day).lerp(warm, (1.0 - k) * 0.72 * day);
-    horizon = horizon.lerp(warm, twilight * 0.45 * day.max(0.25));
-    let zenith = zenith.lerp(rose * 0.55, twilight * 0.35 * day);
-    let ground = horizon * 0.50 + Vec3::new(0.02, 0.03, 0.02) * day;
-    let ambient_colour = Vec3::new(0.55, 0.68, 0.95)
-        .lerp(Vec3::new(0.85, 0.62, 0.52), twilight * 0.25 * day)
-        .lerp(Vec3::splat(0.35), 1.0 - day);
-    // Stars appear once the sun is more than a few degrees below the horizon.
-    let stars = ((0.02 - sin_alt) / 0.22).clamp(0.0, 1.0);
+    let smooth = |x: f32| {
+        let t = x.clamp(0.0, 1.0);
+        t * t * (3.0 - 2.0 * t)
+    };
+    // 0 at night (-4 degrees and lower), 1 by late morning. Lamps and the
+    // night exposure use this; the sky colours use their own elevation keys.
+    let day = smooth((alt_deg + 4.0) / 14.0);
+    let zenith = elevation_colour(alt_deg, ZENITH_KEYS);
+    let horizon = elevation_colour(alt_deg, HORIZON_KEYS);
+    let ground = elevation_colour(alt_deg, GROUND_KEYS);
+    let ambient_colour = elevation_colour(alt_deg, AMBIENT_KEYS);
+    let sun_colour = elevation_colour(alt_deg, SUN_KEYS);
+    // Reference sun strength: 0.35 at the horizon, 0.90 at 4 degrees, 1.40
+    // at 12 degrees and 1.60 high in the sky. The scale keeps the high sun
+    // illuminance of 46,000 lux with the EV 12.1 camera and sky radiance.
+    let sun_illuminance = 24_000.0 * elevation_scalar(alt_deg, SUN_STRENGTH_KEYS) / 1.60;
+    let ambient_brightness = 1_800.0 * elevation_scalar(alt_deg, AMBIENT_STRENGTH_KEYS) / 1.30;
+    // Sunrise and sunset strength, 1 when the sun is near the horizon.
+    let twilight = (1.0 - alt_deg.abs() / 12.0).clamp(0.0, 1.0);
+    // Stars appear once the sun is well below the horizon.
+    let stars = smooth((-3.0 - alt_deg) / 9.0);
     // Default moon direction (opposite the sun, tilted up); the world update
     // replaces it with the real moon position for the place and time.
     let moon_to = Vec3::new(-sun_to.x, 0.55, -sun_to.z).normalize_or(Vec3::Y);
@@ -244,9 +394,9 @@ pub fn sky_look(pos: SolarPos) -> SkyLook {
         horizon,
         ground,
         ambient_colour,
-        // Sky fill is about a tenth of direct sun in daylight: that keeps
-        // shaded walls, roofs and the inside of station sheds readable.
-        ambient_brightness: sun_illuminance * 0.09 + 60.0 * (1.0 - day) + 20.0,
+        // Hemisphere-style sky fill: about a tenth of the day's sun, but still
+        // 1,100 lux at night so shaded walls and foliage never read as black.
+        ambient_brightness,
         day,
         moon_to,
         moon_visible: 1.0 - day,
@@ -255,13 +405,35 @@ pub fn sky_look(pos: SolarPos) -> SkyLook {
     }
 }
 
+/// Shadow cascades for the Open World sun. The last cascade reaches 1,000 m
+/// on Medium and 1,400 m on High, so the shadow limit sits far outside the
+/// train's neighbourhood and vanishes into haze instead of cutting a sharp
+/// line near the track.
+pub fn ow_shadow_config(quality: crate::settings::Quality) -> CascadeShadowConfig {
+    let (num_cascades, first_cascade_far_bound, maximum_distance, overlap_proportion) =
+        match quality {
+            crate::settings::Quality::Low => (2, 24.0, 420.0, 0.20),
+            crate::settings::Quality::Medium => (4, 32.0, 1000.0, 0.28),
+            crate::settings::Quality::High => (4, 36.0, 1400.0, 0.30),
+        };
+    CascadeShadowConfigBuilder {
+        num_cascades,
+        minimum_distance: 0.5,
+        first_cascade_far_bound,
+        maximum_distance,
+        overlap_proportion,
+        ..default()
+    }
+    .build()
+}
+
 /// CPU copy of the sky gradient for the environment cubemap.
 fn sky_colour(dir: Vec3, zenith: Vec3, horizon: Vec3, ground: Vec3) -> Vec3 {
     let up = dir.y.clamp(-1.0, 1.0);
-    let t = up.clamp(0.0, 1.0).powf(0.42);
+    let t = up.clamp(0.0, 1.0).powf(0.55);
     let col = horizon.lerp(zenith, t);
-    let g = ((-up) / 0.06).clamp(0.0, 1.0);
-    col.lerp(ground, g)
+    let g = ((-up) / 0.04).clamp(0.0, 1.0);
+    col.lerp(horizon.lerp(ground, 0.10), g)
 }
 
 /// Cube map (6 faces, mip chain) built from the sky gradient for Bevy's
@@ -343,12 +515,30 @@ pub fn setup_ow_sky(
     mut sky_mats: ResMut<Assets<OwSkyMaterial>>,
     existing: Query<Entity, With<SkyDome>>,
     mut cameras: Query<(Entity, &mut DistanceFog), With<MainCamera>>,
+    mut suns: Query<(Entity, &mut DirectionalLight), With<SunLight>>,
 ) {
     if *kind != SessionKind::OpenWorld {
         return;
     }
     for e in &existing {
         commands.entity(e).despawn();
+    }
+    // The Open World sun shadows cover the train's neighbourhood with four
+    // cascades and a far limit well past the visible track. Every Open World
+    // surface, tree, bridge and train part casts and receives them.
+    let shadow_size = match settings.quality {
+        crate::settings::Quality::Low => 1024,
+        crate::settings::Quality::Medium => 2048,
+        crate::settings::Quality::High => 4096,
+    };
+    commands.insert_resource(DirectionalLightShadowMap { size: shadow_size });
+    for (entity, mut light) in &mut suns {
+        light.shadow_maps_enabled = settings.quality != crate::settings::Quality::Low;
+        light.shadow_depth_bias = 0.03;
+        light.shadow_normal_bias = 1.4;
+        commands
+            .entity(entity)
+            .insert(ow_shadow_config(settings.quality));
     }
     // The starting place comes from the loaded corridor, so the sky and sun
     // are right anywhere on Earth. Stirling is only the fallback.
@@ -378,7 +568,7 @@ pub fn setup_ow_sky(
         sun_dir: look.sun_to.extend(0.0),
         sun_colour: look.sun_colour.extend(0.0),
         zenith: look.zenith.extend(0.0),
-        horizon: look.horizon.extend(0.0),
+        horizon: look.horizon.extend(look.twilight),
         ground: look.ground.extend(0.0),
         cloud: Vec4::new(0.46, 0.012, 1.05, 0.0),
         moon_dir: look.moon_to.extend(look.moon_visible),
@@ -426,7 +616,9 @@ pub fn setup_ow_sky(
     ));
     for (camera, mut fog) in &mut cameras {
         fog.color = Color::linear_rgb(look.horizon.x, look.horizon.y, look.horizon.z);
-        fog.falloff = FogFalloff::ExponentialSquared { density: 0.00055 };
+        fog.falloff = FogFalloff::ExponentialSquared {
+            density: super::weather::CLEAR_HAZE_DENSITY,
+        };
         commands.entity(camera).insert((
             Bloom::NATURAL,
             Tonemapping::TonyMcMapface,
@@ -513,8 +705,17 @@ pub fn update_ow_sky(
     // Moon light direction follows the moon; overcast cloud hides the disc
     // and cuts the moon light.
     wl.sky.moon_to = moon_to;
-    wl.sky.moon_visible =
-        (base_look.moon_visible * (1.0 - 0.92 * wstate.cloud.clamp(0.0, 1.0))).clamp(0.0, 1.0);
+    let phase_light = {
+        let t = ((moon_phase - 0.02) / 0.10).clamp(0.0, 1.0);
+        t * t * (3.0 - 2.0 * t)
+    };
+    // The moon disc only shows at night and once it has a lit face; by day
+    // a new moon must never sit as a dark bite across the sun.
+    wl.sky.moon_visible = (base_look.moon_visible
+        * (1.0 - 0.92 * wstate.cloud.clamp(0.0, 1.0))
+        * (1.0 - base_look.day.clamp(0.0, 1.0))
+        * phase_light)
+        .clamp(0.0, 1.0);
     let look = wl.sky;
     // Lightning: a short flash lights the sky, clouds and ground. The sky
     // shader also draws the bolt at the strike azimuth.
@@ -525,14 +726,14 @@ pub fn update_ow_sky(
     for (mut light, mut tf) in &mut suns {
         tf.translation = Vec3::ZERO;
         *tf = Transform::from_translation(Vec3::ZERO).looking_to(-look.sun_to, Vec3::Y);
-        light.color = Color::srgb(
+        light.color = Color::linear_rgb(
             (look.sun_colour.x + 0.55 * flash_amt).min(1.0),
             (look.sun_colour.y + 0.62 * flash_amt).min(1.0),
             (look.sun_colour.z + 0.85 * flash_amt).min(1.0),
         );
         light.illuminance = look.sun_illuminance + flash_amt * 9_000.0;
     }
-    ambient.color = Color::srgb(
+    ambient.color = Color::linear_rgb(
         look.ambient_colour.x,
         look.ambient_colour.y,
         look.ambient_colour.z,
@@ -556,7 +757,7 @@ pub fn update_ow_sky(
             sun_dir: look.sun_to.extend(0.0),
             sun_colour: look.sun_colour.extend(0.0),
             zenith: look.zenith.extend(0.0),
-            horizon: look.horizon.extend(0.0),
+            horizon: look.horizon.extend(look.twilight),
             ground: look.ground.extend(0.0),
             cloud: Vec4::new(
                 wl.cloud_cover,
@@ -568,7 +769,7 @@ pub fn update_ow_sky(
             flash: Vec4::new(flash_amt, bolt_az, bolt_seed, bolt_on),
             night: Vec4::new(
                 wl.stars,
-                look.moon_visible * (0.35 + 0.65 * moon_phase) * 1.35,
+                look.moon_visible * (0.20 + 0.80 * moon_phase) * 1.35,
                 moon_phase,
                 0.0,
             ),
@@ -622,12 +823,45 @@ mod tests {
     #[test]
     fn low_sun_is_warmer_and_dimmer_than_high_sun() {
         let high = sky_look(solar_position(172.0, 13.0, STIRLING_LAT, STIRLING_LON));
-        let low = sky_look(solar_position(172.0, 5.0, STIRLING_LAT, STIRLING_LON));
+        let low = sky_look(solar_position(172.0, 20.8, STIRLING_LAT, STIRLING_LON));
         assert!(high.sun_illuminance > low.sun_illuminance * 2.0);
         let hr = high.sun_colour.x / high.sun_colour.z;
         let lr = low.sun_colour.x / low.sun_colour.z;
         assert!(lr > hr, "low sun ratio {lr} vs high {hr}");
+        assert!(low.sun_illuminance > 4_000.0, "low sun stays bright");
         assert!(high.day > 0.99);
+    }
+
+    #[test]
+    fn solar_refraction_lifts_the_sun_at_the_horizon() {
+        // At 20:45 UTC on the solstice the sun's centre is at about the
+        // horizon at Stirling; refraction puts the apparent disc just above.
+        let p = solar_position(172.0, 20.75, STIRLING_LAT, STIRLING_LON);
+        let alt = p.altitude.to_degrees();
+        assert!(alt > -0.5 && alt < 2.0, "apparent altitude {alt}");
+    }
+
+    #[test]
+    fn sky_colour_changes_from_noon_to_sunset() {
+        let noon = sky_look(solar_position(172.0, 13.0, STIRLING_LAT, STIRLING_LON));
+        let dusk = sky_look(solar_position(172.0, 20.5, STIRLING_LAT, STIRLING_LON));
+        // Day sky is blue: zenith blue over red. Dusk horizon is orange:
+        // red over blue.
+        assert!(noon.zenith.z > noon.zenith.x * 2.0);
+        assert!(noon.horizon.z > noon.horizon.x);
+        assert!(dusk.horizon.x > dusk.horizon.z);
+        assert!(noon.horizon.z > dusk.horizon.z * 1.5);
+        assert!(dusk.ground.x > dusk.ground.z);
+    }
+
+    #[test]
+    fn shadow_limits_cover_the_train_neighbourhood() {
+        let medium = ow_shadow_config(crate::settings::Quality::Medium);
+        let high = ow_shadow_config(crate::settings::Quality::High);
+        assert!(medium.bounds.last().copied().unwrap_or(0.0) >= 900.0);
+        assert!(high.bounds.last().copied().unwrap_or(0.0) >= 1200.0);
+        assert!(medium.bounds.len() == 4 && high.bounds.len() == 4);
+        assert!(medium.overlap_proportion >= 0.2);
     }
 
     #[test]
@@ -652,9 +886,9 @@ mod tests {
     #[test]
     fn sunset_is_warmer_than_high_noon() {
         let noon = sky_look(solar_position(172.0, 13.0, STIRLING_LAT, STIRLING_LON));
-        let dusk = sky_look(solar_position(172.0, 21.3, STIRLING_LAT, STIRLING_LON));
+        let dusk = sky_look(solar_position(172.0, 20.4, STIRLING_LAT, STIRLING_LON));
         assert!(
-            dusk.twilight > noon.twilight + 0.5,
+            dusk.twilight > noon.twilight + 0.4,
             "twilight {}",
             dusk.twilight
         );

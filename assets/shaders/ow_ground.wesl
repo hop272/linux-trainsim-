@@ -5,7 +5,6 @@
 // weights. Lighting, shadows and fog stay with the Bevy PBR pipeline.
 import bevy_pbr::render::{
     forward_io::{FragmentOutput, VertexOutput},
-    mesh_view_bindings::view,
     pbr_fragment::pbr_input_from_standard_material,
     pbr_functions::{alpha_discard, apply_pbr_lighting, main_pass_post_lighting_processing},
 };
@@ -64,26 +63,23 @@ fn vnoise(p: vec2<f32>) -> f32 {
     return mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
 }
 
+fn grade(alb: vec3<f32>) -> vec3<f32> {
+    let l = dot(alb, vec3<f32>(0.299, 0.587, 0.114));
+    let c = mix(vec3<f32>(l), alb, 1.7);
+    return max(c * (0.70 + (l - 0.40) * 1.4), vec3<f32>(0.0));
+}
+
 fn macro_noise(uv: vec2<f32>) -> f32 {
     return vnoise(uv * 0.011) * 0.55 + vnoise(uv * 0.031 + 7.1) * 0.30 + vnoise(uv * 0.11 + 3.7) * 0.15;
 }
 
-fn layer_albedo(t: texture_2d<f32>, s: sampler, uv: vec2<f32>, bias: f32) -> vec3<f32> {
-    // Blur the photo tile a little more than the pixel footprint asks for so
-    // grazing slopes stay smooth at a distance.
-    let b = bias + 0.75;
-    let near = textureSampleBias(t, s, uv, b).rgb;
-    let far = textureSampleBias(t, s, uv * 0.237 + vec2<f32>(0.37, 0.19), b).rgb;
-    // Rotate the far sample so the repeat grid never lines up.
-    let rot = textureSampleBias(t, s, uv * 0.271 + vec2<f32>(0.61, 0.43), b).rgb;
-    return near * 0.62 + far * 0.22 + rot * 0.16;
-}
-
-fn layer_normal(t: texture_2d<f32>, s: sampler, uv: vec2<f32>, bias: f32, strength: f32) -> vec3<f32> {
-    let a = textureSampleBias(t, s, uv, bias).xyz * 2.0 - vec3<f32>(1.0);
-    let b = textureSampleBias(t, s, uv * 0.237 + vec2<f32>(0.37, 0.19), bias).xyz * 2.0 - vec3<f32>(1.0);
-    var n = normalize(vec3<f32>((a.xy + b.xy * 0.6) * strength, max(a.z, 0.25)));
-    return normalize(vec3<f32>(n.xy, n.z));
+// Mip level from the screen-space UV footprint. Ground photos are 512 px.
+// Each layer clamps this to the number of mip levels its texture really has,
+// so a texture without a mip chain still samples its base level.
+fn uv_lod(uv: vec2<f32>) -> f32 {
+    let dx = dpdx(uv) * 512.0;
+    let dy = dpdy(uv) * 512.0;
+    return log2(max(max(length(dx), length(dy)), 1.0));
 }
 
 @fragment
@@ -97,7 +93,6 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
 
     let world = pbr_input.world_position.xz;
     let uv = world / max(params.tile_m, 0.5);
-    let bias = view.mip_bias;
 
     // Land-cover weights from vertex colour, with gravel as the remainder.
     let c = clamp(in.color, vec4<f32>(0.0), vec4<f32>(1.0));
@@ -106,6 +101,15 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
     var w_soil = c.b;
     var w_rock = c.a;
     var w_gravel = clamp(1.0 - (w_grass + w_meadow + w_soil + w_rock), 0.0, 1.0);
+    // Soil and gravel are the forest-floor and bare-earth layers. Where
+    // grass or meadow is clearly the land cover, keep bare earth to a small
+    // blend so fields, verges and gardens read as green, not grey earth.
+    if (w_grass + w_meadow > 0.45) {
+        w_soil *= 0.06;
+        w_gravel *= 0.06;
+    } else {
+        w_soil *= 0.35;
+    }
     let w_sum = max(w_grass + w_meadow + w_soil + w_rock + w_gravel, 0.0001);
     w_grass /= w_sum;
     w_meadow /= w_sum;
@@ -129,37 +133,93 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
     var albedo = vec3<f32>(0.0);
     var nrm = vec3<f32>(0.0);
     var rough = 0.0;
+    let far_off = vec2<f32>(0.37, 0.19);
+    let rot_off = vec2<f32>(0.61, 0.43);
+
     // Per-layer colour grade: the photo tiles are pale on their own; grass
     // and meadow are pushed toward real greens, soil toward brown earth.
     if (w_grass > 0.002) {
-        albedo += layer_albedo(t_grass_a, s_grass_a, uv * 0.25, bias) * vec3<f32>(0.46, 0.74, 0.28) * w_grass;
-        nrm += layer_normal(t_grass_n, s_grass_n, uv * 0.25, bias, params.normal_strength) * w_grass;
+        let luv = uv * 0.90;
+        let max_lod = max(f32(textureNumLevels(t_grass_a)) - 1.0, 0.0);
+        let lod = clamp(uv_lod(luv), 0.0, max_lod);
+        let lod2 = max(lod - 2.0, 0.0);
+        let alb = textureSampleLevel(t_grass_a, s_grass_a, luv, 0.0).rgb * 0.62
+            + textureSampleLevel(t_grass_a, s_grass_a, luv * 0.237 + far_off, 0.0).rgb * 0.22
+            + textureSampleLevel(t_grass_a, s_grass_a, luv * 0.271 + rot_off, 0.0).rgb * 0.16;
+        let na = textureSampleLevel(t_grass_n, s_grass_n, luv, 0.0).xyz * 2.0 - vec3<f32>(1.0);
+        let nb = textureSampleLevel(t_grass_n, s_grass_n, luv * 0.237 + far_off, 0.0).xyz * 2.0 - vec3<f32>(1.0);
+        albedo += alb * vec3<f32>(0.16, 0.44, 0.07) * w_grass;
+        nrm += normalize(vec3<f32>((na.xy + nb.xy * 0.6) * params.normal_strength, max(na.z, 0.25))) * w_grass;
         rough += 0.86 * w_grass;
     }
     if (w_meadow > 0.002) {
-        albedo += layer_albedo(t_meadow_a, s_meadow_a, uv * 0.22 + vec2<f32>(0.13, 0.71), bias) * vec3<f32>(0.62, 0.76, 0.30) * w_meadow;
-        nrm += layer_normal(t_meadow_n, s_meadow_n, uv * 0.22 + vec2<f32>(0.13, 0.71), bias, params.normal_strength) * w_meadow;
+        let luv = uv * 0.80 + vec2<f32>(0.13, 0.71);
+        let max_lod = max(f32(textureNumLevels(t_meadow_a)) - 1.0, 0.0);
+        let lod = clamp(uv_lod(luv), 0.0, max_lod);
+        let lod2 = max(lod - 2.0, 0.0);
+        let alb = textureSampleLevel(t_meadow_a, s_meadow_a, luv, 0.0).rgb * 0.62
+            + textureSampleLevel(t_meadow_a, s_meadow_a, luv * 0.237 + far_off, 0.0).rgb * 0.22
+            + textureSampleLevel(t_meadow_a, s_meadow_a, luv * 0.271 + rot_off, 0.0).rgb * 0.16;
+        let na = textureSampleLevel(t_meadow_n, s_meadow_n, luv, 0.0).xyz * 2.0 - vec3<f32>(1.0);
+        let nb = textureSampleLevel(t_meadow_n, s_meadow_n, luv * 0.237 + far_off, 0.0).xyz * 2.0 - vec3<f32>(1.0);
+        albedo += alb * vec3<f32>(0.14, 0.40, 0.06) * w_meadow;
+        nrm += normalize(vec3<f32>((na.xy + nb.xy * 0.6) * params.normal_strength, max(na.z, 0.25))) * w_meadow;
         rough += 0.88 * w_meadow;
     }
     if (w_soil > 0.002) {
-        albedo += layer_albedo(t_soil_a, s_soil_a, uv * 0.33 + vec2<f32>(0.53, 0.27), bias) * vec3<f32>(0.66, 0.52, 0.40) * w_soil;
-        nrm += layer_normal(t_soil_n, s_soil_n, uv * 0.33 + vec2<f32>(0.53, 0.27), bias, params.normal_strength) * w_soil;
+        let luv = uv * 1.15 + vec2<f32>(0.53, 0.27);
+        let max_lod = max(f32(textureNumLevels(t_soil_a)) - 1.0, 0.0);
+        let lod = clamp(uv_lod(luv), 0.0, max_lod);
+        let lod2 = max(lod - 2.0, 0.0);
+        let alb = textureSampleLevel(t_soil_a, s_soil_a, luv, 0.0).rgb * 0.62
+            + textureSampleLevel(t_soil_a, s_soil_a, luv * 0.237 + far_off, 0.0).rgb * 0.22
+            + textureSampleLevel(t_soil_a, s_soil_a, luv * 0.271 + rot_off, 0.0).rgb * 0.16;
+        let na = textureSampleLevel(t_soil_n, s_soil_n, luv, 0.0).xyz * 2.0 - vec3<f32>(1.0);
+        let nb = textureSampleLevel(t_soil_n, s_soil_n, luv * 0.237 + far_off, 0.0).xyz * 2.0 - vec3<f32>(1.0);
+        albedo += alb * vec3<f32>(0.34, 0.26, 0.16) * w_soil;
+        nrm += normalize(vec3<f32>((na.xy + nb.xy * 0.6) * params.normal_strength, max(na.z, 0.25))) * w_soil;
         rough += 0.92 * w_soil;
     }
     if (w_rock > 0.002) {
-        albedo += layer_albedo(t_rock_a, s_rock_a, uv * 0.20 + vec2<f32>(0.31, 0.83), bias) * vec3<f32>(0.72, 0.72, 0.70) * w_rock;
-        nrm += layer_normal(t_rock_n, s_rock_n, uv * 0.20 + vec2<f32>(0.31, 0.83), bias, params.normal_strength) * w_rock;
+        let luv = uv * 0.72 + vec2<f32>(0.31, 0.83);
+        let max_lod = max(f32(textureNumLevels(t_rock_a)) - 1.0, 0.0);
+        let lod = clamp(uv_lod(luv), 0.0, max_lod);
+        let lod2 = max(lod - 2.0, 0.0);
+        let alb = textureSampleLevel(t_rock_a, s_rock_a, luv, 0.0).rgb * 0.62
+            + textureSampleLevel(t_rock_a, s_rock_a, luv * 0.237 + far_off, 0.0).rgb * 0.22
+            + textureSampleLevel(t_rock_a, s_rock_a, luv * 0.271 + rot_off, 0.0).rgb * 0.16;
+        let na = textureSampleLevel(t_rock_n, s_rock_n, luv, 0.0).xyz * 2.0 - vec3<f32>(1.0);
+        let nb = textureSampleLevel(t_rock_n, s_rock_n, luv * 0.237 + far_off, 0.0).xyz * 2.0 - vec3<f32>(1.0);
+        albedo += alb * vec3<f32>(0.60, 0.59, 0.56) * w_rock;
+        nrm += normalize(vec3<f32>((na.xy + nb.xy * 0.6) * params.normal_strength, max(na.z, 0.25))) * w_rock;
         rough += 0.74 * w_rock;
     }
     if (w_gravel > 0.002) {
-        albedo += layer_albedo(t_gravel_a, s_gravel_a, uv * 0.42 + vec2<f32>(0.77, 0.11), bias) * vec3<f32>(0.80, 0.78, 0.72) * w_gravel;
-        nrm += layer_normal(t_gravel_n, s_gravel_n, uv * 0.42 + vec2<f32>(0.77, 0.11), bias, params.normal_strength) * w_gravel;
+        let luv = uv * 1.45 + vec2<f32>(0.77, 0.11);
+        let max_lod = max(f32(textureNumLevels(t_gravel_a)) - 1.0, 0.0);
+        let lod = clamp(uv_lod(luv), 0.0, max_lod);
+        let lod2 = max(lod - 2.0, 0.0);
+        let alb = textureSampleLevel(t_gravel_a, s_gravel_a, luv, 0.0).rgb * 0.62
+            + textureSampleLevel(t_gravel_a, s_gravel_a, luv * 0.237 + far_off, 0.0).rgb * 0.22
+            + textureSampleLevel(t_gravel_a, s_gravel_a, luv * 0.271 + rot_off, 0.0).rgb * 0.16;
+        let na = textureSampleLevel(t_gravel_n, s_gravel_n, luv, 0.0).xyz * 2.0 - vec3<f32>(1.0);
+        let nb = textureSampleLevel(t_gravel_n, s_gravel_n, luv * 0.237 + far_off, 0.0).xyz * 2.0 - vec3<f32>(1.0);
+        albedo += alb * vec3<f32>(0.64, 0.62, 0.55) * w_gravel;
+        nrm += normalize(vec3<f32>((na.xy + nb.xy * 0.6) * params.normal_strength, max(na.z, 0.25))) * w_gravel;
         rough += 0.82 * w_gravel;
     }
 
+    albedo = grade(albedo);
     // Large-scale colour variation: fields and verges are never one flat tone.
-    let tint = 0.88 + m * 0.24;
-    albedo *= vec3<f32>(tint * 1.0, tint * 1.02, tint * 0.92);
+    let macro2 = vnoise(world * 0.018 + vec2<f32>(31.0, 17.0));
+    let tint = 0.66 + m * 0.50 + (macro2 - 0.5) * 0.35;
+    albedo *= vec3<f32>(tint * 1.0, tint * 1.03, tint * 0.88);
+    // Fine grass-clump variation (centimetre to decimetre patches) so the
+    // ground has visible texture near the camera, not one smooth tone.
+    let blades = vnoise(world * vec2<f32>(7.3, 6.1)) * 0.6
+        + vnoise(world * vec2<f32>(21.0, 18.0) + vec2<f32>(4.0, 9.0)) * 0.4;
+    albedo *= 0.78 + blades * 0.44;
+    rough += (macro2 - 0.5) * 0.08;
 
     // Settled snow: patchy at first, full cover when snow_cover is high.
     let snow = clamp(ow_weather.x, 0.0, 1.0);
@@ -186,7 +246,7 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
     let t2 = cross(n_world, t1);
     let n_tan = normalize(nrm + vec3<f32>(0.0, 0.0, 0.0001));
     let perturbed = normalize(t1 * n_tan.x + t2 * n_tan.y + n_world * max(n_tan.z, 0.2));
-    pbr_input.N = normalize(mix(n_world, perturbed, 0.55));
+    pbr_input.N = normalize(mix(n_world, perturbed, 0.75));
 
     var out: FragmentOutput;
     out.color = apply_pbr_lighting(pbr_input);

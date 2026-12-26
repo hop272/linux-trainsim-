@@ -1620,7 +1620,7 @@ pub fn auto_shoot(
             // Find the largest still water area (lake, pond, reservoir) ahead
             // and move the train so the streamer loads the chunks around it.
             let len = alignment.length_m;
-            let mut pick: Option<(f32, f32, Vec2, f32)> = None;
+            let mut pick: Option<(f32, f32, Vec2, f32, Vec<Vec2>)> = None;
             for w in &data.features.water_areas {
                 if !matches!(
                     w.kind,
@@ -1637,10 +1637,16 @@ pub fn auto_shoot(
                 let ts = w.s.clamp(0.0, len);
                 let score = w.radius - (ts - s).abs() * 0.004;
                 if pick.as_ref().is_none_or(|b| score > b.0) {
-                    pick = Some((score, ts, super::mesh::centroid(&w.outline), w.radius));
+                    pick = Some((
+                        score,
+                        ts,
+                        super::mesh::centroid(&w.outline),
+                        w.radius,
+                        w.outline.clone(),
+                    ));
                 }
             }
-            let Some((_, ts, c_local, w_radius)) = pick else {
+            let Some((_, ts, c_local, w_radius, outline)) = pick else {
                 auto.stall += 1;
                 if auto.stall > 240 {
                     auto.shot += 1;
@@ -1652,6 +1658,7 @@ pub fn auto_shoot(
             };
             state.s_front = ts;
             let shift = super::mesh::frame_shift(alignment, &track, ts);
+            let poly: Vec<Vec2> = outline.iter().map(|p| *p + shift).collect();
             let target = Vec2::new(c_local.x + shift.x, c_local.y + shift.y);
             info!(
                 "Open World auto: water pick s {:.0} radius {:.0} target {:?}",
@@ -1695,23 +1702,61 @@ pub fn auto_shoot(
                 .map(|s| super::sky::sun_azimuth(s))
                 .unwrap_or(Vec2::Y);
             let extent = half_w.min(half_h);
-            // Stand over the near part of the water, a few metres above it,
-            // and look low across the surface toward the sun: the shallow
-            // view angle shows the Fresnel reflection, the ripple sheen and
-            // the sun glitter. The eye stays over the water, so a steep bank
-            // or a tall bank behind it cannot block the view.
-            let lift = (extent * 0.45).min(60.0);
-            let height = 5.0 + (extent * 0.12).min(7.0);
-            let ahead = extent.min(120.0);
+            // Find an interior anchor near the bounding-box centre. The
+            // receiver box can span land on a curved loch, so the eye must
+            // stay inside the real outline, then step back from the shore on
+            // the side away from the sun and look across the water toward it.
+            let inside = |p: Vec2| super::mesh::point_in_poly(p, &poly);
+            let box_centre = Vec2::new(c.x, c.z);
+            let mut anchor = box_centre;
+            if !inside(anchor) {
+                let mut best_d = f32::INFINITY;
+                for iy in 0..=12 {
+                    for ix in 0..=12 {
+                        let q = Vec2::new(
+                            c.x - half_w + 2.0 * half_w * ix as f32 / 12.0,
+                            c.z - half_h + 2.0 * half_h * iy as f32 / 12.0,
+                        );
+                        if inside(q) {
+                            let d = (q - box_centre).length_squared();
+                            if d < best_d {
+                                best_d = d;
+                                anchor = q;
+                            }
+                        }
+                    }
+                }
+            }
+            let mut back = 0.0f32;
+            for step in 1..=24 {
+                let d = step as f32 * 5.0;
+                if inside(anchor - view_dir * d) {
+                    back = d;
+                } else {
+                    break;
+                }
+            }
+            let mut fwd = 0.0f32;
+            for step in 1..=24 {
+                let d = step as f32 * 5.0;
+                if inside(anchor + view_dir * d) {
+                    fwd = d;
+                } else {
+                    break;
+                }
+            }
+            let lift = (back - 4.0).max(0.0).min(60.0);
+            let height = 3.0 + (extent * 0.08).min(4.0);
+            let ahead = (fwd - 3.0).max(6.0).min(120.0);
             let eye = Vec3::new(
-                c.x - view_dir.x * lift,
+                anchor.x - view_dir.x * lift,
                 c.y + height,
-                c.z - view_dir.y * lift,
+                anchor.y - view_dir.y * lift,
             );
             let look = Vec3::new(
-                c.x + view_dir.x * ahead,
-                c.y + 0.3,
-                c.z + view_dir.y * ahead,
+                anchor.x + view_dir.x * ahead,
+                c.y + 0.4,
+                anchor.y + view_dir.y * ahead,
             );
             let area = half_w * half_h;
             info!(

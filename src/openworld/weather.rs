@@ -43,6 +43,10 @@ pub const WEATHER_REFRESH_MIN: f32 = 600.0;
 pub const WEATHER_REFRESH_MAX: f32 = 900.0;
 /// Time a change from old weather to new weather takes, in seconds.
 pub const WEATHER_BLEND_SECS: f32 = 8.0;
+/// Light clear-air distance haze for every weather state. Exponential squared
+/// fog: a hill 3 km away keeps about three quarters of its contrast, so it
+/// fades gently instead of vanishing into a flat grey wall.
+pub const CLEAR_HAZE_DENSITY: f32 = 0.00018;
 /// How far the player must move before a new location is fetched, in metres.
 pub const LOCATION_REFRESH_M: f64 = 15_000.0;
 
@@ -1271,9 +1275,10 @@ pub fn weather_look(base: SkyLook, w: &WeatherState) -> WeatherLook {
         .normalize_or(Vec3::Y)
         .lerp(moon_to, moon_mix)
         .normalize_or(Vec3::Y);
-    let moon_colour = Vec3::new(0.55, 0.66, 0.95);
+    // Linear light colours (the solar look is linear too).
+    let moon_colour = Vec3::new(0.25, 0.37, 0.89);
     let sun_colour_raw = base.sun_colour.lerp(moon_colour, moon_mix);
-    let grey = Vec3::new(0.80, 0.85, 0.92);
+    let grey = Vec3::new(0.60, 0.69, 0.83);
     let cloud_tint = (overcast * 0.62 + rain * 0.22 + fog * 0.35).clamp(0.0, 0.9);
     let light_colour = sun_colour_raw.lerp(grey, cloud_tint);
     // Moon light fades when the moon is below the horizon.
@@ -1318,9 +1323,11 @@ pub fn weather_look(base: SkyLook, w: &WeatherState) -> WeatherLook {
     // falls to about 5 percent at the reported visibility.
     let vis = w.visibility_m.clamp(40.0, 40_000.0);
     let vis_density = 1.75 / vis;
-    let mut fog_density = vis_density.max(0.00055);
+    let mut fog_density = vis_density.max(CLEAR_HAZE_DENSITY);
     fog_density *= 1.0 + 0.25 * rain + 0.15 * snow;
-    let fog_colour = horizon.lerp(ground, max(0.15, 0.35 * overcast)).lerp(
+    // Keep the clear haze close to the horizon colour; only cloud and poor
+    // visibility pull it toward the darker ground bounce.
+    let fog_colour = horizon.lerp(ground, 0.06 + 0.30 * overcast).lerp(
         Vec3::new(0.82, 0.85, 0.88) * day_sky_scale.max(0.05),
         fog * 0.55 + snow * 0.25,
     );
@@ -1347,7 +1354,7 @@ pub fn weather_look(base: SkyLook, w: &WeatherState) -> WeatherLook {
         ground,
         ambient_colour: base
             .ambient_colour
-            .lerp(Vec3::new(0.62, 0.68, 0.80), overcast * 0.6 + rain * 0.2),
+            .lerp(Vec3::new(0.34, 0.42, 0.60), overcast * 0.6 + rain * 0.2),
         ambient_brightness: (base.ambient_brightness * (0.52 + 0.30 * light)
             + 8.0 * overcast * day)
             .max(8.0),
@@ -2371,6 +2378,10 @@ mod tests {
         assert!(lr.wind_ms > lc.wind_ms);
         // Exposure drops a little under thick cloud and rain.
         assert!(lr.ev_adjust < lc.ev_adjust);
+        // Clear-air haze is subtle: a hill 3 km away still keeps most of its
+        // contrast, but far ridges do fade.
+        let t3 = (-(CLEAR_HAZE_DENSITY * 3_000.0).powi(2)).exp();
+        assert!(t3 > 0.65 && t3 < 0.90, "3 km clear transmittance {t3}");
     }
 
     #[test]

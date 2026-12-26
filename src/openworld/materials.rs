@@ -255,30 +255,32 @@ impl Surface {
     /// Texture set name, sRGB tint, roughness, metallic, reflectance.
     pub fn spec(self) -> (Option<&'static str>, [f32; 3], f32, f32, f32) {
         match self {
-            Surface::Ballast => (Some("ballast"), [0.88, 0.87, 0.85], 0.95, 0.0, 0.35),
-            Surface::Sleeper => (Some("concrete"), [0.66, 0.63, 0.58], 0.90, 0.0, 0.35),
-            Surface::RailSteel => (None, [0.38, 0.37, 0.36], 0.34, 0.40, 0.55),
-            Surface::MastSteel => (Some("metal"), [0.40, 0.42, 0.44], 0.58, 0.35, 0.5),
+            Surface::Ballast => (Some("ballast"), [0.82, 0.80, 0.76], 0.95, 0.0, 0.35),
+            Surface::Sleeper => (Some("concrete"), [0.58, 0.55, 0.50], 0.88, 0.0, 0.35),
+            // Polished running surface: a real metal response (sky reflection
+            // from the environment map) rather than grey plastic.
+            Surface::RailSteel => (None, [0.58, 0.57, 0.55], 0.30, 0.82, 0.62),
+            Surface::MastSteel => (Some("metal"), [0.52, 0.54, 0.56], 0.55, 0.55, 0.5),
             Surface::Wire => (None, [0.52, 0.53, 0.56], 0.50, 0.15, 0.5),
             Surface::Concrete => (Some("concrete"), [0.86, 0.85, 0.82], 0.90, 0.0, 0.4),
             Surface::PlatformTop => (Some("concrete"), [0.76, 0.74, 0.70], 0.88, 0.0, 0.4),
             Surface::PlatformEdge => (Some("concrete"), [0.95, 0.93, 0.88], 0.85, 0.0, 0.4),
             Surface::PlatformLine => (None, [0.93, 0.88, 0.62], 0.75, 0.0, 0.4),
-            Surface::Asphalt => (Some("asphalt"), [0.88, 0.88, 0.90], 0.84, 0.0, 0.45),
+            Surface::Asphalt => (Some("asphalt"), [0.86, 0.86, 0.88], 0.80, 0.0, 0.45),
             Surface::Gravel => (Some("gravel"), [0.78, 0.74, 0.68], 0.92, 0.0, 0.35),
             Surface::Dirt => (Some("dirt"), [0.80, 0.74, 0.68], 0.94, 0.0, 0.35),
             Surface::StoneWarm => (Some("stone"), [1.0, 0.86, 0.68], 0.88, 0.0, 0.4),
             Surface::StoneGrey => (Some("stone"), [0.78, 0.78, 0.80], 0.88, 0.0, 0.4),
-            Surface::BrickRed => (Some("brick"), [0.82, 0.70, 0.64], 0.88, 0.0, 0.4),
-            Surface::BrickDark => (Some("brick"), [0.50, 0.42, 0.40], 0.88, 0.0, 0.4),
-            Surface::RenderWhite => (Some("render"), [0.97, 0.96, 0.93], 0.90, 0.0, 0.35),
-            Surface::RenderCream => (Some("render"), [0.97, 0.88, 0.70], 0.90, 0.0, 0.35),
+            Surface::BrickRed => (Some("brick"), [0.80, 0.64, 0.54], 0.84, 0.0, 0.4),
+            Surface::BrickDark => (Some("brick"), [0.48, 0.38, 0.34], 0.84, 0.0, 0.4),
+            Surface::RenderWhite => (Some("render"), [0.90, 0.89, 0.86], 0.88, 0.0, 0.35),
+            Surface::RenderCream => (Some("render"), [0.90, 0.82, 0.66], 0.88, 0.0, 0.35),
             Surface::RenderGrey => (Some("render"), [0.70, 0.73, 0.76], 0.90, 0.0, 0.35),
             Surface::MetalClad => (Some("metal"), [0.72, 0.76, 0.80], 0.52, 0.25, 0.5),
             Surface::RustClad => (Some("rust"), [0.82, 0.72, 0.66], 0.72, 0.1, 0.4),
-            Surface::SlateRoof => (Some("slate"), [1.78, 1.72, 1.74], 0.72, 0.0, 0.45),
-            Surface::TileRoof => (Some("rooftile"), [1.25, 0.94, 0.74], 0.80, 0.0, 0.4),
-            Surface::FlatRoof => (Some("concrete"), [1.12, 1.10, 1.06], 0.92, 0.0, 0.35),
+            Surface::SlateRoof => (Some("slate"), [0.72, 0.76, 0.82], 0.62, 0.0, 0.45),
+            Surface::TileRoof => (Some("rooftile"), [0.88, 0.64, 0.48], 0.72, 0.0, 0.42),
+            Surface::FlatRoof => (Some("concrete"), [0.80, 0.79, 0.75], 0.88, 0.0, 0.35),
             Surface::FrameWhite => (Some("render"), [0.98, 0.98, 0.96], 0.62, 0.0, 0.45),
             Surface::Door => (Some("wood"), [0.42, 0.30, 0.24], 0.70, 0.0, 0.4),
             Surface::DoorGreen => (Some("wood"), [0.26, 0.40, 0.32], 0.70, 0.0, 0.4),
@@ -460,7 +462,7 @@ pub fn create_materials(
             // 5.5 m photo tile, gentle normal strength so grazing slopes do
             // not turn the photo normal map into long lit streaks, macro
             // variation, roughness scale.
-            params: Vec4::new(5.5, 0.15, 1.0, 1.0),
+            params: Vec4::new(4.0, 0.55, 1.0, 1.0),
             grass_a,
             grass_n,
             meadow_a,
@@ -520,10 +522,18 @@ pub fn create_materials(
             let s = set(textures, name);
             material.base_color_texture = Some(s.albedo);
             material.normal_map_texture = Some(s.normal);
-            // Grayscale roughness map: Bevy reads roughness from green and
-            // metallic from blue, so both channels hold the roughness value.
-            material.metallic_roughness_texture = Some(s.rough);
-            material.metallic = 0.0;
+            if metallic > 0.05 {
+                // The roughness maps hold roughness in every channel. Binding
+                // one to a metal would read its blue channel as a second
+                // metallic factor and wash the metal out; keep the scalar
+                // metallic and roughness for these true metal surfaces.
+                material.metallic = metallic;
+            } else {
+                // Grayscale roughness map: Bevy reads roughness from green and
+                // metallic from blue, so both channels hold the roughness value.
+                material.metallic_roughness_texture = Some(s.rough);
+                material.metallic = 0.0;
+            }
         }
         if surface == Surface::Glass {
             material.cull_mode = None;
@@ -602,6 +612,25 @@ mod tests {
             wet_platform < dry_platform * 0.85,
             "wet platform must shine"
         );
+    }
+
+    #[test]
+    fn rail_head_and_metals_use_a_metal_spec() {
+        let (_, _, rail_rough, rail_metal, _) = Surface::RailSteel.spec();
+        assert!(rail_metal > 0.7, "rail metal {rail_metal}");
+        assert!(rail_rough < 0.4, "rail rough {rail_rough}");
+        for s in [
+            Surface::Ballast,
+            Surface::Asphalt,
+            Surface::BrickRed,
+            Surface::SlateRoof,
+            Surface::TileRoof,
+            Surface::Sleeper,
+        ] {
+            let (tex, _, rough, _, _) = s.spec();
+            assert!(tex.is_some(), "{s:?} has a texture set");
+            assert!(rough >= 0.6 && rough <= 1.0, "{s:?} rough {rough}");
+        }
     }
 
     #[test]

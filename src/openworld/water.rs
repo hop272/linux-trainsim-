@@ -70,16 +70,15 @@ impl MaterialExtension for OwWaterExt {
 
 pub fn default_water_params() -> WaterParams {
     WaterParams {
-        // Ripple tiling, speed, strength, F0 (fresh water ~ 0.02).
-        params: Vec4::new(0.30, 0.50, 0.80, 0.02),
+        // Calm water at rest: long, slow ripples, a gentle slope, F0 ~ 0.02.
+        params: Vec4::new(0.22, 0.22, 0.45, 0.02),
         // Clarity, RT on, sun glow, micro roughness.
-        look: Vec4::new(0.60, 1.0, 1.6, 0.08),
+        look: Vec4::new(0.55, 1.0, 1.1, 0.045),
         // Atlas tile grid (cols, rows, tiles, texel size).
         rt: Vec4::new(16.0, 16.0, 256.0, 1.0 / 1024.0),
-        // Deep water colour (linear-ish) and absorption strength in w.
-        // Deep water colour (linear): a clear teal that still reads as water
-        // when the surface is seen from above and the sky reflection is weak.
-        tint: Vec4::new(0.060, 0.170, 0.210, 1.0),
+        // Deep water colour (linear) and absorption strength in w.
+        // A quiet dark teal; the sky reflection carries the surface colour.
+        tint: Vec4::new(0.040, 0.110, 0.135, 1.0),
         sky_horizon: Vec4::new(0.62, 0.72, 0.82, 0.5),
         sky_zenith: Vec4::new(0.16, 0.34, 0.66, 1.0),
         sun_dir: Vec4::new(0.0, 1.0, 0.0, 0.0),
@@ -217,4 +216,21 @@ pub fn placeholder_rt_image() -> Image {
         TextureFormat::Rgba8Unorm,
         RenderAssetUsages::RENDER_WORLD | RenderAssetUsages::MAIN_WORLD,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resting_water_defaults_are_calm_and_reflective() {
+        let p = default_water_params();
+        // Slow, gentle ripples, low micro roughness and a clear Fresnel term:
+        // the sky reflection, not a flat tint, gives the surface its colour.
+        assert!(p.params.y <= 0.3, "ripple speed {}", p.params.y);
+        assert!(p.params.z <= 0.5, "ripple strength {}", p.params.z);
+        assert!(p.look.w <= 0.06, "micro roughness {}", p.look.w);
+        assert!((p.params.w - 0.02).abs() < 1e-4, "water F0 {}", p.params.w);
+        assert!(p.tint.z > p.tint.x, "water body stays blue-green");
+    }
 }
