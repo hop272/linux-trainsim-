@@ -655,6 +655,10 @@ pub struct OwRoad {
     pub width: f32,
     pub kind: super::corridor::RoadKind,
     pub bridge: bool,
+    pub tunnel: bool,
+    /// OSM `cutting=yes` / `embankment=yes` tags on the road way.
+    pub cutting: bool,
+    pub embankment: bool,
     /// Where and how this road crosses the railway, when it does.
     pub crossing: Option<RoadCrossing>,
     pub lanes: Option<u32>,
@@ -4027,7 +4031,21 @@ fn prepare_openworld(
     let nwr_summary = match nwr_local_result {
         Ok(Some(model)) => {
             corridor.nwr_routed_way_ids = nwr_routed_way_ids.clone();
-            let summary = model.apply_to_corridor(&mut corridor);
+            let mut summary = model.apply_to_corridor(&mut corridor);
+            if let Some(vp) = super::nwr::vertical_profile_for_route(
+                &model,
+                &plan.points,
+                &corridor.nwr_routed_way_ids,
+            ) {
+                let line = vp.summary();
+                crate::content::info("Network Rail vertical", &line);
+                info!("Open World NWR vertical profile: {line}");
+                if !summary.is_empty() {
+                    summary.push_str("; ");
+                }
+                summary.push_str(&line);
+                corridor.nwr_vertical = Some(vp);
+            }
             nwr_local_model = Some(model);
             Some(summary)
         }
@@ -6141,11 +6159,6 @@ fn project_features_indexed(
             .iter()
             .find(|c| c.road_id == road.id)
             .cloned();
-        // A road tunnel that does not cross the railway stays as it is now:
-        // it is not built.
-        if road.tunnel && crossing.is_none() {
-            continue;
-        }
         let raw_pts: Vec<Vec2> = road.points.iter().map(|p| local(*p)).collect();
         if raw_pts.len() < 2 {
             continue;
@@ -6185,6 +6198,9 @@ fn project_features_indexed(
                 width: road.width_m(),
                 kind: road.kind,
                 bridge: road.bridge,
+                tunnel: road.tunnel,
+                cutting: road.cutting,
+                embankment: road.embankment,
                 crossing: crossing.clone(),
                 lanes: road.lanes,
                 oneway: road.oneway,
@@ -9697,6 +9713,8 @@ mod stream_tests {
             name: "Test Road".into(),
             bridge: false,
             tunnel: false,
+            cutting: false,
+            embankment: false,
             layer: 0,
             height_m: None,
             width_m: Some(6.0),
