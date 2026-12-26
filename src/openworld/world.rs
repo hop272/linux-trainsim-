@@ -655,6 +655,10 @@ pub struct OwRoad {
     pub width: f32,
     pub kind: super::corridor::RoadKind,
     pub bridge: bool,
+    pub tunnel: bool,
+    /// OSM `cutting=yes` / `embankment=yes` tags on the road way.
+    pub cutting: bool,
+    pub embankment: bool,
     /// Where and how this road crosses the railway, when it does.
     pub crossing: Option<RoadCrossing>,
     pub lanes: Option<u32>,
@@ -6006,11 +6010,6 @@ fn project_features_indexed(
             .iter()
             .find(|c| c.road_id == road.id)
             .cloned();
-        // A road tunnel that does not cross the railway stays as it is now:
-        // it is not built.
-        if road.tunnel && crossing.is_none() {
-            continue;
-        }
         let raw_pts: Vec<Vec2> = road.points.iter().map(|p| local(*p)).collect();
         if raw_pts.len() < 2 {
             continue;
@@ -6050,6 +6049,9 @@ fn project_features_indexed(
                 width: road.width_m(),
                 kind: road.kind,
                 bridge: road.bridge,
+                tunnel: road.tunnel,
+                cutting: road.cutting,
+                embankment: road.embankment,
                 crossing: crossing.clone(),
                 lanes: road.lanes,
                 oneway: road.oneway,
@@ -9562,6 +9564,8 @@ mod stream_tests {
             name: "Test Road".into(),
             bridge: false,
             tunnel: false,
+            cutting: false,
+            embankment: false,
             layer: 0,
             height_m: None,
             width_m: Some(6.0),
