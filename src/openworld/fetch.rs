@@ -891,19 +891,37 @@ pub fn parse_overpass_rail(json: &str, bbox: Bbox) -> Result<RailData, String> {
             let Some(railway) = tag(tags, "railway") else {
                 continue;
             };
+            let rail_line = is_rail_line_kind(railway);
             let Some(geometry) = el.get("geometry").and_then(|g| g.as_array()) else {
+                if rail_line {
+                    bevy::log::warn!(
+                        "Open World OSM rail way {id}: missing node or broken geometry; way skipped"
+                    );
+                }
                 continue;
             };
             let mut points = Vec::with_capacity(geometry.len());
+            let mut broken_geometry = false;
             for p in geometry {
                 if let (Some(lat), Some(lon)) = (
                     p.get("lat").and_then(|v| v.as_f64()),
                     p.get("lon").and_then(|v| v.as_f64()),
                 ) {
-                    points.push(LatLon::new(lat, lon));
+                    if lat.is_finite() && lon.is_finite() {
+                        points.push(LatLon::new(lat, lon));
+                    } else {
+                        broken_geometry = true;
+                    }
+                } else {
+                    broken_geometry = true;
                 }
             }
-            if points.len() < 2 {
+            if points.len() < 2 || broken_geometry {
+                if rail_line {
+                    bevy::log::warn!(
+                        "Open World OSM rail way {id}: missing node or broken geometry; way skipped"
+                    );
+                }
                 continue;
             }
             // Shared filter: a line that is not in use never loads. Keep

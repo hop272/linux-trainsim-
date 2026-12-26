@@ -159,6 +159,7 @@ fn unit_tangent(a: LatLon, b: LatLon) -> (f64, f64) {
 
 /// Join way endpoints that face each other across a small gap. Endpoints of
 /// parallel tracks do not face each other, so close parallel lines stay apart.
+#[allow(dead_code)]
 fn join_endpoint_keys(ways: &[&RailWay]) -> HashMap<VertexKey, VertexKey> {
     struct End {
         key: VertexKey,
@@ -309,8 +310,11 @@ impl Graph {
             .iter()
             .filter(|w| w.tags.is_drivable() && w.points.len() >= 2)
             .collect();
-        let canonical = join_endpoint_keys(&drivable);
-        let ckey = |key: VertexKey| canonical.get(&key).copied().unwrap_or(key);
+        // Only an OSM shared node (the same vertex on both ways) joins two
+        // ways. Never guess a join between two ends that merely lie near
+        // each other.
+        let canonical: HashMap<VertexKey, VertexKey> = HashMap::new();
+        let ckey = |key: VertexKey| key;
         let mut count: HashMap<VertexKey, u32> = HashMap::new();
         for way in &drivable {
             for p in &way.points {
@@ -874,15 +878,16 @@ pub fn plan_route(
     };
     let dist_a = haversine_m(start, snap_a);
     let dist_b = haversine_m(end, snap_b);
+    // Walk the chosen edges from the start vertex and keep the vertex
+    // reached after each edge. A way may be stored in either direction, so
+    // the next edge must be oriented from the vertex that the previous edge
+    // actually reached. Using the previous edge's `b` end loses the shared
+    // node whenever the previous edge was traversed backwards.
     let mut points: Vec<LatLon> = Vec::new();
+    let mut at = key_a;
     for (i, &ei) in path.iter().enumerate() {
         let e = &graph.edges[ei];
-        let forward = e.a
-            == if i == 0 {
-                key_a
-            } else {
-                graph.edges[path[i - 1]].b
-            };
+        let forward = e.a == at;
         let iter: Vec<LatLon> = if forward {
             e.points.clone()
         } else {
@@ -893,7 +898,11 @@ pub fn plan_route(
         } else {
             points.extend(iter.into_iter().skip(1));
         }
+        at = if forward { e.b } else { e.a };
     }
+    // A shared node is one point in the route: remove any repeated join
+    // point so the track cannot double back or form a zero-length spike.
+    points.dedup_by(|a, b| haversine_m(*a, *b) < 1e-4);
     let mut length_m = 0.0;
     for pair in points.windows(2) {
         length_m += haversine_m(pair[0], pair[1]);
@@ -1135,7 +1144,7 @@ mod tests {
     }
 
     #[test]
-    fn links_meeting_end_to_end_with_a_small_gap_find_a_route() {
+    fn links_without_a_shared_node_are_not_guessed_together() {
         let mut a = tags("rail", Some(1435.0));
         a.way_id = 1;
         let mut b = tags("rail", Some(1435.0));
@@ -1150,16 +1159,18 @@ mod tests {
             boxes: vec![],
             places: Vec::new(),
         };
-        let plan = plan_route(
+        let err = plan_route(
             &data,
             LatLon::new(56.0, -2.999),
             LatLon::new(56.0, -2.851),
             "A",
             "B",
         )
-        .expect("route over a small end-to-end gap");
-        assert!(plan.length_m > 5000.0);
-        assert!(plan.way_count >= 2);
+        .expect_err("a gap with no shared node must not be guessed");
+        assert!(
+            matches!(err, RouteError::NoPath { .. }),
+            "plain no-path message expected, got {err:?}"
+        );
     }
 
     #[test]
@@ -1193,6 +1204,119 @@ mod tests {
             .map(|p| haversine_m(*p, junction))
             .fold(f64::INFINITY, f64::min);
         assert!(nearest < 15.0, "route missed junction by {nearest} m");
+    }
+
+    #[test]
+    fn two_ways_meeting_at_a_shared_node_join_at_exact_point_in_any_direction() {
+        let mut a = tags("rail", Some(1435.0));
+        a.way_id = 1;
+        let mut b = tags("rail", Some(1435.0));
+        b.way_id = 2;
+        let j = LatLon::new(56.01, -2.95);
+        // Way 1 is stored north-to-south so the route starts by going
+        // backwards along it. Way 2 continues forward from the same node.
+        let data = empty_data(vec![
+            way(1, &[(j.lat, j.lon), (56.005, -2.95)], a),
+            way(2, &[(j.lat, j.lon), (56.015, -2.95)], b),
+        ]);
+        let plan = plan_route(
+            &data,
+            LatLon::new(56.006, -2.95),
+            LatLon::new(56.014, -2.95),
+            "South",
+            "North",
+        )
+        .expect("route across the shared node");
+        assert!(
+            (plan.length_km() - 0.89).abs() < 0.05,
+            "route doubled back at the shared node: {:.3} km",
+            plan.length_km()
+        );
+        let at_node = plan
+            .points
+            .iter()
+            .filter(|p| haversine_m(**p, j) < 1e-6)
+            .count();
+        assert_eq!(at_node, 1, "shared node must be one route vertex");
+        assert!(
+            plan.points
+                .windows(2)
+                .all(|w| haversine_m(w[0], w[1]) < 1_000.0),
+            "route has a jump at the shared node"
+        );
+    }
+
+    #[test]
+    fn a_way_split_at_a_shared_node_joins_back_with_no_gap() {
+        let mut a = tags("rail", Some(1435.0));
+        a.way_id = 1;
+        let mut b = tags("rail", Some(1435.0));
+        b.way_id = 2;
+        let split = LatLon::new(56.0, -2.95);
+        // The same track is mapped as two OSM ways sharing one node. The
+        // first way runs opposite to the route, the second with it.
+        let data = empty_data(vec![
+            way(1, &[(split.lat, split.lon), (56.0, -3.0)], a),
+            way(2, &[(split.lat, split.lon), (56.02, -2.95)], b),
+        ]);
+        let plan = plan_route(
+            &data,
+            LatLon::new(56.0, -2.999),
+            LatLon::new(56.019, -2.95),
+            "A",
+            "B",
+        )
+        .expect("route over the split way");
+        let at_node = plan
+            .points
+            .iter()
+            .filter(|p| haversine_m(**p, split) < 1e-6)
+            .count();
+        assert_eq!(at_node, 1, "split node must join back to one vertex");
+        assert!(
+            plan.length_km() > 5.0 && plan.length_km() < 5.6,
+            "split route doubled back: {:.3} km",
+            plan.length_km()
+        );
+    }
+
+    #[test]
+    fn three_way_junction_route_keeps_the_shared_node_and_all_branches() {
+        let mut main = tags("rail", Some(1435.0));
+        main.way_id = 1;
+        let mut branch = tags("rail", Some(1435.0));
+        branch.way_id = 2;
+        let node = LatLon::new(56.0, -2.95);
+        let data = empty_data(vec![
+            // Main line passes through the shared node, stored with the
+            // western side last so the route reaches the node backwards.
+            way(
+                1,
+                &[(56.0, -2.90), (node.lat, node.lon), (56.0, -3.0)],
+                main,
+            ),
+            // Branch leaves the same shared node to the north.
+            way(2, &[(node.lat, node.lon), (56.02, -2.95)], branch),
+        ]);
+        let plan = plan_route(
+            &data,
+            LatLon::new(56.0, -2.999),
+            LatLon::new(56.019, -2.95),
+            "West",
+            "North",
+        )
+        .expect("route from the main line onto the branch");
+        let at_node = plan
+            .points
+            .iter()
+            .filter(|p| haversine_m(**p, node) < 1e-6)
+            .count();
+        assert_eq!(at_node, 1, "junction node must remain one vertex");
+        assert!(
+            plan.length_km() > 5.0 && plan.length_km() < 5.6,
+            "route doubled back at the junction: {:.3} km",
+            plan.length_km()
+        );
     }
 
     #[test]

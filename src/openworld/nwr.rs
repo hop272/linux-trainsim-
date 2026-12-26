@@ -429,6 +429,90 @@ pub struct NwrWaymark {
     pub label: String,
 }
 
+/// Location of a link in the railway's own chainage and track records.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct NwrLinkMeta {
+    pub elr: String,
+    pub track_id: String,
+    pub start: Option<f64>,
+    pub end: Option<f64>,
+}
+
+/// One gradient row from the Track Gradient table, in percent. `start` and
+/// `end` are the railway chainage values (same units as link START/END).
+#[derive(Debug, Clone, PartialEq)]
+pub struct NwrGradientRow {
+    pub elr: String,
+    pub track_id: String,
+    pub start: f64,
+    pub end: f64,
+    /// Gradient in percent: +1.0 is 1 in 100 rising along increasing chainage.
+    pub grade_percent: f64,
+}
+
+/// One sample of the railway vertical profile along a planned route.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct NwrVerticalSample {
+    pub s_m: f64,
+    /// Height relative to the first sample, from railway gradients only.
+    pub rel_m: f64,
+    /// True when this sample came from railway gradient data; false when the
+    /// link has no gradient data and the ground fallback must supply it.
+    pub from_railway: bool,
+    /// Railway chainage at this sample, when a named link matched.
+    pub chainage: Option<f64>,
+}
+
+/// Railway vertical alignment for a planned NWR route, built from gradient
+/// rows per link and integrated continuously end to end.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct NwrVerticalProfile {
+    pub samples: Vec<NwrVerticalSample>,
+    pub total_length_m: f64,
+    pub gradient_rows: usize,
+    pub railway_links: usize,
+    pub fallback_links: usize,
+    pub max_grade_percent: f64,
+    pub source: String,
+}
+
+impl NwrVerticalProfile {
+    pub fn has_railway_data(&self) -> bool {
+        self.samples.iter().any(|s| s.from_railway)
+    }
+
+    pub fn fallback_length_m(&self) -> f64 {
+        let mut total = 0.0;
+        for w in self.samples.windows(2) {
+            if !w[0].from_railway || !w[1].from_railway {
+                total += w[1].s_m - w[0].s_m;
+            }
+        }
+        total
+    }
+
+    pub fn summary(&self) -> String {
+        let fallback = self.fallback_length_m();
+        format!(
+            "vertical profile: {} gradient row(s) from {}; {} link(s) with railway gradient, {} link(s) without gradient data; {:.0} m ({:.0}%) uses DEM ground fallback",
+            self.gradient_rows,
+            if self.source.is_empty() {
+                "no gradient table"
+            } else {
+                &self.source
+            },
+            self.railway_links,
+            self.fallback_links,
+            fallback,
+            if self.total_length_m > 0.0 {
+                100.0 * fallback / self.total_length_m
+            } else {
+                0.0
+            }
+        )
+    }
+}
+
 /// Railway Links, Railway Nodes and Waymarks read from one Track Model zip.
 #[derive(Debug, Clone, Default)]
 pub struct NwrTrackModel {
@@ -436,6 +520,11 @@ pub struct NwrTrackModel {
     way_ids: Vec<i64>,
     pub nodes: Vec<NwrNode>,
     pub waymarks: Vec<NwrWaymark>,
+    /// ELR, track ID and chainage for links, when the DBF gives them.
+    pub link_meta: HashMap<i64, NwrLinkMeta>,
+    /// Gradient rows from the optional Track Gradient table in the zip.
+    pub gradients: Vec<NwrGradientRow>,
+    pub gradient_source: String,
     /// Link records read from the zip and why some did not enter the model.
     pub links_scanned: usize,
     pub links_outside_box: usize,
@@ -711,6 +800,9 @@ impl NwrTrackModel {
                 .filter(|waymark| bbox.contains(waymark.pos))
                 .cloned()
                 .collect(),
+            link_meta: self.link_meta.clone(),
+            gradients: self.gradients.clone(),
+            gradient_source: self.gradient_source.clone(),
             links_scanned: self.links_scanned,
             links_outside_box: self.links_outside_box,
             links_invalid: self.links_invalid,
@@ -1202,6 +1294,240 @@ impl NwrTrackModel {
     }
 }
 
+fn nearest_on_polyline(points: &[LatLon], p: LatLon) -> (f64, f64) {
+    if points.len() < 2 {
+        let d = points
+            .first()
+            .map(|q| haversine_m(*q, p))
+            .unwrap_or(f64::INFINITY);
+        return (0.0, d);
+    }
+    let mut cum = Vec::with_capacity(points.len());
+    cum.push(0.0f64);
+    for w in points.windows(2) {
+        cum.push(cum.last().copied().unwrap_or(0.0) + haversine_m(w[0], w[1]));
+    }
+    let total = *cum.last().unwrap_or(&0.0);
+    let mut best = (f64::INFINITY, 0.0f64, false);
+    let (mx, my) = super::route_build::metres_per_deg(p.lat);
+    for i in 0..points.len() - 1 {
+        let a = points[i];
+        let b = points[i + 1];
+        let ax = (a.lon - p.lon) * mx;
+        let ay = (a.lat - p.lat) * my;
+        let bx = (b.lon - p.lon) * mx;
+        let by = (b.lat - p.lat) * my;
+        let dx = bx - ax;
+        let dy = by - ay;
+        let l2 = dx * dx + dy * dy;
+        let t = if l2 > 1e-12 {
+            (-(ax * dx + ay * dy) / l2).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let qx = ax + dx * t;
+        let qy = ay + dy * t;
+        let d = (qx * qx + qy * qy).sqrt();
+        if d < best.0 {
+            let frac = if total > 1e-9 {
+                (cum[i] + (cum[i + 1] - cum[i]) * t) / total
+            } else {
+                0.0
+            };
+            best = (d, frac, true);
+        }
+    }
+    if best.2 {
+        (best.1.clamp(0.0, 1.0), best.0)
+    } else {
+        (0.0, best.0)
+    }
+}
+
+fn grade_at_chainage(rows: &[&NwrGradientRow], ch: f64) -> f64 {
+    if rows.is_empty() {
+        return 0.0;
+    }
+    let mut samples: Vec<(f64, f64)> = rows
+        .iter()
+        .map(|r| ((r.start + r.end) * 0.5, r.grade_percent))
+        .collect();
+    samples.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+    if ch <= samples[0].0 {
+        return samples[0].1;
+    }
+    for w in samples.windows(2) {
+        if ch <= w[1].0 {
+            let span = (w[1].0 - w[0].0).max(1e-9);
+            let t = ((ch - w[0].0) / span).clamp(0.0, 1.0);
+            return w[0].1 + (w[1].1 - w[0].1) * t;
+        }
+    }
+    samples.last().map(|s| s.1).unwrap_or(0.0)
+}
+
+/// Build the railway vertical profile for a planned route. Each route point
+/// is matched to its NWR link, its chainage is interpolated between the
+/// link's START and END, and the gradient is interpolated from the gradient
+/// rows and integrated along the route. Links with no gradient rows keep
+/// `from_railway = false` so the caller can fall back to DEM ground height
+/// and report it.
+pub fn vertical_profile_for_route(
+    model: &NwrTrackModel,
+    route: &[LatLon],
+    routed_way_ids: &[i64],
+) -> Option<NwrVerticalProfile> {
+    if route.len() < 2 || model.links.is_empty() {
+        return None;
+    }
+    let mut link_by_way: HashMap<i64, usize> = HashMap::new();
+    for (i, id) in model.way_ids.iter().enumerate() {
+        link_by_way.insert(*id, i);
+    }
+    let mut ordered: Vec<usize> = Vec::new();
+    for wid in routed_way_ids {
+        if let Some(&i) = link_by_way.get(wid) {
+            if !ordered.contains(&i) {
+                ordered.push(i);
+            }
+        }
+    }
+    if ordered.is_empty() {
+        ordered = (0..model.links.len()).collect();
+    }
+    // Only the links the route follows are candidates. A model built for a
+    // window may hold many links; without routed IDs use those near the route.
+    if routed_way_ids.is_empty() && ordered.len() > 64 {
+        let mut near = Vec::new();
+        for &i in &ordered {
+            let link = &model.links[i];
+            if route
+                .iter()
+                .any(|p| nearest_on_polyline(&link.points, *p).1 < 35.0)
+            {
+                near.push(i);
+            }
+        }
+        if !near.is_empty() {
+            ordered = near;
+        }
+    }
+    let mut samples = Vec::with_capacity(route.len());
+    let mut s_m = 0.0f64;
+    let mut rel_m = 0.0f64;
+    let mut cursor = 0usize;
+    let mut link_state: Vec<Option<bool>> = vec![None; model.links.len()];
+    let mut matched_any = false;
+    let mut max_grade = 0.0f64;
+    let mut prev_grade: Option<f64> = None;
+    for (i, p) in route.iter().enumerate() {
+        if i > 0 {
+            s_m += haversine_m(route[i - 1], *p);
+        }
+        let mut best: Option<(f64, f64, usize)> = None;
+        let first = i == 0;
+        let search_all = |ordered: &[usize]| -> Option<(f64, f64, usize)> {
+            let mut b: Option<(f64, f64, usize)> = None;
+            for (pos, &li) in ordered.iter().enumerate() {
+                let (frac, d) = nearest_on_polyline(&model.links[li].points, *p);
+                if b.map_or(true, |x| d < x.0) {
+                    b = Some((d, frac, pos));
+                }
+            }
+            b
+        };
+        if first {
+            best = search_all(&ordered);
+        } else {
+            let lo = cursor.saturating_sub(1);
+            let hi = (cursor + 4).min(ordered.len());
+            for pos in lo..hi {
+                let li = ordered[pos];
+                let (frac, d) = nearest_on_polyline(&model.links[li].points, *p);
+                if best.map_or(true, |x| d < x.0) {
+                    best = Some((d, frac, pos));
+                }
+            }
+            if best.map_or(true, |x| x.0 > 20.0) {
+                if let Some(all) = search_all(&ordered) {
+                    if best.map_or(true, |x| all.0 < x.0) {
+                        best = Some(all);
+                    }
+                }
+            }
+        }
+        let mut chainage = None;
+        let mut grade = None;
+        if let Some((dist, frac, pos)) = best {
+            if dist < 60.0 {
+                cursor = pos;
+                let li = ordered[pos];
+                matched_any = true;
+                let link = &model.links[li];
+                let meta = model.link_meta.get(&link.id);
+                if let Some(meta) = meta {
+                    if let (Some(start), Some(end)) = (meta.start, meta.end) {
+                        let ch = start + (end - start) * frac;
+                        chainage = Some(ch);
+                        let lo = start.min(end) - 1e-6;
+                        let hi = start.max(end) + 1e-6;
+                        let rows: Vec<&NwrGradientRow> = model
+                            .gradients
+                            .iter()
+                            .filter(|r| {
+                                r.elr.eq_ignore_ascii_case(&meta.elr)
+                                    && r.track_id.trim() == meta.track_id.trim()
+                                    && r.start <= hi
+                                    && r.end >= lo
+                            })
+                            .collect();
+                        if !rows.is_empty() {
+                            let g = grade_at_chainage(&rows, ch);
+                            grade = Some(g);
+                            max_grade = max_grade.max(g.abs());
+                            link_state[li] = Some(true);
+                        } else {
+                            link_state[li] = Some(false);
+                        }
+                    } else {
+                        link_state[li] = Some(false);
+                    }
+                } else {
+                    link_state[li] = Some(false);
+                }
+            }
+        }
+        if i > 0 {
+            let ds = s_m
+                - samples
+                    .last()
+                    .map(|s: &NwrVerticalSample| s.s_m)
+                    .unwrap_or(0.0);
+            if let (Some(g0), Some(g1)) = (prev_grade, grade) {
+                rel_m += 0.5 * (g0 + g1) / 100.0 * ds;
+            }
+        }
+        samples.push(NwrVerticalSample {
+            s_m,
+            rel_m,
+            from_railway: grade.is_some(),
+            chainage,
+        });
+        prev_grade = grade;
+    }
+    let railway_links = link_state.iter().filter(|s| **s == Some(true)).count();
+    let fallback_links = link_state.iter().filter(|s| **s == Some(false)).count();
+    Some(NwrVerticalProfile {
+        samples,
+        total_length_m: s_m,
+        gradient_rows: model.gradients.len(),
+        railway_links,
+        fallback_links,
+        max_grade_percent: max_grade,
+        source: model.gradient_source.clone(),
+    })
+}
+
 /// Sample step for fitted NWR link centrelines, in metres.
 pub const NWR_RESAMPLE_STEP_M: f64 = super::track_align::TRACK_FIT_STEP_M as f64;
 
@@ -1602,6 +1928,349 @@ fn waymark_label(attrs: &[(String, String)]) -> String {
     .to_string()
 }
 
+fn parse_chainage(text: &str) -> Option<f64> {
+    let t = text.trim().trim_matches('m').trim();
+    if t.is_empty() {
+        return None;
+    }
+    t.parse::<f64>().ok().filter(|v| v.is_finite())
+}
+
+/// Read a gradient value as percent. Accepts plain percent ("1.25", "-0.8"),
+/// a per-mille value ("12.5‰"), a ratio ("1:150", "1 in 150", "-1 in 200")
+/// or a numeric reciprocal ("150" meaning 1 in 150, as the Track Gradient
+/// table stores ratios). Ratio signs follow the rising/falling direction.
+fn parse_grade_percent(text: &str) -> Option<f64> {
+    let mut t = text.trim().to_ascii_lowercase();
+    if t.is_empty() {
+        return None;
+    }
+    let per_mille = t.contains('‰') || t.contains("permille") || t.contains("per mille");
+    let ratio_word = t.contains(" in ") || t.contains(':') || t.contains('/');
+    let mut sign = 1.0f64;
+    if t.starts_with('-') {
+        sign = -1.0;
+        t = t.trim_start_matches('-').trim().to_string();
+    } else if t.starts_with('+') {
+        t = t.trim_start_matches('+').trim().to_string();
+    }
+    if t.contains("falling") || t.contains("down") {
+        sign = -sign;
+    }
+    let nums: Vec<f64> = t
+        .split(|c: char| !(c.is_ascii_digit() || c == '.'))
+        .filter(|s| !s.is_empty())
+        .filter_map(|s| s.parse::<f64>().ok())
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .collect();
+    if nums.is_empty() {
+        return None;
+    }
+    let value = if ratio_word {
+        // Ratio form: 1 in N is 100/N percent. A leading 1 is the rise.
+        let den = if nums.len() >= 2 {
+            nums[1]
+        } else if nums[0] > 1.0 {
+            nums[0]
+        } else {
+            return None;
+        };
+        100.0 / den
+    } else if per_mille {
+        nums[0] / 10.0
+    } else if nums[0] > 20.0 {
+        100.0 / nums[0]
+    } else {
+        nums[0]
+    };
+    Some(sign * value)
+}
+
+fn link_meta_from_attrs(attrs: &[(String, String)]) -> NwrLinkMeta {
+    let elr = attr_value(attrs, |k| {
+        let n = norm_key(k);
+        n == "elr" || n.contains("elr")
+    })
+    .unwrap_or("")
+    .to_string();
+    let track_id = attr_value(attrs, |k| {
+        let n = norm_key(k);
+        n == "trackid" || n == "track" || n == "trackno" || n == "tracknumber"
+    })
+    .unwrap_or("")
+    .to_string();
+    let start = attr_value(attrs, |k| {
+        let n = norm_key(k);
+        n == "start"
+            || n == "from"
+            || n == "startmileage"
+            || n == "startchainage"
+            || n == "frommileage"
+            || n == "chainagestart"
+            || n == "mileagestart"
+            || n == "startm"
+    })
+    .and_then(parse_chainage);
+    let end = attr_value(attrs, |k| {
+        let n = norm_key(k);
+        n == "end"
+            || n == "to"
+            || n == "endmileage"
+            || n == "endchainage"
+            || n == "tomileage"
+            || n == "chainageend"
+            || n == "mileageend"
+            || n == "endm"
+    })
+    .and_then(parse_chainage);
+    NwrLinkMeta {
+        elr,
+        track_id,
+        start,
+        end,
+    }
+}
+
+fn gradient_rows_from_attrs(rows: &[Option<Vec<(String, String)>>]) -> Vec<NwrGradientRow> {
+    let mut out = Vec::new();
+    for attrs in rows.iter().flatten() {
+        let elr = attr_value(attrs, |k| {
+            let n = norm_key(k);
+            n == "elr" || n.contains("elr")
+        })
+        .unwrap_or("")
+        .to_string();
+        if elr.is_empty() {
+            continue;
+        }
+        let track_id = attr_value(attrs, |k| {
+            let n = norm_key(k);
+            n == "trackid" || n == "track" || n == "trackno" || n == "tracknumber"
+        })
+        .unwrap_or("")
+        .to_string();
+        let grade_text = attr_value(attrs, |k| {
+            let n = norm_key(k);
+            n.contains("gradient")
+                || n == "grade"
+                || n == "grad"
+                || n == "incline"
+                || n == "percent"
+                || n == "percentage"
+        });
+        let Some(grade) = grade_text.and_then(parse_grade_percent) else {
+            continue;
+        };
+        let start = attr_value(attrs, |k| {
+            let n = norm_key(k);
+            n == "start"
+                || n == "startmileage"
+                || n == "startchainage"
+                || n == "from"
+                || n == "frommileage"
+                || n == "chainagestart"
+                || n == "mileagestart"
+                || n == "startm"
+        })
+        .and_then(parse_chainage);
+        let end = attr_value(attrs, |k| {
+            let n = norm_key(k);
+            n == "end"
+                || n == "endmileage"
+                || n == "endchainage"
+                || n == "to"
+                || n == "tomileage"
+                || n == "chainageend"
+                || n == "mileageend"
+                || n == "endm"
+        })
+        .and_then(parse_chainage);
+        let (Some(mut start), Some(mut end)) = (start, end) else {
+            continue;
+        };
+        let mut grade = grade;
+        if end < start {
+            std::mem::swap(&mut start, &mut end);
+            // Opposite direction is a falling gradient in increasing chainage.
+            grade = -grade;
+        }
+        if (end - start).abs() < 1e-9 {
+            continue;
+        }
+        out.push(NwrGradientRow {
+            elr,
+            track_id,
+            start,
+            end,
+            grade_percent: grade,
+        });
+    }
+    out
+}
+
+fn parse_csv_gradient_rows(text: &str) -> Vec<Option<Vec<(String, String)>>> {
+    let mut lines = text.lines().filter(|l| !l.trim().is_empty());
+    let Some(header) = lines.next() else {
+        return Vec::new();
+    };
+    let headers: Vec<String> = header
+        .split(',')
+        .map(|h| h.trim().trim_matches('"').to_string())
+        .collect();
+    let split_csv = |line: &str| -> Vec<String> {
+        let mut out = Vec::new();
+        let mut cur = String::new();
+        let mut quoted = false;
+        for ch in line.chars() {
+            match ch {
+                '"' => quoted = !quoted,
+                ',' if !quoted => {
+                    out.push(std::mem::take(&mut cur));
+                }
+                _ => cur.push(ch),
+            }
+        }
+        out.push(cur);
+        out
+    };
+    lines
+        .map(|line| {
+            let vals = split_csv(line);
+            let pairs: Vec<(String, String)> = headers
+                .iter()
+                .enumerate()
+                .map(|(i, h)| {
+                    (
+                        h.clone(),
+                        vals.get(i).cloned().unwrap_or_default().trim().to_string(),
+                    )
+                })
+                .collect();
+            Some(pairs)
+        })
+        .collect()
+}
+
+/// Read an optional gradient table (DBF layer or CSV) from a Track Model zip
+/// and from any separate Track Gradient zip beside it in the data folder.
+fn read_gradients_from_zip(path: &Path) -> (Vec<NwrGradientRow>, String) {
+    let (mut rows, mut source) = read_gradients_from_one_zip(path);
+    if let Some(dir) = path.parent() {
+        for other in zip_files_in(dir) {
+            if other == path {
+                continue;
+            }
+            let name = other
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if !name.contains("gradient") && !name.contains("grade") {
+                continue;
+            }
+            let (mut got, got_source) = read_gradients_from_one_zip(&other);
+            if !got.is_empty() {
+                rows.append(&mut got);
+                if source.is_empty() {
+                    source = got_source;
+                } else {
+                    source.push_str(", ");
+                    source.push_str(&got_source);
+                }
+            }
+        }
+    }
+    (rows, source)
+}
+
+fn read_gradients_from_one_zip(path: &Path) -> (Vec<NwrGradientRow>, String) {
+    let Ok(file) = File::open(path) else {
+        return (Vec::new(), String::new());
+    };
+    let Ok(mut archive) = ZipArchive::new(file) else {
+        return (Vec::new(), String::new());
+    };
+    let infos = entry_infos(&mut archive);
+    let mut rows = Vec::new();
+    let mut source = String::new();
+    for e in &infos {
+        let stem = Path::new(&e.base_lower)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("");
+        let named_gradient = stem.contains("gradient") || stem.contains("grade");
+        if !named_gradient {
+            continue;
+        }
+        let parsed = if e.ext == "dbf" {
+            let mut entry = match archive.by_index(e.index) {
+                Ok(entry) => entry,
+                Err(_) => continue,
+            };
+            let mut bytes = Vec::new();
+            if entry.read_to_end(&mut bytes).is_err() {
+                continue;
+            }
+            parse_dbf(&bytes).ok().map(|r| gradient_rows_from_attrs(&r))
+        } else if e.ext == "csv" {
+            let mut entry = match archive.by_index(e.index) {
+                Ok(entry) => entry,
+                Err(_) => continue,
+            };
+            let mut text = String::new();
+            if entry.read_to_string(&mut text).is_err() {
+                continue;
+            }
+            Some(gradient_rows_from_attrs(&parse_csv_gradient_rows(&text)))
+        } else {
+            None
+        };
+        if let Some(mut got) = parsed {
+            if !got.is_empty() {
+                rows.append(&mut got);
+                if source.is_empty() {
+                    source = e.path_lower.clone();
+                } else {
+                    source.push_str(", ");
+                    source.push_str(&e.path_lower);
+                }
+            }
+        }
+    }
+    (rows, source)
+}
+
+/// Attach link chainage metadata and any gradient rows to a near-window
+/// model read through the index (the cache stores geometry only).
+fn attach_route_attributes(path: &Path, model: &mut NwrTrackModel) {
+    if let Ok(file) = File::open(path) {
+        if let Ok(mut archive) = ZipArchive::new(file) {
+            let infos = entry_infos(&mut archive);
+            if let Some(entry) = layer_entries(&mut archive, &infos, Layer::Links).first() {
+                let dbf_idx = companion(&infos, &entry.base_lower, "dbf");
+                if let Ok(rows) = read_dbf_records(&mut archive, dbf_idx) {
+                    let ids: HashSet<i64> = model.links.iter().map(|l| l.id).collect();
+                    for (i, attrs) in rows.iter().enumerate() {
+                        let Some(attrs) = attrs else { continue };
+                        let raw_id = record_id(attrs, "link", (i + 1) as i64);
+                        if ids.contains(&raw_id)
+                            || model
+                                .links
+                                .iter()
+                                .any(|l| l.id / 100 == raw_id && l.id % 100 != 0)
+                        {
+                            model.link_meta.insert(raw_id, link_meta_from_attrs(attrs));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let (grads, gsrc) = read_gradients_from_zip(path);
+    model.gradients = grads;
+    model.gradient_source = gsrc;
+}
+
 fn read_prj(archive: &mut ZipArchive<File>, idx: Option<usize>) -> String {
     let Some(idx) = idx else {
         return String::new();
@@ -1747,6 +2416,7 @@ fn read_zip_with_progress(
         };
         let raw_id = record_id(&attrs, "link", link_seq + 1);
         let name = link_name(&attrs);
+        let meta = link_meta_from_attrs(&attrs);
         for (pi, points) in parts.into_iter().enumerate() {
             link_seq += 1;
             let id = if pi == 0 {
@@ -1755,6 +2425,7 @@ fn read_zip_with_progress(
                 raw_id.saturating_mul(100).saturating_add(pi as i64)
             };
             model.way_ids.push(nwr_way_id(id));
+            model.link_meta.insert(id, meta.clone());
             model.links.push(NwrLink {
                 id,
                 points,
@@ -1868,6 +2539,9 @@ fn read_zip_with_progress(
     if model.links.is_empty() {
         return Err("Track Model zip has no links in the corridor".to_string());
     }
+    let (grads, gsrc) = read_gradients_from_zip(path);
+    model.gradients = grads;
+    model.gradient_source = gsrc;
     Ok(model)
 }
 
@@ -2638,6 +3312,9 @@ impl NwrIndex {
             way_ids,
             nodes,
             waymarks,
+            link_meta: HashMap::new(),
+            gradients: Vec::new(),
+            gradient_source: String::new(),
             links_scanned: self.links_scanned,
             links_outside_box: valid_records.saturating_sub(records.len()),
             links_invalid: self.links_invalid,
@@ -2693,11 +3370,13 @@ pub fn read_zip_near_with_progress(
         false
     };
     let index = NwrIndex::open(path)?;
-    if built {
-        index.read_near_with_progress(bbox, |_, _| {})
+    let mut model = if built {
+        index.read_near_with_progress(bbox, |_, _| {})?
     } else {
-        index.read_near_with_progress(bbox, progress)
-    }
+        index.read_near_with_progress(bbox, progress)?
+    };
+    attach_route_attributes(path, &mut model);
+    Ok(model)
 }
 
 // --- Streamed NWR route plan ------------------------------------------------
@@ -4891,6 +5570,326 @@ mod tests {
             corridor.nwr_raw_fallback,
             features.rails.len() + 1
         );
+    }
+
+    fn synthetic_two_link_model() -> NwrTrackModel {
+        let mut model = NwrTrackModel::default();
+        model.links = vec![
+            NwrLink {
+                id: 1,
+                points: (0..=20).map(|k| ll(k as f64 * 5.0, 0.0)).collect(),
+                name: "TST".to_string(),
+                from_node: None,
+                to_node: Some(0),
+            },
+            NwrLink {
+                id: 2,
+                points: (0..=20).map(|k| ll(100.0 + k as f64 * 5.0, 0.0)).collect(),
+                name: "TST".to_string(),
+                from_node: Some(0),
+                to_node: None,
+            },
+        ];
+        model.way_ids = vec![nwr_way_id(1), nwr_way_id(2)];
+        model.link_meta.insert(
+            1,
+            NwrLinkMeta {
+                elr: "TST".to_string(),
+                track_id: "1".to_string(),
+                start: Some(0.0),
+                end: Some(100.0),
+            },
+        );
+        model.link_meta.insert(
+            2,
+            NwrLinkMeta {
+                elr: "TST".to_string(),
+                track_id: "1".to_string(),
+                start: Some(100.0),
+                end: Some(200.0),
+            },
+        );
+        model
+    }
+
+    #[test]
+    fn synthetic_track_model_rows_parse_elr_chainage_and_grades() {
+        let link_fields = [("ELR", 8usize), ("TRACK_ID", 8), ("START", 12), ("END", 12)];
+        let link_rows = vec![
+            vec![
+                "TST".to_string(),
+                "1".to_string(),
+                "10.0".to_string(),
+                "110.0".to_string(),
+            ],
+            vec![
+                "TST".to_string(),
+                "1".to_string(),
+                "110.0".to_string(),
+                "210.0".to_string(),
+            ],
+        ];
+        let parsed = parse_dbf(&dbf(&link_fields, &link_rows)).unwrap();
+        let meta = link_meta_from_attrs(parsed[0].as_ref().unwrap());
+        assert_eq!(meta.elr, "TST");
+        assert_eq!(meta.track_id, "1");
+        assert_eq!(meta.start, Some(10.0));
+        assert_eq!(meta.end, Some(110.0));
+        let grad_fields = [
+            ("ELR", 8usize),
+            ("TRACK_ID", 8),
+            ("START", 12),
+            ("END", 12),
+            ("GRADIENT", 12),
+        ];
+        let grad_rows = vec![
+            vec![
+                "TST".to_string(),
+                "1".to_string(),
+                "10".to_string(),
+                "110".to_string(),
+                "1.25".to_string(),
+            ],
+            vec![
+                "TST".to_string(),
+                "1".to_string(),
+                "110".to_string(),
+                "210".to_string(),
+                "-1 in 80".to_string(),
+            ],
+        ];
+        let parsed = parse_dbf(&dbf(&grad_fields, &grad_rows)).unwrap();
+        let grads = gradient_rows_from_attrs(&parsed);
+        assert_eq!(grads.len(), 2);
+        assert!((grads[0].grade_percent - 1.25).abs() < 1e-9);
+        assert!((grads[1].grade_percent + 1.25).abs() < 1e-9);
+        assert!((parse_grade_percent("1:200").unwrap() - 0.5).abs() < 1e-9);
+        assert!((parse_grade_percent("-1:50").unwrap() + 2.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn gradient_interpolation_along_link_and_monotonic_chainage() {
+        let rows = [
+            NwrGradientRow {
+                elr: "TST".to_string(),
+                track_id: "1".to_string(),
+                start: 0.0,
+                end: 100.0,
+                grade_percent: 1.0,
+            },
+            NwrGradientRow {
+                elr: "TST".to_string(),
+                track_id: "1".to_string(),
+                start: 100.0,
+                end: 200.0,
+                grade_percent: 2.0,
+            },
+        ];
+        let refs: Vec<&NwrGradientRow> = rows.iter().collect();
+        assert!(grade_at_chainage(&refs, 50.0) > 0.99 && grade_at_chainage(&refs, 50.0) < 1.01);
+        assert!(grade_at_chainage(&refs, 150.0) > 1.99 && grade_at_chainage(&refs, 150.0) < 2.01);
+        let mid = grade_at_chainage(&refs, 100.0);
+        assert!(
+            (mid - 1.5).abs() < 0.01,
+            "gradient at join interpolates: {mid}"
+        );
+        let mut model = synthetic_two_link_model();
+        model.gradients = rows.to_vec();
+        let route: Vec<LatLon> = (0..=40).map(|k| ll(k as f64 * 5.0, 0.0)).collect();
+        let profile = vertical_profile_for_route(&model, &route, &model.way_ids).expect("profile");
+        assert_eq!(profile.samples.len(), route.len());
+        let mut last_ch = f64::NEG_INFINITY;
+        for s in &profile.samples {
+            let ch = s.chainage.expect("chainage");
+            assert!(
+                ch >= last_ch - 1e-6,
+                "chainage must be monotonic: {last_ch} -> {ch}"
+            );
+            last_ch = ch;
+            assert!(s.from_railway);
+        }
+        assert_eq!(profile.railway_links, 2);
+        assert_eq!(profile.fallback_links, 0);
+    }
+
+    #[test]
+    fn joined_links_have_no_height_step_at_the_join() {
+        let mut model = synthetic_two_link_model();
+        model.gradients = vec![
+            NwrGradientRow {
+                elr: "TST".to_string(),
+                track_id: "1".to_string(),
+                start: 0.0,
+                end: 100.0,
+                grade_percent: 1.0,
+            },
+            NwrGradientRow {
+                elr: "TST".to_string(),
+                track_id: "1".to_string(),
+                start: 100.0,
+                end: 200.0,
+                grade_percent: 2.0,
+            },
+        ];
+        let route: Vec<LatLon> = (0..=40).map(|k| ll(k as f64 * 5.0, 0.0)).collect();
+        let profile = vertical_profile_for_route(&model, &route, &model.way_ids).expect("profile");
+        assert!(profile.samples.last().unwrap().rel_m > 2.0);
+        let join = profile
+            .samples
+            .iter()
+            .enumerate()
+            .min_by(|a, b| {
+                (a.1.s_m - 100.0)
+                    .abs()
+                    .partial_cmp(&(b.1.s_m - 100.0).abs())
+                    .unwrap()
+            })
+            .map(|(i, _)| i)
+            .expect("join sample");
+        assert!((profile.samples[join].s_m - 100.0).abs() < 6.0);
+        let step_join = profile.samples[join + 1].rel_m - profile.samples[join].rel_m;
+        let ds_join = profile.samples[join + 1].s_m - profile.samples[join].s_m;
+        let step_before = profile.samples[join].rel_m - profile.samples[join - 1].rel_m;
+        assert!(
+            (step_join / ds_join - 0.015).abs() < 0.002,
+            "join gradient is interpolated, no step: {step_join}"
+        );
+        assert!(
+            (step_join - step_before).abs() < 0.02,
+            "height is continuous at the join"
+        );
+        for w in profile.samples.windows(2) {
+            let ds = w[1].s_m - w[0].s_m;
+            assert!(ds > 0.0);
+            let g = (w[1].rel_m - w[0].rel_m) / ds;
+            assert!(g >= 0.009 && g <= 0.021, "gradient stays in range: {g}");
+        }
+    }
+
+    #[test]
+    fn link_without_gradient_rows_falls_back_and_says_so() {
+        let model = synthetic_two_link_model();
+        let route: Vec<LatLon> = (0..=40).map(|k| ll(k as f64 * 5.0, 0.0)).collect();
+        let profile = vertical_profile_for_route(&model, &route, &model.way_ids).expect("profile");
+        assert!(!profile.has_railway_data());
+        assert_eq!(profile.railway_links, 0);
+        assert_eq!(profile.fallback_links, 2);
+        assert!(profile.fallback_length_m() > 190.0);
+        assert!(profile.summary().contains("DEM ground fallback"));
+        let mut corridor = CorridorData::default();
+        corridor.nwr_routed_way_ids = vec![nwr_way_id(1), nwr_way_id(2)];
+        corridor.nwr_vertical = Some(profile);
+        let plan = RoutePlan {
+            start: route[0],
+            end: *route.last().unwrap(),
+            points: route,
+            length_m: 200.0,
+            stations: Vec::new(),
+            start_snap_m: 0.0,
+            end_snap_m: 0.0,
+            electrified: false,
+            electrified_fraction: 0.0,
+            gauge_assumed: false,
+            maxspeed_kmh: None,
+            tracks_max: 1,
+            warnings: Vec::new(),
+            way_count: 2,
+        };
+        let alignment = super::super::route_build::build_alignment(&plan, &corridor, |_| Ok(100.0))
+            .expect("alignment");
+        assert!(
+            alignment
+                .profile_warnings
+                .iter()
+                .any(|w| w.contains("fell back to DEM ground height")),
+            "fallback must be visible in warnings: {:?}",
+            alignment.profile_warnings
+        );
+        let flat = alignment.samples.last().unwrap().elev_m - alignment.samples[0].elev_m;
+        assert!(flat.abs() < 0.05, "flat ground fallback stays flat: {flat}");
+    }
+
+    #[test]
+    fn railway_gradient_profile_drives_alignment_not_ground() {
+        let mut model = synthetic_two_link_model();
+        model.gradients = vec![
+            NwrGradientRow {
+                elr: "TST".to_string(),
+                track_id: "1".to_string(),
+                start: 0.0,
+                end: 100.0,
+                grade_percent: 1.0,
+            },
+            NwrGradientRow {
+                elr: "TST".to_string(),
+                track_id: "1".to_string(),
+                start: 100.0,
+                end: 200.0,
+                grade_percent: 2.0,
+            },
+        ];
+        let route: Vec<LatLon> = (0..=40).map(|k| ll(k as f64 * 5.0, 0.0)).collect();
+        let profile = vertical_profile_for_route(&model, &route, &model.way_ids).expect("profile");
+        let mut corridor = CorridorData::default();
+        corridor.nwr_routed_way_ids = vec![nwr_way_id(1), nwr_way_id(2)];
+        corridor.nwr_vertical = Some(profile);
+        let plan = RoutePlan {
+            start: route[0],
+            end: *route.last().unwrap(),
+            points: route,
+            length_m: 200.0,
+            stations: Vec::new(),
+            start_snap_m: 0.0,
+            end_snap_m: 0.0,
+            electrified: false,
+            electrified_fraction: 0.0,
+            gauge_assumed: false,
+            maxspeed_kmh: None,
+            tracks_max: 1,
+            warnings: Vec::new(),
+            way_count: 2,
+        };
+        let alignment = super::super::route_build::build_alignment(&plan, &corridor, |_| Ok(100.0))
+            .expect("alignment");
+        let rise = alignment.samples.last().unwrap().elev_m - alignment.samples[0].elev_m;
+        assert!(
+            rise > 2.0 && rise < 4.2,
+            "rail climbs by its own gradient on flat ground: {rise}"
+        );
+    }
+
+    #[test]
+    fn smooth_curve_with_missing_points_has_no_kink_or_drift() {
+        // A smooth arc with a 20 m gap where survey rows are missing and one
+        // 2 cm jitter point. The fit must stay on the curve and draw no kink.
+        let radius = 300.0f64;
+        let mut curve = Vec::new();
+        for k in 0..=120 {
+            if (45..=65).contains(&k) {
+                continue;
+            }
+            let theta = k as f64 / radius;
+            let mut p = ll(radius * theta.sin(), radius * (1.0 - theta.cos()));
+            if k == 12 {
+                p = ll(radius * theta.sin() + 0.02, radius * (1.0 - theta.cos()));
+            }
+            curve.push(p);
+        }
+        let fit = fit_track_line(&curve, false);
+        assert!(
+            fit.max_error_m <= super::super::track_align::TRACK_FIT_TOLERANCE_M + 0.05,
+            "fit drifts from smooth source: {} m",
+            fit.max_error_m
+        );
+        assert!(
+            fit.issues
+                .iter()
+                .all(|i| i.kind != super::super::track_align::FitIssueKind::TooSharp),
+            "survey jitter must not be flagged as a sharp bend: {:?}",
+            fit.issues
+        );
+        let turn = max_sample_turn_deg(&fit.points);
+        assert!(turn <= 2.0, "fitted curve has a kink: {turn} deg");
     }
 
     #[test]
