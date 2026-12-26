@@ -7648,6 +7648,69 @@ fn queue_chunk(
     true
 }
 
+/// Re-anchor an extension window's rail profile to the end of the built
+/// alignment. A window is solved from its own start, so its target profile
+/// can sit at a different height or grade at the join than the line already
+/// built. Start the extension at the old rail height and grade, then let the
+/// normal grade and vertical-curve limits carry it onto the window profile.
+/// This gives one continuous, smooth rail line across every join.
+fn anchor_extension_profile(
+    window: &mut Alignment,
+    join_s: f32,
+    anchor_elev_m: f32,
+    anchor_grade: f32,
+) {
+    let n = window.samples.len();
+    if n < 2 {
+        return;
+    }
+    let idx = window
+        .samples
+        .partition_point(|sm| sm.s_m < join_s - 1e-3)
+        .min(n - 2);
+    let target: Vec<f64> = window.samples[idx..]
+        .iter()
+        .map(|sm| sm.elev_m as f64)
+        .collect();
+    let m = target.len();
+    if m < 2 {
+        return;
+    }
+    let max_g = crate::openworld::route_build::MAX_GRADE_PERCENT / 100.0;
+    let max_dg = crate::openworld::route_build::MAX_GRADE_RATE_PERCENT_PER_M / 100.0
+        * f64::from(window.samples[idx + 1].s_m - window.samples[idx].s_m).max(1e-4);
+    let mut grades: Vec<f64> = (0..m - 1)
+        .map(|i| {
+            let ds =
+                f64::from(window.samples[idx + i + 1].s_m - window.samples[idx + i].s_m).max(1e-4);
+            ((target[i + 1] - target[i]) / ds).clamp(-max_g, max_g)
+        })
+        .collect();
+    grades[0] = (anchor_grade as f64).clamp(-max_g, max_g);
+    for _ in 0..8 {
+        for i in 1..grades.len() {
+            grades[i] = grades[i].clamp(grades[i - 1] - max_dg, grades[i - 1] + max_dg);
+        }
+        for i in (1..grades.len() - 1).rev() {
+            grades[i] = grades[i].clamp(grades[i + 1] - max_dg, grades[i + 1] + max_dg);
+        }
+    }
+    for g in &mut grades {
+        *g = g.clamp(-max_g, max_g);
+    }
+    let mut elev = anchor_elev_m as f64;
+    window.samples[idx].elev_m = elev as f32;
+    for (i, g) in grades.iter().enumerate() {
+        let k = idx + i;
+        let ds = f64::from(window.samples[k + 1].s_m - window.samples[k].s_m).max(1e-4);
+        elev += *g * ds;
+        window.samples[k].grade_percent = (*g * 100.0) as f32;
+        window.samples[k + 1].elev_m = elev as f32;
+    }
+    let last = window.samples.len() - 1;
+    window.samples[last].grade_percent = 0.0;
+}
+
 /// Build one alignment window from the overlap points of the built alignment
 /// and the next stretch of plan points. Runs on the background thread.
 fn build_alignment_window(
@@ -8044,7 +8107,7 @@ fn poll_alignment_extension(data: &mut OwData, track: &mut TrackPath) {
         .take()
         .map(|t| t.elapsed().as_secs_f32())
         .unwrap_or(0.0);
-    let ext = match result {
+    let mut ext = match result {
         Ok(ext) => ext,
         Err(error) => {
             warn!(
@@ -8063,22 +8126,24 @@ fn poll_alignment_extension(data: &mut OwData, track: &mut TrackPath) {
     let old_len = alignment.length_m;
     let window_start_s = (old_len - ext.overlap_len).max(0.0);
     let l0 = alignment.local_at(window_start_s).0;
+    let old_elev_abs = alignment.local_at(old_len).1 + alignment.base_elev_m;
+    let old_grade = {
+        let n = alignment.samples.len();
+        if n >= 2 {
+            let a = &alignment.samples[n - 2];
+            let b = &alignment.samples[n - 1];
+            (b.elev_m - a.elev_m) / (b.s_m - a.s_m).max(1e-4)
+        } else {
+            0.0
+        }
+    };
+    anchor_extension_profile(&mut ext.window, ext.overlap_len, old_elev_abs, old_grade);
     let first_new = ext
         .window
         .samples
         .iter()
         .position(|sm| sm.s_m > ext.overlap_len + 0.5)
         .unwrap_or(ext.window.samples.len());
-    let delta = if first_new < ext.window.samples.len() {
-        let sm = &ext.window.samples[first_new];
-        let at_s = (window_start_s + sm.s_m).min(old_len.max(0.1));
-        let (_, old_elev) = alignment.local_at(at_s);
-        let old_elev_abs = old_elev + alignment.base_elev_m;
-        old_elev_abs - sm.elev_m
-    } else {
-        0.0
-    };
-    let blend = 40usize;
     let mut added = 0usize;
     if alignment.ground_profile_m.len() < alignment.samples.len() {
         alignment
@@ -8089,8 +8154,6 @@ fn poll_alignment_extension(data: &mut OwData, track: &mut TrackPath) {
         let mut c = *sm;
         c.s_m = window_start_s + sm.s_m;
         c.local += l0;
-        let w = (1.0 - k as f32 / blend as f32).clamp(0.0, 1.0);
-        c.elev_m += delta * w;
         alignment.samples.push(c);
         let ground = ext.window.ground_profile_m.get(k).copied().unwrap_or(0.0);
         alignment
@@ -11570,5 +11633,173 @@ mod proof_corridor_tests {
             "first chunk must build ground from the DEM tile"
         );
         let _ = std::fs::remove_dir_all(&dem_root);
+    }
+    #[test]
+    fn route_extension_join_keeps_rail_profile_continuous() {
+        use super::super::corridor::CorridorData;
+        use super::super::graph::RoutePlan;
+        use super::super::route_build::{
+            MAX_GRADE_PERCENT, build_alignment_with_os, from_local, track_from_alignment,
+        };
+        let start = LatLon::new(56.01, -3.5);
+        let old_end = from_local(start, Vec2::new(0.0, 1000.0));
+        let full_end = from_local(start, Vec2::new(0.0, 6000.0));
+        let points_to = |n: usize, length: f32| -> Vec<LatLon> {
+            (0..=n)
+                .map(|k| from_local(start, Vec2::new(0.0, length * k as f32 / n as f32)))
+                .collect()
+        };
+        let old_points = points_to(100, 1000.0);
+        let old_plan = RoutePlan {
+            start,
+            end: old_end,
+            length_m: haversine_m(start, old_end),
+            points: old_points,
+            stations: Vec::new(),
+            start_snap_m: 0.0,
+            end_snap_m: 0.0,
+            electrified: false,
+            electrified_fraction: 0.0,
+            gauge_assumed: false,
+            maxspeed_kmh: None,
+            tracks_max: 1,
+            warnings: Vec::new(),
+            way_count: 0,
+        };
+        // Flat ground along the first built stretch, then the ground climbs
+        // ahead of it. A separately solved extension window sees that climb
+        // and wants a higher rail profile at the join.
+        let ground = |p: LatLon| -> Result<f32, String> {
+            let d = haversine_m(start, p) as f32;
+            let rise = ((d - 1000.0).max(0.0).min(300.0)) * 0.05;
+            Ok(30.0 + rise)
+        };
+        let alignment = build_alignment_with_os(&old_plan, &CorridorData::default(), None, ground)
+            .expect("start alignment");
+        let old_len = alignment.length_m;
+        let old_end_elev = alignment
+            .samples
+            .last()
+            .map(|sm| sm.elev_m)
+            .expect("last sample");
+        let mut track = track_from_alignment(&alignment, "test", "test").expect("track");
+        let start_s = (old_len - EXTEND_OVERLAP_M).max(0.0);
+        let overlap: Vec<LatLon> = alignment
+            .samples
+            .iter()
+            .filter(|sm| sm.s_m >= start_s - 0.01)
+            .map(|sm| sm.pos)
+            .collect();
+        let overlap_first = alignment
+            .samples
+            .iter()
+            .find(|sm| sm.s_m >= start_s - 0.01)
+            .map(|sm| sm.s_m)
+            .unwrap_or(old_len);
+        let overlap_len = (old_len - overlap_first).max(0.0);
+        let mut combined = overlap.clone();
+        for p in points_to(100, 6000.0).into_iter().skip(20) {
+            if combined
+                .last()
+                .map(|last| haversine_m(*last, p) > 0.05)
+                .unwrap_or(true)
+            {
+                combined.push(p);
+            }
+        }
+        let window_plan = RoutePlan {
+            start: combined[0],
+            end: *combined.last().unwrap(),
+            length_m: combined.windows(2).map(|w| haversine_m(w[0], w[1])).sum(),
+            points: combined,
+            stations: Vec::new(),
+            start_snap_m: 0.0,
+            end_snap_m: 0.0,
+            electrified: false,
+            electrified_fraction: 0.0,
+            gauge_assumed: false,
+            maxspeed_kmh: None,
+            tracks_max: 1,
+            warnings: Vec::new(),
+            way_count: 0,
+        };
+        let window = build_alignment_with_os(&window_plan, &CorridorData::default(), None, ground)
+            .expect("extension window");
+        let window_end_elev = window
+            .samples
+            .iter()
+            .min_by(|a, b| {
+                (a.s_m - overlap_len)
+                    .abs()
+                    .partial_cmp(&(b.s_m - overlap_len).abs())
+                    .unwrap()
+            })
+            .map(|sm| sm.elev_m)
+            .expect("window join");
+        assert!(
+            (window_end_elev - old_end_elev).abs() > 0.3,
+            "fixture must produce a different window profile: old {old_end_elev:.2} window {window_end_elev:.2}"
+        );
+        let mut data = OwData::default();
+        data.alignment = Some(alignment);
+        data.route_continuation = Some(RouteContinuation {
+            destination: full_end,
+            nwr_indexed: false,
+            remaining_plan: points_to(100, 6000.0).into_iter().skip(20).collect(),
+            total_length_m: haversine_m(start, full_end),
+            complete: false,
+        });
+        let (tx, rx) = mpsc::channel();
+        tx.send(Ok(ExtensionResult {
+            window,
+            overlap_len,
+            way_ids: Vec::new(),
+            reached_end: false,
+            complete: false,
+            remaining_plan: Vec::new(),
+        }))
+        .expect("send extension");
+        data.align_extend = Some(Mutex::new(rx));
+        poll_alignment_extension(&mut data, &mut track);
+        let grown = data.alignment.as_ref().expect("grown alignment");
+        assert!(
+            grown.length_m > old_len + 500.0,
+            "extension must grow the line: {old_len:.0} -> {:.0}",
+            grown.length_m
+        );
+        // No vertical step or cliff at the join: the rail height stays
+        // continuous and every segment near the join is inside the grade
+        // limit (a jump shows up as a far steeper segment).
+        let mut worst_grade = (0.0f32, 0.0f32);
+        for w in grown.samples.windows(2) {
+            if w[0].s_m < old_len - 5.0 || w[0].s_m > old_len + 600.0 {
+                continue;
+            }
+            let ds = (w[1].s_m - w[0].s_m).max(1e-4);
+            let grade = (w[1].elev_m - w[0].elev_m).abs() / ds * 100.0;
+            if grade > worst_grade.0 {
+                worst_grade = (grade, w[0].s_m);
+            }
+        }
+        assert!(
+            worst_grade.0 <= MAX_GRADE_PERCENT as f32 + 0.05,
+            "rail grade {:.2}% at s {:.1} exceeds the limit near the join",
+            worst_grade.0,
+            worst_grade.1
+        );
+        // The driven track path stays continuous in height at the join.
+        let mut prev = track.sample((old_len - 2.0).max(0.0));
+        let mut s = (old_len - 2.0).max(0.0);
+        while s < old_len + 3.0 {
+            s += 0.25;
+            let smp = track.sample(s.min(track.length));
+            assert!(
+                (smp.position.y - prev.position.y).abs() <= 0.10,
+                "track path height jumps {:.2} m at s {:.2}",
+                (smp.position.y - prev.position.y).abs(),
+                s
+            );
+            prev = smp;
+        }
     }
 }
