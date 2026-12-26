@@ -803,8 +803,13 @@ pub fn update_hud_visibility(
     paused: Res<crate::settings::Paused>,
     mut roots: Query<&mut Visibility, Or<(With<HudRoot>, With<MapRoot>)>>,
 ) {
+    // OW_HIDE_HUD=1 hides the driving HUD and map for clean screenshots, the
+    // same view as F12, without a key press in headless capture runs.
+    let clean = std::env::var("OW_HIDE_HUD")
+        .map(|v| !v.trim().is_empty() && v.trim() != "0")
+        .unwrap_or(false);
     for mut visibility in &mut roots {
-        *visibility = if hidden.0 || paused.0 {
+        *visibility = if hidden.0 || paused.0 || clean {
             Visibility::Hidden
         } else {
             Visibility::Inherited
