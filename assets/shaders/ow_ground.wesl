@@ -69,10 +69,13 @@ fn macro_noise(uv: vec2<f32>) -> f32 {
 }
 
 fn layer_albedo(t: texture_2d<f32>, s: sampler, uv: vec2<f32>, bias: f32) -> vec3<f32> {
-    let near = textureSampleBias(t, s, uv, bias).rgb;
-    let far = textureSampleBias(t, s, uv * 0.237 + vec2<f32>(0.37, 0.19), bias).rgb;
+    // Blur the photo tile a little more than the pixel footprint asks for so
+    // grazing slopes stay smooth at a distance.
+    let b = bias + 0.75;
+    let near = textureSampleBias(t, s, uv, b).rgb;
+    let far = textureSampleBias(t, s, uv * 0.237 + vec2<f32>(0.37, 0.19), b).rgb;
     // Rotate the far sample so the repeat grid never lines up.
-    let rot = textureSampleBias(t, s, uv * 0.271 + vec2<f32>(0.61, 0.43), bias).rgb;
+    let rot = textureSampleBias(t, s, uv * 0.271 + vec2<f32>(0.61, 0.43), b).rgb;
     return near * 0.62 + far * 0.22 + rot * 0.16;
 }
 
@@ -183,7 +186,7 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
     let t2 = cross(n_world, t1);
     let n_tan = normalize(nrm + vec3<f32>(0.0, 0.0, 0.0001));
     let perturbed = normalize(t1 * n_tan.x + t2 * n_tan.y + n_world * max(n_tan.z, 0.2));
-    pbr_input.N = normalize(mix(n_world, perturbed, 0.85));
+    pbr_input.N = normalize(mix(n_world, perturbed, 0.55));
 
     var out: FragmentOutput;
     out.color = apply_pbr_lighting(pbr_input);

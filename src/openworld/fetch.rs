@@ -8,13 +8,14 @@
 
 use bevy::prelude::Resource;
 use std::io::Read;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use crate::openworld::LatLon;
 use crate::openworld::data_dir;
+use crate::openworld::graph::RoutePlan;
 use crate::openworld::map_data::{
     Bbox, Place, RailData, RailTags, RailWay, STATION_ON_DEAD_LINE_M, SearchResult, Station,
     StationIndex, TILE_DEG, hangs_only_on_dead_line, is_bridge_tag, is_rail_line_kind,
@@ -77,11 +78,14 @@ pub struct OverpassLimits {
 /// Small rail tiles for the map overlay and the route preview: keep these
 /// fast, a few seconds at most.
 pub const SMALL_OVERPASS_LIMITS: OverpassLimits = OverpassLimits {
-    connect: Duration::from_secs(4),
-    read: Duration::from_secs(10),
-    total: Duration::from_secs(10),
+    connect: Duration::from_secs(2),
+    read: Duration::from_secs(3),
+    total: Duration::from_secs(4),
     max_bytes: 128 * 1024 * 1024,
-    retry: true,
+    // Small requests try each mirror once; the Retry button starts a fresh
+    // pass. A slow or empty mirror drops out after a few seconds so the next
+    // mirror is tried at once.
+    retry: false,
 };
 
 /// Full corridor download: a 10 km line inside a town is about 55 MB and a
@@ -155,6 +159,96 @@ pub struct NetClient {
     stations: Arc<Mutex<StationIndex>>,
 }
 
+/// Run one network job and send its result to the UI thread. Returns false
+/// when the UI side has gone away.
+fn run_net_job(
+    job: NetJob,
+    worker_index: &Arc<Mutex<StationIndex>>,
+    res_tx: &Sender<FetchResult>,
+) -> bool {
+    let t_job = std::time::Instant::now();
+    let result = match &job {
+        NetJob::Rail { bbox, purpose } => {
+            let (data, cached) = fetch_rail(*bbox, *purpose);
+            FetchResult::Rail {
+                bbox: *bbox,
+                purpose: *purpose,
+                result: data,
+                cached,
+            }
+        }
+        NetJob::Search { query } => {
+            let (data, cached) = fetch_search(query);
+            FetchResult::Search {
+                query: query.clone(),
+                result: data,
+                cached,
+            }
+        }
+        NetJob::Stations { bbox } => {
+            let (data, cached) = fetch_stations(*bbox);
+            FetchResult::Stations {
+                bbox: *bbox,
+                result: data,
+                cached,
+            }
+        }
+    };
+    let ms = t_job.elapsed().as_secs_f32() * 1000.0;
+    match &result {
+        FetchResult::Rail {
+            purpose,
+            cached,
+            result: Ok(data),
+            ..
+        } => {
+            if let Ok(mut idx) = worker_index.lock() {
+                idx.insert_from(data);
+            }
+            crate::openworld::map::map_timing(&format!(
+                "fetch job rail ({:?}) cached={} took {:.1} ms",
+                purpose, cached, ms
+            ));
+        }
+        FetchResult::Rail {
+            purpose, cached, ..
+        } => {
+            crate::openworld::map::map_timing(&format!(
+                "fetch job rail ({:?}) cached={} took {:.1} ms",
+                purpose, cached, ms
+            ));
+        }
+        FetchResult::Search { cached, .. } => {
+            crate::openworld::map::map_timing(&format!(
+                "fetch job search cached={} took {:.1} ms",
+                cached, ms
+            ));
+        }
+        FetchResult::Stations {
+            cached,
+            result: Ok(data),
+            ..
+        } => {
+            if let Ok(mut idx) = worker_index.lock() {
+                idx.insert_from(data);
+            }
+            crate::openworld::map::map_timing(&format!(
+                "fetch job stations cached={} took {:.1} ms (stations {})",
+                cached,
+                ms,
+                data.stations.len()
+            ));
+        }
+        FetchResult::Stations { cached, .. } => {
+            crate::openworld::map::map_timing(&format!(
+                "fetch job stations cached={} took {:.1} ms",
+                cached, ms
+            ));
+        }
+    }
+    res_tx.send(result).is_ok()
+}
+
 impl NetClient {
     pub fn start() -> Self {
         let (job_tx, job_rx) = channel::<NetJob>();
@@ -198,106 +292,37 @@ impl NetClient {
                     }
                 });
         }
-        let worker_index = stations.clone();
-        std::thread::Builder::new()
-            .name("openworld-fetch".to_string())
-            .spawn(move || {
-                loop {
-                    // High lane first (preview, search), then map tiles.
-                    let job = match job_rx.try_recv() {
-                        Ok(j) => j,
-                        Err(_) => match map_rx.recv_timeout(Duration::from_millis(25)) {
-                            Ok(j) => j,
-                            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
-                            Err(_) => break,
-                        },
-                    };
-                    let t_job = std::time::Instant::now();
-                    let result = match &job {
-                        NetJob::Rail { bbox, purpose } => {
-                            let (data, cached) = fetch_rail(*bbox, *purpose);
-                            FetchResult::Rail {
-                                bbox: *bbox,
-                                purpose: *purpose,
-                                result: data,
-                                cached,
-                            }
-                        }
-                        NetJob::Search { query } => {
-                            let (data, cached) = fetch_search(query);
-                            FetchResult::Search {
-                                query: query.clone(),
-                                result: data,
-                                cached,
-                            }
-                        }
-                        NetJob::Stations { bbox } => {
-                            let (data, cached) = fetch_stations(*bbox);
-                            FetchResult::Stations {
-                                bbox: *bbox,
-                                result: data,
-                                cached,
-                            }
-                        }
-                    };
-                    let ms = t_job.elapsed().as_secs_f32() * 1000.0;
-                    match &result {
-                        FetchResult::Rail {
-                            purpose,
-                            cached,
-                            result: Ok(data),
-                            ..
-                        } => {
-                            if let Ok(mut idx) = worker_index.lock() {
-                                idx.insert_from(data);
-                            }
-                            crate::openworld::map::map_timing(&format!(
-                                "fetch job rail ({:?}) cached={} took {:.1} ms",
-                                purpose, cached, ms
-                            ));
-                        }
-                        FetchResult::Rail {
-                            purpose, cached, ..
-                        } => {
-                            crate::openworld::map::map_timing(&format!(
-                                "fetch job rail ({:?}) cached={} took {:.1} ms",
-                                purpose, cached, ms
-                            ));
-                        }
-                        FetchResult::Search { cached, .. } => {
-                            crate::openworld::map::map_timing(&format!(
-                                "fetch job search cached={} took {:.1} ms",
-                                cached, ms
-                            ));
-                        }
-                        FetchResult::Stations {
-                            cached,
-                            result: Ok(data),
-                            ..
-                        } => {
-                            if let Ok(mut idx) = worker_index.lock() {
-                                idx.insert_from(data);
-                            }
-                            crate::openworld::map::map_timing(&format!(
-                                "fetch job stations cached={} took {:.1} ms (stations {})",
-                                cached,
-                                ms,
-                                data.stations.len()
-                            ));
-                        }
-                        FetchResult::Stations { cached, .. } => {
-                            crate::openworld::map::map_timing(&format!(
-                                "fetch job stations cached={} took {:.1} ms",
-                                cached, ms
-                            ));
+        // Two workers: high lane (preview rail, search, stations) and low
+        // lane (map overlay tiles). A slow Overpass mirror on the map overlay
+        // can never hold up a route fetch or a station search.
+        {
+            let worker_index = stations.clone();
+            let res = res_tx.clone();
+            std::thread::Builder::new()
+                .name("openworld-fetch".to_string())
+                .spawn(move || {
+                    while let Ok(job) = job_rx.recv() {
+                        if !run_net_job(job, &worker_index, &res) {
+                            break;
                         }
                     }
-                    if res_tx.send(result).is_err() {
-                        break;
+                })
+                .expect("openworld fetch thread");
+        }
+        {
+            let worker_index = stations.clone();
+            let res = res_tx;
+            std::thread::Builder::new()
+                .name("openworld-fetch-map".to_string())
+                .spawn(move || {
+                    while let Ok(job) = map_rx.recv() {
+                        if !run_net_job(job, &worker_index, &res) {
+                            break;
+                        }
                     }
-                }
-            })
-            .expect("openworld fetch thread");
+                })
+                .expect("openworld map fetch thread");
+        }
         Self {
             jobs: job_tx,
             map_jobs: map_tx,
@@ -369,25 +394,33 @@ pub(crate) fn cache_root() -> PathBuf {
     base.join("linux-trainsim").join("openworld").join("map")
 }
 
+fn cache_read_at(root: &Path, folder: &str, key: &str) -> Option<String> {
+    std::fs::read_to_string(root.join(folder).join(format!("{key}.json"))).ok()
+}
+
 pub(crate) fn cache_read(folder: &str, key: &str) -> Option<String> {
-    std::fs::read_to_string(cache_root().join(folder).join(format!("{key}.json"))).ok()
+    cache_read_at(&cache_root(), folder, key)
 }
 
 /// Size cap for the whole map cache folder (rail tiles, station data,
 /// basemap and old search files). The oldest files are pruned first.
-pub(crate) const CACHE_MAX_BYTES: u64 = 64 * 1024 * 1024;
-pub(crate) const CACHE_MAX_FILES: usize = 2000;
+pub(crate) const CACHE_MAX_BYTES: u64 = 256 * 1024 * 1024;
+pub(crate) const CACHE_MAX_FILES: usize = 4000;
 
-pub(crate) fn cache_write(folder: &str, key: &str, body: &str) {
-    let dir = cache_root().join(folder);
+fn cache_write_at(root: &Path, folder: &str, key: &str, body: &str) {
+    let dir = root.join(folder);
     if std::fs::create_dir_all(&dir).is_err() {
         return;
     }
     let tmp = dir.join(format!("{key}.json.tmp{}", std::process::id()));
     if std::fs::write(&tmp, body).is_ok() {
         let _ = std::fs::rename(&tmp, dir.join(format!("{key}.json")));
-        prune_cache();
     }
+}
+
+pub(crate) fn cache_write(folder: &str, key: &str, body: &str) {
+    cache_write_at(&cache_root(), folder, key, body);
+    prune_cache();
 }
 
 pub(crate) fn cache_read_bytes(folder: &str, key: &str) -> Option<Vec<u8>> {
@@ -504,6 +537,78 @@ fn rail_cache_key(bbox: Bbox) -> String {
 /// Blocking rail fetch for the proof-shot harness.
 pub fn fetch_rail_for_auto(bbox: Bbox, purpose: FetchPurpose) -> (Result<RailData, String>, bool) {
     fetch_rail(bbox, purpose)
+}
+
+fn load_cached_rail_at(root: &Path, bbox: Bbox) -> Option<RailData> {
+    let tile = bbox.snap_out(TILE_DEG);
+    let key = rail_cache_key(tile);
+    let body = cache_read_at(root, "rail", &key)?;
+    let mut data = parse_overpass_rail(&body, tile).ok()?;
+    if data.ways.is_empty() && data.stations.is_empty() {
+        return None;
+    }
+    data.boxes = vec![tile];
+    Some(data)
+}
+
+/// Load one rail tile from the disk cache only. Used by route planning so a
+/// cached area plans with no network at all.
+pub fn load_cached_rail(bbox: Bbox) -> Option<RailData> {
+    load_cached_rail_at(&cache_root(), bbox)
+}
+
+/// True when the rail tile is already in the disk cache and parses.
+pub fn rail_tile_is_cached(bbox: Bbox) -> bool {
+    load_cached_rail(bbox).is_some()
+}
+
+/// Stable key for a planned route built from the rail cache files on disk:
+/// endpoints plus the size and time of each rail tile the job needs. It can
+/// be computed without parsing any rail JSON, so a cached plan is found fast.
+pub(crate) fn plan_cache_key_tiles(from: LatLon, to: LatLon, tiles: &[Bbox]) -> String {
+    let root = cache_root();
+    let mut boxes: Vec<Bbox> = tiles.iter().map(|b| b.snap_out(TILE_DEG)).collect();
+    boxes.sort_by_key(|b| b.key());
+    boxes.dedup_by_key(|b| b.key());
+    let mut sig = String::new();
+    for tile in boxes {
+        let path = root
+            .join("rail")
+            .join(format!("{}.json", rail_cache_key(tile)));
+        let meta = std::fs::metadata(&path).ok();
+        let len = meta.as_ref().map(|m| m.len()).unwrap_or(0);
+        let mtime = meta
+            .as_ref()
+            .and_then(|m| m.modified().ok())
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        sig.push_str(&format!("{:?}=>{}:{};", tile.key(), len, mtime));
+    }
+    format!(
+        "plan2:{:.5},{:.5}:{:.5},{:.5}:{sig}",
+        from.lat, from.lon, to.lat, to.lon
+    )
+}
+
+fn load_cached_plan_at(root: &Path, key: &str) -> Option<RoutePlan> {
+    let body = cache_read_at(root, "plans", key)?;
+    serde_json::from_str(&body).ok()
+}
+
+pub(crate) fn load_cached_plan(key: &str) -> Option<RoutePlan> {
+    load_cached_plan_at(&cache_root(), key)
+}
+
+fn store_cached_plan_at(root: &Path, key: &str, plan: &RoutePlan) {
+    if let Ok(body) = serde_json::to_string(plan) {
+        cache_write_at(root, "plans", key, &body);
+    }
+}
+
+pub(crate) fn store_cached_plan(key: &str, plan: &RoutePlan) {
+    store_cached_plan_at(&cache_root(), key, plan);
+    prune_cache();
 }
 
 fn fetch_rail(bbox: Bbox, _purpose: FetchPurpose) -> (Result<RailData, String>, bool) {
@@ -671,44 +776,107 @@ impl Read for ProgressReader<'_> {
     }
 }
 
+/// One mirror HTTP reply, already opened but not yet read.
+pub(crate) struct OverpassReply {
+    pub content_type: String,
+    pub content_length: Option<u64>,
+    pub reader: Box<dyn Read + Send + Sync>,
+}
+
+fn ureq_post(endpoint: &str, body: &str, limits: OverpassLimits) -> Result<OverpassReply, String> {
+    let agent = ureq::AgentBuilder::new()
+        .timeout_connect(limits.connect)
+        .timeout_read(limits.read)
+        .timeout(limits.total)
+        .user_agent(USER_AGENT)
+        .build();
+    let response = agent
+        .post(endpoint)
+        .set("Accept", "application/json")
+        .set("Content-Type", "application/x-www-form-urlencoded")
+        .send_string(body);
+    match response {
+        Ok(resp) => {
+            let content_type = resp
+                .header("Content-Type")
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            let content_length = resp
+                .header("Content-Length")
+                .and_then(|v| v.trim().parse::<u64>().ok());
+            Ok(OverpassReply {
+                content_type,
+                content_length,
+                reader: resp.into_reader(),
+            })
+        }
+        Err(ureq::Error::Status(code, _)) => Err(format!("HTTP {code}")),
+        Err(ureq::Error::Transport(t)) => Err(format!("network error: {t}")),
+    }
+}
+
 /// Try the Overpass mirrors in turn until one gives a usable reply. A slow
-/// mirror hits its read or total timeout, an error or an HTML page is
-/// rejected, and the next mirror starts cleanly. `consume` reads the body
-/// once; an `Err` from it means the reply is not usable and failover goes on.
+/// mirror hits its read or total timeout, an error, an empty reply or an
+/// HTML page is rejected, and the next mirror starts cleanly. `consume` reads
+/// the body once; an `Err` from it means the reply is not usable and failover
+/// goes on.
 pub(crate) fn overpass_attempts<T, F>(
     query: &str,
     limits: OverpassLimits,
     progress: DownloadProgress<'_>,
-    mut consume: F,
+    consume: F,
 ) -> Result<T, String>
 where
     F: FnMut(&mut dyn Read, Option<u64>) -> Result<T, String>,
+{
+    overpass_attempts_via(
+        query,
+        limits,
+        progress,
+        consume,
+        OVERPASS_ENDPOINTS,
+        ureq_post,
+    )
+}
+
+/// Same mirror loop with an injectable mirror list and transport, so an
+/// offline test can prove that an empty reply or a timeout moves on to the
+/// next mirror.
+pub(crate) fn overpass_attempts_via<T, F, P>(
+    query: &str,
+    limits: OverpassLimits,
+    progress: DownloadProgress<'_>,
+    mut consume: F,
+    endpoints: &[&str],
+    mut post: P,
+) -> Result<T, String>
+where
+    F: FnMut(&mut dyn Read, Option<u64>) -> Result<T, String>,
+    P: FnMut(&str, &str, OverpassLimits) -> Result<OverpassReply, String>,
 {
     let body = format!("data={}", url_encode(query));
     let debug = std::env::var_os("OPENWORLD_HTTP_DEBUG").is_some();
     let rounds = if limits.retry { 2 } else { 1 };
     let total_slots = if limits.retry {
-        OVERPASS_ENDPOINTS.len() + 2
+        endpoints.len() + 2
     } else {
-        OVERPASS_ENDPOINTS.len()
+        endpoints.len().max(1)
     };
     let mut failures: Vec<String> = Vec::new();
     for round in 0..rounds {
         if round == 1 {
             std::thread::sleep(backoff_delay(0) / 2);
         }
-        for (attempt, endpoint) in OVERPASS_ENDPOINTS.iter().enumerate() {
+        for (attempt, endpoint) in endpoints.iter().enumerate() {
             if round == 1 && attempt >= 2 {
                 break;
             }
             let host = endpoint_name(endpoint);
-            let next_host = OVERPASS_ENDPOINTS
-                .get(attempt + 1)
-                .map(|e| endpoint_name(e));
+            let next_host = endpoints.get(attempt + 1).map(|e| endpoint_name(e));
             let slot = if round == 0 {
                 attempt
             } else {
-                OVERPASS_ENDPOINTS.len() + attempt
+                endpoints.len() + attempt
             };
             let base = slot as f32 / total_slots as f32;
             let span = 1.0 / total_slots as f32;
@@ -717,37 +885,21 @@ where
                 &format!(
                     "Downloading map data from {host} (server {} of {})...",
                     attempt + 1,
-                    OVERPASS_ENDPOINTS.len()
+                    endpoints.len()
                 ),
             );
             let started = std::time::Instant::now();
-            let agent = ureq::AgentBuilder::new()
-                .timeout_connect(limits.connect)
-                .timeout_read(limits.read)
-                .timeout(limits.total)
-                .user_agent(USER_AGENT)
-                .build();
-            let response = agent
-                .post(endpoint)
-                .set("Accept", "application/json")
-                .set("Content-Type", "application/x-www-form-urlencoded")
-                .send_string(&body);
-            let failure = match response {
-                Ok(resp) => {
-                    let content_type = resp
-                        .header("Content-Type")
-                        .unwrap_or("")
-                        .to_ascii_lowercase();
+            let failure = match post(endpoint, &body, limits) {
+                Ok(reply) => {
+                    let content_type = reply.content_type;
                     if content_type.contains("html") {
                         Some(format!(
                             "HTML page, not JSON (Content-Type: {content_type})"
                         ))
                     } else {
-                        let total_hint = resp
-                            .header("Content-Length")
-                            .and_then(|v| v.trim().parse::<u64>().ok());
+                        let total_hint = reply.content_length;
                         let mut reader = ProgressReader {
-                            inner: resp.into_reader(),
+                            inner: reply.reader,
                             bytes: 0,
                             max: limits.max_bytes,
                             progress,
@@ -787,8 +939,7 @@ where
                         }
                     }
                 }
-                Err(ureq::Error::Status(code, _)) => Some(format!("HTTP {code}")),
-                Err(ureq::Error::Transport(t)) => Some(format!("network error: {t}")),
+                Err(reason) => Some(reason),
             };
             if let Some(reason) = failure {
                 let secs = started.elapsed().as_secs_f32();
@@ -834,6 +985,37 @@ pub fn map_source_error(error: &str) -> String {
     format!(
         "Could not load map data from OpenStreetMap: {error}. Check your internet connection and try again."
     )
+}
+
+/// Plain message for a failed map or rail fetch, as shown on the map screen.
+/// It says one of three things: no rail data here, not connected, or the map
+/// service did not answer.
+pub fn plain_map_error(error: &str) -> String {
+    let low = error.to_ascii_lowercase();
+    if low.contains("no rail data") {
+        return "No rail data for this area yet. Click Retry to fetch rail data.".to_string();
+    }
+    if low.contains("timed out")
+        || low.contains("timeout")
+        || low.contains("no mirror answered")
+        || low.contains("all mirrors failed")
+        || low.contains("empty overpass")
+        || low.contains("not overpass json")
+        || low.contains("http ")
+        || low.contains("html")
+    {
+        return "The map service did not answer. Check your internet connection, then click Retry."
+            .to_string();
+    }
+    if low.contains("network error")
+        || low.contains("connect")
+        || low.contains("dns")
+        || low.contains("refused")
+    {
+        return "You are not connected to the internet. Check your connection, then click Retry."
+            .to_string();
+    }
+    "The map service did not answer. Check your internet connection, then click Retry.".to_string()
 }
 
 pub fn backoff_delay(attempt: usize) -> Duration {
@@ -1235,6 +1417,7 @@ pub fn read_url(url: &str) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Read as _;
 
     #[test]
     fn parses_overpass_rail_with_tags_and_geometry() {
@@ -1315,6 +1498,133 @@ mod tests {
         assert!(!q.contains("way["));
         assert!(!q.contains("shop"));
         assert!(!q.contains("highway"));
+    }
+
+    #[test]
+    fn empty_overpass_reply_moves_to_the_next_mirror() {
+        let mut tried: Vec<String> = Vec::new();
+        let endpoints = [
+            "https://first.invalid/api/interpreter",
+            "https://second.invalid/api/interpreter",
+        ];
+        let mut call = 0;
+        let body = overpass_attempts_via(
+            "node(1);out;",
+            SMALL_OVERPASS_LIMITS,
+            &|_, _| {},
+            |reader, _| {
+                let mut text = String::new();
+                reader
+                    .read_to_string(&mut text)
+                    .map_err(|e| format!("read error: {e}"))?;
+                validate_overpass_reply(&text)?;
+                Ok(text)
+            },
+            &endpoints,
+            |endpoint, _body, _limits| {
+                tried.push(endpoint.to_string());
+                call += 1;
+                let payload: &[u8] = if call == 1 {
+                    b"{\"elements\":[]}"
+                } else {
+                    b"{\"elements\":[{\"type\":\"node\"}]}"
+                };
+                Ok(OverpassReply {
+                    content_type: "application/json".to_string(),
+                    content_length: Some(payload.len() as u64),
+                    reader: Box::new(std::io::Cursor::new(payload.to_vec())),
+                })
+            },
+        )
+        .expect("second mirror answers after an empty reply");
+        assert_eq!(tried, endpoints, "the empty mirror must fail over");
+        assert!(body.contains("\"node\""));
+    }
+
+    #[test]
+    fn timed_out_and_failed_mirrors_move_to_the_next_mirror() {
+        let mut tried: Vec<String> = Vec::new();
+        let endpoints = [
+            "https://slow.invalid/api/interpreter",
+            "https://down.invalid/api/interpreter",
+            "https://good.invalid/api/interpreter",
+        ];
+        let body = overpass_attempts_via(
+            "node(1);out;",
+            SMALL_OVERPASS_LIMITS,
+            &|_, _| {},
+            |reader, _| {
+                let mut text = String::new();
+                reader
+                    .read_to_string(&mut text)
+                    .map_err(|e| format!("read error: {e}"))?;
+                validate_overpass_reply(&text)?;
+                Ok(text)
+            },
+            &endpoints,
+            |endpoint, _body, _limits| {
+                tried.push(endpoint.to_string());
+                match endpoint {
+                    e if e.contains("slow") => Err("network error: timed out".to_string()),
+                    e if e.contains("down") => Err("HTTP 502".to_string()),
+                    _ => {
+                        let payload = b"{\"elements\":[{\"type\":\"node\"}]}";
+                        Ok(OverpassReply {
+                            content_type: "application/json".to_string(),
+                            content_length: Some(payload.len() as u64),
+                            reader: Box::new(std::io::Cursor::new(payload.to_vec())),
+                        })
+                    }
+                }
+            },
+        )
+        .expect("third mirror answers");
+        assert_eq!(tried, endpoints);
+        assert!(body.contains("\"node\""));
+    }
+
+    #[test]
+    fn plain_map_errors_are_short_and_actionable() {
+        let net = plain_map_error("network error: dns failure");
+        assert!(net.contains("not connected"), "{net}");
+        let service =
+            plain_map_error("OpenStreetMap Overpass fetch failed: all mirrors failed: timed out");
+        assert!(service.contains("map service did not answer"), "{service}");
+        let rail = plain_map_error("No rail data for this area yet. Click Retry.");
+        assert!(rail.contains("No rail data"), "{rail}");
+    }
+
+    #[test]
+    fn cached_area_plans_with_no_network_and_plan_is_cached_on_disk() {
+        let t = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "linux-trainsim-fetch-cache-{}-{t}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let from = LatLon::new(56.0, -3.0);
+        let to = LatLon::new(56.05, -3.0);
+        let tile = Bbox::tile_at(from.lat, from.lon, TILE_DEG);
+        let json = r#"{"elements":[
+            {"type":"way","id":1,"tags":{"railway":"rail","gauge":"1435","usage":"main"},
+             "geometry":[{"lat":56.0,"lon":-3.0},{"lat":56.05,"lon":-3.0}]},
+            {"type":"node","id":2,"lat":56.01,"lon":-3.0,"tags":{"railway":"station","name":"Alpha"}}
+        ]}"#;
+        cache_write_at(&dir, "rail", &rail_cache_key(tile), json);
+        let rail = load_cached_rail_at(&dir, tile).expect("cached rail tile loads");
+        assert!(!rail.ways.is_empty());
+        let plan = crate::openworld::graph::plan_route(&rail, from, to, "Alpha", "Beta")
+            .expect("route plans from cached rails with no network");
+        assert!(plan.length_km() > 4.0);
+        let key = plan_cache_key_tiles(from, to, &[tile]);
+        store_cached_plan_at(&dir, &key, &plan);
+        let again = load_cached_plan_at(&dir, &key).expect("plan cache reloads from disk");
+        assert_eq!(again.length_m, plan.length_m);
+        assert_eq!(again.points, plan.points);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

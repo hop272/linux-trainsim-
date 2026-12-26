@@ -124,6 +124,9 @@ pub struct AutoShots {
     /// When the rail overlay first arrived; the worker thread needs a moment
     /// to paint the new map image after that.
     map_rail_at: Option<std::time::Instant>,
+    /// When the map screen first ran, and whether the ready time was logged.
+    map_open_at: Option<std::time::Instant>,
+    map_ready_logged: bool,
     /// `OW_PERF_FRAMES`: exit after this many playing frames and log the
     /// average frame time (used for weather frame-cost measurements).
     perf_frames: u32,
@@ -814,12 +817,30 @@ pub fn map_shot_tick(
         return;
     }
     auto.map_frames += 1;
-    if let Ok(z) = std::env::var("OW_MAP_ZOOM") {
-        if auto.map_frames == 1 {
+    if auto.map_frames == 1 {
+        auto.map_open_at = Some(std::time::Instant::now());
+        super::timing("map screen opened");
+        super::map::map_timing("map screen opened");
+    }
+    if auto.map_frames == 1 {
+        if let Ok(z) = std::env::var("OW_MAP_ZOOM") {
             if let Ok(z) = z.trim().parse::<f64>() {
                 ui.view.zoom = z.clamp(super::map::MIN_ZOOM, super::map::MAX_ZOOM);
-                ui.view.center = super::map::clamp_center(ui.view.center, ui.view.span());
             }
+        }
+        if std::env::var_os("OW_MAP_VIEW").is_some() {
+            let lat = std::env::var("OW_MAP_LAT")
+                .ok()
+                .and_then(|v| v.trim().parse::<f64>().ok())
+                .unwrap_or(56.1535);
+            let lon = std::env::var("OW_MAP_LON")
+                .ok()
+                .and_then(|v| v.trim().parse::<f64>().ok())
+                .unwrap_or(-3.9505);
+            ui.view.center =
+                super::map::clamp_center(super::map::lonlat_to_merc(lon, lat), ui.view.span());
+        } else {
+            ui.view.center = super::map::clamp_center(ui.view.center, ui.view.span());
         }
     }
     if auto.map_pick && auto.map_frames == 4 {
@@ -839,6 +860,46 @@ pub fn map_shot_tick(
             ui.preview,
             super::map::PreviewState::Ready(_) | super::map::PreviewState::Failed(_)
         );
+    if auto.map_pick && !auto.map_ready_logged {
+        match &ui.preview {
+            super::map::PreviewState::Ready(plan) => {
+                auto.map_ready_logged = true;
+                let ms = auto
+                    .map_open_at
+                    .map(|t| t.elapsed().as_secs_f64() * 1000.0)
+                    .unwrap_or(0.0);
+                super::timing(&format!(
+                    "START DRIVING enabled {:.0} ms after map open ({:.2} km, can_drive {})",
+                    ms,
+                    plan.length_km(),
+                    plan.can_drive()
+                ));
+                super::map::map_timing(&format!(
+                    "START DRIVING enabled {:.0} ms after map open",
+                    ms
+                ));
+                eprintln!(
+                    "OW_PROOF_MAP_READY ms={:.0} length_km={:.2} can_drive={}",
+                    ms,
+                    plan.length_km(),
+                    plan.can_drive()
+                );
+            }
+            super::map::PreviewState::Failed(message) => {
+                auto.map_ready_logged = true;
+                let ms = auto
+                    .map_open_at
+                    .map(|t| t.elapsed().as_secs_f64() * 1000.0)
+                    .unwrap_or(0.0);
+                super::timing(&format!(
+                    "preview stopped after {:.0} ms with message: {message}",
+                    ms
+                ));
+                eprintln!("OW_PROOF_MAP_FAILED ms={:.0} message={message}", ms);
+            }
+            _ => {}
+        }
+    }
     // Give the map rail overlay time to arrive from the network (it is
     // fetched off the UI thread), up to a few minutes at menu frame rate.
     // Low zoom levels do not fetch the rail overlay (the painter hides it
@@ -846,7 +907,13 @@ pub fn map_shot_tick(
     let rail_waiting = ui.view.zoom >= 8.5
         && ui.rail.ways.is_empty()
         && ui.rail_error.is_empty()
-        && auto.map_frames < 15000;
+        && auto.map_frames < 15000
+        && !(auto.map_pick
+            && preview_done
+            && auto
+                .map_open_at
+                .map(|t| t.elapsed().as_secs_f32() > 4.0)
+                .unwrap_or(false));
     if (!ui.rail.ways.is_empty() || ui.view.zoom < 8.5) && auto.map_rail_at.is_none() {
         auto.map_rail_at = Some(std::time::Instant::now());
     }

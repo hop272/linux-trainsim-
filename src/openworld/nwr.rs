@@ -5084,8 +5084,8 @@ mod tests {
         );
         let edge = best * 0.5 - super::super::track_look::BED_GAP_HALF_M;
         assert!(
-            edge > 1.0 && 2.0 * edge < best,
-            "no ballast bed overlap: edge {edge}, spacing {best}"
+            edge > 1.0 && 2.0 * edge <= best + 1e-4,
+            "shared bed meets at the midpoint with no overlap: edge {edge}, spacing {best}"
         );
         // The unrelated third link far from the route is built once, not
         // skipped and not duplicated.

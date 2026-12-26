@@ -9,6 +9,7 @@ use crate::openworld::LatLon;
 use crate::openworld::map_data::{
     RailData, RailWay, distance_to_polyline_m, haversine_m, nearest_point_on_polyline_m,
 };
+use serde::{Deserialize, Serialize};
 use std::collections::{BinaryHeap, HashMap, HashSet};
 
 /// Hard snap limit when Start Driving is pressed: the true distance from
@@ -26,7 +27,7 @@ const PATH_TIE_BREAK: f64 = 0.001;
 /// Largest gap between two facing link ends that is still joined (metres).
 pub(crate) const LINK_JOIN_GAP_M: f64 = 5.0;
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RoutePlan {
     /// The snapped start and end points on the railway.
     pub start: LatLon,

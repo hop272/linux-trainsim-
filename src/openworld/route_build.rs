@@ -453,17 +453,15 @@ fn solve_vertical_profile(target: &[f64], step: f64, max_grade_percent: f64) -> 
         }
     }
     let mut elev = Vec::with_capacity(n);
+    // Anchor the profile to the ground at the start of the route. Centring
+    // the whole profile on the mean target lifts the start of the line high
+    // above the valley floor whenever a later hill cannot be climbed at the
+    // allowed gradient, which leaves the track on a high embankment for the
+    // first kilometres. A fixed start datum keeps the rail on the ground there
+    // and lets the gradient limit cut through the later hill instead.
     elev.push(target[0]);
     for g in &grades {
         elev.push(elev[elev.len() - 1] + g * step);
-    }
-    // Keep the profile on the ground datum by removing the mean offset. This
-    // changes no gradient and no vertical curve.
-    let mean_t = target.iter().sum::<f64>() / n as f64;
-    let mean_e = elev.iter().sum::<f64>() / n as f64;
-    let offset = mean_t - mean_e;
-    for e in &mut elev {
-        *e += offset;
     }
     elev
 }

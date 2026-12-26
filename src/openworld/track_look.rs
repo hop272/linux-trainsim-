@@ -20,10 +20,11 @@ use super::world::{
 
 // --- Track bed numbers (all derived from the base constants in world.rs) ---
 
-/// Gap half width between two joined ballast beds (one central trough).
-pub const BED_GAP_HALF_M: f32 = 0.18;
-/// Depth of the small central trough that joins two ballast beds.
-pub const BED_GAP_DEPTH_M: f32 = 0.10;
+/// Gap half width between two joined ballast beds. Beds meet edge to edge
+/// at the midpoint, so a shared formation has one top surface and no trough.
+pub const BED_GAP_HALF_M: f32 = 0.0;
+/// Kept for source compatibility; joined beds have no central trough.
+pub const BED_GAP_DEPTH_M: f32 = 0.0;
 /// Outer shoulder width beyond the ballast top edge.
 pub const BALLAST_SHOULDER_M: f32 = 0.75;
 /// Outer edge of the ballast shoulder, measured from the track centre.
@@ -36,9 +37,9 @@ pub const BALLAST_END_DROP_M: f32 = 0.6;
 /// lies this far beyond the end of the ballast top, so no vertical cut face
 /// is ever drawn.
 pub const BALLAST_END_TAPER_M: f32 = 1.2;
-/// Two track centres closer than this have overlapping ballast beds and are
-/// drawn as one joined bed with a small gap between them.
-pub const BED_JOIN_MAX_M: f32 = BALLAST_HALF_W * 2.0 + BED_GAP_HALF_M * 2.0;
+/// Two track centres closer than this would have overlapping shoulders, so
+/// they are drawn as one joined formation with a single continuous top.
+pub const BED_JOIN_MAX_M: f32 = BALLAST_BED_EDGE_M * 2.0;
 /// Centres closer than this are the same line, not two tracks.
 pub const MIN_TRACK_SPACING_M: f32 = 1.8;
 /// Rail top above the flat trackbed ground (bed + ballast + rail).
@@ -71,7 +72,7 @@ pub const SLEEPER_HALF_W_M: f32 = 0.13;
 /// Texture tile size in metres for the ballast and the rail heads. Both the
 /// lateral and the along-track UVs use the same tile, measured in arc length,
 /// so a curve gets the same scale as a straight.
-pub const BALLAST_UV_TILE_M: f32 = 1.6;
+pub const BALLAST_UV_TILE_M: f32 = 0.6;
 pub const RAIL_UV_TILE_M: f32 = 0.6;
 
 /// The materials and colours of every track bed. One look for all sources.
@@ -290,41 +291,6 @@ fn emit_track_bed_inner(
                 ],
                 look.ballast_colour,
             );
-            // Small trough joining two beds when a parallel neighbour is present.
-            if a.join_r && b.join_r {
-                let g0 = pp + pr * a.edge_r + drop;
-                let g1 = pp + pr * (a.nb_r * 0.5) + drop + Vec3::new(0.0, -BED_GAP_DEPTH_M, 0.0);
-                let h0 = p + right * b.edge_r + drop;
-                let h1 = p + right * (b.nb_r * 0.5) + drop + Vec3::new(0.0, -BED_GAP_DEPTH_M, 0.0);
-                chunk.solid(look.ballast).quad_n(
-                    [g0, g1, h1, h0],
-                    [
-                        bedv(a.edge_r, ps),
-                        bedv(a.nb_r * 0.5, ps),
-                        bedv(b.nb_r * 0.5, s),
-                        bedv(b.edge_r, s),
-                    ],
-                    Vec3::Y,
-                    look.ballast_colour,
-                );
-            }
-            if a.join_l && b.join_l {
-                let g1 = pp + pr * (-a.nb_l * 0.5) + drop + Vec3::new(0.0, -BED_GAP_DEPTH_M, 0.0);
-                let g0 = pp + pr * -a.edge_l + drop;
-                let h1 = p + right * (-b.nb_l * 0.5) + drop + Vec3::new(0.0, -BED_GAP_DEPTH_M, 0.0);
-                let h0 = p + right * -b.edge_l + drop;
-                chunk.solid(look.ballast).quad_n(
-                    [g1, g0, h0, h1],
-                    [
-                        bedv(-a.nb_l * 0.5, ps),
-                        bedv(-a.edge_l, ps),
-                        bedv(-b.edge_l, s),
-                        bedv(-b.nb_l * 0.5, s),
-                    ],
-                    Vec3::Y,
-                    look.ballast_colour,
-                );
-            }
         }
 
         // Rails: polished head on a full rail section (head, web and foot)
@@ -579,6 +545,7 @@ fn emit_track_bed_inner(
             }
         }
     }
+    emit_proof_guide_if_enabled(chunk, samples);
 }
 
 /// Emit the ballast end cap of a dead-end siding or line. The cap is a
@@ -597,27 +564,79 @@ pub fn emit_track_end_cap(chunk: &mut PhotoChunk, s: TrackBedSample, dir: Vec3, 
     if d.length_squared() < 0.5 {
         return;
     }
+    let right = s.right.normalize_or_zero();
     let nrm = if front { d } else { -d };
-    let a0 = q + s.right * -s.edge_l;
-    let a1 = q + s.right * s.edge_r;
-    let low = Vec3::new(0.0, -BALLAST_END_DROP_M, 0.0);
+    let shoulder_low = Vec3::new(0.0, -BALLAST_SHOULDER_DROP_M, 0.0);
+    let foot_low = Vec3::new(0.0, -BALLAST_END_DROP_M, 0.0);
     let foot = nrm * BALLAST_END_TAPER_M;
-    let b0 = a1 + foot + low;
-    let b1 = a0 + foot + low;
+    // Cross-section at the end of the straight bed: top edges and the outer
+    // shoulder feet on both sides.
+    let lh = q + right * -s.edge_l;
+    let rh = q + right * s.edge_r;
+    let ll = q + right * -BALLAST_BED_EDGE_M + shoulder_low;
+    let rl = q + right * BALLAST_BED_EDGE_M + shoulder_low;
+    // Tapered foot at ground level beyond the end. This closes the end as a
+    // solid wedge: top ramp, both side faces, underside and the inner back.
+    let fl = q + foot + right * -BALLAST_BED_EDGE_M + foot_low;
+    let fr = q + foot + right * BALLAST_BED_EDGE_M + foot_low;
     let tile = BALLAST_UV_TILE_M;
     let uv = |v: Vec3| track_uv(v.x, v.z, tile);
-    chunk.solid(look.ballast).quad_n(
-        [a0, a1, b0, b1],
-        [uv(a0), uv(a1), uv(b0), uv(b1)],
-        nrm,
+    let ballast = chunk.solid(look.ballast);
+    let top_n = (Vec3::Y * BALLAST_END_TAPER_M + nrm * BALLAST_END_DROP_M).normalize_or_zero();
+    ballast.quad_n(
+        [lh, fl, fr, rh],
+        [uv(lh), uv(fl), uv(fr), uv(rh)],
+        top_n,
         look.ballast_colour,
     );
-    chunk.solid(look.ballast).quad_n(
-        [a1, a0, b1, b0],
-        [uv(a1), uv(a0), uv(b1), uv(b0)],
-        -nrm,
+    ballast.tri(ll, fl, lh, [uv(ll), uv(fl), uv(lh)], look.ballast_colour);
+    ballast.tri(rh, fr, rl, [uv(rh), uv(fr), uv(rl)], look.ballast_colour);
+    ballast.quad(
+        [ll, rl, fr, fl],
+        [uv(ll), uv(rl), uv(fr), uv(fl)],
         look.ballast_colour,
     );
+}
+
+/// Proof-only guide ribbon. Normal play never draws it; the proof harness
+/// switches it on with `OW_PROOF_GUIDE=1`.
+pub const PROOF_GUIDE_SWITCH: &str = "OW_PROOF_GUIDE";
+
+pub fn proof_guide_enabled() -> bool {
+    std::env::var(PROOF_GUIDE_SWITCH).is_ok_and(|v| {
+        let v = v.trim().to_ascii_lowercase();
+        !v.is_empty() && v != "0" && v != "false" && v != "off"
+    })
+}
+
+/// Emit a thin proof-only guide strip beside one side of the bed.
+fn emit_proof_guide(chunk: &mut PhotoChunk, samples: &[TrackBedSample], enabled: bool) {
+    if !enabled || samples.len() < 2 {
+        return;
+    }
+    let y = Vec3::new(0.0, -BALLAST_DEPTH_M + 0.05, 0.0);
+    for pair in samples.windows(2) {
+        let (a, b) = (pair[0], pair[1]);
+        if (b.p - a.p).length() < 0.01 {
+            continue;
+        }
+        let off = BALLAST_BED_EDGE_M + 0.25;
+        let w = 0.03;
+        let a0 = a.p + a.right * off + y;
+        let a1 = a.p + a.right * (off + w) + y;
+        let b0 = b.p + b.right * off + y;
+        let b1 = b.p + b.right * (off + w) + y;
+        chunk.solid(Surface::PlatformLine).quad_two_sided(
+            [a0, a1, b1, b0],
+            [Vec2::ZERO; 4],
+            [1.0, 0.35, 0.1, 1.0],
+        );
+    }
+}
+
+/// Called from the bed emitter for proof runs only.
+pub fn emit_proof_guide_if_enabled(chunk: &mut PhotoChunk, samples: &[TrackBedSample]) {
+    emit_proof_guide(chunk, samples, proof_guide_enabled());
 }
 
 #[cfg(test)]
@@ -952,6 +971,271 @@ mod tests {
                 );
             }
         }
+    }
+
+    fn top_count_at(ballast: &super::super::builder::PhotoMesh, x: f32, z: f32, y: f32) -> usize {
+        let mut n = 0;
+        for tri in ballast.indices.chunks(3) {
+            let ps: Vec<Vec3> = tri
+                .iter()
+                .map(|&i| Vec3::from_array(ballast.positions[i as usize]))
+                .collect();
+            if ps.iter().any(|p| (p.y - y).abs() > 1e-3) {
+                continue;
+            }
+            let (a, b, c) = (ps[0], ps[1], ps[2]);
+            let d = (b.x - a.x) * (c.z - a.z) - (c.x - a.x) * (b.z - a.z);
+            if d.abs() < 1e-9 {
+                continue;
+            }
+            let u = ((b.x - x) * (c.z - z) - (c.x - x) * (b.z - z)) / d;
+            let v = ((c.x - x) * (a.z - z) - (a.x - x) * (c.z - z)) / d;
+            let w = 1.0 - u - v;
+            if u >= -1e-5 && v >= -1e-5 && w >= -1e-5 {
+                n += 1;
+            }
+        }
+        n
+    }
+
+    #[test]
+    fn parallel_tracks_4m_apart_share_one_bed_with_no_overlap_or_gap() {
+        let mut chunk = PhotoChunk::default();
+        let (half, d) = (BALLAST_HALF_W, 4.0f32);
+        for x0 in [0.0f32, d] {
+            let (edge_l, edge_r, nb_l, nb_r, join_l, join_r) = if x0 == 0.0 {
+                (half, d * 0.5, 0.0, d, false, true)
+            } else {
+                (d * 0.5, half, d, 0.0, true, false)
+            };
+            let mut sample = |z: f32, arc: f32| {
+                let mut s = TrackBedSample::plain(Vec3::new(x0, 10.0, z), Vec3::X, arc);
+                s.edge_l = edge_l;
+                s.edge_r = edge_r;
+                s.nb_l = nb_l;
+                s.nb_r = nb_r;
+                s.join_l = join_l;
+                s.join_r = join_r;
+                s
+            };
+            emit_track_bed(&mut chunk, &[sample(0.0, 0.0), sample(10.0, 10.0)]);
+        }
+        let ballast = mesh(&chunk, Surface::Ballast);
+        let top_y = 10.0 - BALLAST_DEPTH_M;
+        // One continuous top across both tracks: one cover everywhere, and no
+        // double cover where the old strips overlapped.
+        let mut x = -half + 0.02;
+        while x < d + half - 0.02 {
+            if (x - d * 0.5).abs() > 1e-3 {
+                assert_eq!(
+                    top_count_at(ballast, x, 5.0, top_y),
+                    1,
+                    "top cover at x={x}"
+                );
+            }
+            x += 0.07;
+        }
+        // Only the two outer sides carry shoulders; nothing pokes up or down
+        // between the rails.
+        let outer = BALLAST_BED_EDGE_M;
+        assert!(
+            ballast
+                .positions
+                .iter()
+                .all(|p| p[1] >= top_y - BALLAST_SHOULDER_DROP_M - 1e-3)
+        );
+        assert!(ballast.positions.iter().any(|p| p[0] <= -outer + 1e-3));
+        assert!(ballast.positions.iter().any(|p| p[0] >= d + outer - 1e-3));
+        assert!(
+            !ballast
+                .positions
+                .iter()
+                .any(|p| p[0] > 0.0 && p[0] < d && p[1] < top_y - 1e-3),
+            "no shoulder or trough between the two tracks"
+        );
+    }
+
+    #[test]
+    fn shoulder_slope_is_1_in_1_5_and_reaches_ground() {
+        let mut chunk = PhotoChunk::default();
+        emit_track_bed(&mut chunk, &straight());
+        let ballast = mesh(&chunk, Surface::Ballast);
+        let top_y = 10.0 - BALLAST_DEPTH_M;
+        let ground_y = 10.0 - RAIL_TOP_ABOVE_BED_M;
+        assert!((top_y - BALLAST_SHOULDER_DROP_M - ground_y).abs() < 1e-4);
+        assert!(
+            ballast
+                .positions
+                .iter()
+                .any(|p| (p[1] - ground_y).abs() < 1e-3)
+        );
+        // Find a shoulder triangle running from the top edge to the ground.
+        let mut slope = None;
+        for tri in ballast.indices.chunks(3) {
+            let ps: Vec<Vec3> = tri
+                .iter()
+                .map(|&i| Vec3::from_array(ballast.positions[i as usize]))
+                .collect();
+            let hi: Vec<Vec3> = ps
+                .iter()
+                .copied()
+                .filter(|p| (p.y - top_y).abs() < 1e-3)
+                .collect();
+            let lo: Vec<Vec3> = ps
+                .iter()
+                .copied()
+                .filter(|p| (p.y - ground_y).abs() < 1e-3)
+                .collect();
+            if let (Some(h), Some(l)) = (hi.first(), lo.first()) {
+                let dx = (h.x - l.x).abs();
+                let dy = (h.y - l.y).abs();
+                if dy > 0.1 && dx > 0.1 {
+                    slope = Some(dx / dy);
+                    break;
+                }
+            }
+        }
+        let slope = slope.expect("sloped shoulder triangle");
+        assert!(
+            (1.3..=1.7).contains(&slope),
+            "shoulder horizontal run per metre of drop must be about 1.5, got {slope}"
+        );
+        assert!((slope - 1.5).abs() < 1e-3, "shoulder is 1 in 1.5: {slope}");
+    }
+
+    #[test]
+    fn sleeper_spacing_and_ballast_texture_are_fixed_in_metres() {
+        assert!((SLEEPER_SPACING_M - 0.65).abs() < 1e-4);
+        assert!((BALLAST_UV_TILE_M - 0.6).abs() < 1e-4);
+        assert!(SLEEPER_LEN_M >= super::super::world::GAUGE_M + 0.9);
+        let mut chunk = PhotoChunk::default();
+        emit_track_bed(&mut chunk, &straight());
+        let sleepers = mesh(&chunk, Surface::Sleeper);
+        let mut zs: Vec<f32> = sleepers
+            .boxes
+            .iter()
+            .map(|(lo, hi)| (lo.z + hi.z) * 0.5)
+            .collect();
+        zs.sort_by(f32::total_cmp);
+        assert!(zs.len() > 10);
+        for pair in zs.windows(2) {
+            assert!(
+                ((pair[1] - pair[0]) - SLEEPER_SPACING_M).abs() < 1e-3,
+                "sleeper spacing {} != {SLEEPER_SPACING_M}",
+                pair[1] - pair[0]
+            );
+        }
+        let ballast = mesh(&chunk, Surface::Ballast);
+        // A 10 m straight gets V = 10 / 0.6 and U = lateral / 0.6, never a
+        // stretched per-track UV.
+        assert!(
+            ballast
+                .uvs
+                .iter()
+                .any(|uv| (uv[1] - 10.0 / BALLAST_UV_TILE_M).abs() < 1e-3)
+        );
+        assert!(
+            ballast
+                .uvs
+                .iter()
+                .all(|uv| uv[0].abs() <= BALLAST_BED_EDGE_M / BALLAST_UV_TILE_M + 1e-3)
+        );
+    }
+
+    #[test]
+    fn dead_end_cap_is_closed_with_no_hole_or_step() {
+        let mut chunk = PhotoChunk::default();
+        let s = TrackBedSample::plain(Vec3::new(0.0, 10.0, 5.0), Vec3::X, 5.0);
+        emit_track_end_cap(&mut chunk, s, Vec3::Z, true);
+        let ballast = mesh(&chunk, Surface::Ballast);
+        let top_y = 10.0 - BALLAST_DEPTH_M;
+        let ground_y = top_y - BALLAST_SHOULDER_DROP_M;
+        let foot_y = top_y - BALLAST_END_DROP_M;
+        // Closed against the bed: all cap faces join each other, and the
+        // only open boundary is the interface cross-section at the bed end.
+        type Key = (i64, i64, i64);
+        let mut edges: std::collections::HashMap<(Key, Key), (usize, [f32; 3], [f32; 3])> =
+            std::collections::HashMap::new();
+        let key = |p: [f32; 3]| -> Key {
+            (
+                (p[0] * 1000.0).round() as i64,
+                (p[1] * 1000.0).round() as i64,
+                (p[2] * 1000.0).round() as i64,
+            )
+        };
+        for tri in ballast.indices.chunks(3) {
+            let k: Vec<Key> = tri
+                .iter()
+                .map(|&i| key(ballast.positions[i as usize]))
+                .collect();
+            for e in 0..3 {
+                let (ia, ib) = (tri[e] as usize, tri[(e + 1) % 3] as usize);
+                let (a, b) = (k[e], k[(e + 1) % 3]);
+                let edge = if a < b { (a, b) } else { (b, a) };
+                let entry =
+                    edges
+                        .entry(edge)
+                        .or_insert((0, ballast.positions[ia], ballast.positions[ib]));
+                entry.0 += 1;
+            }
+        }
+        assert!(!edges.is_empty());
+        assert!(edges.values().all(|(c, _, _)| *c <= 2));
+        let boundary: Vec<_> = edges.values().filter(|(c, _, _)| *c == 1).collect();
+        assert!(!boundary.is_empty());
+        for (_, a, b) in boundary {
+            assert!(
+                (a[2] - 5.0).abs() < 1e-3 && (b[2] - 5.0).abs() < 1e-3,
+                "cap has a hole or step away from the bed end: {a:?} {b:?}"
+            );
+        }
+        // The cap reaches the ground and tapers down, never a vertical cut.
+        assert!(
+            ballast
+                .positions
+                .iter()
+                .any(|p| (p[1] - foot_y).abs() < 1e-3)
+        );
+        assert!(
+            foot_y <= ground_y + 1e-3,
+            "cap foot must reach or pass ground"
+        );
+        let top_z = ballast
+            .positions
+            .iter()
+            .filter(|p| (p[1] - top_y).abs() < 1e-3)
+            .map(|p| p[2])
+            .fold(f32::NEG_INFINITY, f32::max);
+        let foot_z = ballast
+            .positions
+            .iter()
+            .filter(|p| (p[1] - foot_y).abs() < 1e-3)
+            .map(|p| p[2])
+            .fold(f32::NEG_INFINITY, f32::max);
+        assert!(foot_z >= top_z + BALLAST_END_TAPER_M - 1e-3);
+    }
+
+    #[test]
+    fn debug_guide_line_is_only_spawned_with_the_proof_switch() {
+        // Normal emission: no guide strip.
+        let mut normal = PhotoChunk::default();
+        emit_track_bed(&mut normal, &straight());
+        assert!(
+            !normal
+                .solid
+                .iter()
+                .any(|(s, _)| *s == Surface::PlatformLine),
+            "normal track build must not contain a proof guide line"
+        );
+        let mut off = PhotoChunk::default();
+        emit_proof_guide(&mut off, &straight(), false);
+        assert!(off.solid.is_empty());
+        // Proof switch on: the thin guide strip is emitted.
+        let mut on = PhotoChunk::default();
+        emit_proof_guide(&mut on, &straight(), true);
+        let guide = mesh(&on, Surface::PlatformLine);
+        assert!(!guide.positions.is_empty());
+        assert!(guide.positions.len() <= 16);
     }
 
     #[test]
