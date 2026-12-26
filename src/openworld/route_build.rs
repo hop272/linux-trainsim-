@@ -33,7 +33,13 @@ const DEM_SPIKE_SKEW_M: f64 = 4.0;
 /// A wood or village patch shorter than this window does not lift the line.
 pub const PROFILE_ROBUST_HALF_WINDOW_M: f64 = 400.0;
 /// Half window of the light straightening smooth after the median filter, m.
+/// Two passes remove DEM noise shorter than a full vertical curve
+/// (2.5% / 0.01 %/m = 250 m) without dragging a distant hill into flat ends.
 pub const PROFILE_SMOOTH_HALF_WINDOW_M: f64 = 100.0;
+/// Fraction of the grade-change limit used by the profile fit. The small
+/// margin keeps gradients and vertical curves inside the limit after the
+/// rail height is stored as f32.
+const PROFILE_GRADE_RATE_SAFETY: f64 = 0.85;
 /// Log when the DEM and the solved rail profile disagree by more than this
 /// over a short distance, instead of bending the rail to the DEM, m.
 pub const PROFILE_DEM_DISAGREEMENT_M: f64 = 6.0;
@@ -382,30 +388,76 @@ fn robust_cross_section(mut values: Vec<f64>) -> f64 {
 }
 
 /// Build the profile target from the robust ground: a long along-route
-/// median filter rejects a wood or village patch, then two light passes
+/// median filter rejects a wood or village patch, then light passes
 /// straighten the small steps of the median without lifting a flat line.
+/// The filter pads both ends with the local trend so a stretch that ends
+/// mid-slope does not flatten and drag the rail profile down at its edge.
 fn vertical_profile_target(raw: &[f64], step: f64) -> Vec<f64> {
     let n = raw.len();
     if n == 0 {
         return Vec::new();
     }
     let half = ((PROFILE_ROBUST_HALF_WINDOW_M / step.max(1.0)).round() as usize).max(1);
+    let sh = ((PROFILE_SMOOTH_HALF_WINDOW_M / step.max(1.0)).round() as usize).max(1);
+    let slope_span = 4usize.min(n.saturating_sub(1)).max(1);
+    let left_slope = if n >= 2 {
+        (raw[slope_span] - raw[0]) / slope_span as f64
+    } else {
+        0.0
+    };
+    let right_slope = if n >= 2 {
+        (raw[n - 1] - raw[n - 1 - slope_span]) / slope_span as f64
+    } else {
+        0.0
+    };
+    let pad = half + sh + 2;
+    let mut ext = vec![0.0; n + 2 * pad];
+    for k in 0..pad {
+        ext[pad - 1 - k] = raw[0] - (k + 1) as f64 * left_slope;
+    }
+    ext[pad..pad + n].copy_from_slice(raw);
+    for k in 0..pad {
+        ext[pad + n + k] = raw[n - 1] + (k + 1) as f64 * right_slope;
+    }
     let mut target = Vec::with_capacity(n);
     for i in 0..n {
-        let lo = i.saturating_sub(half);
-        let hi = (i + half).min(n - 1);
-        target.push(median_height(&raw[lo..=hi]));
+        let c = i + pad;
+        target.push(median_height(&ext[c - half..=c + half]));
     }
-    let sh = ((PROFILE_SMOOTH_HALF_WINDOW_M / step.max(1.0)).round() as usize).max(1);
+    let pad2 = sh * 2 + 2;
+    let t_slope_span = 4usize.min(n.saturating_sub(1)).max(1);
+    let t_left = if n >= 2 {
+        (target[t_slope_span] - target[0]) / t_slope_span as f64
+    } else {
+        0.0
+    };
+    let t_right = if n >= 2 {
+        (target[n - 1] - target[n - 1 - t_slope_span]) / t_slope_span as f64
+    } else {
+        0.0
+    };
+    let mut smooth = vec![0.0; n + 2 * pad2];
+    for k in 0..pad2 {
+        smooth[pad2 - 1 - k] = target[0] - (k + 1) as f64 * t_left;
+    }
+    smooth[pad2..pad2 + n].copy_from_slice(&target);
+    for k in 0..pad2 {
+        smooth[pad2 + n + k] = target[n - 1] + (k + 1) as f64 * t_right;
+    }
     for _ in 0..2 {
-        let src = target.clone();
-        for (i, t) in target.iter_mut().enumerate() {
+        let src = smooth.clone();
+        for i in 0..smooth.len() {
             let lo = i.saturating_sub(sh);
-            let hi = (i + sh).min(n - 1);
+            let hi = (i + sh).min(smooth.len() - 1);
             let sum: f64 = src[lo..=hi].iter().sum();
-            *t = sum / (hi - lo + 1) as f64;
+            smooth[i] = sum / (hi - lo + 1) as f64;
         }
     }
+    target.copy_from_slice(&smooth[pad2..pad2 + n]);
+    // Keep the robust ground value at the exact line ends; smoothing must not
+    // move a flat end up or down because of a hill or valley further ahead.
+    target[0] = median_height(&ext[pad - half..=pad + half]);
+    target[n - 1] = median_height(&ext[pad + n - 1 - half..=pad + n - 1 + half]);
     target
 }
 
@@ -428,42 +480,432 @@ fn interpolate_profile(source_s: &[f64], source: &[f64], target_s: &[f32]) -> Ve
         .collect()
 }
 
-/// Solve the rail vertical profile: clamp the gradient to the hard limit and
-/// smooth every change of gradient into a vertical curve. The result is a
-/// smooth line: no step in gradient at any sample, link join or chunk edge.
-fn solve_vertical_profile(target: &[f64], step: f64, max_grade_percent: f64) -> Vec<f64> {
-    let n = target.len();
+/// One normalised inequality constraint on the free profile samples.
+struct ProfileRow {
+    idx: [usize; 3],
+    coef: [f64; 3],
+    len: u8,
+    b: f64,
+}
+
+/// Lower Cholesky of a symmetric positive definite pentadiagonal matrix
+/// stored as band0[i] = K[i,i], band1[i] = K[i,i+1], band2[i] = K[i,i+2].
+#[allow(clippy::too_many_arguments)]
+fn factor_banded(
+    m: usize,
+    band0: &[f64],
+    band1: &[f64],
+    band2: &[f64],
+    low0: &mut [f64],
+    low1: &mut [f64],
+    low2: &mut [f64],
+) {
+    for i in 0..m {
+        for d in 0..=2usize {
+            let row = i + d;
+            if row >= m {
+                break;
+            }
+            let mut sum = match d {
+                0 => band0[i],
+                1 => band1[i],
+                _ => band2[i],
+            };
+            for k in i.saturating_sub(2)..i {
+                let rd = row - k;
+                let id = i - k;
+                let lrk = match rd {
+                    0 => low0[k],
+                    1 => low1[k],
+                    2 => low2[k],
+                    _ => 0.0,
+                };
+                let lik = match id {
+                    1 => low1[k],
+                    2 => low2[k],
+                    _ => 0.0,
+                };
+                sum -= lrk * lik;
+            }
+            if d == 0 {
+                low0[i] = sum.max(1e-12).sqrt();
+            } else if d == 1 {
+                low1[i] = sum / low0[i];
+            } else {
+                low2[i] = sum / low0[i];
+            }
+        }
+    }
+}
+
+fn solve_banded(low0: &[f64], low1: &[f64], low2: &[f64], rhs: &mut [f64]) {
+    let m = low0.len();
+    for i in 0..m {
+        let mut sum = rhs[i];
+        if i >= 1 {
+            sum -= low1[i - 1] * rhs[i - 1];
+        }
+        if i >= 2 {
+            sum -= low2[i - 2] * rhs[i - 2];
+        }
+        rhs[i] = sum / low0[i];
+    }
+    for i in (0..m).rev() {
+        let mut sum = rhs[i];
+        if i + 1 < m {
+            sum -= low1[i] * rhs[i + 1];
+        }
+        if i + 2 < m {
+            sum -= low2[i] * rhs[i + 2];
+        }
+        rhs[i] = sum / low0[i];
+    }
+}
+
+/// One primal-dual Newton direction for the interior-point profile fit.
+#[allow(clippy::too_many_arguments)]
+fn direction(
+    rows: &[ProfileRow],
+    rd: &[f64],
+    rp: &[f64],
+    rc: &[f64],
+    slack: &[f64],
+    dual: &[f64],
+    low0: &[f64],
+    low1: &[f64],
+    low2: &[f64],
+    w: &mut [f64],
+    dx: &mut [f64],
+    adx: &mut [f64],
+    ds: &mut [f64],
+    dlam: &mut [f64],
+) {
+    for r in 0..rows.len() {
+        w[r] = -dual[r] + (rc[r] + dual[r] * rp[r]) / slack[r];
+    }
+    for i in 0..dx.len() {
+        dx[i] = -rd[i];
+    }
+    for (r, row) in rows.iter().enumerate() {
+        let wr = w[r];
+        let len = row.len as usize;
+        for k in 0..len {
+            dx[row.idx[k]] -= wr * row.coef[k];
+        }
+    }
+    solve_banded(low0, low1, low2, dx);
+    for (r, row) in rows.iter().enumerate() {
+        let len = row.len as usize;
+        let mut sum = 0.0;
+        for k in 0..len {
+            sum += row.coef[k] * dx[row.idx[k]];
+        }
+        adx[r] = sum;
+        dlam[r] = w[r] + (dual[r] / slack[r]) * sum;
+        ds[r] = -rp[r] - sum;
+    }
+}
+
+/// Fit the rail height along the whole line: keep every sample within the
+/// grade limit and every change of grade within the vertical-curve limit,
+/// measured with the real sample spacing. Locked samples (bridge and tunnel
+/// decks, and the start datum) stay fixed; free samples take the smallest
+/// change that makes the whole profile smooth. This is the same rule for a
+/// whole route and for any stretch added later.
+///
+/// The fit is a small quadratic programme (`min ||y - target||` subject to
+/// the banded linear limits), solved with ADMM. Each iteration only needs a
+/// banded Cholesky solve, so a long route converges in one pass of the line
+/// instead of diffusing changes one sample per sweep.
+fn project_vertical_profile(
+    elev: &mut [f64],
+    s_vals: &[f32],
+    max_grade_percent: f64,
+    locked: &[bool],
+) {
+    let n = elev.len().min(s_vals.len());
     if n < 2 {
-        return target.to_vec();
+        return;
     }
     let max_g = max_grade_percent / 100.0;
-    let max_dg = MAX_GRADE_RATE_PERCENT_PER_M / 100.0 * step;
-    let mut grades: Vec<f64> = (0..n - 1)
-        .map(|i| (target[i + 1] - target[i]) / step)
+    let max_rate = MAX_GRADE_RATE_PERCENT_PER_M / 100.0 * PROFILE_GRADE_RATE_SAFETY;
+    let ds: Vec<f64> = (0..n - 1)
+        .map(|i| f64::from(s_vals[i + 1] - s_vals[i]).max(1e-4))
         .collect();
-    for _ in 0..64 {
-        for g in &mut grades {
-            *g = g.clamp(-max_g, max_g);
-        }
-        for i in 1..grades.len() {
-            grades[i] = grades[i].clamp(grades[i - 1] - max_dg, grades[i - 1] + max_dg);
-        }
-        for i in (0..grades.len() - 1).rev() {
-            grades[i] = grades[i].clamp(grades[i + 1] - max_dg, grades[i + 1] + max_dg);
+
+    let mut free_index = vec![usize::MAX; n];
+    let mut free_samples = Vec::with_capacity(n);
+    let mut target = Vec::with_capacity(n);
+    for i in 0..n {
+        if !locked.get(i).copied().unwrap_or(false) {
+            free_index[i] = free_samples.len();
+            free_samples.push(i);
+            target.push(elev[i]);
         }
     }
-    let mut elev = Vec::with_capacity(n);
-    // Anchor the profile to the ground at the start of the route. Centring
-    // the whole profile on the mean target lifts the start of the line high
-    // above the valley floor whenever a later hill cannot be climbed at the
-    // allowed gradient, which leaves the track on a high embankment for the
-    // first kilometres. A fixed start datum keeps the rail on the ground there
-    // and lets the gradient limit cut through the later hill instead.
-    elev.push(target[0]);
-    for g in &grades {
-        elev.push(elev[elev.len() - 1] + g * step);
+    let m = free_samples.len();
+    if m == 0 {
+        return;
     }
-    elev
+
+    let mut rows: Vec<ProfileRow> = Vec::with_capacity(4 * n);
+    let mut push_row = |terms: &[(usize, f64)], bound: f64| {
+        let mut fixed = 0.0;
+        let mut idx = [0usize; 3];
+        let mut coef = [0.0f64; 3];
+        let mut len = 0usize;
+        for &(sample, c) in terms {
+            if locked.get(sample).copied().unwrap_or(false) {
+                fixed += c * elev[sample];
+            } else {
+                idx[len] = free_index[sample];
+                coef[len] = c;
+                len += 1;
+            }
+        }
+        let mut norm2 = 0.0;
+        for k in 0..len {
+            norm2 += coef[k] * coef[k];
+        }
+        let b = bound - fixed;
+        if norm2 <= 1e-18 {
+            return;
+        }
+        let norm = norm2.sqrt();
+        for k in 0..len {
+            coef[k] /= norm;
+        }
+        rows.push(ProfileRow {
+            idx,
+            coef,
+            len: len as u8,
+            b: b / norm,
+        });
+    };
+    for i in 0..n - 1 {
+        let lim = max_g * ds[i];
+        push_row(&[(i, -1.0), (i + 1, 1.0)], lim);
+        push_row(&[(i, 1.0), (i + 1, -1.0)], lim);
+    }
+    for i in 1..n - 1 {
+        let ds0 = ds[i - 1];
+        let ds1 = ds[i];
+        let avg = 0.5 * (ds0 + ds1);
+        let c_prev = 1.0 / (ds0 * avg);
+        let c_cur = -(1.0 / ds0 + 1.0 / ds1) / avg;
+        let c_next = 1.0 / (ds1 * avg);
+        push_row(&[(i - 1, c_prev), (i, c_cur), (i + 1, c_next)], max_rate);
+        push_row(&[(i - 1, -c_prev), (i, -c_cur), (i + 1, -c_next)], max_rate);
+    }
+    drop(push_row);
+    if rows.is_empty() {
+        return;
+    }
+
+    // Primal-dual interior point fit of `min 0.5 ||y - target||^2` subject
+    // to the grade and vertical-curve rows. Each step solves a banded system
+    // I + A^T diag(lambda / slack) A, so a whole route takes only a few
+    // iterations and the active limits are met to well inside the margin.
+    let row_count = rows.len();
+    let mut x = target.clone();
+    let mut slack = vec![1.0f64; row_count];
+    let mut dual = vec![1.0f64; row_count];
+    let mut rd = vec![0.0f64; m];
+    let mut rp = vec![0.0f64; row_count];
+    let mut rc = vec![0.0f64; row_count];
+    let mut adx = vec![0.0f64; row_count];
+    let mut ds_dir = vec![0.0f64; row_count];
+    let mut dlam_aff = vec![0.0f64; row_count];
+    let mut dlam = vec![0.0f64; row_count];
+    let mut w = vec![0.0f64; row_count];
+    let mut band0 = vec![0.0f64; m];
+    let mut band1 = vec![0.0f64; m.saturating_sub(1)];
+    let mut band2 = vec![0.0f64; m.saturating_sub(2)];
+    let mut low0 = vec![0.0f64; m];
+    let mut low1 = vec![0.0f64; m.saturating_sub(1)];
+    let mut low2 = vec![0.0f64; m.saturating_sub(2)];
+    let mut dx = vec![0.0f64; m];
+    for _ in 0..220 {
+        for i in 0..m {
+            rd[i] = x[i] - target[i];
+            band0[i] = 1.0;
+        }
+        for v in band1.iter_mut() {
+            *v = 0.0;
+        }
+        for v in band2.iter_mut() {
+            *v = 0.0;
+        }
+        for r in 0..row_count {
+            let row = &rows[r];
+            let len = row.len as usize;
+            let mut ax = 0.0;
+            for k in 0..len {
+                ax += row.coef[k] * x[row.idx[k]];
+            }
+            let l = dual[r];
+            for k in 0..len {
+                rd[row.idx[k]] += l * row.coef[k];
+            }
+            rp[r] = ax + slack[r] - row.b;
+            let d = l / slack[r];
+            for a in 0..len {
+                let ia = row.idx[a];
+                let ca = row.coef[a];
+                for b in a..len {
+                    let ib = row.idx[b];
+                    let cb = row.coef[b];
+                    let (lo, hi) = if ia <= ib { (ia, ib) } else { (ib, ia) };
+                    let v = d * ca * cb;
+                    match hi - lo {
+                        0 => band0[lo] += v,
+                        1 => band1[lo] += v,
+                        2 => band2[lo] += v,
+                        _ => {}
+                    }
+                }
+            }
+        }
+        factor_banded(m, &band0, &band1, &band2, &mut low0, &mut low1, &mut low2);
+        let mut mu_sum = 0.0;
+        for r in 0..row_count {
+            mu_sum += slack[r] * dual[r];
+        }
+        let mu = mu_sum / row_count as f64;
+        // Predictor (affine scaling, rc = 0).
+        rc.fill(0.0);
+        direction(
+            &rows,
+            &rd,
+            &rp,
+            &rc,
+            &slack,
+            &dual,
+            &low0,
+            &low1,
+            &low2,
+            &mut w,
+            &mut dx,
+            &mut adx,
+            &mut ds_dir,
+            &mut dlam_aff,
+        );
+        let mut ap = 1.0f64;
+        let mut ad = 1.0f64;
+        for r in 0..row_count {
+            if ds_dir[r] < 0.0 {
+                ap = ap.min(-slack[r] / ds_dir[r]);
+            }
+            if dlam_aff[r] < 0.0 {
+                ad = ad.min(-dual[r] / dlam_aff[r]);
+            }
+        }
+        ap = ap.min(1.0);
+        ad = ad.min(1.0);
+        let mut mu_aff = 0.0;
+        for r in 0..row_count {
+            mu_aff += (slack[r] + ap * ds_dir[r]) * (dual[r] + ad * dlam_aff[r]);
+        }
+        mu_aff /= row_count as f64;
+        let sigma = if mu > 0.0 {
+            ((mu_aff / mu).powi(3)).clamp(1e-4, 0.9)
+        } else {
+            0.0
+        };
+        for r in 0..row_count {
+            rc[r] = sigma * mu - ds_dir[r] * dlam_aff[r];
+        }
+        direction(
+            &rows,
+            &rd,
+            &rp,
+            &rc,
+            &slack,
+            &dual,
+            &low0,
+            &low1,
+            &low2,
+            &mut w,
+            &mut dx,
+            &mut adx,
+            &mut ds_dir,
+            &mut dlam,
+        );
+        ap = 1.0;
+        ad = 1.0;
+        for r in 0..row_count {
+            if ds_dir[r] < 0.0 {
+                ap = ap.min(-slack[r] / ds_dir[r]);
+            }
+            if dlam[r] < 0.0 {
+                ad = ad.min(-dual[r] / dlam[r]);
+            }
+        }
+        let alpha = (0.995 * ap.min(ad)).min(1.0);
+        let mut max_rp = 0.0f64;
+        let mut max_rd = 0.0f64;
+        for r in 0..row_count {
+            max_rp = max_rp.max(rp[r].abs());
+        }
+        for i in 0..m {
+            max_rd = max_rd.max(rd[i].abs());
+        }
+        if max_rp <= 1e-8 && max_rd <= 1e-8 && mu <= 1e-8 {
+            break;
+        }
+        for i in 0..m {
+            x[i] += alpha * dx[i];
+        }
+        for r in 0..row_count {
+            slack[r] += alpha * ds_dir[r];
+            dual[r] += alpha * dlam[r];
+        }
+    }
+    for (j, &sample) in free_samples.iter().enumerate() {
+        elev[sample] = x[j];
+    }
+}
+
+/// Solve the rail vertical profile from a target line. Slopes are clipped to
+/// the grade limit and smoothed with a box whose half-width is derived from
+/// the grade and grade-change limits, so every change of grade is spread
+/// over a long vertical curve of the same length everywhere in the world.
+/// The start keeps its target height (the ground datum at the start of the
+/// route) and the rail height is integrated from the smoothed slopes.
+fn solve_vertical_profile(target: &[f64], s_vals: &[f32], max_grade_percent: f64) -> Vec<f64> {
+    let n = target.len().min(s_vals.len());
+    if n < 2 {
+        return target[..n].to_vec();
+    }
+    let max_g = max_grade_percent / 100.0 * 0.99;
+    let rate_limit = MAX_GRADE_RATE_PERCENT_PER_M / 100.0 * 0.7;
+    let ds: Vec<f64> = (0..n - 1)
+        .map(|i| f64::from(s_vals[i + 1] - s_vals[i]).max(1e-4))
+        .collect();
+    let m = ds.len();
+    let slopes: Vec<f64> = (0..m)
+        .map(|i| ((target[i + 1] - target[i]) / ds[i]).clamp(-max_g, max_g))
+        .collect();
+    let span = (f64::from(s_vals[n - 1]) - f64::from(s_vals[0])).max(1e-6);
+    let step_avg = span / (n - 1) as f64;
+    let radius = ((max_g / (rate_limit * step_avg)).ceil() as usize).max(1);
+    let mut ext = Vec::with_capacity(m + 2 * radius);
+    ext.resize(radius, slopes[0]);
+    ext.extend_from_slice(&slopes);
+    ext.resize(m + 2 * radius, *slopes.last().unwrap());
+    let width = (2 * radius + 1) as f64;
+    let mut prefix = vec![0.0f64; ext.len() + 1];
+    for i in 0..ext.len() {
+        prefix[i + 1] = prefix[i] + ext[i];
+    }
+    let mut y = vec![0.0f64; n];
+    y[0] = target[0];
+    for i in 0..m {
+        let c = radius + i;
+        let g = (prefix[c + radius + 1] - prefix[c - radius]) / width;
+        y[i + 1] = y[i] + g * ds[i];
+    }
+    y
 }
 
 /// Find runs where the robust DEM and the solved profile disagree by more
@@ -729,14 +1171,20 @@ pub fn build_alignment_with_os_progress(
     } else {
         ground_target
     };
-    let mut elev = solve_vertical_profile(&target, step, max_grade_percent);
+    let mut elev = solve_vertical_profile(&target, &s_vals, max_grade_percent);
     // Bridges and tunnels from the OSM tags of the ways on the route: the
     // rail runs straight from end to end of the structure instead of
     // following the valley or the hill, and a tagged bridge height lifts the
     // deck to at least that height above the lowest ground under it, with a
     // ramp at the safe gradient on each approach.
     let max_dy = max_grade_percent / 100.0 * step;
-    let structures = apply_structures(&points, &structure_sources, &raw_g, &mut elev, step, max_dy);
+    let (structures, locked) =
+        apply_structures(&points, &structure_sources, &raw_g, &mut elev, step, max_dy);
+    // Structure decks stay fixed; the approaches take the vertical curves
+    // so the rail never has a slope step at a bridge or tunnel portal.
+    if locked.iter().any(|&v| v) {
+        project_vertical_profile(&mut elev, &s_vals, max_grade_percent, &locked);
+    }
     let mut profile_warnings = profile_disagreement_warnings(&raw_g, &elev, step);
     if let Some(vp) = corridor.nwr_vertical.as_ref() {
         let fallback = vp.fallback_length_m();
@@ -1158,11 +1606,11 @@ fn apply_structures(
     elev: &mut Vec<f64>,
     step: f64,
     max_dy: f64,
-) -> Vec<AlignStructure> {
+) -> (Vec<AlignStructure>, Vec<bool>) {
     let n = points.len();
     let mut out = Vec::new();
     if n < 3 {
-        return out;
+        return (out, vec![false; n]);
     }
     let origin = points[0];
     let tagged: Vec<(usize, Vec<Vec2>)> = ways
@@ -1185,7 +1633,7 @@ fn apply_structures(
         })
         .collect();
     if tagged.is_empty() {
-        return out;
+        return (out, vec![false; n]);
     }
     // Which tagged way each sample lies on (nearest within reach; a tunnel
     // or bridge wins a tie with a plain cutting or embankment).
@@ -1252,33 +1700,198 @@ fn apply_structures(
         });
         i = j + 1;
     }
-    // Pass 1: rail level straight from end to end across every bridge and
-    // tunnel; mark those samples so a ramp cannot change them later.
+    // Locked bridge and tunnel decks are fitted together when the gap
+    // between them cannot absorb the difference in deck slope or lift inside
+    // the grade and vertical-curve limits. This keeps every deck straight
+    // while avoiding an impossible kink between two nearby decks.
+    let base_elev = elev.clone();
+    let locked_runs: Vec<usize> = runs
+        .iter()
+        .enumerate()
+        .filter(|(_, r)| {
+            r.j > r.i
+                && matches!(
+                    r.kind,
+                    AlignStructureKind::Bridge | AlignStructureKind::Tunnel
+                )
+        })
+        .map(|(idx, _)| idx)
+        .collect();
+    let max_g = MAX_GRADE_PERCENT / 100.0 * 0.99;
+    let rate_eff = MAX_GRADE_RATE_PERCENT_PER_M / 100.0 * PROFILE_GRADE_RATE_SAFETY;
+    let mut groups: Vec<(usize, usize)> = (0..locked_runs.len()).map(|i| (i, i)).collect();
+    // Each group covers locked_runs[g.0] ..= locked_runs[g.1].
+    let group_span = |g: (usize, usize)| -> (usize, usize) {
+        let i = runs[locked_runs[g.0]].i;
+        let j = runs[locked_runs[g.1]].j;
+        (i, j)
+    };
+    // Fit one straight line to a locked group: near the smooth ground
+    // target, inside the grade limit, and with the lowest point of each
+    // tagged bridge deck at least its tagged height above the lowest ground
+    // under that span. Tunnel decks stay low while a nearby bridge lifts.
+    let fit_group_line = |g: (usize, usize)| -> (f64, f64) {
+        let (i, j) = group_span(g);
+        let span = (j - i) as f64;
+        let mut lower: Vec<(usize, f64)> = Vec::new();
+        for &ri in &locked_runs[g.0..=g.1] {
+            let r = &runs[ri];
+            if r.kind != AlignStructureKind::Bridge || r.j <= r.i {
+                continue;
+            }
+            let Some(h) = ways[r.way].tags.height_m else {
+                continue;
+            };
+            let h = h.clamp(2.5, 60.0) as f64 + 0.4;
+            let valley_low = raw_g[r.i..=r.j]
+                .iter()
+                .copied()
+                .fold(f64::INFINITY, f64::min);
+            // The tag is clearance above the lowest ground under the span, so
+            // the lowest point of the straight deck must clear that floor.
+            lower.push((r.i, valley_low + h));
+            lower.push((r.j, valley_low + h));
+        }
+        if lower.is_empty() || span < 1.0 {
+            let b = if span >= 1.0 {
+                (base_elev[j] - base_elev[i]) / span
+            } else {
+                0.0
+            };
+            return (base_elev[i], b);
+        }
+        let max_b = max_g * step.max(1e-3);
+        let fit_at = |b: f64| -> (f64, f64) {
+            let mut a_min = f64::NEG_INFINITY;
+            for &(k, low) in &lower {
+                a_min = a_min.max(low - b * (k - i) as f64);
+            }
+            let mut mean = 0.0;
+            for k in i..=j {
+                mean += base_elev[k] - b * (k - i) as f64;
+            }
+            mean /= (j - i + 1) as f64;
+            let a = mean.max(a_min);
+            let mut sse = 0.0;
+            for k in i..=j {
+                let d = a + b * (k - i) as f64 - base_elev[k];
+                sse += d * d;
+            }
+            (a, sse)
+        };
+        const GRID: usize = 80;
+        let mut best_b = 0.0;
+        let mut best_sse = f64::INFINITY;
+        for gi in 0..=GRID {
+            let b = -max_b + 2.0 * max_b * gi as f64 / GRID as f64;
+            let (_, sse) = fit_at(b);
+            if sse < best_sse {
+                best_sse = sse;
+                best_b = b;
+            }
+        }
+        let h = 2.0 * max_b / GRID as f64;
+        let (mut lo, mut hi) = (best_b - h, best_b + h);
+        for _ in 0..40 {
+            let m1 = lo + (hi - lo) / 3.0;
+            let m2 = hi - (hi - lo) / 3.0;
+            if fit_at(m1).1 < fit_at(m2).1 {
+                hi = m2;
+            } else {
+                lo = m1;
+            }
+        }
+        best_b = (lo + hi) * 0.5;
+        (fit_at(best_b).0, best_b)
+    };
+    // Join nearby locked groups only when the free gap cannot carry the
+    // difference in their fitted endpoints inside the grade and vertical
+    // curve limits. Recomputed after each join because one line changes the
+    // end height of the whole group.
+    let mut group_lines: Vec<(f64, f64)> = Vec::with_capacity(groups.len());
+    loop {
+        group_lines = groups.iter().map(|&g| fit_group_line(g)).collect();
+        let mut merged = false;
+        let mut gi = 0usize;
+        while gi + 1 < groups.len() {
+            let (a0, a1) = group_span(groups[gi]);
+            let (b0, b1) = group_span(groups[gi + 1]);
+            let (la, ba) = group_lines[gi];
+            let (lb, bb) = group_lines[gi + 1];
+            let end_a = la + ba * (a1 - a0) as f64;
+            let start_b = lb;
+            let ga = ba / step.max(1e-3);
+            let gb = bb / step.max(1e-3);
+            let d = b0 - a1;
+            let step_gap = step.max(1e-3);
+            let (mut max_gain, mut min_gain) = (0.0f64, 0.0f64);
+            for k in 0..d {
+                let up = max_g
+                    .min(ga + (k + 1) as f64 * rate_eff * step_gap)
+                    .min(gb + (d - k) as f64 * rate_eff * step_gap);
+                let dn = (-max_g)
+                    .max(ga - (k + 1) as f64 * rate_eff * step_gap)
+                    .max(gb - (d - k) as f64 * rate_eff * step_gap);
+                max_gain += up * step_gap;
+                min_gain += dn * step_gap;
+            }
+            let need = start_b - end_a;
+            if d <= 2 || need < min_gain - 1e-6 || need > max_gain + 1e-6 {
+                groups[gi] = (groups[gi].0, groups[gi + 1].1);
+                groups.remove(gi + 1);
+                merged = true;
+                break;
+            } else {
+                gi += 1;
+            }
+        }
+        if !merged {
+            break;
+        }
+    }
+    // Pass 1: rail level straight along each fitted group line; mark deck
+    // samples so an approach ramp cannot change them.
     let mut on_structure = vec![false; n];
-    for r in &runs {
-        if r.j > r.i
-            && matches!(
-                r.kind,
-                AlignStructureKind::Bridge | AlignStructureKind::Tunnel
-            )
-        {
-            let (a, b) = (elev[r.i], elev[r.j]);
+    for (gi, g) in groups.iter().enumerate() {
+        let (i, j) = group_span(*g);
+        let (a, b) = group_lines[gi];
+        for k in i..=j {
+            elev[k] = a + b * (k - i) as f64;
+        }
+        for &ri in &locked_runs[g.0..=g.1] {
+            let r = &runs[ri];
             for k in r.i..=r.j {
-                let f = (k - r.i) as f64 / (r.j - r.i) as f64;
-                elev[k] = a + (b - a) * f;
                 on_structure[k] = true;
             }
         }
     }
-    // Pass 2: build the structure list. A tagged bridge height lifts its
-    // deck to at least that far above the lowest ground under the span, and
-    // a ramp at the safe gradient carries the line up to it on both sides
-    // (the ramp never changes a bridge or tunnel span).
+    // Pass 2a: carry each approach up to the fitted bridge line with a ramp
+    // at the safe gradient.
+    for (gi, g) in groups.iter().enumerate() {
+        let (i, j) = group_span(*g);
+        for (end, dir) in [(i, -1isize), (j, 1isize)] {
+            let e = elev[end];
+            let mut k = 1isize;
+            while k <= 400 {
+                let Some(idx) = end.checked_add_signed(dir * k) else {
+                    break;
+                };
+                if idx >= n || on_structure[idx] {
+                    break;
+                }
+                let want = e - k as f64 * max_dy;
+                if want <= elev[idx] {
+                    break;
+                }
+                elev[idx] = want;
+                k += 1;
+            }
+        }
+    }
+    // Pass 2b: list the structures from each original run.
     for r in &runs {
         let t = &ways[r.way].tags;
         let (i, j) = (r.i, r.j);
-        // A run of one sample is a structure shorter than the sample step:
-        // it gets half a step on each side.
         let (s0, s1) = if j > i {
             (i as f64 * step, j as f64 * step)
         } else {
@@ -1286,48 +1899,16 @@ fn apply_structures(
         };
         match r.kind {
             AlignStructureKind::Bridge => {
-                let mut height_m = 0.0f32;
-                if j > i {
-                    let valley_low = (i..=j).map(|k| raw_g[k]).fold(f64::INFINITY, f64::min);
-                    let mut lift = 0.0f64;
-                    if let Some(h) = t.height_m {
-                        // Clamped to a sane range: 2.5 to 60 m.
-                        let target = valley_low + h.clamp(2.5, 60.0) as f64 + 0.4;
-                        let cur = (i..=j).map(|k| elev[k]).fold(f64::INFINITY, f64::min);
-                        if cur < target {
-                            lift = (target - cur).min(45.0);
-                        }
-                    }
-                    if lift > 0.0 {
-                        for k in i..=j {
-                            elev[k] += lift;
-                        }
-                        for (end, dir) in [(i, -1isize), (j, 1isize)] {
-                            let e = elev[end];
-                            let mut k = 1isize;
-                            while k <= 400 {
-                                let Some(idx) = end.checked_add_signed(dir * k) else {
-                                    break;
-                                };
-                                if idx >= n || on_structure[idx] {
-                                    break;
-                                }
-                                let want = e - k as f64 * max_dy;
-                                if want <= elev[idx] {
-                                    break;
-                                }
-                                elev[idx] = want;
-                                k += 1;
-                            }
-                        }
-                    }
-                    height_m = (i..=j)
+                let mut height_m = if j > i {
+                    (i..=j)
                         .map(|k| (elev[k] - raw_g[k]) as f32)
                         .fold(0.0f32, f32::max)
-                        .clamp(0.0, 80.0);
-                    if let Some(h) = t.height_m {
-                        height_m = height_m.max(h.clamp(2.5, 60.0));
-                    }
+                        .clamp(0.0, 80.0)
+                } else {
+                    0.0f32
+                };
+                if let Some(h) = t.height_m {
+                    height_m = height_m.max(h.clamp(2.5, 60.0));
                 }
                 out.push(AlignStructure {
                     kind: r.kind,
@@ -1342,7 +1923,18 @@ fn apply_structures(
                 // plus the bore apex and roof cover. The open ends of the way
                 // are a cutting into the hill.
                 if j > i {
-                    let covered = |k: usize| raw_g[k] >= elev[k] + TUNNEL_PORTAL_COVER_M;
+                    // The ground profile is sampled at a coarse interval, so
+                    // take the highest nearby ground value at a portal rather
+                    // than miss a tunnel mouth on a hillside.
+                    let covered = |k: usize| {
+                        let lo = k.saturating_sub(1).max(i);
+                        let hi = (k + 1).min(j);
+                        raw_g[lo..=hi]
+                            .iter()
+                            .copied()
+                            .fold(f64::NEG_INFINITY, f64::max)
+                            >= elev[k] + TUNNEL_PORTAL_COVER_M
+                    };
                     let first = (i..=j).find(|&k| covered(k));
                     let last = (i..=j).rev().find(|&k| covered(k));
                     if let (Some(a), Some(b)) = (first, last) {
@@ -1388,7 +1980,7 @@ fn apply_structures(
         }
     }
     out.sort_by(|a, b| a.s0.total_cmp(&b.s0));
-    out
+    (out, on_structure)
 }
 
 /// Build the game `TrackPath` of an alignment. The route line limit comes
