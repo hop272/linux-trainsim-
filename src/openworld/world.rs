@@ -4027,7 +4027,21 @@ fn prepare_openworld(
     let nwr_summary = match nwr_local_result {
         Ok(Some(model)) => {
             corridor.nwr_routed_way_ids = nwr_routed_way_ids.clone();
-            let summary = model.apply_to_corridor(&mut corridor);
+            let mut summary = model.apply_to_corridor(&mut corridor);
+            if let Some(vp) = super::nwr::vertical_profile_for_route(
+                &model,
+                &plan.points,
+                &corridor.nwr_routed_way_ids,
+            ) {
+                let line = vp.summary();
+                crate::content::info("Network Rail vertical", &line);
+                info!("Open World NWR vertical profile: {line}");
+                if !summary.is_empty() {
+                    summary.push_str("; ");
+                }
+                summary.push_str(&line);
+                corridor.nwr_vertical = Some(vp);
+            }
             nwr_local_model = Some(model);
             Some(summary)
         }

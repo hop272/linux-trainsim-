@@ -259,10 +259,16 @@ fn fit_core(local: &[(f32, f32)], lock_tangents: bool) -> CoreFit {
         let max_supported_angle = TRACK_MAX_CURVATURE * arc * 1.1 + 0.02;
         let isolated =
             di.abs() > 0.5f32.to_radians() && di.abs() > 3.0 * (left.abs() + right.abs()) + 1e-4;
+        // A turn between two short survey points can be steep in angle but
+        // only a few centimetres off the smooth line. That is point jitter,
+        // not a sharp bend: the per-point tolerance, not the angle alone,
+        // decides whether the source is too sharp to fit.
+        let half_offset = 0.5 * arc * (0.5 * di.abs().min(std::f32::consts::PI)).sin();
+        let sharp = di.abs() > max_supported_angle && half_offset > TRACK_FIT_TOLERANCE_M;
         if isolated || di.abs() > max_supported_angle {
             smoothed_kinks += 1;
         }
-        if di.abs() > max_supported_angle {
+        if sharp && too_sharp.map_or(true, |(_, a, _)| di.abs() > a) {
             too_sharp = Some((i, di.abs(), max_supported_angle));
         }
     }
@@ -734,7 +740,10 @@ pub fn fit_track_line(source: &[LatLon], lock_tangents: bool) -> FittedTrack {
     let mut core = fit_core(&kept_local, lock_tangents);
     let step = core.total / core.out.len().saturating_sub(1).max(1) as f32;
     let (initial_error, _) = fit_source_error(&kept_local, &core.s, core.total, &core.out);
-    if core.too_sharp.is_none() && initial_error > TRACK_FIT_TOLERANCE_M {
+    // Even when a source bend is flagged as too sharp, the fitted line must
+    // stay on the mapped centre line. A flagged bend is reported, never used
+    // as a reason to leave a large drift that has to snap back at the joins.
+    if initial_error > TRACK_FIT_TOLERANCE_M {
         smooth_residual_correction(
             &kept_local,
             &core.s,

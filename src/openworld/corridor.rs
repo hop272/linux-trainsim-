@@ -70,6 +70,9 @@ pub struct CorridorData {
     /// How many NWR links were flagged by alignment fit / kept raw.
     pub nwr_fit_flagged: usize,
     pub nwr_raw_fallback: usize,
+    /// Railway vertical profile from the NWR Track Gradient table along the
+    /// planned route. None means the rail profile falls back to DEM ground.
+    pub nwr_vertical: Option<super::nwr::NwrVerticalProfile>,
 }
 
 /// A fence, wall, retaining wall or guard rail mapped along the line.
@@ -276,6 +279,9 @@ impl CorridorData {
         }
         self.nwr_fit_flagged = self.nwr_fit_flagged.max(other.nwr_fit_flagged);
         self.nwr_raw_fallback = self.nwr_raw_fallback.max(other.nwr_raw_fallback);
+        if self.nwr_vertical.is_none() {
+            self.nwr_vertical = other.nwr_vertical.clone();
+        }
     }
 
     pub fn is_empty(&self) -> bool {
