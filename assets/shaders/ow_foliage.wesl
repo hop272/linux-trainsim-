@@ -26,6 +26,12 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
         pbr_input.world_normal = -pbr_input.world_normal;
         pbr_input.N = -pbr_input.N;
     }
+    // The wind sway weight rides in vertex colour alpha, so the PBR input
+    // has multiplied the leaf texture alpha by it. The depth prepass samples
+    // the texture alone, so remove the sway factor before alpha masking:
+    // otherwise the prepass keeps pixels the main pass discards, blocks the
+    // ground behind them and leaves sky-coloured specks in every plant.
+    pbr_input.material.base_color.a /= max(in.color.a, 0.001);
     pbr_input.material.base_color = alpha_discard(
         pbr_input.material.flags,
         pbr_input.material.alpha_cutoff,
@@ -38,13 +44,26 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
     // pale colour of the sky light. Keep a strong share of the leaf colour
     // and a smaller share of the full PBR result (sun, shadows, fog stay).
     var leaf = pbr_input.material.base_color.rgb;
-    // Rain darkens leaves a little; settled snow dusts the tops of the cards.
+    // The leaf photos carry pale blue-white highlights. Pull them toward the
+    // leaf's own green and cap the value so no pixel clips to bright white in
+    // sunlight. The tint keeps the card green after this.
+    let leaf_lum = dot(leaf, vec3<f32>(0.2126, 0.7152, 0.0722));
+    leaf = mix(vec3<f32>(leaf_lum), leaf, 1.18);
+    leaf = min(leaf, vec3<f32>(0.52));
+    // Rain darkens leaves a little. Settled snow stays on the ground and
+    // roofs; it is not mixed into the leaf card, where it turned every tuft
+    // into a pale blue-white cap.
     leaf *= 1.0 - 0.22 * clamp(ow_weather.y, 0.0, 1.0);
-    let snow = clamp(ow_weather.x * 0.95, 0.0, 1.0);
-    leaf = mix(leaf, vec3<f32>(0.88, 0.91, 0.96), snow * 0.72);
     let lit = apply_pbr_lighting(pbr_input);
+    // `lit` already contains the sun and sky radiance on the leaf colour, so
+    // keep the added translucency modest. Scale down instead of clamping the
+    // channels one by one: a per-channel clamp pushes a sunlit leaf to flat
+    // white, which is what made the moor look covered in pale patches.
+    var colour = lit.rgb * 0.70 + leaf * 0.65;
+    let peak = max(colour.r, max(colour.g, colour.b));
+    colour *= min(1.0, 0.50 / max(peak, 0.0001));
     var out: FragmentOutput;
-    out.color = vec4<f32>(lit.rgb * 0.35 + leaf * 2.0, lit.a);
+    out.color = vec4<f32>(colour, lit.a);
     out.color = main_pass_post_lighting_processing(pbr_input, out.color);
     return out;
 }
