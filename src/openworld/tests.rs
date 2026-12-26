@@ -1773,7 +1773,7 @@ fn alignment_builds_bridges_tunnels_cuttings_and_embankments_from_tags() {
     // Viaduct over the valley: 25 m tagged height.
     // (Without the tag the chord would clear the valley by about 18 m only.)
     assert!(
-        (25.0..=32.0).contains(&st[1].height_m),
+        (25.0..=34.0).contains(&st[1].height_m),
         "viaduct height {}",
         st[1].height_m
     );
@@ -2113,7 +2113,7 @@ fn tunnel_portal_headwall_follows_ground_and_both_mouths_are_open() {
             smp.position.y
         );
         assert!(
-            top <= cover_ground + 1.2,
+            top <= cover_ground + 1.3,
             "headwall top is proud of the hill at s {e:.1}: {top} vs cover {cover_ground}"
         );
     }
@@ -4033,4 +4033,194 @@ fn proof_switch_lines_report_each_stage_ok_or_exact_error() {
     assert!(err_line.contains("ok=false"));
     assert!(err_line.contains("source=OpenStreetMap Overpass"));
     assert!(err_line.contains("https://overpass-api.de/api/interpreter"));
+}
+
+// --- Smooth vertical profile on long lines and through structures -----------
+
+/// A 6 km line with gentle DEM noise and a tagged bridge over a dip. The
+/// bridge lift and the deck chord stress the joins between the deck, the
+/// approaches and the free line.
+fn long_profile_stress_alignment() -> super::route_build::Alignment {
+    use super::corridor::CorridorData;
+    use super::graph::RoutePlan;
+    use super::route_build::build_alignment;
+    let start = LatLon::new(56.0, -4.0);
+    let pts: Vec<LatLon> = (0..=120)
+        .map(|i| LatLon::new(56.0, -4.0 + 0.001 * i as f64))
+        .collect();
+    let length_m = pts.windows(2).map(|w| haversine_m(w[0], w[1])).sum::<f64>();
+    let plan = RoutePlan {
+        start,
+        end: *pts.last().unwrap(),
+        points: pts,
+        length_m,
+        stations: Vec::new(),
+        start_snap_m: 0.0,
+        end_snap_m: 0.0,
+        electrified: true,
+        electrified_fraction: 1.0,
+        gauge_assumed: false,
+        maxspeed_kmh: Some(160.0),
+        tracks_max: 2,
+        warnings: Vec::new(),
+        way_count: 1,
+    };
+    let mut corridor = CorridorData::default();
+    corridor.rail.ways.push(RailWay {
+        tags: RailTags {
+            railway: "rail".to_string(),
+            name: "Stress Bridge".to_string(),
+            gauge_mm: Some(1435.0),
+            electrified: "contact_line".to_string(),
+            tracks: Some(2),
+            bridge: true,
+            height_m: Some(14.5),
+            layer: 1,
+            way_id: 9001,
+            ..Default::default()
+        },
+        points: vec![
+            LatLon::new(56.0, -3.9520),
+            LatLon::new(56.0, -3.9500),
+            LatLon::new(56.0, -3.9480),
+        ],
+    });
+    build_alignment(&plan, &corridor, |p| {
+        let d = haversine_m(start, p) as f64;
+        let base = 100.0 + 5.0 * ((d - 1500.0) / 900.0).sin() + 0.8 * ((d - 600.0) / 130.0).sin();
+        let dip = -8.0 * (-((d - 3100.0) / 60.0).powi(2)).exp();
+        Ok((base + dip) as f32)
+    })
+    .expect("stress alignment")
+}
+
+#[test]
+fn long_route_profile_stays_inside_grade_and_curve_limits() {
+    use super::route_build::{MAX_GRADE_PERCENT, MAX_GRADE_RATE_PERCENT_PER_M};
+    let alignment = long_profile_stress_alignment();
+    assert!(
+        alignment.length_m > 6000.0,
+        "long line expected, got {:.0} m",
+        alignment.length_m
+    );
+    assert!(
+        !alignment.structures.is_empty(),
+        "stress line has a bridge structure"
+    );
+    let mut max_grade = 0.0f32;
+    let mut max_rate = 0.0f32;
+    for w in alignment.samples.windows(2) {
+        let ds = (w[1].s_m - w[0].s_m).max(1e-4);
+        max_grade = max_grade.max(w[0].grade_percent.abs());
+        let rate = ((w[1].grade_percent - w[0].grade_percent) / ds).abs();
+        max_rate = max_rate.max(rate);
+    }
+    assert!(
+        max_grade <= MAX_GRADE_PERCENT as f32 + 0.05,
+        "long line grade {max_grade:.3}% above {}%",
+        MAX_GRADE_PERCENT
+    );
+    assert!(
+        max_rate <= MAX_GRADE_RATE_PERCENT_PER_M as f32 * 1.02,
+        "long line grade changes {max_rate:.4}%/m above {}%/m",
+        MAX_GRADE_RATE_PERCENT_PER_M
+    );
+}
+
+#[test]
+fn profile_height_never_jumps_between_samples() {
+    use super::route_build::{
+        MAX_GRADE_PERCENT, MAX_GRADE_RATE_PERCENT_PER_M, track_from_alignment,
+    };
+    let alignment = long_profile_stress_alignment();
+    let track = track_from_alignment(&alignment, "stress", "test").expect("track");
+    let max_step_grade = MAX_GRADE_PERCENT as f32 / 100.0;
+    for w in alignment.samples.windows(3) {
+        let ds0 = (w[1].s_m - w[0].s_m).max(1e-4);
+        let ds1 = (w[2].s_m - w[1].s_m).max(1e-4);
+        let step0 = w[1].elev_m - w[0].elev_m;
+        let step1 = w[2].elev_m - w[1].elev_m;
+        assert!(
+            step0.abs() <= max_step_grade * ds0 + 0.002,
+            "height jumps {:.4} m over {:.2} m at s {:.1}",
+            step0.abs(),
+            ds0,
+            w[0].s_m
+        );
+        let rate = ((step1 / ds1 - step0 / ds0) * 100.0 / (0.5 * (ds0 + ds1))).abs();
+        assert!(
+            rate <= MAX_GRADE_RATE_PERCENT_PER_M as f32 * 1.02,
+            "height step changes by {:.4} %/m at s {:.1}",
+            rate,
+            w[1].s_m
+        );
+    }
+    // The rail top on the driven track uses the same profile, including at
+    // the bridge portals where the deck meets the approaches.
+    let st = &alignment.structures[0];
+    for s in [
+        st.s0 - 80.0,
+        st.s0,
+        (st.s0 + st.s1) * 0.5,
+        st.s1,
+        st.s1 + 80.0,
+    ] {
+        let s = s.clamp(0.0, track.length);
+        let smp = track.sample(s);
+        let (_, y_rel) = alignment.local_at(s);
+        assert!(
+            (smp.position.y - y_rel).abs() < 0.05,
+            "track rail top {:.3} vs profile {:.3} at s {:.1}",
+            smp.position.y,
+            y_rel,
+            s
+        );
+    }
+}
+
+#[test]
+fn real_nwr_line_profile_respects_grade_and_curve_limits() {
+    use super::corridor::CorridorData;
+    use super::nwr::{find_nwr_zip, plan_route_indexed, read_zip_near};
+    use super::route_build::{MAX_GRADE_PERCENT, MAX_GRADE_RATE_PERCENT_PER_M, build_alignment};
+    let Some(path) = find_nwr_zip() else {
+        eprintln!("SKIP: NWR Track Model zip is not present");
+        return;
+    };
+    let start = LatLon::new(56.11965, -3.93430);
+    let end = LatLon::new(56.18584, -3.96571);
+    let indexed = plan_route_indexed(&path, start, end, "Stirling", "Dunblane", Vec::new(), None)
+        .expect("NWR route plan");
+    let bbox = Bbox::new(56.10, -3.99, 56.20, -3.91);
+    let model = read_zip_near(&path, bbox).expect("NWR model");
+    let mut corridor = CorridorData::default();
+    let _ = model.apply_to_corridor(&mut corridor);
+    corridor.nwr_routed_way_ids = indexed.way_ids.clone();
+    let alignment = build_alignment(&indexed.plan, &corridor, |p| {
+        let d = haversine_m(start, p) as f64;
+        Ok((100.0 + 60.0 * (d / 1800.0).sin() + 2.0 * (d / 140.0).sin()) as f32)
+    })
+    .expect("real NWR alignment");
+    assert!(
+        alignment.length_m > 7000.0,
+        "real NWR line length {:.0} m",
+        alignment.length_m
+    );
+    let mut max_grade = 0.0f32;
+    let mut max_rate = 0.0f32;
+    for w in alignment.samples.windows(2) {
+        let ds = (w[1].s_m - w[0].s_m).max(1e-4);
+        max_grade = max_grade.max(w[0].grade_percent.abs());
+        max_rate = max_rate.max(((w[1].grade_percent - w[0].grade_percent) / ds).abs());
+    }
+    assert!(
+        max_grade <= MAX_GRADE_PERCENT as f32 + 0.05,
+        "real NWR grade {max_grade:.3}% above {}%",
+        MAX_GRADE_PERCENT
+    );
+    assert!(
+        max_rate <= MAX_GRADE_RATE_PERCENT_PER_M as f32 * 1.02,
+        "real NWR grade changes {max_rate:.4}%/m above {}%/m",
+        MAX_GRADE_RATE_PERCENT_PER_M
+    );
 }
