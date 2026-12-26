@@ -910,16 +910,18 @@ fn ground_surface_plain(
         if w.contains(p2) {
             shore_cap = f32::INFINITY;
             let bench = terrain_height(alignment, dem, pa);
-            let natural = natural_ground_at(alignment, dem, pa).unwrap_or(bench);
-            // Its bed stays below the same surface that build_water uses, so
-            // a coarse terrain grid never buries the water and the water never
-            // rises above the bank DEM.
-            y = if w.flowing {
-                bench.min(natural) - 0.55
+            let natural = super::mesh::raw_real_ground(alignment, dem, pa)
+                .or_else(|| natural_ground_at(alignment, dem, pa))
+                .unwrap_or(bench);
+            // Its bed stays below the same real-DEM surface that build_water
+            // uses, so the channel is at the real river bed and the water
+            // never rises above the bank DEM.
+            let top = if w.flowing {
+                natural - 0.05
             } else {
-                let top = w.level.min(natural - 0.05);
-                bench.min(top) - 0.55
+                w.level.min(natural - 0.05)
             };
+            y = bench.min(top) - 0.55;
             break;
         }
         if w.flowing {
@@ -1281,11 +1283,11 @@ pub(crate) fn surface_vertex_y(
     rule: SurfaceRule,
 ) -> Option<f32> {
     let pa = p - shift;
-    let natural = super::mesh::real_ground(alignment, dem, pa)?;
-    let bench = terrain_height(alignment, dem, pa);
     let y = match rule {
-        SurfaceRule::Ground => bench,
+        SurfaceRule::Ground => terrain_height(alignment, dem, pa),
         SurfaceRule::Water { level, flowing } => {
+            let natural = super::mesh::raw_real_ground(alignment, dem, pa)?;
+            let bench = terrain_height(alignment, dem, pa);
             let ground = bench.min(natural);
             let mut y = if flowing {
                 ground - 0.05
@@ -1418,6 +1420,7 @@ fn terrain_grid_point(
     track: &TrackPath,
     pads: &[BuildingPad],
     waters: &[WaterBed],
+    roads: &[RoadBed],
     s: f32,
     off: f32,
 ) -> Vec3 {
@@ -1426,7 +1429,7 @@ fn terrain_grid_point(
     let x = smp.position.x + right.x * off;
     let z = smp.position.z + right.z * off;
     let pshift = frame_shift(alignment, track, s);
-    let mut y = ground_surface(
+    let mut y = ground_surface_with_roads(
         alignment,
         dem,
         &features.rails,
@@ -1434,6 +1437,7 @@ fn terrain_grid_point(
         waters,
         Vec2::new(x, z),
         pshift,
+        roads,
     );
     let tunnel_cover = alignment
         .structures
@@ -1443,9 +1447,6 @@ fn terrain_grid_point(
         .fold(f32::NEG_INFINITY, f32::max);
     if tunnel_cover.is_finite() {
         y = y.max(tunnel_cover);
-    } else {
-        let bed = smp.position.y - RAIL_TOP_ABOVE_BED_M;
-        y = rail_bench_fit(y, bed, off.abs());
     }
     Vec3::new(x, y, z)
 }
@@ -1514,7 +1515,8 @@ fn build_terrain(
         let pshift = frame_shift(alignment, track, s);
         for r in 0..rows {
             let off = row_off[r];
-            let p = terrain_grid_point(alignment, features, dem, track, pads, waters, s, off);
+            let p =
+                terrain_grid_point(alignment, features, dem, track, pads, waters, roads, s, off);
             grid.push(p);
             let p2 = Vec2::new(p.x, p.z);
             let mut w = land_weights(features, p2 - pshift);
@@ -1565,14 +1567,14 @@ fn build_terrain(
                 at(c - 1, r)
             } else {
                 terrain_grid_point(
-                    alignment, features, dem, track, pads, waters, s_before, row_off[r],
+                    alignment, features, dem, track, pads, waters, roads, s_before, row_off[r],
                 )
             };
             let cr = if c + 1 < cols {
                 at(c + 1, r)
             } else {
                 terrain_grid_point(
-                    alignment, features, dem, track, pads, waters, s_after, row_off[r],
+                    alignment, features, dem, track, pads, waters, roads, s_after, row_off[r],
                 )
             };
             let cd = if r > 0 {
@@ -1585,6 +1587,7 @@ fn build_terrain(
                     track,
                     pads,
                     waters,
+                    roads,
                     cols_s[c],
                     row_off[0] - step,
                 )
@@ -1599,6 +1602,7 @@ fn build_terrain(
                     track,
                     pads,
                     waters,
+                    roads,
                     cols_s[c],
                     row_off[rows - 1] + step,
                 )
@@ -1634,8 +1638,8 @@ fn build_terrain(
     }
     close_terrain_ground(chunk, cols, rows);
     build_rail_ground_ribbons(
-        chunk, alignment, features, dem, track, s0, s1, pads, waters, &cols_s, &row_off, &weights,
-        &grid,
+        chunk, alignment, features, dem, track, s0, s1, pads, waters, roads, &cols_s, &row_off,
+        &weights, &grid,
     );
 }
 
@@ -1884,6 +1888,7 @@ fn build_rail_ground_ribbons(
     s1: f32,
     pads: &[BuildingPad],
     waters: &[WaterBed],
+    roads: &[RoadBed],
     cols_s: &[f32],
     row_off: &[f32],
     weights: &[[f32; 4]],
@@ -1989,7 +1994,6 @@ fn build_rail_ground_ribbons(
                     let (cs_r, lat_r, _) = clearance::nearest_lateral(alignment, qp - shift);
                     let cs_c = cs_r.clamp(0.0, len);
                     let smp = track.sample(cs_c);
-                    let bed = bed_from_rail_top(smp.rail_top().y);
                     let tunnel_cover = alignment
                         .structures
                         .iter()
@@ -1998,12 +2002,18 @@ fn build_rail_ground_ribbons(
                         })
                         .map(|_| smp.position.y + BORE_ARCH_C + BORE_ARCH_R + 1.2)
                         .fold(f32::NEG_INFINITY, f32::max);
-                    let mut y =
-                        ground_surface(alignment, dem, &features.rails, pads, waters, qp, shift);
+                    let mut y = ground_surface_with_roads(
+                        alignment,
+                        dem,
+                        &features.rails,
+                        pads,
+                        waters,
+                        qp,
+                        shift,
+                        roads,
+                    );
                     if tunnel_cover.is_finite() {
                         y = y.max(tunnel_cover);
-                    } else {
-                        y = rail_bench_fit(y, bed, lat_r.abs());
                     }
                     let coarse = sample_coarse_ground(cols_s, row_off, rows, grid, cs_r, lat_r, qp);
                     let edge = f.abs() >= 0.999;
@@ -4786,6 +4796,42 @@ fn footprint_ground_range(
     (g_min, g_max)
 }
 
+/// Ground range under a footprint using the same finished ground as the
+/// terrain mesh (other-track bench, water beds and road cut/fill), so a
+/// building never sits in ground that the terrain raises over its roof.
+#[allow(clippy::too_many_arguments)]
+fn footprint_finished_ground_range(
+    alignment: &Alignment,
+    dem: &mut DemCache,
+    rails: &[super::world::OwRail],
+    waters: &[WaterBed],
+    roads: &[RoadBed],
+    outline: &[Vec2],
+    shift: Vec2,
+) -> (f32, f32) {
+    let mut g_min = f32::INFINITY;
+    let mut g_max = f32::NEG_INFINITY;
+    let n = outline.len();
+    if n == 0 {
+        return (0.0, 0.0);
+    }
+    let local: Vec<Vec2> = outline.iter().map(|p| *p - shift).collect();
+    let mut take = |dem: &mut DemCache, p: Vec2| {
+        let g =
+            ground_surface_with_roads(alignment, dem, rails, &[], waters, p + shift, shift, roads);
+        g_min = g_min.min(g);
+        g_max = g_max.max(g);
+    };
+    for i in 0..n {
+        let a = local[i];
+        let b = local[(i + 1) % n];
+        take(dem, a);
+        take(dem, (a + b) * 0.5);
+    }
+    take(dem, centroid(&local));
+    (g_min, g_max)
+}
+
 fn polygon_area2(poly: &[Vec2]) -> f32 {
     (0..poly.len())
         .map(|i| {
@@ -5080,7 +5126,19 @@ fn add_building(
     b: &super::world::OwBuilding,
     pad_y: f32,
 ) {
-    let _ = dem;
+    add_building_grounded(chunk, alignment, dem, track, b, pad_y, None);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn add_building_grounded(
+    chunk: &mut PhotoChunk,
+    alignment: &Alignment,
+    dem: &mut DemCache,
+    track: &TrackPath,
+    b: &super::world::OwBuilding,
+    pad_y: f32,
+    fixed_ground_low: Option<f32>,
+) {
     if b.outline.len() < 3 {
         return;
     }
@@ -5125,8 +5183,8 @@ fn add_building(
     let local_poly: Vec<Vec2> = poly.iter().map(|p| *p - shift).collect();
     let corner_ground =
         |i: usize, dem: &mut DemCache| -> f32 { terrain_height(alignment, dem, local_poly[i]) };
-    let mut ground_low = f32::INFINITY;
-    {
+    let mut ground_low = fixed_ground_low.unwrap_or(f32::INFINITY);
+    if fixed_ground_low.is_none() {
         let mut sample = |p: Vec2, dem: &mut DemCache| {
             let g = terrain_height(alignment, dem, p - shift);
             ground_low = ground_low.min(g);
@@ -7777,7 +7835,6 @@ fn build_water(
                 // the centre line, so a ribbon on a cross slope hugs the bank.
                 let mut edge_y = |p: Vec2| -> Option<f32> {
                     water_surface_y(alignment, dem, &features.rails, shift, p, 0.0, true)
-                        .map(|y| y + 0.10)
                 };
                 let (Some(ya0), Some(ya1), Some(yc0), Some(yc1)) =
                     (edge_y(a0), edge_y(a1), edge_y(c0), edge_y(c1))
@@ -9421,58 +9478,6 @@ pub fn build_photo_chunk(
     // fallback height into this one.
     RAIL_BOUNDS_CACHE.with(|c| *c.borrow_mut() = None);
     CHUNK_BED_BOUNDS.with(|c| c.set(None));
-    // Ground pads for the buildings of this chunk, computed before the
-    // terrain so the ground can be levelled under each footprint.
-    let mut pads: Vec<BuildingPad> = Vec::new();
-    let mut chunk_buildings: Vec<&super::world::OwBuilding> = Vec::new();
-    for b in &features.buildings {
-        if !super::world::os_source_allowed(b.source) {
-            continue;
-        }
-        if b.s + b.radius + 2.0 < s0 || b.s - b.radius - 2.0 > s1 {
-            continue;
-        }
-        if b.outline.len() < 3 {
-            continue;
-        }
-        let shift = frame_shift(alignment, track, b.s);
-        let outline: Vec<Vec2> = b.outline.iter().map(|p| *p + shift).collect();
-        let holes: Vec<Vec<Vec2>> = b
-            .holes
-            .iter()
-            .map(|h| h.iter().map(|p| *p + shift).collect::<Vec<Vec2>>())
-            .filter(|h| h.len() >= 3)
-            .collect();
-        // Keep buildings out of the track clearance zone and out of bridge
-        // decks and tunnel bores.
-        if !building_clears_tracks(alignment, features, &outline, shift) {
-            continue;
-        }
-        // The roof level is the highest ground under the footprint, so the
-        // whole building stays visible on a slope. Each wall follows the
-        // ground at its own base.
-        let (_g_min, g_max) = footprint_ground_range(alignment, dem, &outline, shift);
-        let y = g_max;
-        let mut bbox = (
-            f32::INFINITY,
-            f32::INFINITY,
-            f32::NEG_INFINITY,
-            f32::NEG_INFINITY,
-        );
-        for p in &outline {
-            bbox.0 = bbox.0.min(p.x - 2.0);
-            bbox.1 = bbox.1.min(p.y - 2.0);
-            bbox.2 = bbox.2.max(p.x + 2.0);
-            bbox.3 = bbox.3.max(p.y + 2.0);
-        }
-        pads.push(BuildingPad {
-            outline,
-            holes,
-            bbox,
-            y,
-        });
-        chunk_buildings.push(b);
-    }
     let t0 = std::time::Instant::now();
     let waters: Vec<WaterBed> = features
         .water_areas
@@ -9532,12 +9537,7 @@ pub fn build_photo_chunk(
     // One grid step of slack on each side.
     let (cx0, cx1, cz0, cz1) = (cx0 - 8.0, cx1 + 8.0, cz0 - 8.0, cz1 + 8.0);
     CHUNK_BED_BOUNDS.with(|c| c.set(Some([cx0, cz0, cx1, cz1])));
-    let terrain_pads: Vec<BuildingPad> = pads
-        .iter()
-        .filter(|p| p.bbox.2 >= cx0 && p.bbox.0 <= cx1 && p.bbox.3 >= cz0 && p.bbox.1 <= cz1)
-        .cloned()
-        .collect();
-    let terrain_waters: Vec<WaterBed> = waters
+    let mut terrain_waters: Vec<WaterBed> = waters
         .iter()
         .filter(|w| {
             if w.flowing {
@@ -9556,7 +9556,116 @@ pub fn build_photo_chunk(
         })
         .cloned()
         .collect();
+    // Rivers and canals mapped as a centre line are carved into the terrain
+    // under their ribbon too, so the water sits in a bed below the banks
+    // instead of floating on top of the ground surface.
+    for w in &features.water_lines {
+        if !super::world::os_source_allowed(w.source)
+            || matches!(w.kind, WaterKind::Stream | WaterKind::Drain)
+            || !(w.s + w.radius + 2.0 >= s0 && w.s - w.radius - 2.0 <= s1)
+        {
+            continue;
+        }
+        let shift = frame_shift(alignment, track, w.s);
+        let hw = match w.kind {
+            WaterKind::River => 5.0,
+            WaterKind::Canal => 3.0,
+            _ => 1.6,
+        } + 0.5;
+        let pts: Vec<Vec2> = w.points.iter().map(|p| *p + shift).collect();
+        for pair in pts.windows(2) {
+            let (a, c) = (pair[0], pair[1]);
+            let dir = (c - a).normalize_or_zero();
+            if dir == Vec2::ZERO {
+                continue;
+            }
+            let nrm = Vec2::new(-dir.y, dir.x);
+            let corners = [a + nrm * hw, a - nrm * hw, c - nrm * hw, c + nrm * hw];
+            let (mut x0, mut z0, mut x1, mut z1) = (
+                f32::INFINITY,
+                f32::INFINITY,
+                f32::NEG_INFINITY,
+                f32::NEG_INFINITY,
+            );
+            for p in &corners {
+                x0 = x0.min(p.x);
+                z0 = z0.min(p.y);
+                x1 = x1.max(p.x);
+                z1 = z1.max(p.y);
+            }
+            if x1 < cx0 || x0 > cx1 || z1 < cz0 || z0 > cz1 {
+                continue;
+            }
+            terrain_waters.push(WaterBed {
+                outline: corners.to_vec(),
+                bbox: (x0, z0, x1, z1),
+                level: 0.0,
+                flowing: true,
+            });
+        }
+    }
     let road_beds = build_road_beds(alignment, features, dem, track, s0, s1);
+    // Buildings root to the same finished ground as the terrain mesh, so a
+    // rail bench, water bed or road fill cannot raise the ground over a roof.
+    let mut pads: Vec<BuildingPad> = Vec::new();
+    let mut chunk_buildings: Vec<&super::world::OwBuilding> = Vec::new();
+    let mut building_ground: Vec<f32> = Vec::new();
+    for b in &features.buildings {
+        if !super::world::os_source_allowed(b.source) {
+            continue;
+        }
+        if b.s + b.radius + 2.0 < s0 || b.s - b.radius - 2.0 > s1 {
+            continue;
+        }
+        if b.outline.len() < 3 {
+            continue;
+        }
+        let shift = frame_shift(alignment, track, b.s);
+        let outline: Vec<Vec2> = b.outline.iter().map(|p| *p + shift).collect();
+        let holes: Vec<Vec<Vec2>> = b
+            .holes
+            .iter()
+            .map(|h| h.iter().map(|p| *p + shift).collect::<Vec<Vec2>>())
+            .filter(|h| h.len() >= 3)
+            .collect();
+        if !building_clears_tracks(alignment, features, &outline, shift) {
+            continue;
+        }
+        let (g_min, g_max) = footprint_finished_ground_range(
+            alignment,
+            dem,
+            &features.rails,
+            &terrain_waters,
+            &road_beds,
+            &outline,
+            shift,
+        );
+        let mut bbox = (
+            f32::INFINITY,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            f32::NEG_INFINITY,
+        );
+        for p in &outline {
+            bbox.0 = bbox.0.min(p.x - 2.0);
+            bbox.1 = bbox.1.min(p.y - 2.0);
+            bbox.2 = bbox.2.max(p.x + 2.0);
+            bbox.3 = bbox.3.max(p.y + 2.0);
+        }
+        pads.push(BuildingPad {
+            outline,
+            holes,
+            bbox,
+            y: g_max,
+        });
+        building_ground.push(g_min);
+        chunk_buildings.push(b);
+    }
+    let terrain_pads: Vec<BuildingPad> = pads
+        .iter()
+        .filter(|p| p.bbox.2 >= cx0 && p.bbox.0 <= cx1 && p.bbox.3 >= cz0 && p.bbox.1 <= cz1)
+        .cloned()
+        .collect();
     set_proof_tag("terrain:build_terrain");
     if !proof_hidden("terrain") {
         build_terrain(
@@ -9621,8 +9730,12 @@ pub fn build_photo_chunk(
     build_platforms(&mut chunk, alignment, features, dem, track, s0, s1);
     build_stations(&mut chunk, alignment, features, dem, track, s0, s1);
     if !proof_hidden("buildings") {
-        for (b, pad) in chunk_buildings.iter().zip(pads.iter()) {
-            add_building(&mut chunk, alignment, dem, track, b, pad.y);
+        for ((b, pad), g_min) in chunk_buildings
+            .iter()
+            .zip(pads.iter())
+            .zip(building_ground.iter())
+        {
+            add_building_grounded(&mut chunk, alignment, dem, track, b, pad.y, Some(*g_min));
         }
     }
     let t3 = std::time::Instant::now();
@@ -10576,6 +10689,174 @@ mod tests {
             chunk.tree_count, 0,
             "a tree inside the river ribbon must not stick through it"
         );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn ground_over_a_building_footprint_stays_below_the_roof_and_meets_its_walls() {
+        use super::super::world::OwBuilding;
+        let (alignment, track, _dem, _features) = sample_alignment();
+        let root = test_dem_root("building-roof");
+        // Low flat land below the rail line makes a real embankment: an old
+        // double bench fit lifted a broad ground sheet well above the town.
+        write_test_dem_with(&root, false, &|col, _row| 20.0 + col as f32 * 0.01);
+        let mut dem = DemCache::with_root(root.clone());
+        let outline = vec![
+            Vec2::new(26.0, 55.0),
+            Vec2::new(38.0, 55.0),
+            Vec2::new(38.0, 67.0),
+            Vec2::new(26.0, 67.0),
+        ];
+        let shift = frame_shift(&alignment, &track, 60.0);
+        let world: Vec<Vec2> = outline.iter().map(|p| *p + shift).collect();
+        let (g_min, g_max) = footprint_ground_range(&alignment, &mut dem, &world, shift);
+        let mut features = OwFeatures::default();
+        features.buildings.push(OwBuilding {
+            source: "OpenStreetMap Overpass",
+            layer: "building",
+            outline: outline.clone(),
+            holes: Vec::new(),
+            height: 4.0,
+            kind: "garage".to_string(),
+            roof: 0.0,
+            roof_shape: "flat".to_string(),
+            wall_colour: None,
+            roof_colour: None,
+            levels: 1,
+            name: String::new(),
+            s: 60.0,
+            shed: false,
+            shop: false,
+            radius: 14.0,
+        });
+        let chunk = build_photo_chunk(
+            &alignment,
+            &features,
+            &mut dem,
+            &track,
+            0.0,
+            120.0,
+            Quality::Low,
+        );
+        let roof_high = chunk
+            .solid
+            .iter()
+            .filter(|(s, _)| *s == Surface::FlatRoof)
+            .flat_map(|(_, m)| m.positions.iter().map(|p| p[1]))
+            .fold(f32::NEG_INFINITY, f32::max);
+        assert!(roof_high.is_finite(), "flat roof mesh built");
+        let mut over_footprint = 0usize;
+        for p in &chunk.ground.positions {
+            let local = Vec2::new(p[0], p[2]) - shift;
+            if point_in_poly(local, &outline) {
+                over_footprint += 1;
+                assert!(
+                    p[1] <= roof_high - 0.5,
+                    "ground {} floats above the building roof {} at {:?}",
+                    p[1],
+                    roof_high,
+                    local
+                );
+                assert!(
+                    p[1] >= g_min - 0.75 && p[1] <= g_max + 0.25,
+                    "ground {} crosses the building walls (ground {g_min}..{g_max}) at {:?}",
+                    p[1],
+                    local
+                );
+            }
+        }
+        assert!(
+            over_footprint > 5,
+            "terrain vertices checked over the footprint"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn water_stays_at_the_real_river_bed_below_its_banks() {
+        const NORTH: f64 = 56.132;
+        const WEST: f64 = -3.946;
+        const SCALE: f64 = 0.0002;
+        let (alignment, track, _dem, _features) = sample_alignment();
+        let root = test_dem_root("river-bed");
+        let (mx, _mz) = super::super::route_build::metres_per_deg(56.125);
+        // A 16 m wide river channel at 90 m between 100 m high banks.
+        write_test_dem_with(&root, false, &|col, _row| {
+            let lon = WEST + (col as f64 + 0.5) * SCALE;
+            let x = (lon + 3.94) * mx;
+            if (28.0..=44.0).contains(&x) {
+                90.0
+            } else {
+                100.0
+            }
+        });
+        let mut dem = DemCache::with_root(root.clone());
+        let mut features = OwFeatures::default();
+        features.water_areas.push(super::super::world::OwWaterArea {
+            source: "OpenStreetMap Overpass",
+            layer: "water area",
+            outline: ribbon_outline(),
+            kind: WaterKind::River,
+            level: 1000.0,
+            s: 100.0,
+            radius: 220.0,
+        });
+        features.water_lines.push(super::super::world::OwWaterLine {
+            source: "OpenStreetMap Overpass",
+            layer: "waterway",
+            points: vec![Vec2::new(36.0, 40.0), Vec2::new(36.0, 160.0)],
+            kind: WaterKind::River,
+            s: 100.0,
+            radius: 220.0,
+        });
+        let chunk = build_photo_chunk(
+            &alignment,
+            &features,
+            &mut dem,
+            &track,
+            0.0,
+            200.0,
+            Quality::Low,
+        );
+        assert!(!chunk.water.positions.is_empty(), "river surface drawn");
+        let shift = frame_shift(&alignment, &track, 100.0);
+        let mut channels = 0usize;
+        for p in &chunk.water.positions {
+            let pa = Vec2::new(p[0], p[2]) - shift;
+            let raw = super::super::mesh::raw_real_ground(&alignment, &mut dem, pa)
+                .expect("real river DEM");
+            assert!(
+                p[1] <= raw + 0.02,
+                "water {} floats above the real bed/bank {raw} at {:?}",
+                p[1],
+                pa
+            );
+            assert!(
+                p[1] >= raw - 1.0,
+                "water {} sinks below the river bed {raw} at {:?}",
+                p[1],
+                pa
+            );
+            channels += 1;
+        }
+        assert!(channels > 20, "water vertices checked: {channels}");
+        // The terrain under the river is carved below the water surface.
+        let mut under_water = 0usize;
+        for p in &chunk.ground.positions {
+            let local = Vec2::new(p[0], p[2]) - shift;
+            if point_in_poly(local, &ribbon_outline()) {
+                under_water += 1;
+                let raw = super::super::mesh::raw_real_ground(&alignment, &mut dem, local)
+                    .expect("real bed DEM");
+                assert!(
+                    p[1] < raw - 0.4,
+                    "river bed terrain {} is not carved below the real bed {raw} at {:?}",
+                    p[1],
+                    local
+                );
+            }
+        }
+        assert!(under_water > 5, "river bed terrain vertices checked");
         let _ = std::fs::remove_dir_all(&root);
     }
 
