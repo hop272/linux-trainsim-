@@ -3101,8 +3101,19 @@ fn refresh_corridor_ready_chunks(data: &mut OwData) {
     }
 }
 
-fn in_fetch_window(spec: &CorridorChunkSpec, centre: f32, behind: f32, ahead: f32) -> bool {
-    spec.s1 >= centre - behind && spec.s0 <= centre + ahead
+fn in_fetch_window(
+    spec: &CorridorChunkSpec,
+    centre: f32,
+    behind: f32,
+    ahead: f32,
+    dir: f32,
+) -> bool {
+    let (lo, hi) = if dir >= 0.0 {
+        (centre - behind, centre + ahead)
+    } else {
+        (centre - ahead, centre + behind)
+    };
+    spec.s1 >= lo && spec.s0 <= hi
 }
 
 fn can_request_nwr_chunk(data: &OwData, spec: &CorridorChunkSpec) -> bool {
@@ -3146,6 +3157,34 @@ fn chunk_buildable(data: &OwData, idx: i32) -> bool {
     data.chunk_wait
         .get(&idx)
         .is_some_and(|since| since.elapsed() >= SOURCE_WAIT_LIMIT)
+}
+
+/// Keep only the features of the loaded chunk window and forget the map
+/// source marks of every chunk outside it. A chunk that unloads therefore
+/// fetches its map data again, so all of its scenery comes back when the
+/// train returns in either direction. Memory stays bounded by the window.
+fn retain_features_for_window(data: &mut OwData, lo: i32, hi: i32) {
+    let lo_s = (lo as f32 * CHUNK_LEN_M).max(0.0);
+    let hi_s = (hi + 1) as f32 * CHUNK_LEN_M;
+    if Arc::make_mut(&mut data.features).retain_s_window(lo_s, hi_s) {
+        data.feature_revision = data.feature_revision.wrapping_add(1);
+    }
+    let keep = |i: &i32| in_keep(*i, lo, hi);
+    let mut unloaded: Vec<i32> = data
+        .nwr_fetched
+        .iter()
+        .chain(data.os_fetched.iter())
+        .chain(data.corridor_fetched.iter())
+        .copied()
+        .filter(|i| !keep(i))
+        .collect();
+    unloaded.sort_unstable();
+    unloaded.dedup();
+    for idx in unloaded {
+        data.nwr_fetched.remove(&idx);
+        data.os_fetched.remove(&idx);
+        data.corridor_fetched.remove(&idx);
+    }
 }
 
 fn invalidate_chunk(data: &mut OwData, idx: i32) {
@@ -8688,12 +8727,7 @@ pub fn stream_openworld(
     }
     data.chunk_wait.retain(|idx, _| in_keep(*idx, lo, hi));
     prune_chunks(&mut commands, &mut data, &chunks, lo, hi);
-    if Arc::make_mut(&mut data.features).retain_s_window(
-        (lo as f32 * CHUNK_LEN_M).max(0.0),
-        (hi + 1) as f32 * CHUNK_LEN_M,
-    ) {
-        data.feature_revision = data.feature_revision.wrapping_add(1);
-    }
+    retain_features_for_window(&mut data, lo, hi);
     // Ground outside the loaded chunk window is not needed until a chunk
     // there is built again; release those decoded DEM sub-tiles.
     let mut dem_box: Option<(f64, f64, f64, f64)> = None;
@@ -8718,7 +8752,7 @@ pub fn stream_openworld(
                 .nwr_specs
                 .iter()
                 .filter(|spec| {
-                    in_fetch_window(spec, centre, behind_m, ahead_m)
+                    in_fetch_window(spec, centre, behind_m, ahead_m, dir)
                         && can_request_nwr_chunk(&data, spec)
                 })
                 .cloned()
@@ -8756,7 +8790,7 @@ pub fn stream_openworld(
             .os_specs
             .iter()
             .filter(|spec| {
-                in_fetch_window(spec, centre, behind_m, ahead_m)
+                in_fetch_window(spec, centre, behind_m, ahead_m, dir)
                     && can_request_os_chunk(&data, spec)
             })
             .cloned()
@@ -8787,7 +8821,7 @@ pub fn stream_openworld(
             .corridor_specs
             .iter()
             .filter(|spec| {
-                in_fetch_window(spec, centre, behind_m, ahead_m)
+                in_fetch_window(spec, centre, behind_m, ahead_m, dir)
                     && can_request_osm_chunk(&data, spec)
             })
             .cloned()
@@ -9079,6 +9113,163 @@ mod stream_tests {
     }
 
     #[test]
+    fn unloaded_chunk_buildings_are_rebuilt_when_the_train_returns() {
+        use super::super::corridor::{Building, CorridorData};
+        use super::super::graph::RoutePlan;
+        use super::super::map_data::Bbox;
+        use super::super::route_build::{
+            build_alignment_with_os, from_local, track_from_alignment,
+        };
+        use super::Surface as SF;
+
+        let start = LatLon::new(56.001, -4.0);
+        let end = LatLon::new(start.lat + 1550.0 / 111_320.0, start.lon);
+        let plan = RoutePlan {
+            start,
+            end,
+            points: vec![start, end],
+            length_m: haversine_m(start, end),
+            stations: Vec::new(),
+            start_snap_m: 0.0,
+            end_snap_m: 0.0,
+            electrified: false,
+            electrified_fraction: 0.0,
+            gauge_assumed: false,
+            maxspeed_kmh: None,
+            tracks_max: 1,
+            warnings: Vec::new(),
+            way_count: 0,
+        };
+        let empty = CorridorData::default();
+        let alignment =
+            build_alignment_with_os(&plan, &empty, None, |_| Ok(30.0)).expect("alignment");
+        let track = track_from_alignment(&alignment, "Reload", "test").expect("track");
+        let dem_root = std::env::temp_dir().join(format!(
+            "lts-scenery-reload-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        write_fake_dem_cache_at(&dem_root, 56, -4);
+        let smp = track.sample(700.0);
+        let centre = Vec2::new(smp.position.x, smp.position.z);
+        let right3 = smp.right();
+        let right = Vec2::new(right3.x, right3.z);
+        let to_latlon = |p: Vec2| from_local(alignment.origin, p);
+        let building = Building {
+            id: 1,
+            outline: [
+                Vec2::new(-6.0, -6.0),
+                Vec2::new(6.0, -6.0),
+                Vec2::new(6.0, 6.0),
+                Vec2::new(-6.0, 6.0),
+            ]
+            .into_iter()
+            .map(|p| to_latlon(centre + right * 35.0 + p))
+            .collect(),
+            inners: Vec::new(),
+            kind: "house".into(),
+            name: String::new(),
+            height_m: Some(8.0),
+            levels: Some(2),
+            roof_levels: None,
+            roof_shape: "gabled".into(),
+            roof_height_m: Some(2.5),
+            min_height_m: None,
+            wall_colour: None,
+            roof_colour: None,
+            shop: false,
+        };
+        let bbox = Bbox::new(56.0, -4.1, 56.1, -3.9);
+        let corridor_data = CorridorData {
+            bbox,
+            buildings: vec![building],
+            ..Default::default()
+        };
+        let spec = CorridorChunkSpec {
+            index: 1,
+            s0: 500.0,
+            s1: 1000.0,
+            bbox,
+        };
+        let mut data = OwData::default();
+        data.alignment = Some(alignment.clone());
+        data.route_index = Some(Arc::new(LocalSegmentIndex::from_alignment(&alignment)));
+        let mut dem = DemCache::with_root(dem_root.clone());
+        data.features = Arc::new(project_features(&alignment, &empty, &mut dem));
+        data.dem = Some(dem);
+        data.corridor_specs = vec![spec.clone()];
+        refresh_corridor_ready_chunks(&mut data);
+        let inputs = Arc::new(ChunkInputs {
+            track: Arc::new(std::sync::RwLock::new(track)),
+            quality: Quality::Low,
+            dem_root: dem_root.clone(),
+        });
+        let alignment = Arc::new(alignment);
+        let build_has_building = |features: Arc<OwFeatures>| -> bool {
+            let mut worker_dem = DemCache::with_root(dem_root.clone());
+            let built = build_chunk_off_thread(
+                &inputs,
+                &mut worker_dem,
+                &ChunkJob {
+                    idx: 1,
+                    alignment: alignment.clone(),
+                    features,
+                },
+            );
+            built
+                .pieces
+                .iter()
+                .any(|p| matches!(p.kind, PieceKind::Surface(SF::TileRoof | SF::SlateRoof)))
+        };
+
+        // Drive past chunk 1: its building is fetched and built.
+        apply_corridor_outcome(
+            &mut data,
+            ChunkFetchOutcome {
+                spec: spec.clone(),
+                data: corridor_data.clone(),
+                cached: true,
+            },
+        );
+        assert_eq!(data.features.buildings.len(), 1);
+        assert!(
+            build_has_building(data.features.clone()),
+            "chunk 1 must have its building on the first pass"
+        );
+
+        // The train leaves chunk 1 behind: its scenery unloads.
+        retain_features_for_window(&mut data, 2, 3);
+        assert!(data.features.buildings.is_empty(), "scenery unloads");
+        assert!(
+            can_request_osm_chunk(&data, &spec),
+            "an unloaded chunk must be allowed to fetch its map data again"
+        );
+        assert!(!corridor_chunk_ready(&data, 1));
+
+        // The train reverses back: the source data returns and the chunk is
+        // built again with its buildings.
+        apply_corridor_outcome(
+            &mut data,
+            ChunkFetchOutcome {
+                spec,
+                data: corridor_data,
+                cached: true,
+            },
+        );
+        retain_features_for_window(&mut data, 0, 1);
+        assert_eq!(data.features.buildings.len(), 1, "building returns");
+        assert!(corridor_chunk_ready(&data, 1));
+        assert!(
+            build_has_building(data.features.clone()),
+            "returning chunk must rebuild its building"
+        );
+        let _ = std::fs::remove_dir_all(&dem_root);
+    }
+
+    #[test]
     fn streamed_rail_merge_keeps_the_highest_priority_source() {
         let rail = |source| OwRail {
             points: vec![Vec2::ZERO, Vec2::new(100.0, 0.0)],
@@ -9272,7 +9463,11 @@ mod stream_tests {
         data.os_specs = vec![spec.clone()];
         data.corridor_specs = vec![spec.clone()];
         // NWR and OS are requested in the same window, at the same time.
-        assert!(in_fetch_window(&spec, 900.0, 20.0, 1100.0));
+        assert!(in_fetch_window(&spec, 900.0, 20.0, 1100.0, 1.0));
+        // In reverse the window points to the other side of the train.
+        assert!(!in_fetch_window(&spec, 900.0, 20.0, 1100.0, -1.0));
+        assert!(!in_fetch_window(&spec, 2200.0, 20.0, 1100.0, 1.0));
+        assert!(in_fetch_window(&spec, 2200.0, 20.0, 1100.0, -1.0));
         assert!(can_request_nwr_chunk(&data, &spec));
         assert!(
             can_request_os_chunk(&data, &spec),
