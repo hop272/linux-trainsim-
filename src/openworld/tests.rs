@@ -414,6 +414,37 @@ fn corridor_parses_every_feature_kind() {
     assert_eq!(d.trees[0].height_m, Some(12.0));
 }
 
+/// Offline: a building multipolygon keeps its outer ring, its inner
+/// courtyard ring and its tagged height, levels and roof tags.
+#[test]
+fn building_multipolygon_keeps_courtyard_and_tagged_height_levels() {
+    let json = r#"{"elements":[
+      {"type":"relation","id":101,"tags":{"type":"multipolygon","building":"apartments","height":"12 m","building:levels":"4","roof:height":"2.5","roof:shape":"hipped","min_height":"1.2"},
+       "members":[
+        {"type":"way","ref":201,"role":"outer","geometry":[{"lat":56.10,"lon":-3.96},{"lat":56.10,"lon":-3.959},{"lat":56.1005,"lon":-3.959},{"lat":56.1005,"lon":-3.96},{"lat":56.10,"lon":-3.96}]},
+        {"type":"way","ref":202,"role":"inner","geometry":[{"lat":56.1001,"lon":-3.9598},{"lat":56.1001,"lon":-3.9592},{"lat":56.1004,"lon":-3.9592},{"lat":56.1004,"lon":-3.9598},{"lat":56.1001,"lon":-3.9598}]}
+       ]}
+    ]}"#;
+    let bbox = Bbox::new(56.09, -4.00, 56.12, -3.94);
+    let d = super::corridor::parse_overpass_corridor(json, bbox).expect("courtyard relation");
+    assert_eq!(d.buildings.len(), 1);
+    let b = &d.buildings[0];
+    assert_eq!(b.kind, "apartments");
+    assert_eq!(b.outline.len(), 4, "outer ring closed and opened");
+    assert_eq!(b.inners.len(), 1, "inner courtyard ring kept");
+    assert_eq!(b.inners[0].len(), 4);
+    assert!((b.estimated_height_m() - 12.0).abs() < 0.01);
+    assert_eq!(b.levels, Some(4));
+    assert_eq!(b.roof_levels, None);
+    assert_eq!(b.roof_height_m, Some(2.5));
+    assert_eq!(b.roof_shape, "hipped");
+    assert_eq!(b.min_height_m, Some(1.2));
+    assert!(
+        super::corridor::corridor_query(bbox).contains("relation[\"building\"]"),
+        "corridor query asks Overpass for building relations"
+    );
+}
+
 fn station_test_alignment(
     pts: &[(f64, f64)],
 ) -> (
