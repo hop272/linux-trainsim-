@@ -31,20 +31,20 @@ struct WaterParams {
 
 fn sky_radiance(dir: vec3<f32>) -> vec3<f32> {
     let up = clamp(dir.y, 0.0, 1.0);
-    let grad = pow(up, 0.45);
+    let grad = pow(up, 0.55);
     var col = mix(w.sky_horizon.rgb, w.sky_zenith.rgb, grad);
     let sun = max(dot(normalize(dir), normalize(w.sun_dir.xyz)), 0.0);
     col += w.sun_colour.rgb * (pow(sun, 380.0) * 40.0 + pow(sun, 24.0) * 0.45) * w.look.z;
     // Horizon haze under the sky line.
     let below = clamp(-dir.y * 6.0, 0.0, 1.0);
-    col = mix(col, w.sky_horizon.rgb * 0.82, below);
+    col = mix(col, w.sky_horizon.rgb * 0.94, below);
     return col;
 }
 
 fn ripple_normal(uv: vec2<f32>, t: f32, strength: f32) -> vec3<f32> {
-    let a = textureSampleBias(normal_map, normal_sampler, uv + vec2<f32>(t * 0.031, t * 0.017), view.mip_bias).xyz * 2.0 - vec3<f32>(1.0);
-    let b = textureSampleBias(normal_map, normal_sampler, uv * 1.73 - vec2<f32>(t * 0.023, -t * 0.029), view.mip_bias).xyz * 2.0 - vec3<f32>(1.0);
-    let c = textureSampleBias(normal_map, normal_sampler, uv * 0.41 + vec2<f32>(t * 0.011, -t * 0.009), view.mip_bias).xyz * 2.0 - vec3<f32>(1.0);
+    let a = textureSampleLevel(normal_map, normal_sampler, uv + vec2<f32>(t * 0.031, t * 0.017), 0.0).xyz * 2.0 - vec3<f32>(1.0);
+    let b = textureSampleLevel(normal_map, normal_sampler, uv * 1.73 - vec2<f32>(t * 0.023, -t * 0.029), 0.0).xyz * 2.0 - vec3<f32>(1.0);
+    let c = textureSampleLevel(normal_map, normal_sampler, uv * 0.41 + vec2<f32>(t * 0.011, -t * 0.009), 0.0).xyz * 2.0 - vec3<f32>(1.0);
     let n = normalize(vec3<f32>((a.xy + b.xy * 0.65 + c.xy * 0.9) * strength, 1.0));
     return n;
 }
@@ -116,20 +116,15 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
     // Grazing light reflects more: Schlick with a slight boost for sun glint.
     var surface = mix(body, reflection, clamp(fresnel, 0.0, 1.0));
     // Ripples tilt the surface everywhere: each slope catches a little more
-    // or less of the reflected sky, so the sheen follows the ripple pattern
-    // even at steep view angles where Fresnel alone is small.
-    let sheen = clamp(0.22 + 0.42 * length(rip.xy), 0.0, 0.75);
+    // or less of the reflected sky. Keep the base sheen low so calm water
+    // shows the reflected sky and banks, not a flat blue ribbon.
+    let sheen = clamp(0.05 + 0.30 * length(rip.xy), 0.0, 0.48);
     surface = mix(surface, reflection, sheen);
-    // Seen from above, water still gets the diffuse sky light that the PBR
-    // pass gives the ground around it; add a soft sky sheen so a steep view
-    // reads as blue-green water and not as dark slate.
-    let sky_fill = mix(w.sky_zenith.rgb, w.sky_horizon.rgb, 0.62);
-    surface = mix(surface, sky_fill, 0.16);
     // Sun glitter: a tight highlight where the rippled normal mirrors the
     // sun toward the eye. This stays visible with or without the RT atlas.
     let sun_d = normalize(w.sun_dir.xyz);
     let sun_dot = max(dot(normalize(R), sun_d), 0.0);
-    let sparkle = pow(sun_dot, 260.0) * 26.0 + pow(sun_dot, 36.0) * 0.9;
+    let sparkle = pow(sun_dot, 260.0) * 0.8 + pow(sun_dot, 36.0) * 0.05;
     surface += w.sun_colour.rgb * sparkle * w.look.z * clamp(w.params.z, 0.0, 1.0);
 
     pbr_input.material.base_color = vec4<f32>(surface, 1.0);

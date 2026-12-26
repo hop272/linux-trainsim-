@@ -79,15 +79,19 @@ fn fragment(in: VertexOutput) -> FragmentOutput {
     let dir = normalize(in.world_position.xyz - view.world_position);
     let sun = normalize(sky.sun_dir.xyz);
     let up = dir.y;
-    let t = pow(clamp(up, 0.0, 1.0), 0.42);
+    // A steeper curve keeps a pale horizon band under a much deeper blue
+    // zenith, so the sky never reads as one flat grey-blue sheet.
+    let t = pow(clamp(up, 0.0, 1.0), 0.55);
     var col = mix(sky.horizon.rgb, sky.zenith.rgb, t);
 
-    // Direction to the sun on the horizon plane.
+    // Direction to the sun on the horizon plane. The sun side of the horizon
+    // carries a warm glow at sunrise and sunset, and a faint bright lift by day.
     let flat_dir = normalize(vec2<f32>(dir.x, dir.z) + vec2<f32>(1e-5, 0.0));
     let flat_sun = normalize(vec2<f32>(sun.x, sun.z) + vec2<f32>(1e-5, 0.0));
     let sun_h = max(dot(flat_dir, flat_sun), 0.0);
-    col += sky.sun_colour.rgb * (pow(sun_h, 3.0) * 0.34 * (1.0 - t) * (1.0 - sky.horizon.w));
-    col += sky.sun_colour.rgb * (pow(sun_h, 14.0) * 0.30 * (1.0 - t));
+    let low_sun = sky.horizon.w;
+    col += sky.sun_colour.rgb * (pow(sun_h, 3.0) * 0.24 * (1.0 - t) * (0.25 + 0.75 * low_sun));
+    col += sky.sun_colour.rgb * (pow(sun_h, 18.0) * 0.24 * (1.0 - t));
 
     // Stars and moon sit behind the clouds.
     let star_amt = sky.night.x * (1.0 - sky.cloud.x * 0.96);
@@ -132,15 +136,17 @@ fn fragment(in: VertexOutput) -> FragmentOutput {
         let lo = 1.0 - cover * 1.65;
         let hi = 1.0 - cover * 1.05;
         let dens = smoothstep(lo, hi, f);
-        let lit = sky.sun_colour.rgb * (0.55 + 0.55 * pow(sd, 2.0)) * sky.cloud.z;
-        let shade = mix(vec3<f32>(0.42, 0.47, 0.58) * sky.cloud.z, lit * 1.55, smoothstep(hi - 0.12, hi + 0.22, f));
+        let lit = sky.sun_colour.rgb * (0.45 + 0.45 * pow(sd, 2.0)) * sky.cloud.z;
+        // Keep the sunlit cloud tops bright but below clipping, so white
+        // clouds still show their shaded undersides and wispy edges.
+        let shade = mix(vec3<f32>(0.38, 0.43, 0.54) * sky.cloud.z, lit * 1.10, smoothstep(hi - 0.12, hi + 0.22, f));
         let fade = smoothstep(0.015, 0.22, up);
         col = mix(col, shade, dens * fade * 0.94);
         // Soft bright edge where the sun lights thin cloud.
-        col += sky.sun_colour.rgb * pow(sd, 9.0) * dens * (1.0 - dens) * 0.55 * sky.cloud.z;
+        col += sky.sun_colour.rgb * pow(sd, 9.0) * dens * (1.0 - dens) * 0.45 * sky.cloud.z;
         // Warm sunrise and sunset glow on the clouds near the sun.
-        let low_band = (1.0 - smoothstep(0.0, 0.42, sun.y)) * (0.45 + 0.55 * sun_h);
-        col += vec3<f32>(1.0, 0.42, 0.18) * dens * low_band * sky.horizon.w * 0.35;
+        let low_band = (1.0 - smoothstep(0.0, 0.42, sun.y)) * (0.35 + 0.65 * sun_h) * low_sun;
+        col += vec3<f32>(0.95, 0.38, 0.16) * dens * low_band * 0.38;
     }
 
     // Lightning: the whole sky and cloud deck flash, and a jagged bolt runs
@@ -165,7 +171,9 @@ fn fragment(in: VertexOutput) -> FragmentOutput {
         }
     }
 
-    // Below the horizon: ground haze colour.
-    col = mix(col, sky.ground.rgb, smoothstep(0.0, -0.05, up));
+    // Below the horizon: distant haze, close to the horizon sky so the edge
+    // of the loaded ground fades into haze instead of a dark earth band.
+    let below = mix(sky.horizon.rgb, sky.ground.rgb, 0.10);
+    col = mix(col, below, smoothstep(0.0, -0.04, up));
     return FragmentOutput(vec4<f32>(col, 1.0));
 }
