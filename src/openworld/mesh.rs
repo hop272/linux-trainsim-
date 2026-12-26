@@ -415,6 +415,18 @@ pub(crate) fn real_ground(alignment: &Alignment, dem: &mut DemCache, p: Vec2) ->
     dem_ground(dem, ll.lat, ll.lon).map(|h| h - alignment.base_elev_m)
 }
 
+/// Unsmoothed DEM height at one point relative to the alignment datum.
+/// Water beds, banks and bed carving use this so a ring average over the
+/// surrounding land cannot lift a river surface above its real channel.
+pub(crate) fn raw_real_ground(alignment: &Alignment, dem: &mut DemCache, p: Vec2) -> Option<f32> {
+    let ll = from_local(alignment.origin, p);
+    let h = match proof_ground(ll.lat, ll.lon) {
+        Some(h) => Some(h),
+        None => dem.height(ll.lat, ll.lon).ok(),
+    }?;
+    Some(h - alignment.base_elev_m)
+}
+
 fn raw_ground_at(
     alignment: &Alignment,
     dem: &mut DemCache,
