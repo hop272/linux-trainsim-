@@ -626,6 +626,8 @@ impl Default for OwLoadingTask {
 #[derive(Debug, Clone)]
 pub struct OwBuilding {
     pub outline: Vec<Vec2>,
+    /// Inner rings (courtyards, light wells) in the local frame.
+    pub holes: Vec<Vec<Vec2>>,
     pub height: f32,
     pub kind: String,
     pub roof: f32,
@@ -5907,11 +5909,21 @@ fn project_features_indexed(
             continue;
         }
         let outline: Vec<Vec2> = b.outline.iter().map(|p| local(*p)).collect();
+        let holes: Vec<Vec<Vec2>> = b
+            .inners
+            .iter()
+            .map(|h| h.iter().map(|p| local(*p)).collect::<Vec<Vec2>>())
+            .filter(|h| h.len() >= 3)
+            .collect();
         let c = centroid(&outline);
         if !route_index.is_near(c, FEATURE_RANGE_M) {
             continue;
         }
-        let radius = outline.iter().map(|p| p.distance(c)).fold(0.0f32, f32::max);
+        let radius = outline
+            .iter()
+            .chain(holes.iter().flatten())
+            .map(|p| p.distance(c))
+            .fold(0.0f32, f32::max);
         // How the footprint meets the railway line:
         //  - it contains the line: an over-track shed (roof over the line,
         //    ends open toward the platforms);
@@ -5926,7 +5938,7 @@ fn project_features_indexed(
                 if (p.x - c.x).abs() > reach || (p.y - c.y).abs() > reach {
                     continue;
                 }
-                if point_in_outline(p, &outline) {
+                if point_in_outline(p, &outline) && !holes.iter().any(|h| point_in_outline(p, h)) {
                     contains = true;
                     break;
                 }
@@ -5939,6 +5951,18 @@ fn project_features_indexed(
                         break;
                     }
                     j = i;
+                }
+                'rings: for hole in &holes {
+                    let mut j = hole.len() - 1;
+                    for i in 0..hole.len() {
+                        if dist_point_segment(p, hole[j], hole[i])
+                            < clearance::clearance_half_width() + 0.5
+                        {
+                            hugs = true;
+                            break 'rings;
+                        }
+                        j = i;
+                    }
                 }
                 if hugs {
                     break;
@@ -5965,6 +5989,7 @@ fn project_features_indexed(
             .clamp(1, 20);
         out.buildings.push(OwBuilding {
             outline,
+            holes,
             height,
             kind,
             roof,
@@ -9526,6 +9551,7 @@ mod stream_tests {
             .into_iter()
             .map(|p| to_latlon(building_centre + p))
             .collect(),
+            inners: Vec::new(),
             kind: "house".into(),
             name: String::new(),
             height_m: Some(8.0),
