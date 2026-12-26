@@ -161,3 +161,8 @@ OpenRails and MSTS content is not included.
 
 This is a hobby project. I make it because I want a good free train
 simulator for Linux. Things will break and change.
+
+## AI disclosure
+
+This project is built with the help of AI coding assistants. See
+[AI_DISCLOSURE.md](AI_DISCLOSURE.md).
