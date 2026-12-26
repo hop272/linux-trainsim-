@@ -2268,6 +2268,7 @@ pub fn apply_os_to_corridor(corridor: &mut CorridorData, os: &OsCorridor) -> Str
             corridor.buildings.push(super::corridor::Building {
                 id: -(i as i64 + 1),
                 outline,
+                inners: Vec::new(),
                 kind: "yes".to_string(),
                 name: b.name.clone(),
                 height_m: None,

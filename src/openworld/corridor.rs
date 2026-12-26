@@ -336,8 +336,10 @@ pub struct RailNode {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Building {
     pub id: i64,
-    /// Closed outline in degrees (first point not repeated).
+    /// Closed outer outline in degrees (first point not repeated).
     pub outline: Vec<LatLon>,
+    /// Inner rings (courtyards, light wells) in degrees, first point not repeated.
+    pub inners: Vec<Vec<LatLon>>,
     /// `building` tag value: house, apartments, station, industrial, ...
     pub kind: String,
     pub name: String,
@@ -573,6 +575,8 @@ way[\"railway\"=\"platform\"]({b});\
 node[\"railway\"~\"^(station|halt|platform|signal|catenary_mast|buffer_stop|crossing|level_crossing|switch|derail|milestone|signal_box|trainee_signal)$\"]({b});\
 way[\"building\"]({b});\
 way[\"building:part\"]({b});\
+relation[\"building\"]({b});\
+relation[\"building:part\"]({b});
 way[\"highway\"]({b});\
 way[\"waterway\"]({b});\
 way[\"natural\"=\"water\"]({b});\
@@ -801,6 +805,14 @@ struct GeoPoint {
 
 /// One Overpass element with typed geometry. Tags stay a small JSON map.
 #[derive(Deserialize)]
+struct RawMember {
+    #[serde(default)]
+    role: String,
+    #[serde(default)]
+    geometry: Option<Vec<GeoPoint>>,
+}
+
+#[derive(Deserialize)]
 struct RawElement {
     #[serde(rename = "type", default)]
     kind: String,
@@ -814,6 +826,8 @@ struct RawElement {
     tags: Option<serde_json::Map<String, serde_json::Value>>,
     #[serde(default)]
     geometry: Option<Vec<Option<GeoPoint>>>,
+    #[serde(default)]
+    members: Vec<RawMember>,
 }
 
 impl RawElement {
@@ -846,6 +860,79 @@ impl RawElement {
                 .map_or(true, |(lat, lon)| !lat.is_finite() || !lon.is_finite())
         })
     }
+}
+
+impl RawMember {
+    fn points(&self) -> Vec<LatLon> {
+        let mut points = Vec::new();
+        if let Some(geometry) = &self.geometry {
+            for p in geometry {
+                if let (Some(lat), Some(lon)) = (p.lat, p.lon) {
+                    points.push(LatLon::new(lat, lon));
+                }
+            }
+        }
+        points
+    }
+}
+
+fn same_latlon(a: LatLon, b: LatLon) -> bool {
+    (a.lat - b.lat).abs() < 1e-8 && (a.lon - b.lon).abs() < 1e-8
+}
+
+/// Join member way geometries of one multipolygon role into closed rings.
+fn relation_rings(members: &[RawMember], role: &str) -> Vec<Vec<LatLon>> {
+    let mut pieces: Vec<Vec<LatLon>> = members
+        .iter()
+        .filter(|m| m.role == role)
+        .map(|m| m.points())
+        .filter(|p| p.len() >= 2)
+        .collect();
+    let mut rings = Vec::new();
+    while let Some(mut ring) = pieces.pop() {
+        if ring.len() >= 4 && same_latlon(ring[0], *ring.last().unwrap()) {
+            let closed = open_outline(&ring);
+            if closed.len() >= 3 {
+                rings.push(closed);
+            }
+            continue;
+        }
+        loop {
+            let tail = *ring.last().unwrap();
+            let next = pieces
+                .iter()
+                .position(|p| same_latlon(p[0], tail) || same_latlon(*p.last().unwrap(), tail));
+            let Some(i) = next else { break };
+            let mut seg = pieces.remove(i);
+            if same_latlon(*seg.last().unwrap(), tail) {
+                seg.reverse();
+            }
+            ring.extend_from_slice(&seg[1..]);
+            if same_latlon(ring[0], *ring.last().unwrap()) {
+                let closed = open_outline(&ring);
+                if closed.len() >= 3 {
+                    rings.push(closed);
+                }
+                break;
+            }
+        }
+    }
+    rings
+}
+
+fn latlon_in_ring(p: LatLon, ring: &[LatLon]) -> bool {
+    let mut inside = false;
+    let mut j = ring.len() - 1;
+    for i in 0..ring.len() {
+        let (a, b) = (ring[i], ring[j]);
+        if (a.lat > p.lat) != (b.lat > p.lat)
+            && p.lon < (b.lon - a.lon) * (p.lat - a.lat) / (b.lat - a.lat) + a.lon
+        {
+            inside = !inside;
+        }
+        j = i;
+    }
+    inside
 }
 
 #[derive(Deserialize, Default)]
@@ -1258,6 +1345,49 @@ impl CorridorParser {
             return;
         }
 
+        // Building multipolygons: each outer ring is one building and every
+        // inner ring that lies inside it is a courtyard or light well.
+        if kind == "relation" {
+            if let Some(building) = tag(tags, "building").or_else(|| tag(tags, "building:part")) {
+                if building != "no" {
+                    let outers = relation_rings(&el.members, "outer");
+                    let inners = relation_rings(&el.members, "inner");
+                    for (k, outline) in outers.into_iter().enumerate() {
+                        if outline.len() < 3 {
+                            continue;
+                        }
+                        let own: Vec<Vec<LatLon>> = inners
+                            .iter()
+                            .filter(|h| h.len() >= 3 && latlon_in_ring(h[0], &outline))
+                            .cloned()
+                            .collect();
+                        let id = if k == 0 {
+                            id
+                        } else {
+                            id.wrapping_mul(1000) + k as i64
+                        };
+                        self.data.buildings.push(Building {
+                            id,
+                            outline,
+                            inners: own,
+                            kind: building.to_string(),
+                            name: tag(tags, "name").unwrap_or("").to_string(),
+                            height_m: parse_metres(tag(tags, "height")),
+                            levels: parse_count(tag(tags, "building:levels")),
+                            roof_levels: parse_count(tag(tags, "roof:levels")),
+                            roof_shape: tag(tags, "roof:shape").unwrap_or("").to_string(),
+                            roof_height_m: parse_metres(tag(tags, "roof:height")),
+                            min_height_m: parse_metres(tag(tags, "min_height")),
+                            wall_colour: parse_osm_colour(tag(tags, "building:colour")),
+                            roof_colour: parse_osm_colour(tag(tags, "roof:colour")),
+                            shop: tag(tags, "shop").is_some(),
+                        });
+                    }
+                }
+            }
+            return;
+        }
+
         if kind != "way" {
             return;
         }
@@ -1361,6 +1491,7 @@ impl CorridorParser {
                     self.data.buildings.push(Building {
                         id,
                         outline,
+                        inners: Vec::new(),
                         kind: building.to_string(),
                         name: tag(tags, "name").unwrap_or("").to_string(),
                         height_m: parse_metres(tag(tags, "height")),

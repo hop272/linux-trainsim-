@@ -631,6 +631,7 @@ fn mix_weights(a: [f32; 4], b: [f32; 4], t: f32) -> [f32; 4] {
 #[derive(Clone)]
 pub(crate) struct BuildingPad {
     outline: Vec<Vec2>,
+    holes: Vec<Vec<Vec2>>,
     bbox: (f32, f32, f32, f32),
     y: f32,
 }
@@ -638,6 +639,9 @@ pub(crate) struct BuildingPad {
 impl BuildingPad {
     fn contains(&self, p: Vec2) -> bool {
         if p.x < self.bbox.0 || p.x > self.bbox.2 || p.y < self.bbox.1 || p.y > self.bbox.3 {
+            return false;
+        }
+        if self.holes.iter().any(|h| point_in_poly(p, h)) {
             return false;
         }
         if point_in_poly(p, &self.outline) {
@@ -4329,6 +4333,7 @@ fn build_stations(
                 .fold(f32::NEG_INFINITY, f32::max);
             let building = super::world::OwBuilding {
                 outline,
+                holes: Vec::new(),
                 height: 4.7,
                 kind: "station".to_string(),
                 roof: 1.6,
@@ -4781,6 +4786,292 @@ fn footprint_ground_range(
     (g_min, g_max)
 }
 
+fn polygon_area2(poly: &[Vec2]) -> f32 {
+    (0..poly.len())
+        .map(|i| {
+            let a = poly[i];
+            let b = poly[(i + 1) % poly.len()];
+            a.x * b.y - b.x * a.y
+        })
+        .sum()
+}
+
+fn segments_cross(a: Vec2, b: Vec2, c: Vec2, d: Vec2) -> bool {
+    if a.distance_squared(c) < 1e-8
+        || a.distance_squared(d) < 1e-8
+        || b.distance_squared(c) < 1e-8
+        || b.distance_squared(d) < 1e-8
+    {
+        return false;
+    }
+    let o = |p: Vec2, q: Vec2, r: Vec2| (q - p).perp_dot(r - p);
+    let (o1, o2, o3, o4) = (o(a, b, c), o(a, b, d), o(c, d, a), o(c, d, b));
+    (o1 > 1e-7 && o2 < -1e-7 || o1 < -1e-7 && o2 > 1e-7)
+        && (o3 > 1e-7 && o4 < -1e-7 || o3 < -1e-7 && o4 > 1e-7)
+}
+
+/// Bridge each hole to the outer ring with a visible cut, then ear-clip the
+/// result. The roof then covers the real footprint and leaves courtyards open.
+fn triangulate_footprint(outer: &[Vec2], holes: &[Vec<Vec2>]) -> (Vec<Vec2>, Vec<[u32; 3]>) {
+    let mut pts = outer.to_vec();
+    for hole in holes {
+        if hole.len() < 3 {
+            continue;
+        }
+        // Start at the rightmost hole vertex: a ray to the right is clear.
+        let mut hi = 0usize;
+        for i in 1..hole.len() {
+            if hole[i].x > hole[hi].x || (hole[i].x == hole[hi].x && hole[i].y < hole[hi].y) {
+                hi = i;
+            }
+        }
+        let hp = hole[hi];
+        let mut best: Option<(f32, usize)> = None;
+        for (oi, op) in pts.iter().enumerate() {
+            let mid = (hp + *op) * 0.5;
+            if !point_in_poly(mid, outer) || holes.iter().any(|h| point_in_poly(mid, h)) {
+                continue;
+            }
+            let mut clear = true;
+            let n = pts.len();
+            for i in 0..n {
+                if i == oi {
+                    continue;
+                }
+                let j = (i + 1) % n;
+                if segments_cross(hp, *op, pts[i], pts[j]) {
+                    clear = false;
+                    break;
+                }
+            }
+            if clear {
+                for h in holes {
+                    let m = h.len();
+                    for i in 0..m {
+                        let j = (i + 1) % m;
+                        if segments_cross(hp, *op, h[i], h[j]) {
+                            clear = false;
+                            break;
+                        }
+                    }
+                    if !clear {
+                        break;
+                    }
+                }
+            }
+            if clear {
+                let d = hp.distance_squared(*op);
+                if best.is_none_or(|(bd, _)| d < bd) {
+                    best = Some((d, oi));
+                }
+            }
+        }
+        let Some((_, oi)) = best else { continue };
+        let mut ring: Vec<Vec2> = (0..hole.len())
+            .map(|k| hole[(hi + k) % hole.len()])
+            .collect();
+        let mut joined = Vec::with_capacity(pts.len() + ring.len() + 2);
+        joined.extend_from_slice(&pts[..=oi]);
+        joined.append(&mut ring);
+        joined.push(hole[hi]);
+        joined.extend_from_slice(&pts[oi..]);
+        pts = joined;
+    }
+    let tris = triangulate(&pts);
+    (pts, tris)
+}
+
+/// Roof over the real footprint: no rectangle overhang on an L-shape and no
+/// cover over a courtyard. Gable slopes are clipped at the ridge line so the
+/// roof plane stays exact on both sides.
+#[allow(clippy::too_many_arguments)]
+fn add_footprint_roof(
+    chunk: &mut PhotoChunk,
+    poly: &[Vec2],
+    holes: &[Vec<Vec2>],
+    rc: Vec2,
+    u: Vec2,
+    v: Vec2,
+    hu: f32,
+    hv: f32,
+    eaves: f32,
+    roof_h: f32,
+    shape: &str,
+    flat: bool,
+    roof_mat: Surface,
+    roof_t: f32,
+    wall: Surface,
+    wall_t: f32,
+    wall_tint: [f32; 4],
+    roof_tint: [f32; 4],
+) {
+    let h_at = |p: Vec2| -> f32 {
+        if flat {
+            return eaves + 0.03;
+        }
+        let a = (p - rc).dot(u);
+        let b = (p - rc).dot(v);
+        if shape == "skillion" {
+            let f = (b / (2.0 * hv.max(0.1)) + 0.5).clamp(0.0, 1.0);
+            return eaves + roof_h * f;
+        }
+        if shape == "hipped" || shape == "pyramidal" || shape == "half-hipped" {
+            let rh = if shape == "pyramidal" {
+                0.0
+            } else {
+                (hu - hv).max(0.0)
+            };
+            let fb = (b.abs() / hv.max(0.1)).min(1.0);
+            let fa = ((a.abs() - rh) / (hu - rh).max(0.1)).clamp(0.0, 1.0);
+            return eaves + roof_h * (1.0 - fb.max(fa));
+        }
+        let f = 1.0 - (b.abs() / hv.max(0.1)).min(1.0);
+        eaves + roof_h * f
+    };
+    let is_gable = !flat
+        && shape != "skillion"
+        && shape != "hipped"
+        && shape != "pyramidal"
+        && shape != "half-hipped";
+    let emit_poly = |chunk: &mut PhotoChunk, ps: &[Vec2]| {
+        if ps.len() < 3 {
+            return;
+        }
+        let mut vs: Vec<Vec3> = ps.iter().map(|p| Vec3::new(p.x, h_at(*p), p.y)).collect();
+        let uvs: Vec<Vec2> = ps
+            .iter()
+            .map(|p| Vec2::new((*p - rc).dot(u) / roof_t, (*p - rc).dot(v) / roof_t))
+            .collect();
+        for k in 1..vs.len() - 1 {
+            let mut a = vs[0];
+            let mut b = vs[k];
+            let mut c = vs[k + 1];
+            let mut ua = uvs[0];
+            let mut ub = uvs[k];
+            let mut uc = uvs[k + 1];
+            let n = (b - a).cross(c - a);
+            if n.length_squared() < 1e-10 {
+                continue;
+            }
+            let n = if n.y >= 0.0 {
+                n.normalize()
+            } else {
+                std::mem::swap(&mut b, &mut c);
+                std::mem::swap(&mut ub, &mut uc);
+                -n.normalize()
+            };
+            chunk
+                .solid(roof_mat)
+                .tri_n(a, b, c, [ua, ub, uc], n, roof_tint);
+            let _ = (&mut a, &mut ua);
+        }
+        let _ = &mut vs;
+    };
+    // Clip a triangle against the ridge line b = 0 when gabled, so a
+    // triangle that straddles the ridge becomes two exact roof planes.
+    let clip_ridge = |tri: &[Vec2; 3]| -> Vec<Vec<Vec2>> {
+        let bs: Vec<f32> = tri.iter().map(|p| (*p - rc).dot(v)).collect();
+        if !is_gable || !(bs.iter().any(|b| *b > 1e-5) && bs.iter().any(|b| *b < -1e-5)) {
+            return vec![tri.to_vec()];
+        }
+        let mut out = Vec::new();
+        for sign in [-1.0f32, 1.0f32] {
+            let mut piece: Vec<Vec2> = Vec::new();
+            for i in 0..3 {
+                let a = tri[i];
+                let b = tri[(i + 1) % 3];
+                let da = ((a - rc).dot(v)) * sign;
+                let db = ((b - rc).dot(v)) * sign;
+                if da >= -1e-6 {
+                    piece.push(a);
+                }
+                if (da > 1e-6 && db < -1e-6) || (da < -1e-6 && db > 1e-6) {
+                    let t = da / (da - db);
+                    piece.push(a.lerp(b, t));
+                }
+            }
+            if piece.len() >= 3 {
+                out.push(piece);
+            }
+        }
+        out
+    };
+    let (fp_pts, fp_tris) = triangulate_footprint(poly, holes);
+    for tri in fp_tris {
+        let a = fp_pts[tri[0] as usize];
+        let b = fp_pts[tri[1] as usize];
+        let c = fp_pts[tri[2] as usize];
+        if (b - a).perp_dot(c - a).abs() < 1e-4 {
+            continue;
+        }
+        let mid = (a + b + c) / 3.0;
+        if holes.iter().any(|h| point_in_poly(mid, h)) {
+            continue;
+        }
+        for piece in clip_ridge(&[a, b, c]) {
+            emit_poly(chunk, &piece);
+        }
+    }
+    // Fill the wall up to the roof edge wherever the roof stands above the
+    // eave line: gable ends and any hipped or skewed edge.
+    let n = poly.len();
+    for i in 0..n {
+        let a = poly[i];
+        let b = poly[(i + 1) % n];
+        let e = b - a;
+        let len = e.length();
+        if len < 0.05 {
+            continue;
+        }
+        let dir = e / len;
+        let out = Vec2::new(dir.y, -dir.x);
+        let out3 = Vec3::new(out.x, 0.0, out.y);
+        let mut ts = vec![0.0f32, 1.0];
+        if is_gable {
+            let ba = (a - rc).dot(v);
+            let bb = (b - rc).dot(v);
+            if (ba > 1e-6 && bb < -1e-6) || (ba < -1e-6 && bb > 1e-6) {
+                ts.push(ba / (ba - bb));
+            }
+        }
+        ts.sort_by(|x, y| x.total_cmp(y));
+        for pair in ts.windows(2) {
+            let p0 = a.lerp(b, pair[0]);
+            let p1 = a.lerp(b, pair[1]);
+            let y0 = h_at(p0);
+            let y1 = h_at(p1);
+            if y0.max(y1) <= eaves + 0.02 || p0.distance(p1) < 0.02 {
+                continue;
+            }
+            let q0 = Vec3::new(p0.x, eaves, p0.y);
+            let q1 = Vec3::new(p1.x, eaves, p1.y);
+            let r0 = Vec3::new(p0.x, y0, p0.y);
+            let r1 = Vec3::new(p1.x, y1, p1.y);
+            let t0 = p0.distance(a);
+            let t1 = p1.distance(a);
+            let uv = [
+                Vec2::new(t0 / wall_t, 0.0),
+                Vec2::new(t0 / wall_t, (y0 - eaves) / wall_t),
+                Vec2::new(t1 / wall_t, (y1 - eaves) / wall_t),
+                Vec2::new(t1 / wall_t, 0.0),
+            ];
+            if y0 > eaves + 0.02 && y1 > eaves + 0.02 {
+                chunk
+                    .solid(wall)
+                    .quad_n([q0, r0, r1, q1], uv, out3, wall_tint);
+            } else if y0 > eaves + 0.02 {
+                chunk
+                    .solid(wall)
+                    .tri_n(q0, r0, q1, [uv[0], uv[1], uv[3]], out3, wall_tint);
+            } else if y1 > eaves + 0.02 {
+                chunk
+                    .solid(wall)
+                    .tri_n(q0, r1, q1, [uv[0], uv[2], uv[3]], out3, wall_tint);
+            }
+        }
+    }
+}
+
 fn add_building(
     chunk: &mut PhotoChunk,
     alignment: &Alignment,
@@ -4808,12 +5099,50 @@ fn add_building(
     if area < 0.0 {
         poly.reverse();
     }
-    // `pad_y` is the highest ground under the footprint. Every wall bottom
-    // follows the sampled ground at its own corners with a small skirt, so
-    // the building keeps its whole footprint and no corner floats.
+    // Inner rings (courtyards, light wells) face inward: keep them clockwise
+    // so the same outward-normal rule gives the courtyard-facing walls.
+    let mut holes: Vec<Vec<Vec2>> = Vec::new();
+    for h in &b.holes {
+        if h.len() < 3 {
+            continue;
+        }
+        let mut hp: Vec<Vec2> = h.iter().map(|p| *p + shift).collect();
+        let ha: f32 = (0..hp.len())
+            .map(|i| {
+                let a = hp[i];
+                let c = hp[(i + 1) % hp.len()];
+                a.x * c.y - c.x * a.y
+            })
+            .sum();
+        if ha > 0.0 {
+            hp.reverse();
+        }
+        holes.push(hp);
+    }
+    // `pad_y` is the highest ground under the footprint. Find the lowest
+    // ground too, then run every wall down to it with a small skirt: no gap
+    // under a wall on a slope and no wall cut off above the hill.
     let local_poly: Vec<Vec2> = poly.iter().map(|p| *p - shift).collect();
     let corner_ground =
         |i: usize, dem: &mut DemCache| -> f32 { terrain_height(alignment, dem, local_poly[i]) };
+    let mut ground_low = f32::INFINITY;
+    {
+        let mut sample = |p: Vec2, dem: &mut DemCache| {
+            let g = terrain_height(alignment, dem, p - shift);
+            ground_low = ground_low.min(g);
+        };
+        for ring in std::iter::once(&poly).chain(holes.iter()) {
+            let n = ring.len();
+            for i in 0..n {
+                let a = ring[i];
+                let c = ring[(i + 1) % n];
+                sample(a, dem);
+                sample((a + c) * 0.5, dem);
+            }
+            sample(centroid(ring), dem);
+        }
+    }
+    let base_y = ground_low - 0.45;
     let ground_ref = pad_y;
     let (rc, u, v, hu, hv) = oriented_rect(&poly);
     let poly_area = area.abs() * 0.5;
@@ -4855,7 +5184,13 @@ fn add_building(
             }
         }
     };
-    let wall_tint = tint_of(b.wall_colour, 0.8);
+    let mut wall_tint = tint_of(b.wall_colour, 0.8);
+    if b.wall_colour.is_none() {
+        // A small fixed variation between neighbours, so terraces and rows
+        // do not look like one continuous extruded slab.
+        let v = 0.92 + hash01(seed, 17, 93) * 0.16;
+        wall_tint = [wall_tint[0] * v, wall_tint[1] * v, wall_tint[2] * v, 1.0];
+    }
     let roof_tint = tint_of(b.roof_colour, 0.8);
 
     if b.shed {
@@ -4990,12 +5325,11 @@ fn add_building(
         let dir = e / len;
         let out = Vec2::new(dir.y, -dir.x); // outward for a CCW footprint
         let ga = corner_ground(i, dem);
-        let gc = corner_ground((i + 1) % n, dem);
-        let pa = Vec3::new(a.x, ga - 0.45, a.y);
-        let pc = Vec3::new(c.x, gc - 0.45, c.y);
+        let pa = Vec3::new(a.x, base_y, a.y);
+        let pc = Vec3::new(c.x, base_y, c.y);
         let ta = Vec3::new(a.x, eaves, a.y);
         let tc = Vec3::new(c.x, eaves, c.y);
-        let h = (eaves - ga).max(0.5);
+        let h = (eaves - base_y).max(0.5);
         let uv = [
             Vec2::new(0.0, 0.0),
             Vec2::new(0.0, h / wall_t),
@@ -5106,9 +5440,43 @@ fn add_building(
         }
     }
 
+    // Courtyard-facing walls. No windows, doors or roof cover the hole.
+    for ring in &holes {
+        let n = ring.len();
+        for i in 0..n {
+            let a = ring[i];
+            let c = ring[(i + 1) % n];
+            let e = c - a;
+            let len = e.length();
+            if len < 0.05 {
+                continue;
+            }
+            let dir = e / len;
+            let out = Vec2::new(dir.y, -dir.x);
+            let h = (eaves - base_y).max(0.5);
+            chunk.solid(wall).quad_n(
+                [
+                    Vec3::new(a.x, base_y, a.y),
+                    Vec3::new(a.x, eaves, a.y),
+                    Vec3::new(c.x, eaves, c.y),
+                    Vec3::new(c.x, base_y, c.y),
+                ],
+                [
+                    Vec2::new(0.0, 0.0),
+                    Vec2::new(0.0, h / wall_t),
+                    Vec2::new(len / wall_t, h / wall_t),
+                    Vec2::new(len / wall_t, 0.0),
+                ],
+                Vec3::new(out.x, 0.0, out.y),
+                wall_tint,
+            );
+        }
+    }
+
     // Roof from the minimum-area rectangle of the footprint, or from the
     // footprint itself when it is L-shaped or otherwise irregular so no roof
     // slab spans the empty corners.
+    let (rc, u, v, hu, hv) = oriented_rect(&poly);
     let u3 = Vec3::new(u.x, 0.0, u.y);
     let v3 = Vec3::new(v.x, 0.0, v.y);
     let c3 = Vec3::new(rc.x, 0.0, rc.y);
@@ -5117,8 +5485,31 @@ fn add_building(
     let slope = if hv > 0.2 { roof_rise / hv } else { 0.0 };
     let pt = |a: f32, b: f32, y: f32| c3 + u3 * a + v3 * b + Vec3::Y * y;
     let shape = b.roof_shape.as_str();
+    let fp_area = polygon_area2(&poly).abs() * 0.5;
+    let custom_roof = !holes.is_empty() || fp_area < 4.0 * hu * hv * 0.90;
     let mut chimneys: Vec<(f32, f32)> = Vec::new();
-    if flat || irregular {
+    if custom_roof && (!holes.is_empty() || !irregular) {
+        add_footprint_roof(
+            chunk,
+            &poly,
+            &holes,
+            rc,
+            u,
+            v,
+            hu,
+            hv,
+            eaves,
+            roof_rise,
+            shape,
+            flat || irregular,
+            roof,
+            roof_t,
+            wall,
+            wall_t,
+            wall_tint,
+            roof_tint,
+        );
+    } else if flat || irregular {
         let y = eaves + 0.04;
         for tri in triangulate(&poly) {
             let a = poly[tri[0] as usize];
@@ -5331,7 +5722,7 @@ fn add_building(
     }
 
     // Chimney stacks on pitched roofs.
-    if pitched && !irregular {
+    if pitched && !irregular && !custom_roof {
         let y_ridge = eaves + roof_rise;
         let chim_mat = match wall {
             Surface::BrickRed | Surface::BrickDark | Surface::StoneWarm | Surface::StoneGrey => {
@@ -7821,11 +8212,59 @@ fn build_vegetation(
     let mut hedge_budget = (900.0 * dens) as usize;
     let mut grass_budget = (260.0 * dens) as usize;
 
-    // Trees and bushes never grow in a building footprint or on a bridge
-    // deck, in a tunnel bore or on a tunnel portal.
+    // Road and water line bands in the track frame, so plants stay off
+    // every carriageway, path, river and canal ribbon as well as the track.
+    let road_bands: Vec<(Vec<Vec2>, f32)> = features
+        .roads
+        .iter()
+        .filter(|r| super::world::os_source_allowed(r.source))
+        .map(|r| {
+            let rs = frame_shift(alignment, track, r.s);
+            let pts: Vec<Vec2> = r.points.iter().map(|p| *p + rs).collect();
+            (pts, r.width * 0.5 + 0.5)
+        })
+        .filter(|(pts, _)| pts.len() >= 2)
+        .collect();
+    let water_bands: Vec<(Vec<Vec2>, f32)> = features
+        .water_lines
+        .iter()
+        .filter(|w| super::world::os_source_allowed(w.source))
+        .map(|w| {
+            let ws = frame_shift(alignment, track, w.s);
+            let pts: Vec<Vec2> = w.points.iter().map(|p| *p + ws).collect();
+            let hw = match w.kind {
+                WaterKind::River => 7.0,
+                WaterKind::Canal => 4.0,
+                WaterKind::Stream => 1.6,
+                WaterKind::Drain => 0.8,
+                _ => 2.0,
+            };
+            (pts, hw + 0.6)
+        })
+        .filter(|(pts, _)| pts.len() >= 2)
+        .collect();
+
+    // Trees, bushes and tufts never grow in a building footprint, on a road
+    // or water ribbon, on a bridge deck, in a tunnel bore or on a portal.
     let blocked = |p: Vec2, shift: Vec2| -> bool {
-        if pads.iter().any(|pad| pad.contains(p)) {
+        if pads.iter().any(|pad| pad.contains(p)) || waters.iter().any(|w| w.contains(p)) {
             return true;
+        }
+        for (pts, half) in &road_bands {
+            if pts
+                .windows(2)
+                .any(|w| dist_to_segment(p, w[0], w[1]) < *half)
+            {
+                return true;
+            }
+        }
+        for (pts, half) in &water_bands {
+            if pts
+                .windows(2)
+                .any(|w| dist_to_segment(p, w[0], w[1]) < *half)
+            {
+                return true;
+            }
         }
         let (s, lat, _) = clearance::nearest_lateral(alignment, p - shift);
         match alignment.structure_at(s.clamp(0.0, alignment.length_m)) {
@@ -8998,6 +9437,12 @@ pub fn build_photo_chunk(
         }
         let shift = frame_shift(alignment, track, b.s);
         let outline: Vec<Vec2> = b.outline.iter().map(|p| *p + shift).collect();
+        let holes: Vec<Vec<Vec2>> = b
+            .holes
+            .iter()
+            .map(|h| h.iter().map(|p| *p + shift).collect::<Vec<Vec2>>())
+            .filter(|h| h.len() >= 3)
+            .collect();
         // Keep buildings out of the track clearance zone and out of bridge
         // decks and tunnel bores.
         if !building_clears_tracks(alignment, features, &outline, shift) {
@@ -9020,7 +9465,12 @@ pub fn build_photo_chunk(
             bbox.2 = bbox.2.max(p.x + 2.0);
             bbox.3 = bbox.3.max(p.y + 2.0);
         }
-        pads.push(BuildingPad { outline, bbox, y });
+        pads.push(BuildingPad {
+            outline,
+            holes,
+            bbox,
+            y,
+        });
         chunk_buildings.push(b);
     }
     let t0 = std::time::Instant::now();
@@ -9389,6 +9839,7 @@ mod tests {
                 Vec2::new(30.0, 17.0),
                 Vec2::new(20.0, 17.0),
             ],
+            holes: Vec::new(),
             height: 7.0,
             kind: "house".to_string(),
             roof: 2.4,
@@ -10658,6 +11109,7 @@ mod tests {
             source: "OpenStreetMap Overpass",
             layer: "building",
             outline,
+            holes: Vec::new(),
             height: 6.0,
             kind: "yes".to_string(),
             roof: 2.4,
@@ -10793,6 +11245,7 @@ mod tests {
                 Vec2::new(32.0, 20.0),
                 Vec2::new(20.0, 20.0),
             ],
+            holes: Vec::new(),
             height: 7.0,
             kind: "house".to_string(),
             roof: 2.4,
@@ -11029,6 +11482,433 @@ mod tests {
         assert!(count(&conn, Surface::RailSteel) > count(&plain, Surface::RailSteel));
     }
 
+    fn wall_min_y(chunk: &PhotoChunk) -> f32 {
+        chunk
+            .solid
+            .iter()
+            .filter(|(s, _)| {
+                matches!(
+                    s,
+                    Surface::BrickRed
+                        | Surface::BrickDark
+                        | Surface::StoneWarm
+                        | Surface::StoneGrey
+                        | Surface::RenderWhite
+                        | Surface::RenderCream
+                        | Surface::RenderGrey
+                        | Surface::MetalClad
+                        | Surface::RustClad
+                )
+            })
+            .flat_map(|(_, m)| m.positions.iter().map(|p| p[1]))
+            .fold(f32::INFINITY, f32::min)
+    }
+
+    #[test]
+    fn courtyard_building_has_inner_walls_and_no_roof_over_the_hole() {
+        let (alignment, track, mut dem, mut features) = sample_alignment();
+        let shift = frame_shift(&alignment, &track, 30.0);
+        let hole = vec![
+            Vec2::new(24.0, 14.0) + shift,
+            Vec2::new(28.0, 14.0) + shift,
+            Vec2::new(28.0, 18.0) + shift,
+            Vec2::new(24.0, 18.0) + shift,
+        ];
+        features.buildings.push(super::super::world::OwBuilding {
+            source: "OpenStreetMap Overpass",
+            layer: "building",
+            outline: vec![
+                Vec2::new(20.0, 10.0),
+                Vec2::new(32.0, 10.0),
+                Vec2::new(32.0, 22.0),
+                Vec2::new(20.0, 22.0),
+            ],
+            holes: vec![vec![
+                Vec2::new(24.0, 14.0),
+                Vec2::new(28.0, 14.0),
+                Vec2::new(28.0, 18.0),
+                Vec2::new(24.0, 18.0),
+            ]],
+            height: 9.0,
+            kind: "apartments".to_string(),
+            roof: 0.0,
+            roof_shape: "flat".to_string(),
+            wall_colour: None,
+            roof_colour: None,
+            levels: 3,
+            name: String::new(),
+            s: 30.0,
+            shed: false,
+            shop: false,
+            radius: 14.0,
+        });
+        let chunk = build_photo_chunk(
+            &alignment,
+            &features,
+            &mut dem,
+            &track,
+            0.0,
+            120.0,
+            Quality::Low,
+        );
+        // Flat roof triangles exist and none has its centre in the courtyard.
+        let roof = chunk
+            .solid
+            .iter()
+            .find(|(s, _)| *s == Surface::FlatRoof)
+            .map(|(_, m)| m)
+            .expect("courtyard roof");
+        let mut roof_tris = 0usize;
+        for tri in roof.indices.chunks(3) {
+            let ps: Vec<Vec3> = tri
+                .iter()
+                .map(|&i| {
+                    let p = roof.positions[i as usize];
+                    Vec3::new(p[0], p[1], p[2])
+                })
+                .collect();
+            let c = (ps[0] + ps[1] + ps[2]) / 3.0;
+            assert!(
+                !point_in_poly(Vec2::new(c.x, c.z), &hole),
+                "roof covers the courtyard at {c:?}"
+            );
+            roof_tris += 1;
+        }
+        assert!(roof_tris >= 4, "roof around the courtyard is drawn");
+        // Walls stand on every edge of the inner ring too.
+        let walls: Vec<[f32; 3]> = chunk
+            .solid
+            .iter()
+            .filter(|(s, _)| {
+                matches!(
+                    s,
+                    Surface::BrickRed
+                        | Surface::BrickDark
+                        | Surface::StoneWarm
+                        | Surface::StoneGrey
+                        | Surface::RenderWhite
+                        | Surface::RenderCream
+                        | Surface::RenderGrey
+                )
+            })
+            .flat_map(|(_, m)| m.positions.iter().copied())
+            .collect();
+        for corner in &hole {
+            let near = walls
+                .iter()
+                .any(|p| Vec2::new(p[0], p[2]).distance(*corner) < 0.05);
+            assert!(near, "inner wall missing at courtyard corner {corner:?}");
+        }
+    }
+
+    #[test]
+    fn building_on_a_slope_runs_walls_down_to_the_lowest_ground() {
+        let (alignment, track, _dem, mut features) = sample_alignment();
+        let root = test_dem_root("building-slope");
+        write_test_dem(&root, false);
+        let mut dem = DemCache::with_root(root.clone());
+        let shift = frame_shift(&alignment, &track, 50.0);
+        let outline: Vec<Vec2> = vec![
+            Vec2::new(60.0, 30.0),
+            Vec2::new(72.0, 30.0),
+            Vec2::new(72.0, 42.0),
+            Vec2::new(60.0, 42.0),
+        ];
+        let world: Vec<Vec2> = outline.iter().map(|p| *p + shift).collect();
+        let (g_min, g_max) = footprint_ground_range(&alignment, &mut dem, &world, shift);
+        assert!(
+            g_max - g_min > 1.0,
+            "test footprint must be on a real slope"
+        );
+        let b = super::super::world::OwBuilding {
+            source: "OpenStreetMap Overpass",
+            layer: "building",
+            outline: outline.clone(),
+            holes: Vec::new(),
+            height: 8.0,
+            kind: "retail".to_string(),
+            roof: 0.0,
+            roof_shape: "flat".to_string(),
+            wall_colour: None,
+            roof_colour: None,
+            levels: 2,
+            name: String::new(),
+            s: 50.0,
+            shed: false,
+            shop: true,
+            radius: 14.0,
+        };
+        features.buildings.push(b);
+        let chunk = build_photo_chunk(
+            &alignment,
+            &features,
+            &mut dem,
+            &track,
+            0.0,
+            120.0,
+            Quality::Low,
+        );
+        let low = wall_min_y(&chunk);
+        assert!(
+            low <= g_min - 0.4,
+            "wall stops above the lowest ground: {low} vs {g_min}"
+        );
+        let high = chunk
+            .solid
+            .iter()
+            .filter(|(s, _)| {
+                matches!(
+                    s,
+                    Surface::BrickRed
+                        | Surface::BrickDark
+                        | Surface::StoneWarm
+                        | Surface::StoneGrey
+                        | Surface::RenderWhite
+                        | Surface::RenderCream
+                        | Surface::RenderGrey
+                        | Surface::MetalClad
+                        | Surface::RustClad
+                )
+            })
+            .flat_map(|(_, m)| m.positions.iter().map(|p| p[1]))
+            .fold(f32::NEG_INFINITY, f32::max);
+        assert!(
+            (high - (g_max + 8.0)).abs() < 0.1,
+            "roof line stays at the highest ground plus the wall height: {high} vs {}",
+            g_max + 8.0
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn tagged_height_and_level_count_change_the_building() {
+        let (alignment, track, mut dem, _features) = sample_alignment();
+        let shift = frame_shift(&alignment, &track, 30.0);
+        let outline: Vec<Vec2> = vec![
+            Vec2::new(20.0, 10.0),
+            Vec2::new(30.0, 10.0),
+            Vec2::new(30.0, 18.0),
+            Vec2::new(20.0, 18.0),
+        ];
+        let world: Vec<Vec2> = outline.iter().map(|p| *p + shift).collect();
+        let (_gmin, gmax) = footprint_ground_range(&alignment, &mut dem, &world, shift);
+        let mut make = |levels: u32, height: f32| {
+            let b = super::super::world::OwBuilding {
+                source: "OpenStreetMap Overpass",
+                layer: "building",
+                outline: outline.clone(),
+                holes: Vec::new(),
+                height,
+                kind: "apartments".to_string(),
+                roof: 0.0,
+                roof_shape: "flat".to_string(),
+                wall_colour: None,
+                roof_colour: None,
+                levels,
+                name: String::new(),
+                s: 30.0,
+                shed: false,
+                shop: false,
+                radius: 12.0,
+            };
+            let mut chunk = PhotoChunk::default();
+            add_building(&mut chunk, &alignment, &mut dem, &track, &b, gmax);
+            let glass = chunk
+                .solid
+                .iter()
+                .find(|(s, _)| *s == Surface::Glass)
+                .map(|(_, m)| m.tri_count())
+                .unwrap_or(0);
+            let roof_top = chunk
+                .solid
+                .iter()
+                .find(|(s, _)| *s == Surface::FlatRoof)
+                .map(|(_, m)| {
+                    m.positions
+                        .iter()
+                        .map(|p| p[1])
+                        .fold(f32::NEG_INFINITY, f32::max)
+                })
+                .unwrap_or(0.0);
+            (glass, roof_top)
+        };
+        let (glass2, top2) = make(2, 8.0);
+        let (glass4, top4) = make(4, 12.0);
+        assert!(
+            glass4 > glass2,
+            "more tagged levels add windows: {glass4} vs {glass2}"
+        );
+        assert!(
+            top4 > top2 + 3.5,
+            "tagged height raises the roof line: {top4} vs {top2}"
+        );
+    }
+
+    #[test]
+    fn mapped_tree_is_upright_rooted_and_has_volume_both_ways() {
+        let (alignment, track, mut dem, mut features) = sample_alignment();
+        let p = Vec2::new(30.0, 60.0);
+        let s = 60.0f32;
+        let shift = frame_shift(&alignment, &track, s);
+        let g = ground_surface(
+            &alignment,
+            &mut dem,
+            &features.rails,
+            &[],
+            &[],
+            p + shift,
+            shift,
+        );
+        let base = build_photo_chunk(
+            &alignment,
+            &features,
+            &mut dem,
+            &track,
+            0.0,
+            120.0,
+            Quality::Low,
+        );
+        features.trees.push(super::super::world::OwTree {
+            pos: p,
+            kind: TreeKind::Broadleaf,
+            height: 12.0,
+            s,
+        });
+        let chunk = build_photo_chunk(
+            &alignment,
+            &features,
+            &mut dem,
+            &track,
+            0.0,
+            120.0,
+            Quality::Low,
+        );
+        assert!(base.broad.positions.is_empty());
+        assert!(!chunk.broad.positions.is_empty(), "tree crown built");
+        let (mut x0, mut x1, mut y0, mut y1, mut z0, mut z1) = (
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+        );
+        for q in &chunk.broad.positions {
+            x0 = x0.min(q[0]);
+            x1 = x1.max(q[0]);
+            y0 = y0.min(q[1]);
+            y1 = y1.max(q[1]);
+            z0 = z0.min(q[2]);
+            z1 = z1.max(q[2]);
+        }
+        assert!(
+            x1 - x0 > 2.0 && z1 - z0 > 2.0,
+            "crown must not be a single flat card: x {} z {}",
+            x1 - x0,
+            z1 - z0
+        );
+        assert!(
+            y1 - y0 > 4.0 && y1 > g + 8.0,
+            "crown stands upright above the ground at {g}: {y0}..{y1}"
+        );
+        let bark_min = chunk
+            .solid
+            .iter()
+            .filter(|(s, _)| *s == Surface::Bark)
+            .flat_map(|(_, m)| m.positions.iter().map(|q| q[1]))
+            .fold(f32::INFINITY, f32::min);
+        assert!(
+            bark_min <= g + 0.05 && bark_min >= g - 0.6,
+            "trunk base sits on the ground at {g}, not {bark_min}"
+        );
+        assert!(y0 > g + 0.5, "crown clears the ground: {y0} vs {g}");
+    }
+
+    #[test]
+    fn roads_tracks_and_buildings_have_no_vegetation() {
+        let (alignment, track, mut dem, mut features) = sample_alignment();
+        let rshift = frame_shift(&alignment, &track, 50.0);
+        let road_pts = vec![Vec2::new(12.0, 10.0), Vec2::new(12.0, 100.0)];
+        features.roads.push(super::super::world::OwRoad {
+            id: 1,
+            points: road_pts.clone(),
+            width: 6.0,
+            kind: RoadKind::Residential,
+            bridge: false,
+            tunnel: false,
+            cutting: false,
+            embankment: false,
+            crossing: None,
+            lanes: None,
+            oneway: false,
+            maxspeed_kmh: None,
+            sidewalk: Sidewalk::None,
+            surface: String::new(),
+            source: "OpenStreetMap Overpass",
+            layer: "highway",
+            s: 50.0,
+            radius: 60.0,
+        });
+        features.areas.push(super::super::world::OwArea {
+            outline: vec![
+                Vec2::new(6.0, 10.0),
+                Vec2::new(30.0, 10.0),
+                Vec2::new(30.0, 100.0),
+                Vec2::new(6.0, 100.0),
+            ],
+            kind: AreaKind::Grass,
+            bbox: (6.0, 10.0, 30.0, 100.0),
+            leaf_type: String::new(),
+            source: "OpenStreetMap Overpass",
+            layer: "landuse",
+            s: 50.0,
+            radius: 60.0,
+        });
+        // A tree mapped in the middle of the road must be dropped.
+        features.trees.push(super::super::world::OwTree {
+            pos: Vec2::new(12.0, 50.0),
+            kind: TreeKind::Broadleaf,
+            height: 11.0,
+            s: 50.0,
+        });
+        let chunk = build_photo_chunk(
+            &alignment,
+            &features,
+            &mut dem,
+            &track,
+            0.0,
+            120.0,
+            Quality::Low,
+        );
+        assert!(
+            chunk.broad.positions.is_empty() && chunk.conifer.positions.is_empty(),
+            "mapped tree on the road must not be built"
+        );
+        assert!(
+            !chunk.grass.positions.is_empty(),
+            "grass elsewhere is built"
+        );
+        let road_world: Vec<Vec2> = road_pts.iter().map(|p| *p + rshift).collect();
+        let half = 6.0 * 0.5;
+        for q in &chunk.grass.positions {
+            let p = Vec2::new(q[0], q[2]);
+            let d = road_world
+                .windows(2)
+                .map(|w| dist_to_segment(p, w[0], w[1]))
+                .fold(f32::INFINITY, f32::min);
+            assert!(
+                d >= half - 0.1,
+                "grass vertex on the road at {p:?}: {d} m from centre"
+            );
+            let local = p - rshift;
+            let lat = clearance::track_lateral_distance(&alignment, &features.rails, local);
+            assert!(
+                lat > clearance::clearance_half_width() - 0.7,
+                "grass vertex on the track at {p:?}: lateral {lat}"
+            );
+        }
+    }
+
     #[test]
     fn building_pad_does_not_cut_the_ground_under_a_slope() {
         let (alignment, _track, mut dem, _features) = sample_alignment();
@@ -11042,6 +11922,7 @@ mod tests {
         let (gmin, gmax) = footprint_ground_range(&alignment, &mut dem, &outline, shift);
         let pad = BuildingPad {
             outline: outline.clone(),
+            holes: Vec::new(),
             bbox: (20.0, 10.0, 32.0, 20.0),
             y: gmax,
         };

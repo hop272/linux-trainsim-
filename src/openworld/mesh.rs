@@ -189,7 +189,16 @@ pub fn triangulate(poly: &[Vec2]) -> Vec<[u32; 3]> {
                 if j == ia || j == ib || j == ic {
                     continue;
                 }
-                if inside(poly[j], a, b, c) {
+                // A bridged hole repeats a bridge vertex: a point at the same
+                // place as a triangle corner is not inside the ear.
+                let q = poly[j];
+                if q.distance_squared(a) < 1e-10
+                    || q.distance_squared(b) < 1e-10
+                    || q.distance_squared(c) < 1e-10
+                {
+                    continue;
+                }
+                if inside(q, a, b, c) {
                     ear = false;
                     break;
                 }
