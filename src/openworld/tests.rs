@@ -907,6 +907,54 @@ fn wood_over_a_straight_route_does_not_lift_the_profile() {
     }
 }
 
+/// Offline: a steep hill late in the route must not lift the start of the
+/// rail above the valley floor. The old mean-centred profile floated the
+/// first kilometres on a high embankment when it could not climb the hill at
+/// the allowed gradient.
+#[test]
+fn rail_profile_anchors_to_the_ground_at_the_start() {
+    use super::corridor::CorridorData;
+    use super::route_build::MAX_GRADE_PERCENT;
+    use super::route_build::build_alignment;
+    let plan = flat_plan();
+    let corridor = CorridorData::default();
+    let alignment = build_alignment(&plan, &corridor, |p| {
+        let f = ((p.lon + 4.0) / 0.02).clamp(0.0, 1.0);
+        // Flat valley floor for the first 35%, then a 100 m hill that is too
+        // steep to climb, and a high plateau to the end.
+        let h = if f < 0.35 {
+            100.0
+        } else if f < 0.42 {
+            100.0 + 100.0 * (f - 0.35) / 0.07
+        } else {
+            200.0
+        };
+        Ok(h as f32)
+    })
+    .expect("alignment");
+    let first = alignment.samples.first().expect("first sample");
+    assert!(
+        (first.elev_m - 100.0).abs() < 2.0,
+        "rail starts at {} m, not on the 100 m valley floor",
+        first.elev_m
+    );
+    let max_grade = alignment
+        .samples
+        .iter()
+        .map(|s| s.grade_percent.abs())
+        .fold(0.0f32, f32::max);
+    assert!(
+        max_grade <= MAX_GRADE_PERCENT as f32 + 0.05,
+        "hill made grade {max_grade}%"
+    );
+    let last = alignment.samples.last().expect("last sample");
+    assert!(
+        last.elev_m < 180.0,
+        "rail should cut through the hill, not reach its 200 m top: {}",
+        last.elev_m
+    );
+}
+
 /// Offline: a step in the DEM is logged and smoothed into a vertical curve,
 /// not turned into a bump in the rail.
 #[test]

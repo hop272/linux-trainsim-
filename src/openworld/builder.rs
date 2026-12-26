@@ -1371,6 +1371,49 @@ fn in_still_water(waters: &[WaterBed], p2: Vec2) -> bool {
     waters.iter().any(|w| w.contains(p2))
 }
 
+/// Height point of one terrain-grid vertex, including the tunnel hill roof
+/// and the rail bench fit. Also used just outside a chunk to build continuous
+/// normals across the shared edge with its neighbour.
+#[allow(clippy::too_many_arguments)]
+fn terrain_grid_point(
+    alignment: &Alignment,
+    features: &OwFeatures,
+    dem: &mut DemCache,
+    track: &TrackPath,
+    pads: &[BuildingPad],
+    waters: &[WaterBed],
+    s: f32,
+    off: f32,
+) -> Vec3 {
+    let smp = track.sample(s);
+    let right = smp.right();
+    let x = smp.position.x + right.x * off;
+    let z = smp.position.z + right.z * off;
+    let pshift = frame_shift(alignment, track, s);
+    let mut y = ground_surface(
+        alignment,
+        dem,
+        &features.rails,
+        pads,
+        waters,
+        Vec2::new(x, z),
+        pshift,
+    );
+    let tunnel_cover = alignment
+        .structures
+        .iter()
+        .filter(|st| st.kind == AlignStructureKind::Tunnel && s >= st.s0 && s <= st.s1)
+        .map(|_| smp.position.y + BORE_ARCH_C + BORE_ARCH_R + 1.2)
+        .fold(f32::NEG_INFINITY, f32::max);
+    if tunnel_cover.is_finite() {
+        y = y.max(tunnel_cover);
+    } else {
+        let bed = smp.position.y - RAIL_TOP_ABOVE_BED_M;
+        y = rail_bench_fit(y, bed, off.abs());
+    }
+    Vec3::new(x, y, z)
+}
+
 fn build_terrain(
     chunk: &mut PhotoChunk,
     alignment: &Alignment,
@@ -1431,33 +1474,12 @@ fn build_terrain(
     let mut weights: Vec<[f32; 4]> = Vec::with_capacity(cols * rows);
     for c in 0..cols {
         let s = cols_s[c];
-        let smp = track.sample(s);
-        let right = smp.right();
         let pshift = frame_shift(alignment, track, s);
-        // Over a tunnel the hill must stay above the bore roof for the whole
-        // length, even where the raw DEM dips through the tunnel line.
-        let tunnel_cover = alignment
-            .structures
-            .iter()
-            .filter(|st| st.kind == AlignStructureKind::Tunnel && s >= st.s0 && s <= st.s1)
-            .map(|_| smp.position.y + BORE_ARCH_C + BORE_ARCH_R + 1.2)
-            .fold(f32::NEG_INFINITY, f32::max);
         for r in 0..rows {
             let off = row_off[r];
-            let x = smp.position.x + right.x * off;
-            let z = smp.position.z + right.z * off;
-            let p2 = Vec2::new(x, z);
-            let mut y = ground_surface(alignment, dem, &features.rails, pads, waters, p2, pshift);
-            if tunnel_cover.is_finite() {
-                // Inside a tunnel the hill roof stays above the bore.
-                y = y.max(tunnel_cover);
-            } else {
-                // Open track sits in the ground: flat under the bed, then a
-                // smooth cutting or embankment to natural ground.
-                let bed = smp.position.y - RAIL_TOP_ABOVE_BED_M;
-                y = rail_bench_fit(y, bed, off.abs());
-            }
-            grid.push(Vec3::new(x, y, z));
+            let p = terrain_grid_point(alignment, features, dem, track, pads, waters, s, off);
+            grid.push(p);
+            let p2 = Vec2::new(p.x, p.z);
             let mut w = land_weights(features, p2 - pshift);
             // Lineside shoulder: trackbed soil and gravel close to the ballast.
             let shoulder = (1.0 - ((off.abs() - 2.2) / 3.2).clamp(0.0, 1.0)).clamp(0.0, 1.0);
@@ -1494,13 +1516,56 @@ fn build_terrain(
             let _ = p;
         }
     }
+    let s_before = (cols_s[0] - step).max(0.0);
+    let s_after = (cols_s[cols - 1] + step).min(alignment.length_m);
     for c in 0..cols {
         for r in 0..rows {
             let p = at(c, r);
-            let cl = at(c.saturating_sub(1), r);
-            let cr = at((c + 1).min(cols - 1), r);
-            let cd = at(c, r.saturating_sub(1));
-            let cu = at(c, (r + 1).min(rows - 1));
+            // Sample one step outside the chunk at its edges so the shading
+            // normal matches the neighbour across a chunk seam exactly. A
+            // one-sided edge normal made a dark band down every chunk join.
+            let cl = if c > 0 {
+                at(c - 1, r)
+            } else {
+                terrain_grid_point(
+                    alignment, features, dem, track, pads, waters, s_before, row_off[r],
+                )
+            };
+            let cr = if c + 1 < cols {
+                at(c + 1, r)
+            } else {
+                terrain_grid_point(
+                    alignment, features, dem, track, pads, waters, s_after, row_off[r],
+                )
+            };
+            let cd = if r > 0 {
+                at(c, r - 1)
+            } else {
+                terrain_grid_point(
+                    alignment,
+                    features,
+                    dem,
+                    track,
+                    pads,
+                    waters,
+                    cols_s[c],
+                    row_off[0] - step,
+                )
+            };
+            let cu = if r + 1 < rows {
+                at(c, r + 1)
+            } else {
+                terrain_grid_point(
+                    alignment,
+                    features,
+                    dem,
+                    track,
+                    pads,
+                    waters,
+                    cols_s[c],
+                    row_off[rows - 1] + step,
+                )
+            };
             let mut n = (cu - cd).cross(cr - cl).normalize_or_zero();
             if n.y < 0.0 {
                 n = -n;
@@ -4717,7 +4782,22 @@ fn add_building(
     let corner_ground =
         |i: usize, dem: &mut DemCache| -> f32 { terrain_height(alignment, dem, local_poly[i]) };
     let ground_ref = pad_y;
-    let eaves = ground_ref + b.height;
+    let (rc, u, v, hu, hv) = oriented_rect(&poly);
+    let poly_area = area.abs() * 0.5;
+    let rect_area = (4.0 * hu * hv).max(0.01);
+    let irregular = poly_area < rect_area * 0.80;
+    let flat = matches!(b.roof_shape.as_str(), "flat") || b.roof <= 0.6;
+    let pitched = b.roof > 0.6;
+    // `b.height` is the top of the roof, not the top of the walls. Leave the
+    // roof's share of the height for the pitch so a 7 m house is 7 m to the
+    // ridge, not 9.4 m. An irregular footprint gets a roof on its own outline
+    // instead of a minimum-area rectangle that would overhang empty corners.
+    let roof_rise = if pitched && !irregular {
+        b.roof.min((b.height - 2.2).max(0.4))
+    } else {
+        0.0
+    };
+    let eaves = ground_ref + b.height - roof_rise;
     let seed = (centre.x * 13.0) as i32 + (centre.y * 7.0) as i32 * 31;
     // `building:colour` and `roof:colour` tint the textured wall and roof.
     // The colour keeps its hue, normalised to a value near the texture so
@@ -4847,10 +4927,8 @@ fn add_building(
         pick_wall_surface(&b.kind, h_wall)
     };
     let wall_t = wall_tile(wall);
-    let flat = matches!(b.roof_shape.as_str(), "flat") || b.roof <= 0.6;
     let h_roof = hash01((centre.x * 5.3) as i32, (centre.y * 2.9) as i32, 92);
-    let pitched = b.roof > 0.6;
-    let roof = if !pitched {
+    let roof = if !pitched || irregular {
         Surface::FlatRoof
     } else if h_roof < 0.66 {
         Surface::SlateRoof
@@ -4995,77 +5073,69 @@ fn add_building(
         }
     }
 
-    // Roof from the minimum-area rectangle of the footprint.
-    let (rc, u, v, hu, hv) = oriented_rect(&poly);
+    // Roof from the minimum-area rectangle of the footprint, or from the
+    // footprint itself when it is L-shaped or otherwise irregular so no roof
+    // slab spans the empty corners.
     let u3 = Vec3::new(u.x, 0.0, u.y);
     let v3 = Vec3::new(v.x, 0.0, v.y);
     let c3 = Vec3::new(rc.x, 0.0, rc.y);
     let ov = 0.38;
     let (eu, ev) = (hu + ov, hv + ov);
-    let slope = if hv > 0.2 { b.roof / hv } else { 0.0 };
+    let slope = if hv > 0.2 { roof_rise / hv } else { 0.0 };
     let pt = |a: f32, b: f32, y: f32| c3 + u3 * a + v3 * b + Vec3::Y * y;
     let shape = b.roof_shape.as_str();
     let mut chimneys: Vec<(f32, f32)> = Vec::new();
-    if flat {
-        let y = eaves + 0.16;
-        let p = [
-            pt(-eu, -ev, y),
-            pt(eu, -ev, y),
-            pt(eu, ev, y),
-            pt(-eu, ev, y),
-        ];
-        let n_up = Vec3::Y;
-        chunk.solid(Surface::FlatRoof).quad_n(
-            p,
-            [
-                Vec2::new(0.0, 0.0),
-                Vec2::new(2.0 * eu / roof_t, 0.0),
-                Vec2::new(2.0 * eu / roof_t, 2.0 * ev / roof_t),
-                Vec2::new(0.0, 2.0 * ev / roof_t),
-            ],
-            n_up,
-            roof_tint,
-        );
-        // Parapet lip.
-        let lip = 0.28;
-        let faces = [
-            (
-                pt(-eu, -ev, y - 0.05),
-                pt(eu, -ev, y - 0.05),
-                pt(eu, -ev, y + lip),
-                pt(-eu, -ev, y + lip),
-                -v3,
-            ),
-            (
-                pt(eu, ev, y - 0.05),
-                pt(-eu, ev, y - 0.05),
-                pt(-eu, ev, y + lip),
-                pt(eu, ev, y + lip),
-                v3,
-            ),
-            (
-                pt(-eu, ev, y - 0.05),
-                pt(-eu, -ev, y - 0.05),
-                pt(-eu, -ev, y + lip),
-                pt(-eu, ev, y + lip),
-                -u3,
-            ),
-            (
-                pt(eu, -ev, y - 0.05),
-                pt(eu, ev, y - 0.05),
-                pt(eu, ev, y + lip),
-                pt(eu, -ev, y + lip),
-                u3,
-            ),
-        ];
-        for (a, b_, c, d, nrm) in faces {
+    if flat || irregular {
+        let y = eaves + 0.04;
+        for tri in triangulate(&poly) {
+            let a = poly[tri[0] as usize];
+            let b_ = poly[tri[1] as usize];
+            let c = poly[tri[2] as usize];
+            let mut p = [
+                Vec3::new(a.x, y, a.y),
+                Vec3::new(b_.x, y, b_.y),
+                Vec3::new(c.x, y, c.y),
+            ];
+            if (p[1] - p[0]).cross(p[2] - p[0]).y < 0.0 {
+                p.swap(1, 2);
+            }
+            let uv = [
+                Vec2::new(p[0].x / roof_t, p[0].z / roof_t),
+                Vec2::new(p[1].x / roof_t, p[1].z / roof_t),
+                Vec2::new(p[2].x / roof_t, p[2].z / roof_t),
+            ];
+            let _ = (a, b_, c);
             chunk
-                .solid(Surface::Concrete)
-                .quad_n([a, b_, c, d], [Vec2::ZERO; 4], nrm, WHITE);
+                .solid(Surface::FlatRoof)
+                .tri_n(p[0], p[1], p[2], uv, Vec3::Y, roof_tint);
+        }
+        // Parapet lip follows the real footprint outline.
+        let lip = 0.28;
+        let n = poly.len();
+        for i in 0..n {
+            let a = poly[i];
+            let c = poly[(i + 1) % n];
+            let e = c - a;
+            let len = e.length();
+            if len < 0.05 {
+                continue;
+            }
+            let dir = e / len;
+            let out = Vec2::new(dir.y, -dir.x);
+            let pa = Vec3::new(a.x, y - 0.06, a.y);
+            let pc = Vec3::new(c.x, y - 0.06, c.y);
+            let up = Vec3::Y * (lip + 0.06);
+            let nrm = Vec3::new(out.x, 0.0, out.y);
+            chunk.solid(Surface::FlatRoof).quad_n(
+                [pa, pa + up, pc + up, pc],
+                [Vec2::ZERO; 4],
+                nrm,
+                roof_tint,
+            );
         }
     } else if shape == "skillion" {
         let y_low = eaves - slope * ov * 0.5;
-        let y_high = eaves + b.roof;
+        let y_high = eaves + roof_rise;
         let a = pt(-eu, -ev, y_low);
         let b_ = pt(eu, -ev, y_low);
         let c = pt(eu, ev, y_high);
@@ -5099,7 +5169,7 @@ fn add_building(
         }
     } else if shape == "hipped" || shape == "pyramidal" || shape == "half-hipped" {
         let y_eave = eaves - slope * ov;
-        let y_ridge = eaves + b.roof;
+        let y_ridge = eaves + roof_rise;
         let ridge_half = if shape == "pyramidal" {
             0.0
         } else {
@@ -5163,7 +5233,7 @@ fn add_building(
     } else {
         // Gabled roof with the ridge along u (the longest side).
         let y_eave = eaves - slope * ov;
-        let y_ridge = eaves + b.roof;
+        let y_ridge = eaves + roof_rise;
         let r0 = pt(-eu, 0.0, y_ridge);
         let r1 = pt(eu, 0.0, y_ridge);
         let sl = (ev * ev + (y_ridge - y_eave).powi(2)).sqrt();
@@ -5199,7 +5269,7 @@ fn add_building(
             let nrm = if side > 0.0 { u3 } else { -u3 };
             let a = pt(side * hu, -hv, eaves);
             let b_ = pt(side * hu, hv, eaves);
-            let top = pt(side * hu, 0.0, eaves + b.roof);
+            let top = pt(side * hu, 0.0, eaves + roof_rise);
             chunk.solid(wall).tri_n(
                 a,
                 b_,
@@ -5207,7 +5277,7 @@ fn add_building(
                 [
                     Vec2::new(0.0, 0.0),
                     Vec2::new(2.0 * hv / wt, 0.0),
-                    Vec2::new(hv / wt, b.roof / wt),
+                    Vec2::new(hv / wt, roof_rise / wt),
                 ],
                 nrm,
                 wall_tint,
@@ -5228,8 +5298,8 @@ fn add_building(
     }
 
     // Chimney stacks on pitched roofs.
-    if pitched {
-        let y_ridge = eaves + b.roof;
+    if pitched && !irregular {
+        let y_ridge = eaves + roof_rise;
         let chim_mat = match wall {
             Surface::BrickRed | Surface::BrickDark | Surface::StoneWarm | Surface::StoneGrey => {
                 wall
@@ -5242,7 +5312,7 @@ fn add_building(
             }
             let cpos = pt(cu, cv, 0.0);
             let top = y_ridge + 1.05;
-            let bottom = y_ridge - b.roof * 0.35;
+            let bottom = y_ridge - roof_rise * 0.35;
             let mid = (top + bottom) * 0.5;
             let half_h = (top - bottom) * 0.5;
             let yaw = u.y.atan2(u.x);
@@ -5293,7 +5363,7 @@ fn add_building(
         }
         chunk.obstacles.push((
             Vec3::new(x0, pad_y - 0.5, z0),
-            Vec3::new(x1, (eaves + b.roof + 1.3).max(eaves + 1.5), z1),
+            Vec3::new(x1, (eaves + roof_rise + 1.3).max(eaves + 1.5), z1),
         ));
     }
     let _ = (flat, rc, seed);
@@ -6802,13 +6872,17 @@ fn build_water(
         if !in_chunk(w.s, w.radius + 2.0) {
             continue;
         }
+        // Narrow OSM streams and drains become a thin bright ribbon when
+        // drawn as a water surface on a hillside; they read as a stray strip
+        // of mesh rather than a burn. Rivers and canals keep their surface.
+        if matches!(w.kind, WaterKind::Stream | WaterKind::Drain) {
+            continue;
+        }
         let shift = frame_shift(alignment, track, w.s);
         let hw = match w.kind {
-            WaterKind::River => 7.0,
-            WaterKind::Canal => 4.0,
-            WaterKind::Stream => 1.6,
-            WaterKind::Drain => 0.8,
-            _ => 2.0,
+            WaterKind::River => 5.0,
+            WaterKind::Canal => 3.0,
+            _ => 1.6,
         };
         let pts: Vec<Vec2> = w.points.iter().map(|p| *p + shift).collect();
         let mut ymin = f32::INFINITY;
@@ -6816,68 +6890,93 @@ fn build_water(
         let mut quads = 0usize;
         let mut line_probe_positions: Vec<[f32; 3]> = Vec::new();
         for pair in pts.windows(2) {
-            let (a, c) = (pair[0], pair[1]);
-            let dir = (c - a).normalize_or_zero();
-            if dir == Vec2::ZERO {
+            let (pa, pc) = (pair[0], pair[1]);
+            let span = pa.distance(pc);
+            if span < 0.05 {
                 continue;
             }
-            let nrm = Vec2::new(-dir.y, dir.x);
-            let a0 = a + nrm * hw;
-            let a1 = a - nrm * hw;
-            let c0 = c + nrm * hw;
-            let c1 = c - nrm * hw;
-            if clearance::track_lateral_distance(alignment, &features.rails, (a + c) * 0.5 - shift)
-                < clearance::clearance_half_width() + 0.3
-            {
-                continue;
-            }
-            let (Some(ya), Some(yc)) = (
-                water_surface_y(alignment, dem, &features.rails, shift, a, 0.0, true),
-                water_surface_y(alignment, dem, &features.rails, shift, c, 0.0, true),
-            ) else {
-                continue;
-            };
-            ymin = ymin.min(ya).min(yc);
-            ymax = ymax.max(ya).max(yc);
-            quads += 1;
-            let p = [
-                Vec3::new(a0.x, ya, a0.y),
-                Vec3::new(a1.x, ya, a1.y),
-                Vec3::new(c1.x, yc, c1.y),
-                Vec3::new(c0.x, yc, c0.y),
-            ];
-            if sheets {
-                for v in p {
-                    line_probe_positions.push([v.x, v.y, v.z]);
+            // OSM waterway nodes can be hundreds of metres apart. Split each
+            // span so the ribbon bends with the ground instead of forming a
+            // long flat strip across the slope.
+            let pieces = (span / 8.0).ceil().max(1.0) as usize;
+            for k in 0..pieces {
+                let t0 = k as f32 / pieces as f32;
+                let t1 = (k + 1) as f32 / pieces as f32;
+                let a = pa + (pc - pa) * t0;
+                let c = pa + (pc - pa) * t1;
+                let dir = (c - a).normalize_or_zero();
+                if dir == Vec2::ZERO {
+                    continue;
                 }
-            }
-            let uvs = [
-                Vec2::new(a0.x, a0.y),
-                Vec2::new(a1.x, a1.y),
-                Vec2::new(c1.x, c1.y),
-                Vec2::new(c0.x, c0.y),
-            ];
-            // Face up.
-            if (p[1] - p[0]).cross(p[3] - p[0]).y >= 0.0 {
-                chunk.water.quad_n(p, uvs, Vec3::Y, WHITE);
-            } else {
-                chunk.water.quad_n(
-                    [p[3], p[2], p[1], p[0]],
-                    [uvs[3], uvs[2], uvs[1], uvs[0]],
-                    Vec3::Y,
-                    WHITE,
-                );
-            }
-            let len = a.distance(c);
-            for (o, r) in [(a, dir), (c, dir)] {
-                chunk.receivers.push(Receiver {
-                    centre: Vec3::new(o.x, ya, o.y),
-                    right: Vec3::new(r.x, 0.0, r.y),
-                    up: Vec3::new(-r.y, 0.0, r.x) * hw.max(len * 0.5),
-                    half_w: len * 0.5,
-                    half_h: hw,
-                    kind: 0,
-                });
+                let nrm = Vec2::new(-dir.y, dir.x);
+                let a0 = a + nrm * hw;
+                let a1 = a - nrm * hw;
+                let c0 = c + nrm * hw;
+                let c1 = c - nrm * hw;
+                if clearance::track_lateral_distance(
+                    alignment,
+                    &features.rails,
+                    (a + c) * 0.5 - shift,
+                ) < clearance::clearance_half_width() + 0.3
+                {
+                    continue;
+                }
+                // Height every edge from the ground under that edge, not just
+                // the centre line, so a ribbon on a cross slope hugs the bank.
+                let mut edge_y = |p: Vec2| -> Option<f32> {
+                    water_surface_y(alignment, dem, &features.rails, shift, p, 0.0, true)
+                        .map(|y| y + 0.10)
+                };
+                let (Some(ya0), Some(ya1), Some(yc0), Some(yc1)) =
+                    (edge_y(a0), edge_y(a1), edge_y(c0), edge_y(c1))
+                else {
+                    continue;
+                };
+                for y in [ya0, ya1, yc0, yc1] {
+                    ymin = ymin.min(y);
+                    ymax = ymax.max(y);
+                }
+                quads += 1;
+                let p = [
+                    Vec3::new(a0.x, ya0, a0.y),
+                    Vec3::new(a1.x, ya1, a1.y),
+                    Vec3::new(c1.x, yc1, c1.y),
+                    Vec3::new(c0.x, yc0, c0.y),
+                ];
+                if sheets {
+                    for v in p {
+                        line_probe_positions.push([v.x, v.y, v.z]);
+                    }
+                }
+                let uvs = [
+                    Vec2::new(a0.x, a0.y),
+                    Vec2::new(a1.x, a1.y),
+                    Vec2::new(c1.x, c1.y),
+                    Vec2::new(c0.x, c0.y),
+                ];
+                // Face up.
+                if (p[1] - p[0]).cross(p[3] - p[0]).y >= 0.0 {
+                    chunk.water.quad_n(p, uvs, Vec3::Y, WHITE);
+                } else {
+                    chunk.water.quad_n(
+                        [p[3], p[2], p[1], p[0]],
+                        [uvs[3], uvs[2], uvs[1], uvs[0]],
+                        Vec3::Y,
+                        WHITE,
+                    );
+                }
+                let len = a.distance(c);
+                let ya = (ya0 + ya1) * 0.5;
+                for (o, r) in [(a, dir), (c, dir)] {
+                    chunk.receivers.push(Receiver {
+                        centre: Vec3::new(o.x, ya, o.y),
+                        right: Vec3::new(r.x, 0.0, r.y),
+                        up: Vec3::new(-r.y, 0.0, r.x) * hw.max(len * 0.5),
+                        half_w: len * 0.5,
+                        half_h: hw,
+                        kind: 0,
+                    });
+                }
             }
         }
         if sheets {
@@ -7256,10 +7355,10 @@ fn build_vegetation(
     waters: &[WaterBed],
 ) {
     let dens = veg_density(quality);
-    let mut tree_budget = (650.0 * dens) as usize;
-    let mut bush_budget = (700.0 * dens) as usize;
+    let mut tree_budget = (600.0 * dens) as usize;
+    let mut bush_budget = (260.0 * dens) as usize;
     let mut hedge_budget = (900.0 * dens) as usize;
-    let mut grass_budget = (500.0 * dens) as usize;
+    let mut grass_budget = (260.0 * dens) as usize;
 
     // Trees and bushes never grow in a building footprint or on a bridge
     // deck, in a tunnel bore or on a tunnel portal.
@@ -7392,13 +7491,29 @@ fn build_vegetation(
         );
         let is_wood = matches!(area.kind, AreaKind::Wood | AreaKind::Orchard);
         let is_scrub = area.kind == AreaKind::Scrub;
+        // Grass tufts belong to open grassy ground, not to a town street, a
+        // rock face or every other polygon that happens to be mapped.
+        let grass_ok = matches!(
+            area.kind,
+            AreaKind::Grass
+                | AreaKind::Park
+                | AreaKind::Cemetery
+                | AreaKind::Farmland
+                | AreaKind::Wetland
+                | AreaKind::Heath
+        );
+        if !is_wood && !is_scrub && !grass_ok {
+            continue;
+        }
         if !is_wood && !is_scrub && (grass_budget == 0 || dens < 0.5) {
             continue;
         }
         let step = if is_wood {
             8.0 / dens.sqrt()
+        } else if is_scrub {
+            6.5 / dens.sqrt()
         } else {
-            4.6 / dens.sqrt()
+            5.6 / dens.sqrt()
         };
         // Scan-fill the outline into a grid of `step` cells once: testing
         // every candidate against every outline edge is far too slow for a
@@ -7512,8 +7627,8 @@ fn build_vegetation(
                             }
                         }
                     } else if is_scrub {
-                        if bush_budget > 0 && hash01(ix, iz, 27) > 0.45 {
-                            let size = 0.7 + hash01(ix, iz, 25) * 0.9;
+                        if bush_budget > 0 && hash01(ix, iz, 27) > 0.78 {
+                            let size = 0.55 + hash01(ix, iz, 25) * 0.6;
                             if clearance::object_clears_all_tracks(
                                 alignment,
                                 &features.rails,
@@ -7525,8 +7640,15 @@ fn build_vegetation(
                                 cand_bushes.push((Vec3::new(p.x, ground, p.y), size, jx));
                             }
                         }
-                    } else if grass_budget > 0 && hash01(ix, iz, 27) > 0.25 {
-                        let size = 0.32 + hash01(ix, iz, 25) * 0.5;
+                    } else if grass_budget > 0
+                        && hash01(ix, iz, 27)
+                            > if area.kind == AreaKind::Heath {
+                                0.68
+                            } else {
+                                0.55
+                            }
+                    {
+                        let size = 0.28 + hash01(ix, iz, 25) * 0.42;
                         if clearance::object_clears_all_tracks(
                             alignment,
                             &features.rails,
@@ -7591,16 +7713,16 @@ fn build_vegetation(
         let smp = track.sample(gs);
         let right = smp.right();
         for side in [-1.0f32, 1.0f32] {
-            for k in 0..4 {
+            for k in 0..3 {
                 if grass_budget == 0 {
                     break;
                 }
-                let gi = (gs / 1.9) as i32 * 13 + k * 7 + if side > 0.0 { 3 } else { 0 };
-                if hash01(gi, 5, 31) < 0.25 {
+                let gi = (gs / 3.0) as i32 * 13 + k * 7 + if side > 0.0 { 3 } else { 0 };
+                if hash01(gi, 5, 31) < 0.45 {
                     continue;
                 }
-                let off = side * (3.0 + hash01(gi, 1, 33).powf(1.5) * 24.0);
-                let along = (hash01(gi, 2, 34) - 0.5) * 1.9;
+                let off = side * (3.0 + hash01(gi, 1, 33).powf(1.5) * 22.0);
+                let along = (hash01(gi, 2, 34) - 0.5) * 3.0;
                 let fwd = Vec2::new(smp.heading.sin(), smp.heading.cos());
                 let p = Vec2::new(
                     smp.position.x + right.x * off + fwd.x * along,
@@ -7624,13 +7746,13 @@ fn build_vegetation(
                 add_tuft(
                     chunk,
                     Vec3::new(p.x, ground, p.y),
-                    0.30 + hash01(gi, 4, 35) * 0.55,
+                    0.26 + hash01(gi, 4, 35) * 0.42,
                     gi,
                 );
                 grass_budget -= 1;
             }
         }
-        gs += 1.9;
+        gs += 3.0;
     }
 }
 
@@ -8786,6 +8908,15 @@ mod tests {
     #[test]
     fn building_roof_sits_above_walls_and_has_windows() {
         let (alignment, track, mut dem, mut features) = sample_alignment();
+        let shift = frame_shift(&alignment, &track, 30.0);
+        let outline = vec![
+            Vec2::new(20.0, 10.0),
+            Vec2::new(30.0, 10.0),
+            Vec2::new(30.0, 17.0),
+            Vec2::new(20.0, 17.0),
+        ];
+        let shifted: Vec<Vec2> = outline.iter().map(|p| *p + shift).collect();
+        let (_g_min, pad_y) = footprint_ground_range(&alignment, &mut dem, &shifted, shift);
         features.buildings.push(super::super::world::OwBuilding {
             source: "OpenStreetMap Overpass",
             layer: "building",
@@ -8859,22 +8990,30 @@ mod tests {
             })
             .flat_map(|(_, m)| m.positions.iter().map(|p| p[1]))
             .fold(f32::INFINITY, f32::min);
+        let mut roof_lo = f32::INFINITY;
+        let mut roof_hi = f32::NEG_INFINITY;
         for (s, m) in &chunk.solid {
             if matches!(
                 s,
                 Surface::SlateRoof | Surface::TileRoof | Surface::RustClad
             ) {
-                let min_y = m
-                    .positions
-                    .iter()
-                    .map(|p| p[1])
-                    .fold(f32::INFINITY, f32::min);
-                assert!(
-                    min_y > wall_min + 6.5,
-                    "roof above walls: {min_y} vs {wall_min}"
-                );
+                for p in &m.positions {
+                    roof_lo = roof_lo.min(p[1]);
+                    roof_hi = roof_hi.max(p[1]);
+                }
             }
         }
+        // The eaves sit at wall height (7 m building less its 2.4 m roof),
+        // and the ridge ends at the building height, not above it.
+        assert!(
+            roof_lo > pad_y + 4.0,
+            "roof above walls: {roof_lo} vs pad {pad_y}; wall_min {wall_min}"
+        );
+        assert!(
+            roof_hi <= pad_y + 7.25,
+            "ridge above the building height: {roof_hi} vs {}",
+            pad_y + 7.0
+        );
         assert!(chunk.receivers.iter().any(|r| r.kind == 1));
     }
 
@@ -9844,6 +9983,137 @@ mod tests {
         assert!(chunk.solid.iter().any(|(s, _)| *s == Surface::RailSteel));
         assert!(!chunk.solid.iter().any(|(s, _)| *s == Surface::Ballast));
         assert!(!chunk.solid.iter().any(|(s, _)| *s == Surface::Sleeper));
+    }
+
+    #[test]
+    fn l_shaped_roof_stays_on_its_footprint_and_at_building_height() {
+        use super::super::world::OwBuilding;
+        let (alignment, track, mut dem, _features) = sample_alignment();
+        let shift = frame_shift(&alignment, &track, 30.0);
+        let outline = vec![
+            Vec2::new(20.0, 10.0),
+            Vec2::new(30.0, 10.0),
+            Vec2::new(30.0, 15.0),
+            Vec2::new(24.0, 15.0),
+            Vec2::new(24.0, 20.0),
+            Vec2::new(20.0, 20.0),
+        ];
+        let shifted: Vec<Vec2> = outline.iter().map(|p| *p + shift).collect();
+        let (_g_min, g_max) = footprint_ground_range(&alignment, &mut dem, &shifted, shift);
+        let b = OwBuilding {
+            source: "OpenStreetMap Overpass",
+            layer: "building",
+            outline,
+            height: 6.0,
+            kind: "yes".to_string(),
+            roof: 2.4,
+            roof_shape: "gabled".to_string(),
+            wall_colour: None,
+            roof_colour: None,
+            levels: 2,
+            name: String::new(),
+            s: 30.0,
+            shed: false,
+            shop: false,
+            radius: 12.0,
+        };
+        let mut chunk = PhotoChunk::default();
+        add_building(&mut chunk, &alignment, &mut dem, &track, &b, g_max);
+        let mut roof_lo = f32::INFINITY;
+        let mut roof_hi = f32::NEG_INFINITY;
+        let mut in_missing_corner = 0usize;
+        for (s, m) in &chunk.solid {
+            if matches!(
+                s,
+                Surface::FlatRoof | Surface::SlateRoof | Surface::TileRoof | Surface::RustClad
+            ) {
+                for p in &m.positions {
+                    roof_lo = roof_lo.min(p[1]);
+                    roof_hi = roof_hi.max(p[1]);
+                    let lx = p[0] - shift.x;
+                    let lz = p[2] - shift.y;
+                    if lx > 24.5 && lx < 29.9 && lz > 15.5 && lz < 19.9 {
+                        in_missing_corner += 1;
+                    }
+                }
+            }
+        }
+        assert!(
+            in_missing_corner == 0,
+            "roof slab spans the empty L corner with {in_missing_corner} vertices"
+        );
+        assert!(
+            roof_lo >= g_max + 5.7,
+            "roof sits below the wall top: {roof_lo} vs {}",
+            g_max + 6.0
+        );
+        assert!(
+            roof_hi <= g_max + 6.35,
+            "roof above the 6 m building height: {roof_hi} vs {}",
+            g_max + 6.0
+        );
+    }
+
+    #[test]
+    fn moor_vegetation_is_sparse_and_not_bright_white() {
+        use super::super::corridor::AreaKind;
+        use super::super::materials::{
+            FOLIAGE_BROADLEAF_TINT, FOLIAGE_BUSH_TINT, FOLIAGE_CONIFER_TINT, FOLIAGE_GRASS_TINT,
+        };
+        use super::super::world::OwArea;
+        let (alignment, track, mut dem, mut features) = sample_alignment();
+        let area = |kind, x0: f32, x1: f32, z0: f32, z1: f32| OwArea {
+            outline: vec![
+                Vec2::new(x0, z0),
+                Vec2::new(x1, z0),
+                Vec2::new(x1, z1),
+                Vec2::new(x0, z1),
+            ],
+            kind,
+            bbox: (x0, z0, x1, z1),
+            leaf_type: String::new(),
+            source: "OpenStreetMap Overpass",
+            layer: "landuse",
+            s: 30.0,
+            radius: 80.0,
+        };
+        features
+            .areas
+            .push(area(AreaKind::Scrub, 15.0, 60.0, 10.0, 110.0));
+        features
+            .areas
+            .push(area(AreaKind::Grass, -60.0, -15.0, 10.0, 110.0));
+        let chunk = build_photo_chunk(
+            &alignment,
+            &features,
+            &mut dem,
+            &track,
+            0.0,
+            120.0,
+            Quality::High,
+        );
+        // A tuft is 3 cards (6 triangles), a bush is 9 cards (18 triangles).
+        let tufts = chunk.grass.tri_count() / 6;
+        let bushes = chunk.bush.tri_count() / 18;
+        assert!(tufts > 0, "grassy ground still has a few tufts");
+        assert!(tufts <= 260, "grass budget exceeded: {tufts} tufts");
+        assert!(
+            bushes <= 90,
+            "heather scrub is a sparse scatter, not a solid carpet: {bushes} bushes"
+        );
+        for (name, tint) in [
+            ("broadleaf", FOLIAGE_BROADLEAF_TINT),
+            ("conifer", FOLIAGE_CONIFER_TINT),
+            ("bush", FOLIAGE_BUSH_TINT),
+            ("grass", FOLIAGE_GRASS_TINT),
+        ] {
+            let max = tint.iter().copied().fold(0.0f32, f32::max);
+            assert!(max <= 0.65, "{name} tint is too bright: {tint:?}");
+            assert!(
+                tint[1] > tint[0] && tint[1] > tint[2],
+                "{name} tint is not leaf green: {tint:?}"
+            );
+        }
     }
 
     #[test]
@@ -11777,6 +12047,72 @@ mod tests {
             worst = worst.max((ya - yb).abs());
         }
         assert!(worst < 1e-3, "ground edge step between chunks: {worst} m");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn ground_normals_agree_across_a_chunk_seam() {
+        let (alignment, track, _dem, _features) = sample_alignment();
+        let root = test_dem_root("hill-normal-seam");
+        write_test_dem_hill(&root);
+        let mut dem = DemCache::with_root(root.clone());
+        let seam_s = 60.0f32;
+        let a = build_photo_chunk(
+            &alignment,
+            &OwFeatures::default(),
+            &mut dem,
+            &track,
+            0.0,
+            seam_s,
+            Quality::Low,
+        );
+        let b = build_photo_chunk(
+            &alignment,
+            &OwFeatures::default(),
+            &mut dem,
+            &track,
+            seam_s,
+            120.0,
+            Quality::Low,
+        );
+        let seam_z = track.sample(seam_s).position.z;
+        let edge_normals = |chunk: &PhotoChunk| -> std::collections::BTreeMap<i64, [f32; 3]> {
+            let mut out = std::collections::BTreeMap::new();
+            for (p, n) in chunk
+                .ground
+                .positions
+                .iter()
+                .zip(chunk.ground.normals.iter())
+            {
+                if (p[2] - seam_z).abs() < 0.05 && p[0].abs() <= TERRAIN_HALF_WIDTH_M + 0.5 {
+                    let key = (p[0] * 1000.0).round() as i64;
+                    let top = out.entry(key).or_insert(*n);
+                    // Keep the top-ground vertex normal, ignore the skirt bottom.
+                    if n[1] > top[1] {
+                        *top = *n;
+                    }
+                }
+            }
+            out
+        };
+        let na = edge_normals(&a);
+        let nb = edge_normals(&b);
+        assert!(
+            na.len() > 40 && nb.len() > 40,
+            "shared normals: {} {}",
+            na.len(),
+            nb.len()
+        );
+        let mut worst = 1.0f32;
+        for (x, n0) in &na {
+            let n1 = nb.get(x).expect("matching edge normal in the next chunk");
+            let dot = n0[0] * n1[0] + n0[1] * n1[1] + n0[2] * n1[2];
+            worst = worst.min(dot);
+        }
+        assert!(
+            worst > 0.9999,
+            "shading normal kink at the chunk seam: worst dot {worst}"
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 
