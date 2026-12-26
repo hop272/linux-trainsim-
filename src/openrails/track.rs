@@ -334,6 +334,7 @@ fn build_exact_pieces(
             start_y: y as f64,
             start_z: chain_z - origin[1],
             heading,
+            cant_m: 0.0,
         });
         chain_x = end_x;
         chain_z = end_z;

@@ -405,6 +405,13 @@ impl TrackSample {
     pub fn right(&self) -> Vec3 {
         Vec3::new(-self.heading.cos(), 0.0, self.heading.sin())
     }
+
+    /// Top of the rails at the centre of this track, in world metres.
+    /// This is the one shared definition of rail top for track meshes,
+    /// scenery and the train. It is never the ballast top or the ground.
+    pub fn rail_top(&self) -> Vec3 {
+        self.position
+    }
 }
 
 /// One exact OpenRails track piece in travel order, in world metres.
@@ -422,6 +429,8 @@ pub struct ExactPiece {
     pub start_y: f64,
     pub start_z: f64,
     pub heading: f32,
+    /// Superelevation (cant) of the rails in metres, positive = left rail high.
+    pub cant_m: f32,
 }
 
 /// The baked track centre line of the route.
@@ -808,6 +817,7 @@ impl TrackPath {
                 start_y: elevation as f64,
                 start_z: position.z as f64,
                 heading,
+                cant_m: 0.0,
             });
             let (next_position, next_heading, next_elevation) = advance(
                 position,
@@ -1059,7 +1069,7 @@ impl TrackPath {
             heading,
             grade_percent,
             curvature: a.curvature + (b.curvature - a.curvature) * f,
-            cant_m: 0.0,
+            cant_m: a.cant_m + (b.cant_m - a.cant_m) * f,
         }
     }
 
@@ -1449,6 +1459,28 @@ impl TrackPath {
         }
     }
 
+    /// Top of the rails at chainage `s` on this track, in world metres.
+    /// The track mesh and the train both call this same definition.
+    pub fn rail_top(&self, s: f32) -> Vec3 {
+        self.sample(s).rail_top()
+    }
+
+    /// Set the same cant on every baked sample of this path, metres
+    /// (positive = the left rail is higher). Used where the rail data has a
+    /// constant superelevation, including offline tests.
+    pub fn set_constant_cant(&mut self, cant_m: f32) {
+        let cant = if cant_m.is_finite() { cant_m } else { 0.0 };
+        for step in &mut self.steps {
+            step.cant_m = cant;
+        }
+        for (_, sample) in &mut self.polyline {
+            sample.cant_m = cant;
+        }
+        for piece in &mut self.pieces {
+            piece.cant_m = cant;
+        }
+    }
+
     /// Evaluate the exact piece at distance `s` in double precision.
     fn sample_exact(&self, s: f64) -> TrackSample {
         let length = self.length as f64;
@@ -1476,7 +1508,7 @@ impl TrackPath {
             heading,
             grade_percent: piece.grade_percent,
             curvature: piece.curvature,
-            cant_m: 0.0,
+            cant_m: piece.cant_m,
         }
     }
 

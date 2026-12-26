@@ -44,6 +44,17 @@ pub const BED_JOIN_MAX_M: f32 = BALLAST_BED_EDGE_M * 2.0;
 pub const MIN_TRACK_SPACING_M: f32 = 1.8;
 /// Rail top above the flat trackbed ground (bed + ballast + rail).
 pub const RAIL_TOP_ABOVE_BED_M: f32 = BALLAST_DEPTH_M + BALLAST_SHOULDER_DROP_M;
+
+/// Rail top height from the track bed height. One shared conversion for the
+/// track mesh, the terrain and the train, so they cannot drift apart.
+pub fn rail_top_from_bed(bed: f32) -> f32 {
+    bed + RAIL_TOP_ABOVE_BED_M
+}
+
+/// Track bed height from the rail top height (the inverse of the above).
+pub fn bed_from_rail_top(rail_top: f32) -> f32 {
+    rail_top - RAIL_TOP_ABOVE_BED_M
+}
 /// Half width of a rail head.
 pub const RAIL_HALF_W_M: f32 = 0.036;
 /// Depth of the rail web below the rail head.

@@ -10,7 +10,9 @@
 
 use super::LatLon;
 use super::corridor::CorridorData;
+use super::junction::node_key;
 use super::route_build::metres_per_deg;
+use std::collections::{HashMap, HashSet};
 
 /// The fitted line must stay within this distance of every source point, m.
 pub const TRACK_FIT_TOLERANCE_M: f32 = 0.25;
@@ -259,10 +261,16 @@ fn fit_core(local: &[(f32, f32)], lock_tangents: bool) -> CoreFit {
         let max_supported_angle = TRACK_MAX_CURVATURE * arc * 1.1 + 0.02;
         let isolated =
             di.abs() > 0.5f32.to_radians() && di.abs() > 3.0 * (left.abs() + right.abs()) + 1e-4;
+        // A turn between two short survey points can be steep in angle but
+        // only a few centimetres off the smooth line. That is point jitter,
+        // not a sharp bend: the per-point tolerance, not the angle alone,
+        // decides whether the source is too sharp to fit.
+        let half_offset = 0.5 * arc * (0.5 * di.abs().min(std::f32::consts::PI)).sin();
+        let sharp = di.abs() > max_supported_angle && half_offset > TRACK_FIT_TOLERANCE_M;
         if isolated || di.abs() > max_supported_angle {
             smoothed_kinks += 1;
         }
-        if di.abs() > max_supported_angle {
+        if sharp && too_sharp.map_or(true, |(_, a, _)| di.abs() > a) {
             too_sharp = Some((i, di.abs(), max_supported_angle));
         }
     }
@@ -589,6 +597,10 @@ fn fit_source_error(
 /// angle of a switch or crossing link, and the endpoints are protected so a
 /// mapped turnout node is never deleted by outlier rejection.
 pub fn fit_track_line(source: &[LatLon], lock_tangents: bool) -> FittedTrack {
+    fit_track_line_inner(source, lock_tangents, lock_tangents)
+}
+
+fn fit_track_line_inner(source: &[LatLon], lock_tangents: bool, protect_ends: bool) -> FittedTrack {
     let mut pts: Vec<LatLon> = Vec::new();
     for p in source {
         if pts.last().map_or(true, |q| {
@@ -678,7 +690,7 @@ pub fn fit_track_line(source: &[LatLon], lock_tangents: bool) -> FittedTrack {
         };
         let mut worst: Option<(usize, f32)> = None;
         for i in 0..n {
-            if lock_tangents && (i == 0 || i + 1 == n) {
+            if protect_ends && (i == 0 || i + 1 == n) {
                 continue;
             }
             let (dev, chord, span, spike) = if i == 0 {
@@ -734,7 +746,10 @@ pub fn fit_track_line(source: &[LatLon], lock_tangents: bool) -> FittedTrack {
     let mut core = fit_core(&kept_local, lock_tangents);
     let step = core.total / core.out.len().saturating_sub(1).max(1) as f32;
     let (initial_error, _) = fit_source_error(&kept_local, &core.s, core.total, &core.out);
-    if core.too_sharp.is_none() && initial_error > TRACK_FIT_TOLERANCE_M {
+    // Even when a source bend is flagged as too sharp, the fitted line must
+    // stay on the mapped centre line. A flagged bend is reported, never used
+    // as a reason to leave a large drift that has to snap back at the joins.
+    if initial_error > TRACK_FIT_TOLERANCE_M {
         smooth_residual_correction(
             &kept_local,
             &core.s,
@@ -803,17 +818,91 @@ pub fn fit_track_line(source: &[LatLon], lock_tangents: bool) -> FittedTrack {
 /// links (ids <= -2,000,000) and OS lines (negative ids) are already fitted
 /// or come from the local OS layer, so they are left as they are.
 pub fn fit_corridor_osm_rail(corridor: &mut CorridorData) -> usize {
+    // A shared OSM node can sit in the middle of a way where another way
+    // joins it. Fitting the whole way would resample that node away, so the
+    // junction would lose its shared vertex. Count nodes that occur on two
+    // or more ways, fit each way in pieces split at those nodes, and put the
+    // exact shared node back into the fitted way.
+    let mut node_ways: HashMap<(i64, i64), usize> = HashMap::new();
+    for way in &corridor.rail.ways {
+        if way.tags.way_id < 0 || way.points.len() < 2 {
+            continue;
+        }
+        let mut seen: HashSet<(i64, i64)> = HashSet::new();
+        for p in &way.points {
+            let key = node_key(*p);
+            if seen.insert(key) {
+                *node_ways.entry(key).or_insert(0) += 1;
+            }
+        }
+    }
+    let shared: HashSet<(i64, i64)> = node_ways
+        .into_iter()
+        .filter(|(_, count)| *count >= 2)
+        .map(|(key, _)| key)
+        .collect();
     let mut issue_links = 0usize;
     for way in &mut corridor.rail.ways {
         if way.tags.way_id < 0 || way.points.len() < 2 {
             continue;
         }
-        let fit = fit_track_line(&way.points, false);
-        if let Some(line) = fit_summary_line("OSM rail way", way.tags.way_id, "", &fit) {
-            issue_links += 1;
-            bevy::log::warn!("{line}");
+        let mut split_at: Vec<usize> = Vec::new();
+        for i in 1..way.points.len().saturating_sub(1) {
+            if shared.contains(&node_key(way.points[i])) {
+                split_at.push(i);
+            }
         }
-        way.points = fit.points;
+        if split_at.is_empty() {
+            // Protect both ends so fitting never turns a shared node into a gap.
+            let fit = fit_track_line_inner(&way.points, false, true);
+            if let Some(line) = fit_summary_line("OSM rail way", way.tags.way_id, "", &fit) {
+                issue_links += 1;
+                bevy::log::warn!("{line}");
+            }
+            way.points = fit.points;
+            continue;
+        }
+        split_at.push(way.points.len() - 1);
+        let mut combined: Vec<LatLon> = Vec::new();
+        let mut start = 0usize;
+        let mut flagged = false;
+        let mut dropped = 0usize;
+        let mut worst = 0.0f32;
+        let mut smoothed = 0usize;
+        let mut issues = 0usize;
+        for end in split_at {
+            if end <= start {
+                continue;
+            }
+            let fit = fit_track_line_inner(&way.points[start..=end], false, true);
+            if fit.dropped_points > 0 || fit.smoothed_kinks > 0 || !fit.issues.is_empty() {
+                flagged = true;
+            }
+            dropped += fit.dropped_points;
+            worst = worst.max(fit.worst_dropped_m);
+            smoothed += fit.smoothed_kinks;
+            issues += fit.issues.len();
+            if combined.is_empty() {
+                combined.extend_from_slice(&fit.points);
+            } else {
+                combined.extend_from_slice(&fit.points[1..]);
+            }
+            start = end;
+        }
+        if flagged {
+            issue_links += 1;
+            bevy::log::warn!(
+                "Open World OSM rail way {}: fit summary across shared-node parts: dropped {} source point(s), worst {:.2} m; smoothed {} curvature spike(s); {} flagged",
+                way.tags.way_id,
+                dropped,
+                worst,
+                smoothed,
+                issues
+            );
+        }
+        if combined.len() >= 2 {
+            way.points = combined;
+        }
     }
     issue_links
 }

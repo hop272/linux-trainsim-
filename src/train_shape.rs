@@ -83,15 +83,26 @@ pub fn spawn_train(
     let mut shape_cache: HashMap<String, Result<Vec<ShapeMeshPart>, String>> = HashMap::new();
     for (index, vehicle) in spec.vehicles.iter().enumerate() {
         let center_offset = spec.vehicle_center_offset(index);
-        let sample = track.sample(state.s_front - center_offset);
+        let physics = spec.vehicle_physics(index);
+        // Place the vehicle from the fitted rail frame, like the running
+        // train. The root sits on the rail top centre line and the body
+        // follows the rail cant, never the ballast bed or the ground.
+        let frame = state
+            .runtime
+            .cars
+            .get(index)
+            .and_then(|c| c.frame.clone())
+            .unwrap_or_else(|| {
+                crate::physics::spawn_frame(&physics, &track, state.s_front - center_offset)
+            });
         let root = commands
             .spawn((
                 Vehicle {
                     center_offset,
                     car_index: index,
                 },
-                Transform::from_translation(sample.position)
-                    .with_rotation(Quat::from_rotation_y(sample.heading)),
+                Transform::from_translation(frame.root_origin())
+                    .with_rotation(frame.body_rotation()),
                 Visibility::default(),
             ))
             .id();
@@ -130,7 +141,6 @@ pub fn spawn_train(
                 shape_cache.insert(key.clone(), built);
             }
             if let Some(Ok(parts)) = shape_cache.get(&key) {
-                let physics = spec.vehicle_physics(index);
                 // Match each shape bogie matrix to a fitted bogie. Shape +Z is
                 // forward, so bogie anchors sorted by Z follow the bogie
                 // offsets in `place_car` order.

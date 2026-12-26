@@ -72,7 +72,7 @@ pub struct CarFrame {
 pub type PlacementRequest<'a> = (&'a VehiclePhysics, &'a TrackPath, f32);
 
 fn rail_reference(sample: &TrackSample) -> Vec3 {
-    sample.position + Vec3::Y * REFERENCE_HEIGHT_M
+    sample.rail_top() + Vec3::Y * REFERENCE_HEIGHT_M
 }
 
 /// Roll angle from cant, radians.
@@ -432,6 +432,14 @@ pub fn place_car(
 }
 
 impl CarFrame {
+    /// World origin of the vehicle root on the rail top centre line.
+    /// The fitted reference point is `REFERENCE_HEIGHT_M` above the rail
+    /// top in world Y. Removing that vertical offset keeps the root exactly
+    /// on the rail top, with no sideways drift on a canted track.
+    pub fn root_origin(&self) -> Vec3 {
+        self.position - Vec3::Y * REFERENCE_HEIGHT_M
+    }
+
     /// Rotation quaternion for a body part: forward +Z, side +X, up +Y.
     pub fn body_rotation(&self) -> bevy::prelude::Quat {
         // Local XYZ = side, up, forward.
@@ -464,6 +472,16 @@ impl CarFrame {
         // Roll about the local forward axis (local +Z).
         base * bevy::prelude::Quat::from_rotation_z(roll)
     }
+}
+
+/// Frame of a vehicle placed at rest on the track at `center_s_m`.
+///
+/// The height comes from the track rail top at the vehicle's axles through
+/// `place_car`, never from the ballast bed, a shoulder or sampled ground.
+/// The body follows only the rail cant (no ground and no neighbour tilt).
+pub fn spawn_frame(phys: &VehiclePhysics, track: &TrackPath, center_s_m: f32) -> CarFrame {
+    let mut tilt_state = 0.0;
+    place_car(phys, track, center_s_m, 0.0, 1.0, 0.0, &mut tilt_state)
 }
 
 #[cfg(test)]
@@ -570,6 +588,147 @@ mod tests {
             let f = place_car(&p, &track, s, 0.0, 1.0, 0.01, &mut tilt);
             assert!(f.position.is_finite() && f.forward.is_finite());
         }
+    }
+
+    #[test]
+    fn spawn_height_is_the_rail_top_and_not_the_bed_or_ground() {
+        use crate::openworld::track_look::RAIL_TOP_ABOVE_BED_M;
+        use crate::openworld::world::BALLAST_DEPTH_M;
+        let track = TrackPath::from_parts(
+            "spawn-height".to_string(),
+            "synthetic".to_string(),
+            vec![("level".to_string(), 500.0, 0.0, 0.0)],
+        )
+        .unwrap();
+        let p = coach_physics();
+        let frame = spawn_frame(&p, &track, 250.0);
+        let root = frame.root_origin();
+        let rail_top = track.rail_top(250.0);
+        assert!(
+            (root.y - rail_top.y).abs() < 1e-4,
+            "root y {} vs rail top {}",
+            root.y,
+            rail_top.y
+        );
+        // The ballast top and the shoulder foot are lower surfaces.
+        let ballast_top = rail_top.y - BALLAST_DEPTH_M;
+        let shoulder_foot = rail_top.y - RAIL_TOP_ABOVE_BED_M;
+        assert!(
+            root.y > ballast_top + 0.25,
+            "train must not sit on the ballast"
+        );
+        assert!(
+            root.y > shoulder_foot + 0.75,
+            "train must not sit on the bed"
+        );
+        assert!((root.x - rail_top.x).abs() < 1e-4 && (root.z - rail_top.z).abs() < 1e-4);
+    }
+
+    #[test]
+    fn spawn_body_tilt_follows_the_rail_cant_only() {
+        let mut track = TrackPath::from_parts(
+            "spawn-cant".to_string(),
+            "synthetic".to_string(),
+            vec![("level".to_string(), 500.0, 0.0, 0.0)],
+        )
+        .unwrap();
+        let p = coach_physics();
+        let flat = spawn_frame(&p, &track, 250.0);
+        assert!(flat.roll_rad.abs() < 1e-6, "flat rail has no roll");
+        track.set_constant_cant(0.05);
+        let frame = spawn_frame(&p, &track, 250.0);
+        let expected = cant_roll_rad(0.05);
+        assert!(
+            (frame.roll_rad - expected).abs() < 1e-6,
+            "roll {} vs cant angle {}",
+            frame.roll_rad,
+            expected
+        );
+        assert!((frame.cant_rad - expected).abs() < 1e-6);
+        // The root stays exactly on the rail top centre line under cant.
+        let rail_top = track.rail_top(250.0);
+        let root = frame.root_origin();
+        assert!(
+            (root.y - rail_top.y).abs() < 1e-4,
+            "root y {} vs {}",
+            root.y,
+            rail_top.y
+        );
+        assert!(
+            (root.x - rail_top.x).abs() < 1e-4,
+            "root x {} vs {}",
+            root.x,
+            rail_top.x
+        );
+        // A gradient changes pitch, never the cant roll.
+        let mut grade = TrackPath::from_parts(
+            "spawn-grade".to_string(),
+            "synthetic".to_string(),
+            vec![("climb".to_string(), 500.0, 0.0, 1.8)],
+        )
+        .unwrap();
+        grade.set_constant_cant(0.05);
+        let on_grade = spawn_frame(&p, &grade, 250.0);
+        assert!((on_grade.roll_rad - expected).abs() < 1e-6);
+        assert!(
+            on_grade.pitch_rad.abs() > 0.01,
+            "pitch follows the rail grade"
+        );
+    }
+
+    #[test]
+    fn spawn_on_one_of_two_shared_bed_tracks_uses_that_tracks_rails() {
+        let track_a = TrackPath::from_parts(
+            "shared-bed-a".to_string(),
+            "synthetic".to_string(),
+            vec![("straight".to_string(), 300.0, 0.0, 0.0)],
+        )
+        .unwrap();
+        let mut track_b = track_a.clone();
+        track_b.use_alignment_polyline(&[
+            (0.0, Vec3::new(4.0, 1.25, 0.0), 0.0, 0.0, 0.0),
+            (300.0, Vec3::new(4.0, 1.25, 300.0), 0.0, 0.0, 0.0),
+        ]);
+        let p = coach_physics();
+        let a = spawn_frame(&p, &track_a, 150.0).root_origin();
+        let b = spawn_frame(&p, &track_b, 150.0).root_origin();
+        assert!((a.x - 0.0).abs() < 1e-4 && (a.y - 0.0).abs() < 1e-4);
+        assert!(
+            (b.x - 4.0).abs() < 1e-4,
+            "train must sit on track B rails, not between tracks: {}",
+            b.x
+        );
+        assert!((b.y - 1.25).abs() < 1e-4, "track B rail top: {}", b.y);
+        assert!((a.z - 150.0).abs() < 1e-4 && (b.z - 150.0).abs() < 1e-4);
+        assert!((b.x - 2.0).abs() > 1.0, "not midway between the two tracks");
+    }
+
+    #[test]
+    fn spawn_at_a_dead_end_sits_level_on_the_rail_top() {
+        let track = TrackPath::from_parts(
+            "dead-end".to_string(),
+            "synthetic".to_string(),
+            vec![("siding".to_string(), 300.0, 0.0, 0.0)],
+        )
+        .unwrap();
+        let p = coach_physics();
+        let center_s = track.length - p.length_m * 0.5;
+        let frame = spawn_frame(&p, &track, center_s);
+        let root = frame.root_origin();
+        let rail_top = track.rail_top(center_s);
+        assert!(
+            frame.roll_rad.abs() < 1e-6,
+            "dead end must sit level: {}",
+            frame.roll_rad
+        );
+        assert!(frame.side.y.abs() < 1e-5, "no roll at dead end");
+        assert!(frame.up.y > 0.9999, "body up stays level at dead end");
+        assert!((root.y - rail_top.y).abs() < 1e-4);
+        assert!((root.x - rail_top.x).abs() < 1e-4);
+        // Just inside the end with the front bogie at the buffer stop.
+        let near_end = spawn_frame(&p, &track, track.length - 8.5);
+        assert!(near_end.roll_rad.abs() < 1e-6);
+        assert!((near_end.root_origin().y - track.rail_top(track.length - 8.5).y).abs() < 0.01);
     }
 
     #[test]

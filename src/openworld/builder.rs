@@ -754,13 +754,13 @@ fn other_rail_bed_and_top(alignment: &Alignment, dem: &mut DemCache, p: Vec2) ->
     let (rail_top, _) = route_profile_at(alignment, p);
     let w = route_bench_weight(alignment, p);
     if w >= 0.999 {
-        let bed = rail_top - RAIL_TOP_ABOVE_BED_M;
+        let bed = bed_from_rail_top(rail_top);
         return (bed, rail_top);
     }
     let far_bed = terrain_height(alignment, dem, p);
-    let near_bed = rail_top - RAIL_TOP_ABOVE_BED_M;
+    let near_bed = bed_from_rail_top(rail_top);
     let bed = near_bed * w + far_bed * (1.0 - w);
-    (bed, bed + RAIL_TOP_ABOVE_BED_M)
+    (bed, rail_top_from_bed(bed))
 }
 
 /// Distance along the alignment to the nearest point on its centre line,
@@ -849,6 +849,36 @@ fn dist_to_alignment(alignment: &Alignment, p: Vec2) -> f32 {
 /// shelter or lamp beside a pond stands on the carved ground and not on the
 /// raw DEM above it.
 fn ground_surface(
+    alignment: &Alignment,
+    dem: &mut DemCache,
+    rails: &[super::world::OwRail],
+    pads: &[BuildingPad],
+    waters: &[WaterBed],
+    p2: Vec2,
+    shift: Vec2,
+) -> f32 {
+    ground_surface_plain(alignment, dem, rails, pads, waters, p2, shift)
+}
+
+/// Ground height with the road beds cut and filled into it, so the terrain
+/// mesh and the road surface share one height along every road edge.
+#[allow(clippy::too_many_arguments)]
+fn ground_surface_with_roads(
+    alignment: &Alignment,
+    dem: &mut DemCache,
+    rails: &[super::world::OwRail],
+    pads: &[BuildingPad],
+    waters: &[WaterBed],
+    p2: Vec2,
+    shift: Vec2,
+    roads: &[RoadBed],
+) -> f32 {
+    let y = ground_surface_plain(alignment, dem, rails, pads, waters, p2, shift);
+    road_carved_height(y, p2 - shift, roads)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn ground_surface_plain(
     alignment: &Alignment,
     dem: &mut DemCache,
     rails: &[super::world::OwRail],
@@ -1424,6 +1454,7 @@ fn build_terrain(
     s1: f32,
     pads: &[BuildingPad],
     waters: &[WaterBed],
+    roads: &[RoadBed],
 ) {
     const STEP: f32 = 3.125;
     let step = STEP;
@@ -1952,7 +1983,7 @@ fn build_rail_ground_ribbons(
                     let (cs_r, lat_r, _) = clearance::nearest_lateral(alignment, qp - shift);
                     let cs_c = cs_r.clamp(0.0, len);
                     let smp = track.sample(cs_c);
-                    let bed = smp.position.y - RAIL_TOP_ABOVE_BED_M;
+                    let bed = bed_from_rail_top(smp.rail_top().y);
                     let tunnel_cover = alignment
                         .structures
                         .iter()
@@ -2349,7 +2380,7 @@ fn build_track(
     let sample_at = |s: f32| -> TrackBedSample {
         let smp = track.sample(s);
         let right = smp.right();
-        let p = smp.position;
+        let p = smp.rail_top();
         let (p_align, _) = alignment.local_at(s);
         let h = smp.heading;
         let right2 = Vec2::new(-h.cos(), h.sin());
@@ -3145,7 +3176,7 @@ fn other_rail_rail_y(ground_y: f32, path_y: f32, on_structure: bool, near_route:
         return path_y;
     }
     let w = near_route.clamp(0.0, 1.0);
-    path_y * w + (ground_y + RAIL_TOP_ABOVE_BED_M) * (1.0 - w)
+    path_y * w + rail_top_from_bed(ground_y) * (1.0 - w)
 }
 
 /// Lateral range beside the driven route where every track shares the route
@@ -3191,7 +3222,7 @@ fn emit_turnout(
         let shift = frame_shift(alignment, track, cs);
         let q = p + shift;
         let ground = terrain_height(alignment, dem, p);
-        let path_y = track.sample(cs).position.y;
+        let path_y = track.rail_top(cs).y;
         let on_struct = alignment.structure_at(cs).is_some_and(|st| {
             matches!(
                 st.kind,
@@ -3555,8 +3586,8 @@ fn build_other_rails(
             if qa.distance(qb) < 1e-4 {
                 continue;
             }
-            let path_a = track.sample(sa.cs.clamp(0.0, len)).position.y;
-            let path_b = track.sample(sb.cs.clamp(0.0, len)).position.y;
+            let path_a = track.rail_top(sa.cs.clamp(0.0, len)).y;
+            let path_b = track.rail_top(sb.cs.clamp(0.0, len)).y;
             let on_struct = |cs: f32| {
                 alignment
                     .structure_at(cs.clamp(0.0, len))
@@ -3619,7 +3650,7 @@ fn build_other_rails(
 
 fn platform_y(alignment: &Alignment, track: &TrackPath, p: Vec2) -> f32 {
     let s = nearest_s_continuous(alignment, p).clamp(0.0, alignment.length_m);
-    track.sample(s).position.y
+    track.rail_top(s).y
 }
 
 const PLATFORM_DEFAULT_WIDTH_M: f32 = 3.4;
@@ -5371,6 +5402,373 @@ fn add_building(
 
 // --- Roads and water ---------------------------------------------------------
 
+/// Longitudinal road spacing, metres. A road profile and the terrain skirt
+/// that meets it are both sampled at this spacing so a bank is cut or filled
+/// over a real length instead of at one coarse OSM node.
+const ROAD_STEP_M: f32 = 3.0;
+/// The terrain bench under a road sits this far below the road surface, so
+/// the carriageway never z-fights the ground. It is smaller than the visible
+/// road edge skirt and well inside the join tolerance.
+const ROAD_EMBED_M: f32 = 0.025;
+/// Road surface lift above natural ground, metres.
+const ROAD_LIFT_M: f32 = 0.07;
+const ROAD_PATH_LIFT_M: f32 = 0.05;
+const ROAD_BRIDGE_LIFT_M: f32 = 0.35;
+/// Maximum longitudinal road grade: a smooth ramp over a bank, not a step.
+const ROAD_MAX_GRADE: f32 = 0.45;
+const ROAD_PATH_MAX_GRADE: f32 = 0.60;
+/// Most a road may cut into or fill above the ground on one station. steep real
+/// hillsides are followed instead of digging a deep trench beside every road.
+const ROAD_MAX_CUT_FILL_M: f32 = 1.2;
+/// Horizontal run per metre of cut/fill side slope beside a road.
+const ROAD_SIDE_SLOPE: f32 = 2.0;
+
+/// One road's dense centre line and smoothed longitudinal surface profile,
+/// in alignment-local coordinates. Terrain uses it to cut and fill the bank
+/// to the road; the road mesh uses the same `y` values.
+#[derive(Clone, Debug)]
+struct RoadBed {
+    road_index: usize,
+    q: Vec<Vec2>,
+    y: Vec<f32>,
+    hw: f32,
+    bridge: bool,
+    cutting: bool,
+    embankment: bool,
+    crossing: Option<RoadCrossing>,
+}
+
+fn road_lift(road: &OwRoad) -> f32 {
+    if road.bridge {
+        ROAD_BRIDGE_LIFT_M
+    } else if road.kind.is_path() {
+        ROAD_PATH_LIFT_M
+    } else {
+        ROAD_LIFT_M
+    }
+}
+
+/// Resample a road centre line at no more than `ROAD_STEP_M` metres, keeping
+/// every original node so the mapped shape stays exact.
+fn densify_road(points: &[Vec2]) -> Vec<Vec2> {
+    let mut out = Vec::new();
+    for pair in points.windows(2) {
+        let (a, c) = (pair[0], pair[1]);
+        let len = a.distance(c);
+        if out.is_empty() {
+            out.push(a);
+        }
+        if len < 1e-3 {
+            continue;
+        }
+        let n = ((len / ROAD_STEP_M).ceil() as usize).max(1);
+        for k in 1..=n {
+            let p = a.lerp(c, k as f32 / n as f32);
+            if out.last().map_or(true, |q| q.distance(p) > 1e-3) {
+                out.push(p);
+            }
+        }
+    }
+    if out.is_empty() && !points.is_empty() {
+        out.push(points[0]);
+    }
+    out
+}
+
+/// Smooth a longitudinal road profile while keeping it anchored at any real
+/// end and limiting every station-to-station change to `max_grade`. The
+/// forward and backward passes turn a sudden bank into a cut or fill that
+/// starts and ends over a real ramp; the averaging passes round the knees of
+/// that ramp without letting the grade grow again.
+fn smooth_road_profile(y: &mut [f32], ds: &[f32], max_grade: f32, pin_start: bool, pin_end: bool) {
+    let n = y.len();
+    if n < 3 {
+        return;
+    }
+    let start = y[0];
+    let end = y[n - 1];
+    let clamp_grade = |y: &mut [f32]| {
+        if pin_start {
+            y[0] = start;
+        }
+        for i in 1..n {
+            let d = max_grade * ds[i - 1];
+            y[i] = y[i].clamp(y[i - 1] - d, y[i - 1] + d);
+        }
+        if pin_end {
+            y[n - 1] = end;
+        }
+        for i in (0..n - 1).rev() {
+            let d = max_grade * ds[i];
+            y[i] = y[i].clamp(y[i + 1] - d, y[i + 1] + d);
+        }
+        if pin_start {
+            y[0] = start;
+        }
+        if pin_end {
+            y[n - 1] = end;
+        }
+    };
+    for _ in 0..4 {
+        clamp_grade(y);
+    }
+    for _ in 0..3 {
+        let prev = y.to_vec();
+        for i in 1..n - 1 {
+            y[i] = (prev[i - 1] + 2.0 * prev[i] + prev[i + 1]) * 0.25;
+        }
+        clamp_grade(y);
+    }
+}
+
+/// Ground height a road profile starts from at a point: the same finished
+/// ground the terrain has before the road cut or fill is applied, including
+/// the open track bench (and a tunnel hill roof). A road beside the raised
+/// track ground therefore starts from that raised ground and climbs or dips
+/// with a smooth grade, instead of cutting a trench back down to raw DEM.
+fn road_base_ground(
+    alignment: &Alignment,
+    dem: &mut DemCache,
+    track: &TrackPath,
+    rails: &[super::world::OwRail],
+    waters: &[WaterBed],
+    p: Vec2,
+) -> f32 {
+    let s = nearest_s_continuous(alignment, p);
+    let smp = track.sample(s.clamp(0.0, alignment.length_m));
+    let shift = frame_shift(alignment, track, s);
+    let mut y = ground_surface_plain(alignment, dem, rails, &[], waters, p + shift, shift);
+    let tunnel = alignment
+        .structures
+        .iter()
+        .any(|st| st.kind == AlignStructureKind::Tunnel && s >= st.s0 && s <= st.s1);
+    if tunnel {
+        y = y.max(smp.position.y + BORE_ARCH_C + BORE_ARCH_R + 1.2);
+    } else {
+        let right = smp.right();
+        let off =
+            (p.x + shift.x - smp.position.x) * right.x + (p.y + shift.y - smp.position.z) * right.z;
+        let bed = smp.position.y - RAIL_TOP_ABOVE_BED_M;
+        y = rail_bench_fit(y, bed, off.abs());
+    }
+    y
+}
+
+/// Build the dense profile for one road. Natural ground is sampled along the
+/// whole way with no road carve, so the same profile is produced in every
+/// chunk; bridge and tunnel tags keep their real crossing shape, and other
+/// roads get a smooth grade-limited profile that cuts or fills the bank.
+#[allow(clippy::too_many_arguments)]
+fn build_road_bed(
+    alignment: &Alignment,
+    dem: &mut DemCache,
+    track: &TrackPath,
+    rails: &[super::world::OwRail],
+    waters: &[WaterBed],
+    road: &OwRoad,
+    shift: Vec2,
+    road_index: usize,
+) -> Option<RoadBed> {
+    if road.points.len() < 2 {
+        return None;
+    }
+    let q = densify_road(&road.points);
+    if q.len() < 2 {
+        return None;
+    }
+    let n = q.len();
+    let ds: Vec<f32> = (1..n).map(|i| q[i].distance(q[i - 1])).collect();
+    let lift = road_lift(road);
+    let natural: Vec<f32> = q
+        .iter()
+        .map(|p| road_base_ground(alignment, dem, track, rails, waters, *p))
+        .collect();
+    let mut y = vec![0.0f32; n];
+    let crossing = road.crossing.clone();
+    if let Some(_cr) = &crossing {
+        for (i, p) in q.iter().enumerate() {
+            y[i] = road_profile_y(alignment, dem, &[], &[], road, shift, *p + shift);
+        }
+    } else if road.bridge {
+        // A bridge keeps its approach level across the span and leaves the
+        // ground below it untouched; abutments close the two ends.
+        let a = natural[0] + lift;
+        let b = natural[n - 1] + lift;
+        for (i, val) in y.iter_mut().enumerate() {
+            let t = if n > 1 {
+                i as f32 / (n - 1) as f32
+            } else {
+                0.0
+            };
+            *val = a + (b - a) * t;
+        }
+    } else {
+        for i in 0..n {
+            y[i] = natural[i] + lift;
+        }
+        let grade = if road.kind.is_path() {
+            ROAD_PATH_MAX_GRADE
+        } else {
+            ROAD_MAX_GRADE
+        };
+        smooth_road_profile(&mut y, &ds, grade, true, true);
+        for i in 0..n {
+            y[i] = y[i].clamp(
+                natural[i] - ROAD_MAX_CUT_FILL_M,
+                natural[i] + ROAD_MAX_CUT_FILL_M,
+            );
+        }
+    }
+    Some(RoadBed {
+        road_index,
+        q,
+        y,
+        hw: road.width * 0.5,
+        bridge: road.bridge,
+        cutting: road.cutting,
+        embankment: road.embankment,
+        crossing,
+    })
+}
+
+/// Compute road beds for every road whose world extent can reach this chunk's
+/// terrain. Profile values do not depend on the chunk, so neighbouring chunks
+/// get identical road and terrain heights at their shared seam.
+#[allow(clippy::too_many_arguments)]
+fn build_road_beds(
+    alignment: &Alignment,
+    features: &OwFeatures,
+    dem: &mut DemCache,
+    track: &TrackPath,
+    s0: f32,
+    s1: f32,
+) -> Vec<RoadBed> {
+    // Water beds in world coordinates, independent of the chunk, so a road
+    // beside a river or loch follows the same shore ground in every chunk.
+    let all_waters: Vec<WaterBed> = features
+        .water_areas
+        .iter()
+        .filter_map(|w| {
+            let shift = frame_shift(alignment, track, w.s);
+            let outline: Vec<Vec2> = w.outline.iter().map(|p| *p + shift).collect();
+            if outline.len() < 3 {
+                return None;
+            }
+            let (mut x0, mut z0, mut x1, mut z1) = (
+                f32::INFINITY,
+                f32::INFINITY,
+                f32::NEG_INFINITY,
+                f32::NEG_INFINITY,
+            );
+            for p in &outline {
+                x0 = x0.min(p.x);
+                z0 = z0.min(p.y);
+                x1 = x1.max(p.x);
+                z1 = z1.max(p.y);
+            }
+            Some(WaterBed {
+                outline,
+                bbox: (x0, z0, x1, z1),
+                level: w.level,
+                flowing: water_flows(w.kind),
+            })
+        })
+        .collect();
+    let mut out = Vec::new();
+    for (ri, road) in features.roads.iter().enumerate() {
+        if !super::world::os_source_allowed(road.source) {
+            continue;
+        }
+        // Terrain reaches TERRAIN_HALF_WIDTH_M past each chunk end, so keep a
+        // generous route margin around the chunk.
+        const REACH_M: f32 = 230.0;
+        if road.s + road.radius + REACH_M < s0 || road.s - road.radius - REACH_M > s1 {
+            continue;
+        }
+        let shift = frame_shift(alignment, track, road.s);
+        if let Some(bed) = build_road_bed(
+            alignment,
+            dem,
+            track,
+            &features.rails,
+            &all_waters,
+            road,
+            shift,
+            ri,
+        ) {
+            out.push(bed);
+        }
+    }
+    out
+}
+
+/// Apply the nearby road cut or fill to a natural ground height at a local
+/// alignment point. Inside the carriageway the ground is the road bench;
+/// outside it a smooth side slope returns to natural ground over a length
+/// that grows with the cut or fill depth. Bridges do not carve the ground
+/// they cross.
+fn road_carved_height(natural: f32, p: Vec2, roads: &[RoadBed]) -> f32 {
+    let mut best_w = 0.0f32;
+    let mut best_y = natural;
+    for bed in roads {
+        // Bridges, and level-crossing ramps and underpasses, keep their own
+        // structure and profile; do not dig a crater for them in the ground.
+        if bed.bridge || bed.crossing.is_some() || bed.q.len() < 2 {
+            continue;
+        }
+        let mut best_d = f32::INFINITY;
+        let mut best_road_y = 0.0f32;
+        for k in 0..bed.q.len() - 1 {
+            let (a, c) = (bed.q[k], bed.q[k + 1]);
+            let ab = c - a;
+            let l2 = ab.length_squared();
+            if l2 < 1e-9 {
+                continue;
+            }
+            let t = ((p - a).dot(ab) / l2).clamp(0.0, 1.0);
+            let q = a + ab * t;
+            let d = p.distance(q);
+            if d < best_d {
+                best_d = d;
+                best_road_y = bed.y[k] + (bed.y[k + 1] - bed.y[k]) * t;
+            }
+        }
+        if !best_d.is_finite() {
+            continue;
+        }
+        let target = best_road_y - ROAD_EMBED_M;
+        let w = if best_d <= bed.hw + 0.15 {
+            1.0
+        } else {
+            let delta = (natural - target).abs();
+            let slope = if bed.cutting {
+                1.4
+            } else if bed.embankment {
+                2.2
+            } else {
+                ROAD_SIDE_SLOPE
+            };
+            let shoulder = (2.0 + delta * slope).clamp(2.0, 60.0);
+            let e = best_d - bed.hw - 0.15;
+            if e >= shoulder {
+                continue;
+            }
+            let t = e / shoulder;
+            let t = t * t * (3.0 - 2.0 * t);
+            1.0 - t
+        };
+        if w > best_w {
+            best_w = w;
+            best_y = target;
+        }
+    }
+    if best_w > 0.0 {
+        natural + (best_y - natural) * best_w
+    } else {
+        natural
+    }
+}
+
 fn road_surface(road: &super::world::OwRoad) -> (Surface, bool) {
     let s = road.surface.to_ascii_lowercase();
     let unpaved = s.contains("gravel")
@@ -5508,9 +5906,10 @@ fn build_roads(
     s1: f32,
     pads: &[BuildingPad],
     waters: &[WaterBed],
+    roads: &[RoadBed],
 ) {
     let in_chunk = |s: f32, radius: f32| s + radius >= s0 - 1.0 && s - radius <= s1 + 1.0;
-    for road in &features.roads {
+    for (ri, road) in features.roads.iter().enumerate() {
         if !super::world::os_source_allowed(road.source) {
             continue;
         }
@@ -5523,37 +5922,47 @@ fn build_roads(
         let shift = frame_shift(alignment, track, road.s);
         let (mat, _paved) = road_surface(road);
         let hw = road.width * 0.5;
-        let lift = if road.crossing.is_some() {
-            0.02
-        } else if road.bridge {
-            0.35
-        } else if road.kind.is_path() {
-            0.05
-        } else {
-            0.07
-        };
         let crossing_y = road.crossing.is_some();
+        let bed = roads.iter().find(|b| b.road_index == ri);
+        let (pts, ys): (Vec<Vec2>, Vec<f32>) = if let Some(bed) = bed {
+            (bed.q.iter().map(|q| *q + shift).collect(), bed.y.clone())
+        } else {
+            let pts: Vec<Vec2> = road.points.iter().map(|p| *p + shift).collect();
+            let lift = road_lift(road);
+            let ys = pts
+                .iter()
+                .map(|p| {
+                    if crossing_y {
+                        road_profile_y(alignment, dem, pads, waters, road, shift, *p)
+                    } else {
+                        ground_surface_plain(
+                            alignment,
+                            dem,
+                            &features.rails,
+                            pads,
+                            waters,
+                            *p,
+                            shift,
+                        ) + lift
+                    }
+                })
+                .collect();
+            (pts, ys)
+        };
+        if pts.len() < 2 {
+            continue;
+        }
+        let lift = if crossing_y { 0.02 } else { road_lift(road) };
         let tile = match mat {
             Surface::Asphalt => 3.2,
             Surface::Gravel => 1.5,
             _ => 1.6,
         };
-        let pts: Vec<Vec2> = road.points.iter().map(|p| *p + shift).collect();
         // Mitered edge lines and one height per road station, so curved and
         // ramp roads stay a single closed surface with no edge wedges or
         // vertical steps between neighbouring segments.
         let left = strip_offsets(&pts, hw);
         let right = strip_offsets(&pts, -hw);
-        let ys: Vec<f32> = pts
-            .iter()
-            .map(|p| {
-                if crossing_y {
-                    road_profile_y(alignment, dem, pads, waters, road, shift, *p)
-                } else {
-                    ground_surface(alignment, dem, &features.rails, pads, waters, *p, shift) + lift
-                }
-            })
-            .collect();
         let mut run = 0.0f32;
         for (idx, pair) in pts.windows(2).enumerate() {
             let (a, c) = (pair[0], pair[1]);
@@ -5603,6 +6012,24 @@ fn build_roads(
                 chunk
                     .solid(mat)
                     .quad([p[3], p[2], p[1], p[0]], [uv[3], uv[2], uv[1], uv[0]], tint);
+            }
+            // Road edge skirt: the carriageway has a real thickness down into
+            // the bench, so no gap or lip can open where the ground meets the
+            // road edge on a cross slope.
+            if !road.bridge {
+                let skirt = 0.22f32;
+                for (e0, e1) in [(a0, c0), (a1, c1)] {
+                    chunk.solid(mat).quad_two_sided(
+                        [
+                            Vec3::new(e0.x, ya - skirt, e0.y),
+                            Vec3::new(e1.x, yc - skirt, e1.y),
+                            Vec3::new(e1.x, yc, e1.y),
+                            Vec3::new(e0.x, ya, e0.y),
+                        ],
+                        [Vec2::ZERO; 4],
+                        tint,
+                    );
+                }
             }
             // Road paint from the OSM tags: a dashed centre line on a
             // two-way road, dashed lane dividers on a one-way road, and
@@ -5722,6 +6149,26 @@ fn build_roads(
                 }
             }
             run += len;
+        }
+        // Closed ends: a true road end, or the end of a clipped footpath at
+        // a field wall, post or the track boundary, gets a solid end face
+        // from the surface down into the ground. Nothing hangs in the air and
+        // no open strip shows under the last cross-section.
+        if pts.len() >= 2 {
+            let last = pts.len() - 1;
+            let depth = if road.bridge { 0.65 } else { 0.40 };
+            for (li, ri, yi) in [
+                (left[0], right[0], ys[0]),
+                (left[last], right[last], ys[last]),
+            ] {
+                let p = [
+                    Vec3::new(li.x, yi, li.y),
+                    Vec3::new(ri.x, yi, ri.y),
+                    Vec3::new(ri.x, yi - depth, ri.y),
+                    Vec3::new(li.x, yi - depth, li.y),
+                ];
+                chunk.solid(mat).quad_two_sided(p, [Vec2::ZERO; 4], WHITE);
+            }
         }
         // Bridge abutments: a solid block at each end of a bridge road from
         // the deck down to the ground, so the deck never hangs in the air
@@ -6199,7 +6646,19 @@ fn build_street_furniture(
     s1: f32,
     pads: &[BuildingPad],
     waters: &[WaterBed],
+    roads: &[RoadBed],
 ) {
+    // Posts, fences, walls and signs stand on the same carved ground as the
+    // terrain and the road edge, so a road ending at a post meets its foot.
+    let ground_surface = |alignment: &Alignment,
+                          dem: &mut DemCache,
+                          rails: &[super::world::OwRail],
+                          pads: &[BuildingPad],
+                          waters: &[WaterBed],
+                          p2: Vec2,
+                          shift: Vec2| {
+        ground_surface_with_roads(alignment, dem, rails, pads, waters, p2, shift, roads)
+    };
     let in_chunk = |s: f32| s >= s0 - 1.0 && s <= s1 + 1.0;
     // Street furniture steel is dark galvanised grey, not light blue, so a
     // thin rail, post or pole never reads as a stray light-blue guide line.
@@ -8645,6 +9104,7 @@ pub fn build_photo_chunk(
         })
         .cloned()
         .collect();
+    let road_beds = build_road_beds(alignment, features, dem, track, s0, s1);
     set_proof_tag("terrain:build_terrain");
     if !proof_hidden("terrain") {
         build_terrain(
@@ -8657,6 +9117,7 @@ pub fn build_photo_chunk(
             s1,
             &terrain_pads,
             &terrain_waters,
+            &road_beds,
         );
     }
     let t1 = std::time::Instant::now();
@@ -8715,12 +9176,12 @@ pub fn build_photo_chunk(
     let t3 = std::time::Instant::now();
     set_proof_tag("road_or_ramp:build_roads");
     build_roads(
-        &mut chunk, alignment, features, dem, track, s0, s1, &pads, &waters,
+        &mut chunk, alignment, features, dem, track, s0, s1, &pads, &waters, &road_beds,
     );
     let t4 = std::time::Instant::now();
     if !proof_hidden("fences") {
         build_street_furniture(
-            &mut chunk, alignment, features, dem, track, s0, s1, &pads, &waters,
+            &mut chunk, alignment, features, dem, track, s0, s1, &pads, &waters, &road_beds,
         );
     }
     build_water(&mut chunk, alignment, features, dem, track, s0, s1);
@@ -9349,6 +9810,197 @@ mod tests {
                 + (z - 60.0).powi(2) / (2.0 * 90.0 * 90.0);
             (170.0 + 70.0 * (-r2).exp()) as f32
         });
+    }
+
+    /// Synthetic DEM with a smooth 9 m bank across the test road at z = 110
+    /// and a gentle cross slope, so a road has to cut and fill on a real ramp.
+    fn write_test_dem_bank(root: &std::path::Path) {
+        const NORTH: f64 = 56.132;
+        const WEST: f64 = -3.946;
+        const SCALE: f64 = 0.0002;
+        let (mx, mz) = super::super::route_build::metres_per_deg(56.125);
+        write_test_dem_with(root, false, &|col, row| {
+            let lat = NORTH - (row as f64 + 0.5) * SCALE;
+            let lon = WEST + (col as f64 + 0.5) * SCALE;
+            let x = (lon + 3.94) * mx;
+            let z = (lat - 56.12) * mz;
+            let bank = 12.0 / (1.0 + (-(z - 110.0) / 12.0).exp());
+            (100.0 + bank + x * 0.04) as f32
+        });
+    }
+
+    fn test_road(points: Vec<Vec2>, width: f32) -> super::super::world::OwRoad {
+        super::super::world::OwRoad {
+            id: 7,
+            points,
+            width,
+            kind: super::super::corridor::RoadKind::Residential,
+            bridge: false,
+            tunnel: false,
+            cutting: false,
+            embankment: false,
+            crossing: None,
+            lanes: Some(2),
+            oneway: false,
+            maxspeed_kmh: None,
+            sidewalk: super::super::corridor::Sidewalk::None,
+            surface: String::new(),
+            source: "OpenStreetMap Overpass",
+            layer: "highway",
+            s: 100.0,
+            radius: 120.0,
+        }
+    }
+
+    #[test]
+    fn road_grade_over_a_bank_has_no_sudden_step() {
+        let (alignment, track, _dem, _features) = sample_alignment();
+        let root = test_dem_root("road-grade");
+        write_test_dem_bank(&root);
+        let mut dem = DemCache::with_root(root.clone());
+        let road = test_road(vec![Vec2::new(80.0, 30.0), Vec2::new(80.0, 180.0)], 6.0);
+        let shift = frame_shift(&alignment, &track, road.s);
+        let bed = build_road_bed(&alignment, &mut dem, &track, &[], &[], &road, shift, 0)
+            .expect("road bed");
+        let max_grade = if road.kind.is_path() {
+            ROAD_PATH_MAX_GRADE
+        } else {
+            ROAD_MAX_GRADE
+        };
+        let mut max_seen = 0.0f32;
+        let mut max_step = 0.0f32;
+        for i in 1..bed.y.len() {
+            let ds = bed.q[i].distance(bed.q[i - 1]);
+            assert!(ds > 0.1, "road stations are dense");
+            let step = (bed.y[i] - bed.y[i - 1]).abs();
+            max_step = max_step.max(step);
+            max_seen = max_seen.max(step / ds);
+        }
+        assert!(
+            max_seen <= max_grade + 0.006,
+            "road climbs the bank at {max_seen:.3} (> {max_grade})"
+        );
+        assert!(
+            max_step <= max_grade * ROAD_STEP_M + 0.02,
+            "road has a sudden step of {max_step:.2} m between stations"
+        );
+        // The road really did change height over a long ramp, not remain flat.
+        let rise = bed.y.iter().copied().fold(f32::NEG_INFINITY, f32::max)
+            - bed.y.iter().copied().fold(f32::INFINITY, f32::min);
+        assert!(rise > 4.0, "test road crosses a real bank, rise {rise:.2}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn road_meets_the_ground_on_both_edges_of_a_cross_slope() {
+        let (alignment, track, _dem, _features) = sample_alignment();
+        let root = test_dem_root("road-join");
+        write_test_dem_bank(&root);
+        let mut dem = DemCache::with_root(root.clone());
+        let road = test_road(vec![Vec2::new(80.0, 30.0), Vec2::new(80.0, 180.0)], 6.0);
+        let shift = frame_shift(&alignment, &track, road.s);
+        let bed = build_road_bed(&alignment, &mut dem, &track, &[], &[], &road, shift, 0)
+            .expect("road bed");
+        let beds = [bed.clone()];
+        for i in (4..bed.y.len() - 4).step_by(5) {
+            let q = bed.q[i];
+            let dir = (bed.q[i + 1] - bed.q[i - 1]).normalize_or_zero();
+            let nrm = Vec2::new(-dir.y, dir.x);
+            for side in [-1.0f32, 1.0] {
+                let edge = q + nrm * (bed.hw * side);
+                let carved = ground_surface_with_roads(
+                    &alignment,
+                    &mut dem,
+                    &[],
+                    &[],
+                    &[],
+                    edge + shift,
+                    shift,
+                    &beds,
+                );
+                assert!(
+                    (carved - bed.y[i]).abs() <= 0.06,
+                    "road edge {:?} is {:.3} m off the ground at station {i}",
+                    edge,
+                    carved - bed.y[i]
+                );
+            }
+            // The centre is cut or filled to the road, not left at raw ground.
+            let natural =
+                ground_surface_plain(&alignment, &mut dem, &[], &[], &[], q + shift, shift);
+            let carved = ground_surface_with_roads(
+                &alignment,
+                &mut dem,
+                &[],
+                &[],
+                &[],
+                q + shift,
+                shift,
+                &beds,
+            );
+            assert!(
+                (carved - bed.y[i]).abs() <= 0.06,
+                "road centre is not tied to the bench: natural {natural:.2}, road {:.2}, carved {carved:.2}",
+                bed.y[i]
+            );
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_true_road_end_is_closed_at_ground_height() {
+        let (alignment, track, _dem, _features) = sample_alignment();
+        let root = test_dem_root("road-end");
+        write_test_dem_bank(&root);
+        let mut dem = DemCache::with_root(root.clone());
+        let mut features = OwFeatures::default();
+        let road = test_road(vec![Vec2::new(80.0, 40.0), Vec2::new(80.0, 170.0)], 6.0);
+        features.roads.push(road);
+        let chunk = build_photo_chunk(
+            &alignment,
+            &features,
+            &mut dem,
+            &track,
+            0.0,
+            200.0,
+            Quality::Low,
+        );
+        let shift = frame_shift(&alignment, &track, 100.0);
+        let mesh = chunk
+            .solid
+            .iter()
+            .find(|(s, _)| *s == Surface::Asphalt)
+            .map(|(_, m)| m)
+            .expect("road mesh");
+        for end in [Vec2::new(80.0, 40.0), Vec2::new(80.0, 170.0)] {
+            let natural = road_base_ground(&alignment, &mut dem, &track, &features.rails, &[], end);
+            let ew = end + shift;
+            let near: Vec<&[f32; 3]> = mesh
+                .positions
+                .iter()
+                .filter(|p| {
+                    (p[2] - ew.y).abs() <= 0.8
+                        && (p[0] - ew.x).abs() <= 4.0
+                        && (p[1] - (natural + ROAD_LIFT_M)).abs() <= 1.0
+                        || ((p[2] - ew.y).abs() <= 0.8
+                            && (p[0] - ew.x).abs() <= 4.0
+                            && p[1] < natural - 0.15)
+                })
+                .collect();
+            assert!(!near.is_empty(), "road end has mesh vertices at {end:?}");
+            let top = near.iter().map(|p| p[1]).fold(f32::NEG_INFINITY, f32::max);
+            let bottom = near.iter().map(|p| p[1]).fold(f32::INFINITY, f32::min);
+            assert!(
+                (top - (natural + ROAD_LIFT_M)).abs() <= 0.12,
+                "road end top {top:.2} is not at ground height {:.2}",
+                natural + ROAD_LIFT_M
+            );
+            assert!(
+                bottom <= natural - 0.20,
+                "road end has no closed face into the ground: bottom {bottom:.2}, natural {natural:.2}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     fn ribbon_outline() -> Vec<Vec2> {
@@ -10523,6 +11175,58 @@ mod tests {
     }
 
     #[test]
+    fn spawn_height_matches_the_track_mesh_rail_top_on_a_bed_with_shoulders() {
+        let (alignment, track, mut dem, features) = sample_alignment();
+        let chunk = build_photo_chunk(
+            &alignment,
+            &features,
+            &mut dem,
+            &track,
+            0.0,
+            120.0,
+            Quality::Low,
+        );
+        let s = 60.0;
+        let rail_top = track.rail_top(s).y;
+        let rails = chunk
+            .solid
+            .iter()
+            .find(|(surface, _)| *surface == Surface::RailSteel)
+            .map(|(_, mesh)| mesh)
+            .expect("rail head mesh");
+        let mesh_rail_top = rails
+            .positions
+            .iter()
+            .map(|p| p[1])
+            .fold(f32::NEG_INFINITY, f32::max);
+        assert!(
+            (mesh_rail_top - rail_top).abs() < 1e-3,
+            "track mesh rail top {mesh_rail_top} vs shared rail top {rail_top}"
+        );
+        let spec = crate::trains::TrainCatalog::builtin().trains[0]
+            .spec
+            .clone();
+        let physics = spec.vehicle_physics(0);
+        let frame = crate::physics::spawn_frame(&physics, &track, s);
+        let root = frame.root_origin();
+        assert!(
+            (root.y - rail_top).abs() < 1e-3,
+            "spawn root y {} vs rail top {rail_top}",
+            root.y
+        );
+        // The shoulders drop BELOW the ballast top; neither is the spawn
+        // surface. RAIL_TOP_ABOVE_BED_M = ballast depth + shoulder drop.
+        let ballast_top = rail_top - BALLAST_DEPTH_M;
+        let shoulder_foot = rail_top - RAIL_TOP_ABOVE_BED_M;
+        assert!(
+            (ballast_top - shoulder_foot - super::super::track_look::BALLAST_SHOULDER_DROP_M).abs()
+                < 1e-4
+        );
+        assert!(root.y > ballast_top + 0.25);
+        assert!(root.y > shoulder_foot + 0.75);
+    }
+
+    #[test]
     fn platform_top_sits_at_rail_top() {
         let (alignment, track, mut dem, mut features) = sample_alignment();
         features.platforms.push(super::super::world::OwPlatform {
@@ -11503,6 +12207,100 @@ mod tests {
     }
 
     #[test]
+    fn joined_split_rail_mesh_has_a_sleeper_at_the_shared_node_not_a_gap() {
+        let (alignment, track, mut dem, _) = sample_alignment();
+        let base = alignment.local_at(300.0).0;
+        let ahead = alignment.local_at(350.0).0;
+        let dir = (ahead - base).normalize_or_zero();
+        let right = Vec2::new(-dir.y, dir.x);
+        // Put the split line beside the driven route so the route sleepers
+        // do not hide the junction seam we are checking.
+        let node = base + right * 15.0;
+        let node_s = nearest_s_continuous(&alignment, node);
+        let shift = frame_shift(&alignment, &track, node_s);
+        let node_w = node + shift;
+        let make = |rails: Vec<Vec<Vec2>>| {
+            let mut features = OwFeatures::default();
+            for pts in rails {
+                features.rails.push(super::super::world::OwRail {
+                    source: "OSM",
+                    points: pts,
+                    s: 300.0,
+                    radius: 100.0,
+                    connector: false,
+                    look: 0,
+                });
+            }
+            features
+        };
+        let nearest_sleeper = |chunk: &PhotoChunk| -> f32 {
+            mesh_of(chunk, Surface::Sleeper)
+                .map(|m| {
+                    m.boxes
+                        .iter()
+                        .map(|(lo, hi)| {
+                            let c = (*lo + *hi) * 0.5;
+                            Vec2::new(c.x, c.z).distance(node_w)
+                        })
+                        .fold(f32::INFINITY, f32::min)
+                })
+                .unwrap_or(f32::INFINITY)
+        };
+        let split = make(vec![
+            vec![node - dir * 80.0, node],
+            vec![node, node + dir * 80.0],
+        ]);
+        let chunk_split = build_photo_chunk(
+            &alignment,
+            &split,
+            &mut dem,
+            &track,
+            0.0,
+            600.0,
+            Quality::Low,
+        );
+        let split_near = nearest_sleeper(&chunk_split);
+        assert!(
+            split_near > 0.4,
+            "separate ways clip the sleeper at the split node: {split_near}"
+        );
+        let joined = make(vec![vec![node - dir * 80.0, node, node + dir * 80.0]]);
+        let chunk_joined = build_photo_chunk(
+            &alignment,
+            &joined,
+            &mut dem,
+            &track,
+            0.0,
+            600.0,
+            Quality::Low,
+        );
+        let joined_near = nearest_sleeper(&chunk_joined);
+        assert!(
+            joined_near < 0.35,
+            "joined ways keep the sleeper grid across the shared node: {joined_near} (node_w {node_w:?}, node {node:?})"
+        );
+        // No sleeper is drawn twice at the shared node.
+        let sleepers = mesh_of(&chunk_joined, Surface::Sleeper).expect("sleepers");
+        let near: Vec<((Vec3, Vec3), Vec3)> = sleepers
+            .boxes
+            .iter()
+            .map(|b| (*b, (b.0 + b.1) * 0.5))
+            .filter(|(_, c)| Vec2::new(c.x, c.z).distance(node_w) < 1.0)
+            .collect();
+        for i in 0..near.len() {
+            for j in i + 1..near.len() {
+                let same_center = (near[i].1 - near[j].1).length() < 0.05;
+                let same_box = (near[i].0.0 - near[j].0.0).length() < 0.01
+                    && (near[i].0.1 - near[j].0.1).length() < 0.01;
+                assert!(
+                    !(same_center && same_box),
+                    "duplicate sleeper at the shared node"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn switch_at_chunk_boundary_builds_once_only() {
         let (alignment, track, mut dem, features, turnout) = turnout_fixture(8.0);
         let node = turnout.node;
@@ -12436,6 +13234,9 @@ mod tests {
             width: 6.0,
             kind: super::super::corridor::RoadKind::Residential,
             bridge: false,
+            tunnel: false,
+            cutting: false,
+            embankment: false,
             crossing: None,
             lanes: Some(2),
             oneway: false,

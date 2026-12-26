@@ -431,12 +431,12 @@ fn interpolate_profile(source_s: &[f64], source: &[f64], target_s: &[f32]) -> Ve
 /// Solve the rail vertical profile: clamp the gradient to the hard limit and
 /// smooth every change of gradient into a vertical curve. The result is a
 /// smooth line: no step in gradient at any sample, link join or chunk edge.
-fn solve_vertical_profile(target: &[f64], step: f64) -> Vec<f64> {
+fn solve_vertical_profile(target: &[f64], step: f64, max_grade_percent: f64) -> Vec<f64> {
     let n = target.len();
     if n < 2 {
         return target.to_vec();
     }
-    let max_g = MAX_GRADE_PERCENT / 100.0;
+    let max_g = max_grade_percent / 100.0;
     let max_dg = MAX_GRADE_RATE_PERCENT_PER_M / 100.0 * step;
     let mut grades: Vec<f64> = (0..n - 1)
         .map(|i| (target[i + 1] - target[i]) / step)
@@ -668,24 +668,110 @@ pub fn build_alignment_with_os_progress(
     let raw_g = interpolate_profile(&ground_s, &sampled_ground, &s_vals);
     let ground_step = total / (ground_total - 1) as f64;
     let sampled_target = vertical_profile_target(&sampled_ground, ground_step);
-    let target = interpolate_profile(&ground_s, &sampled_target, &s_vals);
-    let mut elev = solve_vertical_profile(&target, step);
+    let ground_target = interpolate_profile(&ground_s, &sampled_target, &s_vals);
+    let mut max_grade_percent = MAX_GRADE_PERCENT;
+    let mut elevation_source = "a robust Copernicus DEM sample only".to_string();
+    let target = if let Some(vp) = corridor
+        .nwr_vertical
+        .as_ref()
+        .filter(|v| v.has_railway_data())
+    {
+        let out_len = vp.total_length_m.max(1e-6);
+        let sample_at = |s: f32| -> (f64, bool) {
+            let target_s = (s as f64 / total.max(1e-6) * out_len).clamp(0.0, out_len);
+            let samples = &vp.samples;
+            if samples.is_empty() {
+                return (0.0, false);
+            }
+            if target_s <= samples[0].s_m {
+                return (samples[0].rel_m, samples[0].from_railway);
+            }
+            for w in samples.windows(2) {
+                if target_s <= w[1].s_m {
+                    let span = (w[1].s_m - w[0].s_m).max(1e-9);
+                    let t = ((target_s - w[0].s_m) / span).clamp(0.0, 1.0);
+                    let rel = w[0].rel_m + (w[1].rel_m - w[0].rel_m) * t;
+                    let rail = if t < 0.5 {
+                        w[0].from_railway
+                    } else {
+                        w[1].from_railway
+                    };
+                    return (rel, rail);
+                }
+            }
+            let last = samples.last().unwrap();
+            (last.rel_m, last.from_railway)
+        };
+        let prof: Vec<(f64, bool)> = s_vals.iter().map(|&s| sample_at(s)).collect();
+        let anchor = prof
+            .iter()
+            .enumerate()
+            .find(|(_, (_, rail))| *rail)
+            .map(|(i, (rel, _))| raw_g[i] - *rel)
+            .unwrap_or(0.0);
+        max_grade_percent = MAX_GRADE_PERCENT.max(vp.max_grade_percent * 1.05).min(10.0);
+        elevation_source = format!(
+            "Network Rail Track Gradient table ({}) with DEM ground fallback where a link has no gradient data",
+            if vp.source.is_empty() {
+                "gradient rows"
+            } else {
+                &vp.source
+            }
+        );
+        prof.iter()
+            .enumerate()
+            .map(
+                |(i, (rel, rail))| {
+                    if *rail { anchor + *rel } else { raw_g[i] }
+                },
+            )
+            .collect()
+    } else {
+        ground_target
+    };
+    let mut elev = solve_vertical_profile(&target, step, max_grade_percent);
     // Bridges and tunnels from the OSM tags of the ways on the route: the
     // rail runs straight from end to end of the structure instead of
     // following the valley or the hill, and a tagged bridge height lifts the
     // deck to at least that height above the lowest ground under it, with a
     // ramp at the safe gradient on each approach.
-    let max_dy = MAX_GRADE_PERCENT / 100.0 * step;
+    let max_dy = max_grade_percent / 100.0 * step;
     let structures = apply_structures(&points, &structure_sources, &raw_g, &mut elev, step, max_dy);
-    let profile_warnings = profile_disagreement_warnings(&raw_g, &elev, step);
+    let mut profile_warnings = profile_disagreement_warnings(&raw_g, &elev, step);
+    if let Some(vp) = corridor.nwr_vertical.as_ref() {
+        let fallback = vp.fallback_length_m();
+        if !vp.has_railway_data() {
+            profile_warnings.push(format!(
+                "no Network Rail gradient rows matched this route ({}); fell back to DEM ground height for all {:.0} m",
+                if vp.source.is_empty() {
+                    "no gradient table in the Track Model zip"
+                } else {
+                    &vp.source
+                },
+                vp.total_length_m
+            ));
+        } else if fallback > 1.0 || vp.fallback_links > 0 {
+            profile_warnings.push(format!(
+                "{} NWR link(s) have no gradient data; {} m ({:.0}%) of the rail profile fell back to DEM ground height",
+                vp.fallback_links,
+                fallback,
+                if vp.total_length_m > 0.0 {
+                    100.0 * fallback / vp.total_length_m
+                } else {
+                    0.0
+                }
+            ));
+        }
+    }
     for w in &profile_warnings {
         bevy::log::warn!("Open World rail profile: {w}");
     }
     bevy::log::info!(
-        "Open World rail profile: {n} samples, gradient limit {:.1}% (1 in {:.0}), grade change limit {:.2}%/m (vertical curves at every change), elevation from a robust Copernicus DEM sample only (the Network Rail Track Model gives no elevation); {} DEM/profile warning(s)",
-        MAX_GRADE_PERCENT,
-        100.0 / MAX_GRADE_PERCENT,
+        "Open World rail profile: {n} samples, gradient limit {:.1}% (1 in {:.0}), grade change limit {:.2}%/m (vertical curves at every change), elevation from {}; {} DEM/profile warning(s)",
+        max_grade_percent,
+        100.0 / max_grade_percent,
         MAX_GRADE_RATE_PERCENT_PER_M,
+        elevation_source,
         profile_warnings.len()
     );
     // The track path starts at height zero and integrates the grade, so
