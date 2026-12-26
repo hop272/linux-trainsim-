@@ -14,9 +14,10 @@ use crate::openworld::{LatLon, PlacePoint};
 
 pub type PreviewKey = (i64, i64, i64, i64, i64);
 
-/// Plain failure when the route tiles are not in the rail cache yet. The map
-/// screen shows this together with the Retry button.
-pub const NO_RAIL_DATA_PREFIX: &str = "No rail data for this area yet.";
+/// Message shown while the rail tiles for a route are being fetched.
+pub const NEED_DATA_PREFIX: &str = "getting data for this area";
+/// Message shown only after an area was fetched and has no railway.
+pub const NO_RAIL_DATA_PREFIX: &str = "no railway data for this area";
 
 pub struct PreviewJob {
     pub key: PreviewKey,
@@ -145,37 +146,54 @@ pub fn plan_preview_job(job: &PreviewJob) -> Result<RoutePlan, String> {
     }
     let line_covered = job.line.iter().all(|t| rail.covers(t));
     if !line_covered {
-        // Plan from cached OSM rails only. The Retry button fetches the
-        // missing tiles in the background.
-        return Err(format!(
-            "{NO_RAIL_DATA_PREFIX} Click Retry to fetch rail data."
-        ));
+        // The UI fetches the missing route tiles on its own and plans again
+        // when they arrive. The map view does not matter.
+        return Err(NEED_DATA_PREFIX.to_string());
     }
     // Cached OSM rails for the line are the fastest source; use them first.
-    if let Ok(plan) = crate::openworld::nwr::plan_route_from_osm(
+    match crate::openworld::nwr::plan_route_from_osm(
         &rail,
         job.from,
         job.to,
         &job.start_name,
         &job.end_name,
-    ) {
-        crate::openworld::fetch::store_cached_plan(&key, &plan);
-        return Ok(plan);
-    }
-    // NWR Track Model is the fallback for Britain when OSM rails do not
-    // connect the two points.
-    match crate::openworld::nwr::plan_preview_route(
-        job.from,
-        job.to,
-        &job.start_name,
-        &job.end_name,
-        &rail,
     ) {
         Ok(plan) => {
             crate::openworld::fetch::store_cached_plan(&key, &plan);
-            Ok(plan)
+            return Ok(plan);
         }
-        Err(error) => Err(crate::openworld::fetch::plain_map_error(&error)),
+        Err(osm_error) => {
+            // NWR Track Model is the fallback for Britain when OSM rails do
+            // not connect the two points.
+            match crate::openworld::nwr::plan_preview_route(
+                job.from,
+                job.to,
+                &job.start_name,
+                &job.end_name,
+                &rail,
+            ) {
+                Ok(plan) => {
+                    crate::openworld::fetch::store_cached_plan(&key, &plan);
+                    Ok(plan)
+                }
+                Err(nwr_error) => {
+                    // Try the tiles beside the straight line before saying
+                    // the area has no railway data.
+                    let rest_covered = job.rest.iter().all(|t| rail.covers(t));
+                    if !rest_covered {
+                        return Err(NEED_DATA_PREFIX.to_string());
+                    }
+                    if rail.ways.is_empty() {
+                        return Err(NO_RAIL_DATA_PREFIX.to_string());
+                    }
+                    Err(if nwr_error.trim().is_empty() {
+                        osm_error
+                    } else {
+                        nwr_error
+                    })
+                }
+            }
+        }
     }
 }
 
@@ -369,8 +387,12 @@ pub struct OpenWorldUi {
     pub preview: PreviewState,
     pub preview_key: Option<(i64, i64, i64, i64, i64)>,
     pub preview_pending: bool,
-    /// Preview stopped because no cached rail data covers this area yet.
+    /// Preview stopped because the fetched area has no railway data.
     pub preview_no_rail: bool,
+    /// Route tiles whose data fetch is still running.
+    pub preview_fetching: Vec<(i64, i64, i64, i64)>,
+    /// The preview is waiting for route tile fetches, then plans again.
+    pub preview_waiting_data: bool,
     /// Start time of the current preview (for the on-screen progress line).
     pub preview_started: Option<f64>,
     pub preview_stage: String,
@@ -421,6 +443,8 @@ impl Default for OpenWorldUi {
             preview_key: None,
             preview_pending: false,
             preview_no_rail: false,
+            preview_fetching: Vec::new(),
+            preview_waiting_data: false,
             preview_started: None,
             preview_stage: String::new(),
             preview_rail: RailData::default(),
@@ -1519,6 +1543,58 @@ mod tests {
             fitted_error < 1.0,
             "fitted map route drifts {fitted_error:.3} m from the real curve at 1:10k"
         );
+    }
+
+    #[test]
+    fn long_route_is_drawn_whole_when_both_ends_are_outside_the_view() {
+        let points: Vec<LatLon> = (0..=800)
+            .map(|i| LatLon::new(55.0, -6.0 + i as f64 * 0.01))
+            .collect();
+        let plan = RoutePlan {
+            start: points[0],
+            end: *points.last().unwrap(),
+            points,
+            length_m: 500_000.0,
+            stations: Vec::new(),
+            start_snap_m: 0.0,
+            end_snap_m: 0.0,
+            electrified: true,
+            electrified_fraction: 1.0,
+            gauge_assumed: false,
+            maxspeed_kmh: None,
+            tracks_max: 2,
+            warnings: Vec::new(),
+            way_count: 1,
+        };
+        let mut view = View::default();
+        view.zoom = 8.0;
+        view.center = lonlat_to_merc(-2.0, 55.0);
+        // Both route ends are off the canvas; the line must still cross it.
+        let (u0, _) = view.norm_at_lonlat(LatLon::new(55.0, -6.0));
+        let (u1, _) = view.norm_at_lonlat(LatLon::new(55.0, 2.0));
+        assert!(u0 < 0.0 && u1 > 1.0, "ends must be outside the view");
+        let mut out = vec![0u8; MAP_W * MAP_H * 4];
+        let scene = MapScene {
+            view,
+            base: None,
+            rail: Arc::new(RailData::default()),
+            nwr_ways: Arc::new(Vec::new()),
+            preview: Some(Arc::new(plan)),
+            tiles: None,
+            start: None,
+            end: None,
+            marker: None,
+        };
+        paint(&scene, &mut out);
+        let (_, v) = view.norm_at_lonlat(LatLon::new(55.0, 0.0));
+        let y = (v * MAP_H as f32).round() as i32;
+        for x in [8usize, MAP_W / 2, MAP_W - 9] {
+            let found = (-4..=4).any(|dy| {
+                let yy = (y + dy).clamp(0, MAP_H as i32 - 1) as usize;
+                out[(yy * MAP_W + x) * 4..(yy * MAP_W + x) * 4 + 3] == ROUTE
+            });
+            assert!(found, "whole route must draw at x={x}");
+        }
     }
 
     #[test]

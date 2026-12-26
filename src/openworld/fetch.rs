@@ -463,9 +463,12 @@ pub(crate) fn prune_cache_public() {
 }
 
 fn prune_cache() {
-    let root = cache_root();
+    prune_cache_at(&cache_root(), CACHE_MAX_BYTES, CACHE_MAX_FILES);
+}
+
+fn prune_cache_at(root: &Path, cap_bytes: u64, max_files: usize) {
     let mut files: Vec<(u64, u64, PathBuf)> = Vec::new();
-    let mut stack = vec![root];
+    let mut stack = vec![root.to_path_buf()];
     while let Some(dir) = stack.pop() {
         let Ok(entries) = std::fs::read_dir(&dir) else {
             continue;
@@ -494,7 +497,7 @@ fn prune_cache() {
         }
     }
     let mut summary: Vec<(u64, u64)> = files.iter().map(|f| (f.0, f.1)).collect();
-    let remove = files_to_prune(&mut summary, CACHE_MAX_BYTES, CACHE_MAX_FILES);
+    let remove = files_to_prune(&mut summary, cap_bytes, max_files);
     if remove == 0 {
         return;
     }
@@ -544,9 +547,8 @@ fn load_cached_rail_at(root: &Path, bbox: Bbox) -> Option<RailData> {
     let key = rail_cache_key(tile);
     let body = cache_read_at(root, "rail", &key)?;
     let mut data = parse_overpass_rail(&body, tile).ok()?;
-    if data.ways.is_empty() && data.stations.is_empty() {
-        return None;
-    }
+    // A valid cached tile with no ways is a known-empty area. Keep it so a
+    // later view or route does not fetch the same empty tile again.
     data.boxes = vec![tile];
     Some(data)
 }
@@ -557,7 +559,8 @@ pub fn load_cached_rail(bbox: Bbox) -> Option<RailData> {
     load_cached_rail_at(&cache_root(), bbox)
 }
 
-/// True when the rail tile is already in the disk cache and parses.
+/// True when the rail tile is already in the disk cache and parses,
+/// including a cached tile that is known to hold no railway.
 pub fn rail_tile_is_cached(bbox: Bbox) -> bool {
     load_cached_rail(bbox).is_some()
 }
@@ -649,25 +652,27 @@ fn fetch_rail_inner(bbox: Bbox, _purpose: FetchPurpose) -> (Result<RailData, Str
     // the same tile and so the same cache file.
     let tile = bbox.snap_out(TILE_DEG);
     let key = rail_cache_key(tile);
-    if let Some(body) = cache_read("rail", &key) {
-        match parse_overpass_rail(&body, tile) {
-            Ok(mut data) => {
-                if !data.ways.is_empty() {
-                    data.boxes = vec![tile];
-                    super::timing(&format!(
-                        "rail cache hit ({}/{} ways)",
-                        data.ways.len(),
-                        data.stations.len()
-                    ));
-                    return (Ok(data), true);
-                }
-            }
-            Err(_) => { /* stale cache: fetch again */ }
-        }
+    if let Some(data) = load_cached_rail_at(&cache_root(), tile) {
+        super::timing(&format!(
+            "rail cache hit ({}/{} ways)",
+            data.ways.len(),
+            data.stations.len()
+        ));
+        return (Ok(data), true);
     }
     let query = rail_query(tile);
     let body = match http_post_overpass(&query) {
         Ok(b) => b,
+        Err(e) if all_mirrors_returned_empty(&e) => {
+            // Every mirror gave valid JSON with no elements: the area truly
+            // has no railway data. Cache that fact so it is not fetched again.
+            let data = RailData {
+                boxes: vec![tile],
+                ..Default::default()
+            };
+            cache_write("rail", &key, "{\"elements\":[]}");
+            return (Ok(data), false);
+        }
         Err(e) => return (Err(e), false),
     };
     match parse_overpass_rail(&body, tile) {
@@ -678,6 +683,27 @@ fn fetch_rail_inner(bbox: Bbox, _purpose: FetchPurpose) -> (Result<RailData, Str
         }
         Err(e) => (Err(e), false),
     }
+}
+
+/// True when every mirror failed only because it returned valid JSON with an
+/// empty `elements` list. Any timeout, HTTP error or bad JSON makes this false.
+fn all_mirrors_returned_empty(error: &str) -> bool {
+    const PREFIX: &str = "OpenStreetMap Overpass fetch failed: all mirrors failed: ";
+    let Some(rest) = error.strip_prefix(PREFIX) else {
+        return false;
+    };
+    let mut any = false;
+    for part in rest.split("; ") {
+        if part.trim().is_empty() {
+            continue;
+        }
+        if part.contains(": empty Overpass reply") {
+            any = true;
+        } else {
+            return false;
+        }
+    }
+    any
 }
 
 /// Small Overpass request (rail overlay and route preview tiles). Failover:
@@ -992,8 +1018,8 @@ pub fn map_source_error(error: &str) -> String {
 /// service did not answer.
 pub fn plain_map_error(error: &str) -> String {
     let low = error.to_ascii_lowercase();
-    if low.contains("no rail data") {
-        return "No rail data for this area yet. Click Retry to fetch rail data.".to_string();
+    if low.contains("no rail data") || low.contains("no railway data") {
+        return crate::openworld::map::NO_RAIL_DATA_PREFIX.to_string();
     }
     if low.contains("timed out")
         || low.contains("timeout")
@@ -1258,6 +1284,15 @@ fn fetch_stations_inner(bbox: Bbox) -> (Result<RailData, String>, bool) {
     let query = station_query(bbox);
     let body = match http_post_overpass(&query) {
         Ok(b) => b,
+        Err(e) if all_mirrors_returned_empty(&e) => {
+            let mut data = RailData {
+                boxes: vec![bbox],
+                ..Default::default()
+            };
+            append_os_stations(&mut data, bbox);
+            cache_write("stations", &key, "{\"elements\":[]}");
+            return (Ok(data), false);
+        }
         Err(e) => return (Err(e), false),
     };
     match parse_overpass_rail(&body, bbox) {
@@ -1380,6 +1415,14 @@ pub fn parse_nominatim(json: &str) -> Result<Vec<SearchResult>, String> {
             .and_then(|v| v.as_str())
             .unwrap_or("")
             .to_string();
+        // Map search is station-only: drop towns, streets, track nodes and
+        // any other place type from an old search response.
+        if !matches!(
+            kind.to_ascii_lowercase().as_str(),
+            "station" | "halt" | "train_station" | "railway_station"
+        ) {
+            continue;
+        }
         out.push(SearchResult {
             name,
             display_name,
@@ -1448,11 +1491,19 @@ mod tests {
 
     #[test]
     fn parses_nominatim_results() {
-        let json = r#"[{"lat":"56.1195","lon":"-3.9355","display_name":"Stirling, Scotland, United Kingdom","name":"Stirling","type":"town"}]"#;
+        let json = r#"[
+            {"lat":"56.1195","lon":"-3.9355","display_name":"Stirling, Scotland, United Kingdom","name":"Stirling","type":"town"},
+            {"lat":"56.1190","lon":"-3.9340","display_name":"Stirling station, Scotland","name":"Stirling","type":"station"},
+            {"lat":56.1200,"lon":-3.9360,"display_name":"A track node","name":"Node","type":"railway"}
+        ]"#;
         let results = parse_nominatim(json).unwrap();
-        assert_eq!(results.len(), 1);
+        assert_eq!(
+            results.len(),
+            1,
+            "only station results are kept: {results:?}"
+        );
         assert_eq!(results[0].name, "Stirling");
-        assert!((results[0].pos.lat - 56.1195).abs() < 1e-6);
+        assert!((results[0].pos.lat - 56.1190).abs() < 1e-6);
         assert!(parse_nominatim("{}").is_err());
     }
 
@@ -1591,7 +1642,70 @@ mod tests {
             plain_map_error("OpenStreetMap Overpass fetch failed: all mirrors failed: timed out");
         assert!(service.contains("map service did not answer"), "{service}");
         let rail = plain_map_error("No rail data for this area yet. Click Retry.");
-        assert!(rail.contains("No rail data"), "{rail}");
+        assert!(rail.contains("no railway data for this area"), "{rail}");
+    }
+
+    #[test]
+    fn all_empty_overpass_mirrors_mean_a_known_empty_area() {
+        assert!(all_mirrors_returned_empty(
+            "OpenStreetMap Overpass fetch failed: all mirrors failed: https://a.invalid: empty Overpass reply; https://b.invalid: empty Overpass reply"
+        ));
+        assert!(!all_mirrors_returned_empty(
+            "OpenStreetMap Overpass fetch failed: all mirrors failed: https://a.invalid: empty Overpass reply; https://b.invalid: network error: timed out"
+        ));
+        assert!(!all_mirrors_returned_empty("network error: dns failure"));
+    }
+
+    #[test]
+    fn cached_empty_area_is_covered_and_not_fetched_again() {
+        let dir = std::env::temp_dir().join(format!(
+            "linux-trainsim-empty-cache-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let tile = Bbox::new(47.0, 8.0, 47.25, 8.25);
+        cache_write_at(&dir, "rail", &rail_cache_key(tile), "{\"elements\":[]}");
+        let rail = load_cached_rail_at(&dir, tile).expect("empty cached tile is valid data");
+        assert!(rail.covers(&tile));
+        assert!(rail.ways.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cache_prune_deletes_oldest_files_on_disk() {
+        let dir = std::env::temp_dir().join(format!(
+            "linux-trainsim-prune-cache-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let old_dir = dir.join("rail");
+        std::fs::create_dir_all(&old_dir).unwrap();
+        let make = |name: &str, size: usize, secs: u64| {
+            let path = old_dir.join(name);
+            std::fs::write(&path, vec![b'x'; size]).unwrap();
+            let f = std::fs::File::options().write(true).open(&path).unwrap();
+            f.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs))
+                .unwrap();
+            path
+        };
+        let oldest = make("oldest.json", 60, 10);
+        let middle = make("middle.json", 30, 20);
+        let newest = make("newest.json", 20, 30);
+        prune_cache_at(&dir, 60, 10);
+        assert!(!oldest.exists(), "oldest file is trimmed first");
+        assert!(middle.exists());
+        assert!(newest.exists());
+        prune_cache_at(&dir, 1000, 1);
+        assert!(!middle.exists(), "oldest remaining file is trimmed next");
+        assert!(newest.exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
