@@ -19,10 +19,10 @@ use crate::openworld::basemap::Basemap;
 use crate::openworld::fetch::{FetchPurpose, FetchResult, NetClient, NetJob};
 use crate::openworld::graph::DRIVE_SNAP_STATION_M;
 use crate::openworld::map::{
-    MAP_H, MAP_W, NO_RAIL_DATA_PREFIX, OpenWorldUi, PickTarget, PreviewJob, PreviewPlanner,
-    PreviewResult, PreviewState, lonlat_to_merc,
+    MAP_H, MAP_W, NEED_DATA_PREFIX, NO_RAIL_DATA_PREFIX, OpenWorldUi, PickTarget, PreviewJob,
+    PreviewPlanner, PreviewResult, PreviewState, lonlat_to_merc,
 };
-use crate::openworld::map_data::{Bbox, TILE_DEG, haversine_m};
+use crate::openworld::map_data::{Bbox, RailData, TILE_DEG, haversine_m};
 use crate::openworld::tiles::MapTiles;
 use crate::openworld::{
     DEM_CREDIT, LatLon, NATURAL_EARTH_CREDIT, NOMINATIM_CREDIT, OSM_CREDIT, PlacePoint,
@@ -948,6 +948,7 @@ pub fn on_map_activate(
             ui.start = old_end;
             ui.end = old_start;
             ui.preview_key = None;
+            ui.preview_waiting_data = false;
             ui.image_dirty = true;
             ui.dirty_text = true;
         }
@@ -957,6 +958,11 @@ pub fn on_map_activate(
             ui.pick = None;
             ui.preview = PreviewState::Idle;
             ui.preview_key = None;
+            ui.preview_pending = false;
+            ui.preview_no_rail = false;
+            ui.preview_fetching.clear();
+            ui.preview_waiting_data = false;
+            ui.preview_stage.clear();
             ui.search_marker = None;
             ui.status.clear();
             ui.image_dirty = true;
@@ -1067,6 +1073,8 @@ pub fn on_map_activate(
             {
                 ui.status =
                     "Set a start and an end on a connected standard gauge line first.".to_string();
+            } else if matches!(&ui.preview, PreviewState::Loading) {
+                ui.status = NEED_DATA_PREFIX.to_string();
             } else if let PreviewState::Ready(plan) = &ui.preview {
                 if !plan.can_drive() {
                     ui.status = format!(
@@ -1079,14 +1087,15 @@ pub fn on_map_activate(
     }
 }
 
-/// Retry the route preview. Planning itself uses cached rails only; this
-/// button fetches any missing rail tiles in the background, from the next
-/// Overpass mirror if a mirror is slow or empty, then the preview plans again.
-fn retry_route(ui: &mut OpenWorldUi, net: &NetClient) {
+/// Retry the route preview. The next map frame plans from cached rails and,
+/// when tiles are missing, fetches them and plans again on its own.
+fn retry_route(ui: &mut OpenWorldUi, _net: &NetClient) {
     ui.preview = PreviewState::Idle;
     ui.preview_key = None;
     ui.preview_pending = false;
     ui.preview_no_rail = false;
+    ui.preview_fetching.clear();
+    ui.preview_waiting_data = false;
     ui.preview_started = None;
     ui.preview_stage.clear();
     ui.status.clear();
@@ -1096,21 +1105,6 @@ fn retry_route(ui: &mut OpenWorldUi, net: &NetClient) {
     ui.rail_loading = false;
     ui.rail_failures = 0;
     ui.last_view_change = 0.0;
-    if let (Some(start), Some(end)) = (ui.start.as_ref(), ui.end.as_ref()) {
-        let (line, rest) = route_tiles(start.picked, end.picked);
-        let mut sent: Vec<(i64, i64, i64, i64)> = Vec::new();
-        for tile in line.iter().chain(rest.iter()) {
-            let key = tile.key();
-            if sent.contains(&key) || ui.rail.covers(tile) {
-                continue;
-            }
-            sent.push(key);
-            net.send(NetJob::Rail {
-                bbox: *tile,
-                purpose: FetchPurpose::Preview,
-            });
-        }
-    }
     ui.dirty_text = true;
     ui.image_dirty = true;
 }
@@ -1298,7 +1292,7 @@ pub fn map_frame(
             continue;
         }
         ui.preview_pending = false;
-        apply_preview_result(&mut ui, result);
+        apply_preview_result(&mut ui, result, &net);
         ui.image_dirty = true;
         ui.dirty_text = true;
     }
@@ -1307,84 +1301,113 @@ pub fn map_frame(
     for result in net.poll() {
         match result {
             FetchResult::Rail {
-                bbox: _,
+                bbox,
                 purpose,
                 result,
                 cached,
-            } => match result {
-                Ok(data) => {
-                    let was_no_rail = ui.preview_no_rail;
-                    super::timing(&format!(
-                        "rail result ({:?}) cached={cached} ways={} stations={}",
-                        purpose,
-                        data.ways.len(),
-                        data.stations.len()
-                    ));
-                    let t_merge = std::time::Instant::now();
-                    ui.rail.merge(data);
-                    crate::openworld::map::map_timing(&format!(
-                        "rail merged ({:?}) in {:.1} ms",
-                        purpose,
-                        t_merge.elapsed().as_secs_f32() * 1000.0
-                    ));
-                    match purpose {
-                        FetchPurpose::Map => {
-                            ui.rail_loading = false;
-                            ui.rail_error.clear();
-                            ui.map_rail_pending = false;
-                            ui.rail_failures = 0;
-                        }
-                        FetchPurpose::Preview => {
-                            if cached {
-                                ui.status.clear();
+            } => {
+                let key = bbox.key();
+                let was_preview_fetch =
+                    if let Some(i) = ui.preview_fetching.iter().position(|k| *k == key) {
+                        ui.preview_fetching.remove(i);
+                        true
+                    } else {
+                        false
+                    };
+                match result {
+                    Ok(data) => {
+                        super::timing(&format!(
+                            "rail result ({:?}) cached={cached} ways={} stations={}",
+                            purpose,
+                            data.ways.len(),
+                            data.stations.len()
+                        ));
+                        let t_merge = std::time::Instant::now();
+                        ui.rail.merge(data);
+                        crate::openworld::map::map_timing(&format!(
+                            "rail merged ({:?}) in {:.1} ms",
+                            purpose,
+                            t_merge.elapsed().as_secs_f32() * 1000.0
+                        ));
+                        match purpose {
+                            FetchPurpose::Map => {
+                                ui.rail_loading = false;
+                                ui.rail_error.clear();
+                                ui.map_rail_pending = false;
+                                ui.rail_failures = 0;
+                            }
+                            FetchPurpose::Preview => {
+                                if cached {
+                                    ui.status.clear();
+                                }
+                                if ui.preview_key.is_none() {
+                                    ui.rail_error.clear();
+                                }
                             }
                         }
+                        if ui.preview_key.is_none()
+                            && ui.preview_fetching.is_empty()
+                            && !ui.map_rail_pending
+                        {
+                            ui.rail_loading = false;
+                        }
+                        ui.image_dirty = true;
+                        ui.dirty_text = true;
                     }
-                    // New cached rails arrived: try the preview again at
-                    // once. The planner still plans off the UI thread.
-                    if was_no_rail {
-                        ui.preview = PreviewState::Idle;
-                        ui.preview_key = None;
-                        ui.preview_pending = false;
-                        ui.preview_no_rail = false;
-                        ui.preview_started = None;
-                        ui.preview_stage.clear();
-                    }
-                    ui.image_dirty = true;
-                    ui.dirty_text = true;
-                }
-                Err(error) => match purpose {
-                    FetchPurpose::Map => {
+                    Err(error) => {
                         let plain = crate::openworld::fetch::plain_map_error(&error);
-                        ui.rail_loading = false;
-                        ui.map_rail_pending = false;
-                        ui.map_rail_key = None;
-                        // Wait longer before trying the public server again
-                        // so a busy service is not hammered.
-                        ui.rail_failures = ui.rail_failures.saturating_add(1);
-                        let extra = 2.0 + 3.0 * (ui.rail_failures.min(6) as f64 - 1.0).max(0.0);
-                        ui.last_view_change = now + extra;
-                        ui.rail_error = plain.clone();
-                        if ui.preview_no_rail {
-                            ui.preview = PreviewState::Failed(plain);
-                            ui.preview_pending = false;
-                            ui.preview_no_rail = false;
-                            ui.preview_started = None;
-                            ui.preview_stage.clear();
+                        match purpose {
+                            FetchPurpose::Map => {
+                                ui.rail_loading = false;
+                                ui.map_rail_pending = false;
+                                ui.map_rail_key = None;
+                                // Wait longer before trying the public server
+                                // again so a busy service is not hammered.
+                                ui.rail_failures = ui.rail_failures.saturating_add(1);
+                                let extra =
+                                    2.0 + 3.0 * (ui.rail_failures.min(6) as f64 - 1.0).max(0.0);
+                                ui.last_view_change = now + extra;
+                                ui.rail_error = plain.clone();
+                                if ui.preview_no_rail
+                                    || (ui.preview_waiting_data && was_preview_fetch)
+                                {
+                                    ui.preview = PreviewState::Failed(plain);
+                                    ui.preview_pending = false;
+                                    ui.preview_no_rail = false;
+                                    ui.preview_waiting_data = false;
+                                    ui.preview_fetching.clear();
+                                    ui.preview_started = None;
+                                    ui.preview_stage.clear();
+                                }
+                            }
+                            FetchPurpose::Preview => {
+                                if ui.preview_key.is_none() {
+                                    // A single clicked area could not be fetched.
+                                    // Remember the failed tile so it does not
+                                    // retry every frame until the user clicks
+                                    // another area.
+                                    if was_preview_fetch {
+                                        ui.rail_error = plain;
+                                        ui.map_rail_key = Some(key);
+                                    }
+                                    if ui.preview_fetching.is_empty() && !ui.map_rail_pending {
+                                        ui.rail_loading = false;
+                                    }
+                                } else if ui.preview_waiting_data || was_preview_fetch {
+                                    ui.preview = PreviewState::Failed(plain);
+                                    ui.preview_pending = false;
+                                    ui.preview_no_rail = false;
+                                    ui.preview_waiting_data = false;
+                                    ui.preview_fetching.clear();
+                                    ui.preview_started = None;
+                                    ui.preview_stage.clear();
+                                }
+                            }
                         }
                         ui.dirty_text = true;
                     }
-                    FetchPurpose::Preview => {
-                        let plain = crate::openworld::fetch::plain_map_error(&error);
-                        ui.preview_pending = false;
-                        ui.preview = PreviewState::Failed(plain);
-                        ui.preview_no_rail = false;
-                        ui.preview_started = None;
-                        ui.preview_stage.clear();
-                        ui.dirty_text = true;
-                    }
-                },
-            },
+                }
+            }
             FetchResult::Stations { bbox, result, .. } => {
                 match result {
                     Ok(data) => {
@@ -1417,7 +1440,7 @@ pub fn map_frame(
                         Ok(results) => {
                             ui.search_results = results;
                             ui.search_error = if ui.search_results.is_empty() {
-                                "No place or station found. Try another name.".to_string()
+                                "No railway stations found. Try another name.".to_string()
                             } else {
                                 String::new()
                             };
@@ -1432,6 +1455,24 @@ pub fn map_frame(
                 }
             }
         }
+    }
+
+    // A route waiting on tiles plans again once every tile fetch returned.
+    if ui.preview_waiting_data
+        && ui.preview_fetching.is_empty()
+        && matches!(ui.preview, PreviewState::Loading)
+    {
+        ui.preview = PreviewState::Idle;
+        ui.preview_key = None;
+        ui.preview_pending = false;
+        ui.preview_no_rail = false;
+        ui.preview_waiting_data = false;
+        ui.preview_started = None;
+        ui.preview_stage.clear();
+        if !ui.map_rail_pending {
+            ui.rail_loading = false;
+        }
+        ui.dirty_text = true;
     }
 
     if !on_map {
@@ -1494,7 +1535,38 @@ pub fn map_frame(
         }
     }
 
-    // Route preview request.
+    // Fetch the tile under a chosen point even before both ends exist, so a
+    // click in an unloaded area starts loading right away.
+    if ui.start.is_none() || ui.end.is_none() {
+        let mut wanted: Vec<Bbox> = Vec::new();
+        for point in [ui.start.as_ref(), ui.end.as_ref()].into_iter().flatten() {
+            let tile = Bbox::tile_at(point.picked.lat, point.picked.lon, TILE_DEG);
+            if !ui.rail.covers(&tile) && !wanted.contains(&tile) {
+                wanted.push(tile);
+            }
+        }
+        let mut sent_any = false;
+        for tile in wanted {
+            let key = tile.key();
+            if ui.preview_fetching.contains(&key) || ui.map_rail_key == Some(key) {
+                continue;
+            }
+            ui.preview_fetching.push(key);
+            ui.rail_error.clear();
+            ui.rail_loading = true;
+            net.send(NetJob::Rail {
+                bbox: tile,
+                purpose: FetchPurpose::Preview,
+            });
+            sent_any = true;
+        }
+        if sent_any {
+            ui.dirty_text = true;
+        }
+    }
+
+    // Route preview request. The tiles depend only on the two points, not on
+    // the current view, so a far away end loads without panning the map.
     if let (Some(start), Some(end)) = (ui.start.as_ref(), ui.end.as_ref()) {
         let (sp, ep) = (start.picked, end.picked);
         let key = (
@@ -1507,12 +1579,16 @@ pub fn map_frame(
         if ui.preview_key != Some(key) && !ui.preview_pending {
             ui.preview_key = Some(key);
             // Planning runs off the UI thread from cached OSM rails (and the
-            // NWR Track Model in Britain). It never waits on the network, so
-            // the button can turn on at once when a route exists.
+            // NWR Track Model in Britain). Missing route tiles are fetched
+            // automatically and the preview plans again when they arrive.
             super::timing("preview start (cached rails)");
             ui.preview = PreviewState::Loading;
             ui.preview_pending = true;
             ui.preview_no_rail = false;
+            ui.preview_waiting_data = false;
+            if !ui.map_rail_pending {
+                ui.rail_loading = false;
+            }
             ui.preview_started = Some(now);
             ui.preview_stage = "Planning route from cached rail data…".to_string();
             submit_preview(&ui, &planner);
@@ -1523,6 +1599,7 @@ pub fn map_frame(
         ui.preview = PreviewState::Idle;
         ui.preview_pending = false;
         ui.preview_no_rail = false;
+        ui.preview_waiting_data = false;
         ui.preview_started = None;
         ui.preview_stage.clear();
         ui.image_dirty = true;
@@ -1595,7 +1672,7 @@ fn submit_preview(ui: &OpenWorldUi, planner: &PreviewPlanner) {
     });
 }
 
-fn apply_preview_result(ui: &mut OpenWorldUi, result: PreviewResult) {
+fn apply_preview_result(ui: &mut OpenWorldUi, result: PreviewResult, net: &NetClient) {
     let start_name = ui
         .start
         .as_ref()
@@ -1634,6 +1711,11 @@ fn apply_preview_result(ui: &mut OpenWorldUi, result: PreviewResult) {
             ui.preview = PreviewState::Ready(plan);
             ui.preview_pending = false;
             ui.preview_no_rail = false;
+            ui.preview_waiting_data = false;
+            ui.preview_fetching.clear();
+            if !ui.map_rail_pending {
+                ui.rail_loading = false;
+            }
             ui.preview_started = None;
             ui.preview_stage.clear();
             crate::openworld::map::map_timing(&format!(
@@ -1655,11 +1737,49 @@ fn apply_preview_result(ui: &mut OpenWorldUi, result: PreviewResult) {
         }
         Err(message) => {
             super::timing(&format!("preview failed off-frame: {message}"));
-            ui.preview_no_rail = message.starts_with(NO_RAIL_DATA_PREFIX);
-            ui.preview = PreviewState::Failed(message);
-            ui.preview_pending = false;
-            ui.preview_started = None;
-            ui.preview_stage.clear();
+            if message.starts_with(NEED_DATA_PREFIX) {
+                // Fetch the missing route tiles, then plan again when all are
+                // back. Keep the status line on "getting data" meanwhile.
+                ui.preview = PreviewState::Loading;
+                ui.preview_pending = false;
+                ui.preview_no_rail = false;
+                ui.preview_waiting_data = true;
+                ui.preview_stage = NEED_DATA_PREFIX.to_string();
+                let waiting = request_route_tiles(ui, net);
+                if waiting == 0 && ui.preview_fetching.is_empty() {
+                    ui.preview = PreviewState::Idle;
+                    ui.preview_key = None;
+                    ui.preview_waiting_data = false;
+                    ui.preview_no_rail = false;
+                    ui.preview_started = None;
+                    ui.preview_stage.clear();
+                    if !ui.map_rail_pending {
+                        ui.rail_loading = false;
+                    }
+                }
+            } else if message.starts_with(NO_RAIL_DATA_PREFIX) {
+                ui.preview_no_rail = true;
+                ui.preview = PreviewState::Failed(NO_RAIL_DATA_PREFIX.to_string());
+                ui.preview_pending = false;
+                ui.preview_waiting_data = false;
+                ui.preview_fetching.clear();
+                ui.preview_started = None;
+                ui.preview_stage.clear();
+                if !ui.map_rail_pending {
+                    ui.rail_loading = false;
+                }
+            } else {
+                ui.preview_no_rail = false;
+                ui.preview = PreviewState::Failed(message);
+                ui.preview_pending = false;
+                ui.preview_waiting_data = false;
+                ui.preview_fetching.clear();
+                ui.preview_started = None;
+                ui.preview_stage.clear();
+                if !ui.map_rail_pending {
+                    ui.rail_loading = false;
+                }
+            }
         }
     }
     ui.image_dirty = true;
@@ -1673,7 +1793,10 @@ fn apply_preview_result(ui: &mut OpenWorldUi, result: PreviewResult) {
 /// line are added when the line runs within 0.01 degrees of a tile edge,
 /// because the track can curve either way. The second list holds the other
 /// tiles of the box around the route, used only when no path is found yet.
-fn route_tiles(a: crate::openworld::LatLon, b: crate::openworld::LatLon) -> (Vec<Bbox>, Vec<Bbox>) {
+pub(crate) fn route_tiles(
+    a: crate::openworld::LatLon,
+    b: crate::openworld::LatLon,
+) -> (Vec<Bbox>, Vec<Bbox>) {
     let steps = ((haversine_m(a, b) / 3000.0).ceil() as usize).clamp(1, 400);
     let mut line: Vec<Bbox> = Vec::new();
     let mut add = |lat: f64, lon: f64| {
@@ -1704,14 +1827,83 @@ fn route_tiles(a: crate::openworld::LatLon, b: crate::openworld::LatLon) -> (Vec
         let t = i as f64 / steps as f64;
         add(a.lat + (b.lat - a.lat) * t, a.lon + (b.lon - a.lon) * t);
     }
-    let dist = haversine_m(a, b) / 1000.0;
-    let margin = (dist / 111.0 * 0.05).clamp(0.02, 0.1);
-    let rest: Vec<Bbox> = Bbox::around(a, b, margin)
-        .tiles(TILE_DEG)
-        .into_iter()
-        .filter(|t| !line.contains(t))
-        .collect();
+    // Only the tiles directly beside the line, one step to each side. Never
+    // take the whole box around the route: that preloads a corridor.
+    let dlat = b.lat - a.lat;
+    let dlon = b.lon - a.lon;
+    let span = (dlat * dlat + dlon * dlon).sqrt();
+    let (plat, plon) = if span > 1e-12 {
+        (-dlon / span, dlat / span)
+    } else {
+        (1.0, 0.0)
+    };
+    let side_steps = ((haversine_m(a, b) / 8000.0).ceil() as usize).clamp(1, 160);
+    let off = TILE_DEG * 0.75;
+    let mut rest: Vec<Bbox> = Vec::new();
+    for i in 0..=side_steps {
+        let t = i as f64 / side_steps as f64;
+        let lat = a.lat + dlat * t;
+        let lon = a.lon + dlon * t;
+        for sign in [-1.0, 1.0] {
+            let x = Bbox::tile_at(lat + sign * plat * off, lon + sign * plon * off, TILE_DEG);
+            if !line.contains(&x) && !rest.contains(&x) {
+                rest.push(x);
+            }
+        }
+    }
     (line, rest)
+}
+
+/// Tiles the route still needs in memory: first the line tiles, then (only
+/// when the whole line is covered and no route was found) the side tiles.
+pub(crate) fn missing_route_tiles(rail: &RailData, line: &[Bbox], rest: &[Bbox]) -> Vec<Bbox> {
+    let mut out: Vec<Bbox> = Vec::new();
+    for tile in line {
+        if !rail.covers(tile) && !out.contains(tile) {
+            out.push(*tile);
+        }
+    }
+    if out.is_empty() {
+        for tile in rest {
+            if !rail.covers(tile) && !out.contains(tile) {
+                out.push(*tile);
+            }
+        }
+    }
+    out
+}
+
+/// Send a fetch for each missing route tile and count tiles that are being
+/// fetched (including ones already in flight from an earlier request).
+fn request_route_tiles(ui: &mut OpenWorldUi, net: &NetClient) -> usize {
+    let (Some(start), Some(end)) = (ui.start.as_ref(), ui.end.as_ref()) else {
+        return 0;
+    };
+    let (line, rest) = route_tiles(start.picked, end.picked);
+    let missing = missing_route_tiles(&ui.rail, &line, &rest);
+    let mut count = 0;
+    for tile in missing {
+        let key = tile.key();
+        if ui.preview_fetching.contains(&key) {
+            count += 1;
+            continue;
+        }
+        ui.preview_fetching.push(key);
+        if ui.map_rail_pending && ui.map_rail_key == Some(key) {
+            count += 1;
+            continue;
+        }
+        super::timing(&format!(
+            "rail job sent (route) tile {:.2},{:.2},{:.2},{:.2}",
+            tile.south, tile.west, tile.north, tile.east
+        ));
+        net.send(NetJob::Rail {
+            bbox: tile,
+            purpose: FetchPurpose::Preview,
+        });
+        count += 1;
+    }
+    count
 }
 
 pub fn display_name(point: &PlacePoint, fallback: &str) -> String {
@@ -1820,7 +2012,7 @@ pub fn update_map_labels(
                     (format!("{stage} {elapsed:.1} s"), TEXT_DIM)
                 }
                 PreviewState::Failed(_) if ui.preview_no_rail => {
-                    ("No rail data for this area yet.".to_string(), TEXT_ERROR)
+                    (NO_RAIL_DATA_PREFIX.to_string(), TEXT_ERROR)
                 }
                 PreviewState::Failed(_) => ("No drivable route.".to_string(), TEXT_ERROR),
                 PreviewState::Ready(plan) => {
@@ -1881,7 +2073,7 @@ pub fn update_map_labels(
                     parts.push(format!("Map data: {}", ui.rail_error));
                 }
                 if ui.rail_loading && ui.rail_error.is_empty() {
-                    parts.push("Loading railway map data…".to_string());
+                    parts.push(NEED_DATA_PREFIX.to_string());
                 }
                 let colour = if parts.iter().any(|p| p.starts_with("Map data:")) {
                     TEXT_ERROR

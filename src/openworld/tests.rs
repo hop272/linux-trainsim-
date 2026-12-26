@@ -2,7 +2,9 @@
 //! synthetic fixtures or the shipped public-domain basemap.
 
 use super::graph::{RouteError, plan_route};
-use super::map::{OpenWorldUi, PickTarget, PreviewState, View, zoom_to_span};
+use super::map::{
+    OpenWorldUi, PickTarget, PreviewJob, PreviewState, View, plan_preview_job, zoom_to_span,
+};
 use super::map_data::{Bbox, RailData, RailTags, RailWay, Station, haversine_m};
 use super::*;
 
@@ -203,6 +205,94 @@ fn clicking_without_rail_nearby_gives_a_snap_pending_point_not_a_route() {
     assert!(start.snap_m.is_nan(), "no rail data means no snap yet");
     assert!(ui.pick.is_none());
     assert_eq!(ui.preview_key, None);
+}
+
+#[test]
+fn far_apart_points_need_only_route_tiles_and_never_preload_the_corridor() {
+    let a = LatLon::new(56.0, -4.0);
+    let b = LatLon::new(51.5, -0.1);
+    let (line, rest) = super::ui::route_tiles(a, b);
+    assert!(line.len() > 5, "a long route crosses many tiles");
+    for t in line.iter().chain(rest.iter()) {
+        assert!((t.north - t.south - 0.25).abs() < 1e-6);
+        assert!((t.east - t.west - 0.25).abs() < 1e-6);
+    }
+    assert!(
+        rest.len() <= line.len() * 2 + 2,
+        "side tiles only, not a giant box: {} rest vs {} line",
+        rest.len(),
+        line.len()
+    );
+    // A route does not depend on the current view. Missing line tiles come
+    // first; side tiles are requested only after the whole line is covered.
+    let mut rail = RailData::default();
+    let missing = super::ui::missing_route_tiles(&rail, &line, &rest);
+    assert_eq!(missing, line);
+    for t in &line[..2] {
+        rail.boxes.push(*t);
+    }
+    let missing = super::ui::missing_route_tiles(&rail, &line, &rest);
+    assert_eq!(missing.len(), line.len() - 2);
+    for t in &line[2..] {
+        rail.boxes.push(*t);
+    }
+    assert_eq!(super::ui::missing_route_tiles(&rail, &line, &rest), rest);
+    for t in &rest {
+        rail.boxes.push(*t);
+    }
+    assert!(super::ui::missing_route_tiles(&rail, &line, &rest).is_empty());
+}
+
+#[test]
+fn preview_asks_for_missing_data_and_reports_no_railway_only_when_covered() {
+    let tile = Bbox::new(47.0, 8.0, 47.25, 8.25);
+    let job = |rail: RailData| PreviewJob {
+        key: (10, 20, 30, 40, 1),
+        from: LatLon::new(47.05, 8.05),
+        to: LatLon::new(47.20, 8.20),
+        start_name: "A".to_string(),
+        end_name: "B".to_string(),
+        rail,
+        line: vec![tile],
+        rest: Vec::new(),
+    };
+    let err = plan_preview_job(&job(RailData::default())).unwrap_err();
+    assert!(
+        err.starts_with(super::map::NEED_DATA_PREFIX),
+        "missing tile asks for data: {err}"
+    );
+    let mut covered = RailData::default();
+    covered.boxes.push(tile);
+    let err = plan_preview_job(&job(covered)).unwrap_err();
+    assert!(
+        err.starts_with(super::map::NO_RAIL_DATA_PREFIX),
+        "covered empty tile says no railway data: {err}"
+    );
+}
+
+#[test]
+fn station_search_never_returns_places_or_track_nodes() {
+    let mut data = RailData::default();
+    data.stations.push(Station {
+        name: "Stirling".to_string(),
+        pos: LatLon::new(56.1195, -3.9355),
+        kind: "station".to_string(),
+    });
+    data.places.push(super::map_data::Place {
+        name: "Stirling".to_string(),
+        pos: LatLon::new(56.1195, -3.9355),
+        rank: 1,
+    });
+    let mut idx = super::map_data::StationIndex::default();
+    idx.insert_from(&data);
+    let (results, _) = idx.search("stirling", LatLon::new(56.12, -3.94), 10);
+    assert_eq!(results.len(), 1);
+    assert_eq!(results[0].kind, "station");
+    assert!(
+        results
+            .iter()
+            .all(|r| r.kind != "town" && r.kind != "railway")
+    );
 }
 
 #[test]
