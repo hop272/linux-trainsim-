@@ -16,7 +16,7 @@ use super::route_build::{
     AlignStructureKind, Alignment, RoadCrossingKind, TUNNEL_BORE_APEX, TUNNEL_BORE_HALF_W,
     TUNNEL_ROOF_COVER_M, from_local,
 };
-use super::track_look::RAIL_TOP_ABOVE_BED_M;
+use super::track_look::bed_from_rail_top;
 use super::world::{
     BALLAST_DEPTH_M, BALLAST_HALF_W, CONTACT_WIRE_HEIGHT_M, MESSENGER_WIRE_HEIGHT_M, OwFeatures,
     RAIL_HALF_SPACING_M, SLEEPER_LEN_M, SLEEPER_SPACING_M, TERRAIN_HALF_WIDTH_M,
@@ -587,7 +587,7 @@ pub(crate) fn terrain_height(alignment: &Alignment, dem: &mut DemCache, p: Vec2)
         }
     }
     // Top of the trackbed soil, just below the ballast.
-    let bed = rail - RAIL_TOP_ABOVE_BED_M;
+    let bed = bed_from_rail_top(rail);
     let delta = raw - bed;
     // The ground leaves the trackbed at a steep side slope for a cutting or
     // an embankment (about 1:0.9 down and 1:0.8 up), and at about 1:1.6
@@ -760,7 +760,7 @@ pub fn build_chunk_meshes(
             let x = smp.position.x + right.x * off;
             let z = smp.position.z + right.z * off;
             let mut y = terrain_height(alignment, dem, Vec2::new(x, z));
-            let rail_bottom = smp.position.y - RAIL_TOP_ABOVE_BED_M;
+            let rail_bottom = bed_from_rail_top(smp.rail_top().y);
             let blend = (off.abs() / 16.0).clamp(0.0, 1.0);
             let blend = blend * blend * (3.0 - 2.0 * blend);
             y = rail_bottom + (y - rail_bottom) * blend;

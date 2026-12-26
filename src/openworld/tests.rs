@@ -751,6 +751,56 @@ fn flat_plan() -> super::graph::RoutePlan {
     }
 }
 
+/// Offline: a cross slope in the ground never tilts the train. The body
+/// follows only the rail cant, and its root stays on the rail top centre.
+#[test]
+fn spawn_tilt_follows_the_rail_cant_and_not_the_ground_slope() {
+    use super::corridor::CorridorData;
+    use super::route_build::{build_alignment, track_from_alignment};
+    let plan = flat_plan();
+    let corridor = CorridorData::default();
+    // A steep side slope across the line (ground rises to the north).
+    let alignment = build_alignment(&plan, &corridor, |p| {
+        Ok((100.0 + (p.lat - 56.0) * 2000.0) as f32)
+    })
+    .expect("alignment");
+    let mut track = track_from_alignment(&alignment, "slope", "test").expect("track");
+    let spec = crate::trains::TrainCatalog::builtin().trains[0]
+        .spec
+        .clone();
+    let physics = spec.vehicle_physics(0);
+    let s = track.length * 0.5;
+    let level = crate::physics::spawn_frame(&physics, &track, s);
+    assert!(
+        level.roll_rad.abs() < 1e-5,
+        "ground cross slope must not roll the train: {}",
+        level.roll_rad
+    );
+    track.set_constant_cant(0.05);
+    let canted = crate::physics::spawn_frame(&physics, &track, s);
+    let expected = crate::physics::placement::cant_roll_rad(0.05);
+    assert!(
+        (canted.roll_rad - expected).abs() < 1e-5,
+        "roll {} vs rail cant {}",
+        canted.roll_rad,
+        expected
+    );
+    let rail_top = track.rail_top(s);
+    let root = canted.root_origin();
+    assert!(
+        (root.y - rail_top.y).abs() < 1e-3,
+        "root y {} vs rail top {}",
+        root.y,
+        rail_top.y
+    );
+    assert!(
+        (root.x - rail_top.x).abs() < 1e-3,
+        "root x {} vs rail top {}",
+        root.x,
+        rail_top.x
+    );
+}
+
 /// Offline: the rail profile follows the ground on a flat line, keeps the
 /// requested limit and electrification, and gives a usable game track.
 #[test]

@@ -35,8 +35,8 @@ use super::route_build::{
 };
 use super::track_look::{
     BED_GAP_DEPTH_M, BED_GAP_HALF_M, BED_JOIN_MAX_M, MIN_TRACK_SPACING_M, RAIL_TOP_ABOVE_BED_M,
-    TrackBedSample, emit_track_bed, emit_track_bed_ends, emit_track_bed_no_sleepers,
-    emit_track_end_cap,
+    TrackBedSample, bed_from_rail_top, emit_track_bed, emit_track_bed_ends,
+    emit_track_bed_no_sleepers, emit_track_end_cap, rail_top_from_bed,
 };
 use super::world::OwRoad;
 use super::world::{
@@ -755,13 +755,13 @@ fn other_rail_bed_and_top(alignment: &Alignment, dem: &mut DemCache, p: Vec2) ->
     let (rail_top, _) = route_profile_at(alignment, p);
     let w = route_bench_weight(alignment, p);
     if w >= 0.999 {
-        let bed = rail_top - RAIL_TOP_ABOVE_BED_M;
+        let bed = bed_from_rail_top(rail_top);
         return (bed, rail_top);
     }
     let far_bed = terrain_height(alignment, dem, p);
-    let near_bed = rail_top - RAIL_TOP_ABOVE_BED_M;
+    let near_bed = bed_from_rail_top(rail_top);
     let bed = near_bed * w + far_bed * (1.0 - w);
-    (bed, bed + RAIL_TOP_ABOVE_BED_M)
+    (bed, rail_top_from_bed(bed))
 }
 
 /// Distance along the alignment to the nearest point on its centre line,
@@ -1455,7 +1455,7 @@ fn build_terrain(
             } else {
                 // Open track sits in the ground: flat under the bed, then a
                 // smooth cutting or embankment to natural ground.
-                let bed = smp.position.y - RAIL_TOP_ABOVE_BED_M;
+                let bed = bed_from_rail_top(smp.rail_top().y);
                 y = rail_bench_fit(y, bed, off.abs());
             }
             grid.push(Vec3::new(x, y, z));
@@ -1888,7 +1888,7 @@ fn build_rail_ground_ribbons(
                     let (cs_r, lat_r, _) = clearance::nearest_lateral(alignment, qp - shift);
                     let cs_c = cs_r.clamp(0.0, len);
                     let smp = track.sample(cs_c);
-                    let bed = smp.position.y - RAIL_TOP_ABOVE_BED_M;
+                    let bed = bed_from_rail_top(smp.rail_top().y);
                     let tunnel_cover = alignment
                         .structures
                         .iter()
@@ -2284,7 +2284,7 @@ fn build_track(
     let sample_at = |s: f32| -> TrackBedSample {
         let smp = track.sample(s);
         let right = smp.right();
-        let p = smp.position;
+        let p = smp.rail_top();
         let (p_align, _) = alignment.local_at(s);
         let h = smp.heading;
         let right2 = Vec2::new(-h.cos(), h.sin());
@@ -3081,7 +3081,7 @@ fn other_rail_rail_y(ground_y: f32, path_y: f32, on_structure: bool, near_route:
         return path_y;
     }
     let w = near_route.clamp(0.0, 1.0);
-    path_y * w + (ground_y + RAIL_TOP_ABOVE_BED_M) * (1.0 - w)
+    path_y * w + rail_top_from_bed(ground_y) * (1.0 - w)
 }
 
 /// Lateral range beside the driven route where every track shares the route
@@ -3127,7 +3127,7 @@ fn emit_turnout(
         let shift = frame_shift(alignment, track, cs);
         let q = p + shift;
         let ground = terrain_height(alignment, dem, p);
-        let path_y = track.sample(cs).position.y;
+        let path_y = track.rail_top(cs).y;
         let on_struct = alignment.structure_at(cs).is_some_and(|st| {
             matches!(
                 st.kind,
@@ -3491,8 +3491,8 @@ fn build_other_rails(
             if qa.distance(qb) < 1e-4 {
                 continue;
             }
-            let path_a = track.sample(sa.cs.clamp(0.0, len)).position.y;
-            let path_b = track.sample(sb.cs.clamp(0.0, len)).position.y;
+            let path_a = track.rail_top(sa.cs.clamp(0.0, len)).y;
+            let path_b = track.rail_top(sb.cs.clamp(0.0, len)).y;
             let on_struct = |cs: f32| {
                 alignment
                     .structure_at(cs.clamp(0.0, len))
@@ -3555,7 +3555,7 @@ fn build_other_rails(
 
 fn platform_y(alignment: &Alignment, track: &TrackPath, p: Vec2) -> f32 {
     let s = nearest_s_continuous(alignment, p).clamp(0.0, alignment.length_m);
-    track.sample(s).position.y
+    track.rail_top(s).y
 }
 
 const PLATFORM_DEFAULT_WIDTH_M: f32 = 3.4;
@@ -10247,6 +10247,58 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn spawn_height_matches_the_track_mesh_rail_top_on_a_bed_with_shoulders() {
+        let (alignment, track, mut dem, features) = sample_alignment();
+        let chunk = build_photo_chunk(
+            &alignment,
+            &features,
+            &mut dem,
+            &track,
+            0.0,
+            120.0,
+            Quality::Low,
+        );
+        let s = 60.0;
+        let rail_top = track.rail_top(s).y;
+        let rails = chunk
+            .solid
+            .iter()
+            .find(|(surface, _)| *surface == Surface::RailSteel)
+            .map(|(_, mesh)| mesh)
+            .expect("rail head mesh");
+        let mesh_rail_top = rails
+            .positions
+            .iter()
+            .map(|p| p[1])
+            .fold(f32::NEG_INFINITY, f32::max);
+        assert!(
+            (mesh_rail_top - rail_top).abs() < 1e-3,
+            "track mesh rail top {mesh_rail_top} vs shared rail top {rail_top}"
+        );
+        let spec = crate::trains::TrainCatalog::builtin().trains[0]
+            .spec
+            .clone();
+        let physics = spec.vehicle_physics(0);
+        let frame = crate::physics::spawn_frame(&physics, &track, s);
+        let root = frame.root_origin();
+        assert!(
+            (root.y - rail_top).abs() < 1e-3,
+            "spawn root y {} vs rail top {rail_top}",
+            root.y
+        );
+        // The shoulders drop BELOW the ballast top; neither is the spawn
+        // surface. RAIL_TOP_ABOVE_BED_M = ballast depth + shoulder drop.
+        let ballast_top = rail_top - BALLAST_DEPTH_M;
+        let shoulder_foot = rail_top - RAIL_TOP_ABOVE_BED_M;
+        assert!(
+            (ballast_top - shoulder_foot - super::super::track_look::BALLAST_SHOULDER_DROP_M).abs()
+                < 1e-4
+        );
+        assert!(root.y > ballast_top + 0.25);
+        assert!(root.y > shoulder_foot + 0.75);
     }
 
     #[test]

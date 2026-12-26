@@ -307,7 +307,6 @@ pub fn update_vehicle_transforms(
     mut vehicles: Query<(&Vehicle, &mut Transform), Without<RollingPart>>,
     mut rolling: Query<(&RollingPart, &mut Transform)>,
 ) {
-    use crate::physics::REFERENCE_HEIGHT_M;
     let identity_m = Mat4::IDENTITY;
     let _ = identity_m;
     for (vehicle, mut transform) in &mut vehicles {
@@ -315,15 +314,19 @@ pub fn update_vehicle_transforms(
             .runtime
             .cars
             .get(vehicle.car_index)
-            .and_then(|c| c.frame.as_ref());
+            .and_then(|c| c.frame.clone());
         if let Some(frame) = frame {
             // The root sits on the rail top at the fitted vehicle centre.
-            transform.translation = frame.position - frame.up * REFERENCE_HEIGHT_M;
+            transform.translation = frame.root_origin();
             transform.rotation = frame.body_rotation();
-        } else {
-            let sample = track.sample(state.s_front - vehicle.center_offset);
-            transform.translation = sample.position;
-            transform.rotation = Quat::from_rotation_y(sample.heading);
+        } else if let Some(car) = state.runtime.cars.get(vehicle.car_index) {
+            let frame = crate::physics::spawn_frame(
+                &car.physics,
+                &track,
+                state.s_front - vehicle.center_offset,
+            );
+            transform.translation = frame.root_origin();
+            transform.rotation = frame.body_rotation();
         }
     }
     for (part, mut transform) in &mut rolling {
@@ -334,7 +337,7 @@ pub fn update_vehicle_transforms(
             continue;
         };
         let body_rot = frame.body_rotation();
-        let root_origin = frame.position - frame.up * REFERENCE_HEIGHT_M;
+        let root_origin = frame.root_origin();
         if let Some(pivot) = part.root_pivot {
             let Some(bogie) = frame.bogies.get(part.bogie).or_else(|| frame.bogies.last()) else {
                 continue;
