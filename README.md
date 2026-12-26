@@ -37,13 +37,13 @@ Install the system libraries for your distro.
 
 ```sh
 sudo pacman -S --needed base-devel clang pkgconf libxkbcommon wayland \
-    libx11 libxcursor libxi libxrandr libxinerama alsa-lib
+    libx11 libxcursor libxi libxrandr libxinerama alsa-lib systemd-libs
 ```
 
 **Ubuntu / Debian:**
 
 ```sh
-sudo apt install build-essential pkg-config libasound2-dev \
+sudo apt install build-essential pkg-config libasound2-dev libudev-dev \
     libxkbcommon-dev libwayland-dev libx11-dev libxcursor-dev libxi-dev \
     libxrandr-dev libxinerama-dev libvulkan1 mesa-vulkan-drivers
 ```
@@ -53,8 +53,8 @@ Without `alsa-lib`, the game runs with no sound.
 ## Build and run
 
 ```sh
-git clone https://github.com/hop272/linux-trainsim-.git
-cd linux-trainsim-
+git clone https://github.com/hop272/open-world-train-sim.git
+cd open-world-train-sim
 cargo run --release
 ```
 
@@ -161,8 +161,3 @@ OpenRails and MSTS content is not included.
 
 This is a hobby project. I make it because I want a good free train
 simulator for Linux. Things will break and change.
-
-## AI disclosure
-
-This project is built with the help of AI coding assistants. See
-[AI_DISCLOSURE.md](AI_DISCLOSURE.md).
