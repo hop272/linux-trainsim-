@@ -5974,14 +5974,22 @@ fn project_features_indexed(
             continue;
         }
         let kind = b.kind.clone();
-        let roof = b
-            .roof_height_m
-            .unwrap_or(if is_pitched_roof_kind(&kind) {
-                2.4
-            } else {
-                0.0
-            })
-            .clamp(0.0, 8.0);
+        let shape_flat = matches!(b.roof_shape.as_str(), "flat");
+        let shape_pitched = matches!(
+            b.roof_shape.as_str(),
+            "gabled" | "hipped" | "pyramidal" | "half-hipped" | "skillion" | "gambrel" | "mansard"
+        );
+        let roof = if shape_flat {
+            0.0
+        } else {
+            b.roof_height_m
+                .unwrap_or(if shape_pitched || is_pitched_roof_kind(&kind) {
+                    2.4
+                } else {
+                    0.0
+                })
+                .clamp(0.0, 8.0)
+        };
         let height = b.estimated_height_m();
         let levels = b
             .levels
@@ -6470,23 +6478,33 @@ fn point_in_outline(p: Vec2, outline: &[Vec2]) -> bool {
 }
 
 fn is_pitched_roof_kind(kind: &str) -> bool {
-    matches!(
+    // Most OSM buildings, including the generic `yes`, are houses, halls and
+    // farm buildings with a pitch. Only the modern flat-roofed kinds default
+    // to a flat slab; an explicit `roof:shape=flat` still wins above.
+    !matches!(
         kind,
-        "house"
-            | "detached"
-            | "semidetached_house"
-            | "bungalow"
-            | "terrace"
-            | "residential"
-            | "farmhouse"
-            | "church"
-            | "chapel"
-            | "cathedral"
-            | "cabin"
-            | "hut"
+        "industrial"
+            | "warehouse"
+            | "factory"
+            | "hangar"
+            | "commercial"
+            | "retail"
+            | "office"
+            | "supermarket"
             | "garage"
             | "garages"
+            | "shed"
+            | "carport"
+            | "greenhouse"
+            | "glasshouse"
             | "roof"
+            | "station"
+            | "train_station"
+            | "transportation"
+            | "school"
+            | "university"
+            | "college"
+            | "hospital"
     )
 }
 

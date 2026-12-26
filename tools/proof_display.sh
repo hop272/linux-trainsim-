@@ -21,11 +21,20 @@ if ! command -v apt-get >/dev/null 2>&1 || ! command -v dpkg-deb >/dev/null 2>&1
     exit 127
 fi
 ROOT="$(mktemp -d /tmp/linux-trainsim-display-XXXXXX)"
+# Short per-run names: Xvfb and libxkbcommon carry the old paths as fixed
+# 8-byte strings, so the replacement links must not be longer. They include
+# the shell PID so two proof runs on one machine never collide in /tmp.
+SUF="$(printf '%02x' $(( $$ % 256 )))"
+# The Xvfb prefix replacement must stay 7 characters (8 with the slash) so
+# it matches the old "/usr/bin" byte length exactly.
+OW_LINK="/tmp/o$(printf '%x' $(( $$ % 16 )))"
+OWX_LINK="/tmp/x$SUF"
+DISP=":$(( 100 + $$ % 150 ))"
 XVFB_PID=""
 cleanup() {
     if [ -n "$XVFB_PID" ]; then kill "$XVFB_PID" 2>/dev/null || true; fi
-    [ -L /tmp/ow ] && [ "$(readlink /tmp/ow)" = "$ROOT/bin" ] && rm -f /tmp/ow
-    [ -L /tmp/owx ] && [ "$(readlink /tmp/owx)" = "$ROOT/sys/xkb" ] && rm -f /tmp/owx
+    [ -L "$OW_LINK" ] && [ "$(readlink "$OW_LINK")" = "$ROOT/bin" ] && rm -f "$OW_LINK"
+    [ -L "$OWX_LINK" ] && [ "$(readlink "$OWX_LINK")" = "$ROOT/sys/xkb" ] && rm -f "$OWX_LINK"
     rm -rf "$ROOT"
 }
 trap cleanup EXIT
@@ -52,17 +61,19 @@ for d in "$ROOT"/debs/*.deb; do dpkg-deb -x "$d" "$ROOT"; done
 mkdir -p "$ROOT/sys"
 ln -sfn "$ROOT/usr/share/X11/xkb" "$ROOT/sys/xkb"
 # Short stable paths of at most 8 bytes for in-place binary string patches.
-ln -sfn "$ROOT/bin" /tmp/ow
-ln -sfn "$ROOT/sys/xkb" /tmp/owx
-python3 - "$ROOT" <<'PY'
+ln -sfn "$ROOT/bin" "$OW_LINK"
+ln -sfn "$ROOT/sys/xkb" "$OWX_LINK"
+python3 - "$ROOT" "$OW_LINK" "$OWX_LINK" <<'PY'
 import pathlib, sys
 root = pathlib.Path(sys.argv[1])
-old_xkb = b"/usr/share/X11/xkb"; new_xkb = b"/tmp/owx"
+ow_link = sys.argv[2]
+owx_link = sys.argv[3]
+old_xkb = b"/usr/share/X11/xkb"; new_xkb = owx_link.encode()
 for name in ("Xvfb", "xkbcomp"):
     b = (root / "usr/bin" / name).read_bytes()
     b = b.replace(old_xkb, new_xkb + b"\0" * (len(old_xkb) - len(new_xkb)))
     if name == "Xvfb":
-        b = b.replace(b"/usr/bin", b"/tmp/ow/")
+        b = b.replace(b"/usr/bin", (ow_link + "/").encode())
     p = root / "bin" / name; p.write_bytes(b); p.chmod(0o755)
 for p in (root / "usr/lib/x86_64-linux-gnu").glob("libxkbcommon*.so*"):
     if p.is_symlink() or not p.is_file():
@@ -77,7 +88,7 @@ ln -sfn "$ROOT/bin/xkbcomp" "$ROOT/xkbcomp"
 ln -sfn "$(ls "$ROOT"/lib/libxkbcommon.so.0.* | head -1)" "$ROOT/lib/libxkbcommon.so.0" 2>/dev/null || true
 sed "s#libvulkan_lvp.so#$ROOT/usr/lib/x86_64-linux-gnu/libvulkan_lvp.so#" \
     "$ROOT/usr/share/vulkan/icd.d/lvp_icd.json" > "$ROOT/lvp_icd.json"
-export DISPLAY=:99
+export DISPLAY="$DISP"
 export VK_ICD_FILENAMES="$ROOT/lvp_icd.json"
 export VK_DRIVER_FILES="$ROOT/lvp_icd.json"
 export WGPU_BACKEND=vulkan
@@ -92,7 +103,7 @@ if [ -d "$ROOT/usr/lib/x86_64-linux-gnu/pkgconfig" ]; then
     export LIBRARY_PATH="$ROOT/usr/lib/x86_64-linux-gnu:$ROOT/usr/lib/x86_64-linux-gnu/pulseaudio"
     export CPATH="$ROOT/usr/include:$ROOT/usr/include/x86_64-linux-gnu"
 fi
-"$ROOT/bin/Xvfb" :99 -screen 0 1280x720x24 -ac > "$ROOT/xvfb.log" 2>&1 &
+"$ROOT/bin/Xvfb" "$DISP" -screen 0 1280x720x24 -ac > "$ROOT/xvfb.log" 2>&1 &
 XVFB_PID=$!
-for _ in $(seq 1 50); do [ -S "/tmp/.X11-unix/X99" ] && break; sleep 0.1; done
+for _ in $(seq 1 50); do [ -S "/tmp/.X11-unix/X${DISP#:}" ] && break; sleep 0.1; done
 "$@"

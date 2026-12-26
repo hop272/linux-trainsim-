@@ -505,6 +505,8 @@ fn main() {
                 }),
         )
         .add_plugins(MaterialPlugin::<terrain_overlay::TerrainMaterial>::default())
+        .add_plugins(bevy_slippy_tiles::SlippyTilesPlugin)
+        .insert_resource(openworld::tiles::slippy_settings())
         .init_asset_loader::<openworld::textures::JpegLoader>()
         .add_plugins((
             MaterialPlugin::<openworld::materials::OwGroundMaterial>::default(),
@@ -598,6 +600,7 @@ fn main() {
         .init_resource::<openworld::ui::MapBasemap>()
         .init_resource::<openworld::ui::MapBasemapLoading>()
         .init_resource::<openworld::ui::MapPainter>()
+        .init_resource::<openworld::tiles::MapTiles>()
         .init_resource::<openworld::world::OwLoadingTask>()
         .init_resource::<openworld::world::OwPreparedSlot>()
         .init_resource::<openworld::world::OwData>()
@@ -663,6 +666,7 @@ fn main() {
                 openworld::ui::ensure_map_resources.run_if(in_state(AppState::Menu)),
                 menu::refresh_menu.run_if(in_state(AppState::Menu)),
                 openworld::ui::update_map_labels.run_if(in_state(AppState::Menu)),
+                openworld::ui::update_map_buttons.run_if(in_state(AppState::Menu)),
                 menu::update_menu_labels.run_if(menu::labels_visible),
             )
                 .chain(),
@@ -679,7 +683,9 @@ fn main() {
         .add_observer(openworld::ui::on_map_activate)
         .add_systems(
             Update,
-            openworld::ui::map_frame.run_if(in_state(AppState::Menu)),
+            (openworld::tiles::tile_frame, openworld::ui::map_frame)
+                .chain()
+                .run_if(in_state(AppState::Menu)),
         )
         // Session build. The loading screen stays up while the first world
         // tiles stream in one at a time.
