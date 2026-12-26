@@ -38,9 +38,10 @@ ureq = { version = "=2.12.1", default-features = false, features = ["tls"] }
 # Copernicus DEM GLO-30 GeoTIFF sub-tiles are deflate compressed.
 flate2 = "=1.1.11"
 # JPEG decode for the Open World texture set (Bevy's image loader has no JPEG).
-image = { version = "=0.25.10", default-features = false, features = ["jpeg"] }
+image = { version = "=0.25.10", default-features = false, features = ["jpeg", "png"] }
 rusqlite = { version = "0.44.0", features = ["bundled"] }
 zip = { version = "9.10.1", default-features = false, features = ["deflate"] }
+bevy_slippy_tiles = { version = "0.13.0", default-features = false }
 
 # Keep debug builds fast enough to run smoothly, with small binaries and short link times.
 [profile.dev]

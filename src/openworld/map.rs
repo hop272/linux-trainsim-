@@ -14,6 +14,10 @@ use crate::openworld::{LatLon, PlacePoint};
 
 pub type PreviewKey = (i64, i64, i64, i64, i64);
 
+/// Plain failure when the route tiles are not in the rail cache yet. The map
+/// screen shows this together with the Retry button.
+pub const NO_RAIL_DATA_PREFIX: &str = "No rail data for this area yet.";
+
 pub struct PreviewJob {
     pub key: PreviewKey,
     pub from: LatLon,
@@ -21,6 +25,11 @@ pub struct PreviewJob {
     pub start_name: String,
     pub end_name: String,
     pub rail: RailData,
+    /// Tiles that the straight line between the points crosses.
+    pub line: Vec<Bbox>,
+    /// Tiles beside the line, tried when a cached route is not found on the
+    /// line tiles alone.
+    pub rest: Vec<Bbox>,
 }
 
 pub struct PreviewResult {
@@ -31,15 +40,22 @@ pub struct PreviewResult {
 }
 
 /// Menu route preview planner. Planning runs on a worker thread so the map
-/// and menu stay responsive while a long route is worked out.
+/// and menu stay responsive while a long route is worked out. The worker
+/// reads cached rail tiles from disk itself and never fetches the network:
+/// the route is planned from cached OSM rails only.
 #[derive(Resource)]
 pub struct PreviewPlanner {
     tx: std::sync::mpsc::Sender<PreviewJob>,
     rx: std::sync::Mutex<std::sync::mpsc::Receiver<PreviewResult>>,
 }
 
-impl FromWorld for PreviewPlanner {
-    fn from_world(_world: &mut World) -> Self {
+impl PreviewPlanner {
+    /// Build a planner around a custom planning function. Used by tests to
+    /// prove that a slow or failed plan never blocks the UI thread.
+    pub fn spawn_with<F>(work: F) -> Self
+    where
+        F: Fn(&PreviewJob) -> Result<RoutePlan, String> + Send + 'static,
+    {
         let (tx, job_rx) = std::sync::mpsc::channel::<PreviewJob>();
         let (result_tx, result_rx) = std::sync::mpsc::channel::<PreviewResult>();
         let _ = std::thread::Builder::new()
@@ -48,13 +64,7 @@ impl FromWorld for PreviewPlanner {
                 for job in job_rx {
                     let started = std::time::Instant::now();
                     let ways = job.rail.ways.len();
-                    let result = crate::openworld::nwr::plan_preview_route(
-                        job.from,
-                        job.to,
-                        &job.start_name,
-                        &job.end_name,
-                        &job.rail,
-                    );
+                    let result = work(&job);
                     crate::openworld::proof_load(
                         "route.plan",
                         &format!(
@@ -65,11 +75,13 @@ impl FromWorld for PreviewPlanner {
                         started,
                         match &result {
                             Ok(plan) => Ok(format!(
-                                "source=NWR-or-OSM length_km={:.2} ways_in_tiles={}",
+                                "source=cached-OSM-rail-or-NWR length_km={:.2} ways_in_tiles={}",
                                 plan.length_m / 1000.0,
                                 ways
                             )),
-                            Err(error) => Err(format!("source=NWR-or-OSM error={error}")),
+                            Err(error) => {
+                                Err(format!("source=cached-OSM-rail-or-NWR error={error}"))
+                            }
                         },
                     );
                     let out = PreviewResult {
@@ -88,9 +100,7 @@ impl FromWorld for PreviewPlanner {
             rx: std::sync::Mutex::new(result_rx),
         }
     }
-}
 
-impl PreviewPlanner {
     pub fn submit(&self, job: PreviewJob) {
         let _ = self.tx.send(job);
     }
@@ -104,6 +114,68 @@ impl PreviewPlanner {
             out.push(result);
         }
         out
+    }
+}
+
+impl FromWorld for PreviewPlanner {
+    fn from_world(_world: &mut World) -> Self {
+        Self::spawn_with(plan_preview_job)
+    }
+}
+
+/// Worker side of route preview: load cached rail tiles from disk, try the
+/// disk plan cache, then plan from cached rails (or the NWR Track Model).
+/// It never sends a network request.
+pub fn plan_preview_job(job: &PreviewJob) -> Result<RoutePlan, String> {
+    // The plan cache key uses only rail cache file metadata, so a second
+    // visit finds its plan before parsing any rail geometry.
+    let tiles: Vec<Bbox> = job.line.iter().chain(job.rest.iter()).copied().collect();
+    let key = crate::openworld::fetch::plan_cache_key_tiles(job.from, job.to, &tiles);
+    if let Some(plan) = crate::openworld::fetch::load_cached_plan(&key) {
+        map_timing("preview plan cache hit");
+        return Ok(plan);
+    }
+    let mut rail = job.rail.clone();
+    for tile in job.line.iter().chain(job.rest.iter()) {
+        if !rail.covers(tile) {
+            if let Some(data) = crate::openworld::fetch::load_cached_rail(*tile) {
+                rail.merge(data);
+            }
+        }
+    }
+    let line_covered = job.line.iter().all(|t| rail.covers(t));
+    if !line_covered {
+        // Plan from cached OSM rails only. The Retry button fetches the
+        // missing tiles in the background.
+        return Err(format!(
+            "{NO_RAIL_DATA_PREFIX} Click Retry to fetch rail data."
+        ));
+    }
+    // Cached OSM rails for the line are the fastest source; use them first.
+    if let Ok(plan) = crate::openworld::nwr::plan_route_from_osm(
+        &rail,
+        job.from,
+        job.to,
+        &job.start_name,
+        &job.end_name,
+    ) {
+        crate::openworld::fetch::store_cached_plan(&key, &plan);
+        return Ok(plan);
+    }
+    // NWR Track Model is the fallback for Britain when OSM rails do not
+    // connect the two points.
+    match crate::openworld::nwr::plan_preview_route(
+        job.from,
+        job.to,
+        &job.start_name,
+        &job.end_name,
+        &rail,
+    ) {
+        Ok(plan) => {
+            crate::openworld::fetch::store_cached_plan(&key, &plan);
+            Ok(plan)
+        }
+        Err(error) => Err(crate::openworld::fetch::plain_map_error(&error)),
     }
 }
 
@@ -297,6 +369,11 @@ pub struct OpenWorldUi {
     pub preview: PreviewState,
     pub preview_key: Option<(i64, i64, i64, i64, i64)>,
     pub preview_pending: bool,
+    /// Preview stopped because no cached rail data covers this area yet.
+    pub preview_no_rail: bool,
+    /// Start time of the current preview (for the on-screen progress line).
+    pub preview_started: Option<f64>,
+    pub preview_stage: String,
     pub preview_rail: RailData,
     pub single_preview: bool,
     pub status: String,
@@ -343,6 +420,9 @@ impl Default for OpenWorldUi {
             preview: PreviewState::Idle,
             preview_key: None,
             preview_pending: false,
+            preview_no_rail: false,
+            preview_started: None,
+            preview_stage: String::new(),
             preview_rail: RailData::default(),
             single_preview: false,
             status: String::new(),
@@ -774,6 +854,8 @@ pub struct MapScene {
     pub nwr_ways: Arc<Vec<RailWay>>,
     /// Route preview: the driven path and the names of its stations.
     pub preview: Option<Arc<RoutePlan>>,
+    /// Cached raster map tiles painted under the rail overlay.
+    pub tiles: Option<Arc<crate::openworld::tiles::TileStore>>,
     pub start: Option<LatLon>,
     pub end: Option<LatLon>,
     pub marker: Option<LatLon>,
@@ -943,6 +1025,14 @@ pub fn paint(scene: &MapScene, out: &mut [u8]) {
     }
     let ms_base = t_phase.elapsed().as_secs_f32() * 1000.0;
     t_phase = std::time::Instant::now();
+    // Cached ordinary map tiles sit on top of the fallback basemap. Missing
+    // tiles keep the basemap colour until the download worker fills them in.
+    if let Some(store) = &scene.tiles {
+        let drawn = crate::openworld::tiles::paint_background(view, store, &mut *c.px);
+        if drawn > 0 {
+            map_timing(&format!("paint tiles: {} tile(s)", drawn));
+        }
+    }
     // OSM railway lines: cull ways by the view, then batch all visible
     // segments of the same style into one list before drawing.
     let zoom = view.zoom;
@@ -1487,6 +1577,7 @@ mod tests {
             rail: Arc::new(data),
             nwr_ways: Arc::new(Vec::new()),
             preview: None,
+            tiles: None,
             start: None,
             end: None,
             marker: None,
@@ -1552,6 +1643,7 @@ mod tests {
             rail: Arc::new(osm),
             nwr_ways: Arc::new(nwr),
             preview: None,
+            tiles: None,
             start: None,
             end: None,
             marker: None,
@@ -1584,6 +1676,7 @@ mod tests {
             rail: Arc::new(ui.rail.clone()),
             nwr_ways: Arc::new(Vec::new()),
             preview: None,
+            tiles: None,
             start: ui.start.as_ref().map(|s| s.snapped),
             end: ui.end.as_ref().map(|s| s.snapped),
             marker: ui.search_marker,
@@ -1607,6 +1700,92 @@ mod tests {
             true,
         );
     }
+}
+
+#[test]
+fn slow_or_failed_plan_does_not_block_and_ends_with_a_plain_message() {
+    let planner = PreviewPlanner::spawn_with(|_job| {
+        std::thread::sleep(std::time::Duration::from_millis(250));
+        Err(
+            "The map service did not answer. Check your internet connection, then click Retry."
+                .to_string(),
+        )
+    });
+    let job = PreviewJob {
+        key: (1, 2, 3, 4, 5),
+        from: LatLon::new(56.1, -3.9),
+        to: LatLon::new(56.2, -3.9),
+        start_name: "A".to_string(),
+        end_name: "B".to_string(),
+        rail: RailData::default(),
+        line: Vec::new(),
+        rest: Vec::new(),
+    };
+    let started = std::time::Instant::now();
+    planner.submit(job);
+    assert!(
+        started.elapsed() < std::time::Duration::from_millis(100),
+        "submit must return to the UI thread at once"
+    );
+    // The worker is still busy: the UI thread can keep painting, and no
+    // result is forced out early.
+    assert!(planner.poll().is_empty());
+    let wait = std::time::Instant::now();
+    let mut got = Vec::new();
+    while wait.elapsed() < std::time::Duration::from_secs(2) {
+        got = planner.poll();
+        if !got.is_empty() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert_eq!(got.len(), 1, "slow plan must finish off-thread");
+    let message = got[0]
+        .result
+        .as_ref()
+        .err()
+        .expect("failed plan gives an error")
+        .clone();
+    assert!(message.contains("map service did not answer"), "{message}");
+    let mut ui = OpenWorldUi::default();
+    ui.preview = PreviewState::Failed(message);
+    assert!(!ui.can_start(true));
+}
+
+#[test]
+fn start_driving_enabled_once_a_plan_exists_without_tiles_or_rail_loaded() {
+    let mut tags = crate::openworld::map_data::RailTags {
+        railway: "rail".to_string(),
+        gauge_mm: Some(1435.0),
+        way_id: 1,
+        ..Default::default()
+    };
+    tags.usage = "main".to_string();
+    let data = RailData {
+        ways: vec![RailWay {
+            tags,
+            points: vec![LatLon::new(56.0, -3.0), LatLon::new(56.05, -3.0)],
+        }],
+        ..Default::default()
+    };
+    let plan = crate::openworld::graph::plan_route(
+        &data,
+        LatLon::new(56.0, -3.0),
+        LatLon::new(56.05, -3.0),
+        "A",
+        "B",
+    )
+    .expect("route exists");
+    let mut ui = OpenWorldUi::default();
+    // No map rail data and no map tiles are loaded, yet the route plan
+    // alone is enough to enable Start driving.
+    assert!(ui.rail.ways.is_empty());
+    assert!(ui.nwr_ways.is_empty());
+    ui.preview = PreviewState::Loading;
+    assert!(!ui.can_start(true));
+    ui.preview = PreviewState::Ready(plan);
+    assert!(ui.can_start(true));
+    assert!(!ui.can_start(false));
 }
 
 /// Timing line for the map screen, on with OW_MAP_TIMING=1. Kept behind an

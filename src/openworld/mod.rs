@@ -31,6 +31,7 @@ pub mod route_build;
 pub mod rt;
 pub mod sky;
 pub mod textures;
+pub mod tiles;
 pub mod track_align;
 pub mod track_look;
 pub mod turnout;
